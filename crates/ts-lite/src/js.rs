@@ -80,12 +80,24 @@ impl JsProgram {
     }
 }
 
-/// The length of the directory (with its `/`) all of `paths` are in.
+/// Path `path` with `/` separators and without the prefix of a Windows
+/// verbatim path (`\\?\C:\...`, what `fs::canonicalize` returns; the
+/// loader resolves imports to the plain `C:/...` form).
+fn slashed(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    match path.strip_prefix("//?/") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => path,
+    }
+}
+
+/// The length of the directory (with its `/`) all of `paths` are in, as
+/// [`slashed`].
 fn common_directory(paths: &[&str]) -> usize {
-    let first = paths[0].replace('\\', "/");
+    let first = slashed(paths[0]);
     let mut len = first.rfind('/').map_or(0, |i| i + 1);
     for p in &paths[1..] {
-        let p = p.replace('\\', "/");
+        let p = slashed(p);
         while !p.starts_with(&first[..len]) {
             len = first[..len - 1].rfind('/').map_or(0, |i| i + 1);
         }
@@ -176,7 +188,7 @@ impl Vm {
             .collect();
         let root = common_directory(&own);
         let output = |path: &str| {
-            let path = path.replace('\\', "/");
+            let path = slashed(path);
             let path = path[root..].to_owned();
             match path.rsplit_once('.') {
                 Some((stem, "ts" | "tsx" | "mts" | "cts")) => format!("{stem}.js"),
@@ -239,5 +251,23 @@ impl Vm {
             modules: out,
             runtime: options.runtime.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::common_directory;
+
+    #[test]
+    fn common_directory_of_a_windows_verbatim_root_and_its_imports() {
+        // The root as `fs::canonicalize` gives it; imports as the loader
+        // resolves them.
+        let root = r"\\?\D:\a\tests\run\imports\x.ts";
+        let lib = "D:/a/tests/run/imports/modules/lib.ts";
+        assert_eq!(
+            common_directory(&[root, lib]),
+            "D:/a/tests/run/imports/".len()
+        );
+        assert_eq!(common_directory(&["/a/b/x.ts", "/a/c/y.ts"]), "/a/".len());
     }
 }
