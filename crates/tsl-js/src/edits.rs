@@ -174,7 +174,7 @@ mod tests {
             let back = e.source_offset(i as u32) as usize;
             match c {
                 '0'..='9' => assert_eq!(text.as_bytes()[back], c as u8),
-                'x' | 'y' | 'z' => assert_eq!(back, 2),
+                'x'..='z' => assert_eq!(back, 2),
                 _ => assert_eq!(back, 8),
             }
         }

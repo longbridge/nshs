@@ -123,6 +123,23 @@ fn without_frames(text: &str) -> String {
         .join("\n")
 }
 
+/// `node --import` takes a module specifier, not a path: on Windows a bare
+/// `C:\...` path reads as a URL with scheme `c:`, so pass a `file://` URL.
+fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let path = path
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
 fn run(case: &Path, harness: &Path, dir: &Path) -> Result<(), String> {
     let mut vm = Vm::new();
     vm.register_fn("print", &[Type::Str], Type::Void, |_, _| Ok(0))
@@ -143,7 +160,7 @@ fn run(case: &Path, harness: &Path, dir: &Path) -> Result<(), String> {
     let main = program.write(dir).expect("write the output");
     let out = Command::new("node")
         .args(["--expose-gc", "--import"])
-        .arg(harness)
+        .arg(file_url(harness))
         .arg(main)
         .env("TZ", "UTC")
         .env("LC_ALL", "en_US.UTF-8")
