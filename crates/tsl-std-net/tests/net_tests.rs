@@ -254,7 +254,9 @@ server.listen(0, "127.0.0.1", () => {{
   const addr = server.address();
   assert.ok(addr !== null && addr.port > 0);
   https.get(
-    `https://localhost:${{addr!.port}}/secure-check`,
+    // 127.0.0.1, not localhost: the server only listens on IPv4, and on Windows
+    // localhost tries ::1 first, where a refused connect takes ~2 s.
+    `https://127.0.0.1:${{addr!.port}}/secure-check`,
     {{ ca: CERT }},
     (res: IncomingMessage) => {{
       assert.strictEqual(res.statusCode, 200);
@@ -368,7 +370,8 @@ h2Server.on("stream", (stream: ServerHttp2Stream, headers: unknown) => {{
 h2Server.listen(0, "127.0.0.1", () => {{
   const addr = h2Server.address();
   assert.ok(addr !== null && addr.port > 0);
-  const session = http2.connect(`https://localhost:${{addr!.port}}`, {{ ca: CERT }});
+  // 127.0.0.1, not localhost: see https_server_and_client_loopback.
+  const session = http2.connect(`https://127.0.0.1:${{addr!.port}}`, {{ ca: CERT }});
   session.on("error", (e: unknown) => {{ errs.push("h2Session:" + errStr(e)); }});
   const st = session.request({{ ":path": "/alpn-h2" }});
   st.on("error", (e: unknown) => {{ errs.push("h2St:" + errStr(e)); }});
