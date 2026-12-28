@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use tsl_diagnostics::map::{HashMap, HashSet};
+use tsl_diagnostics::{
+    map::{HashMap, HashSet},
+    SourceMap, Span,
+};
 use tsl_hir as hir;
 use tsl_hir::Ty;
 
@@ -23,6 +26,10 @@ pub(super) struct Tables {
     /// See [`Program::strings`].
     pub(super) strings: Vec<String>,
     string_index: HashMap<String, u32>,
+    /// See [`Program::positions`].
+    pub(super) positions: Vec<Position>,
+    /// The index of each, by its file and offset there.
+    position_index: HashMap<(u32, u32), u32>,
     /// Targets of checked casts (shared by all functions too).
     pub(super) casts: Casts,
     /// Inline cache sites allocated so far.
@@ -31,6 +38,9 @@ pub(super) struct Tables {
     pub(super) assigned: HashSet<(u32, u32)>,
     /// Property names of dynamic object literals.
     pub(super) key_lists: Vec<Vec<StrId>>,
+    /// See [`Program::own_lists`].
+    pub(super) own_lists: Vec<Vec<u32>>,
+    own_index: HashMap<Vec<u32>, u32>,
     /// See [`Program::array_types`], by element type (or tuple type, for
     /// tuples stored as arrays whose elements have different types).
     pub(super) array_types: Vec<crate::ArrayType>,
@@ -41,6 +51,19 @@ pub(super) struct Tables {
 }
 
 impl Tables {
+    /// The number of the list `own` of the own properties of an object of
+    /// `n_fields` fields (see [`crate::Inst::NewObject`]).
+    pub(super) fn own_list(&mut self, own: Vec<u32>, n_fields: u32) -> u32 {
+        if own.iter().copied().eq(0..n_fields) {
+            return 0;
+        }
+        let lists = &mut self.own_lists;
+        *self.own_index.entry(own).or_insert_with_key(|own| {
+            lists.push(own.clone());
+            lists.len() as u32
+        })
+    }
+
     pub(crate) fn new(classes: Rc<ClassIndex>) -> Self {
         Self {
             rest_funcs: Vec::new(),
@@ -48,15 +71,44 @@ impl Tables {
             fn_types: HashMap::default(),
             strings: Vec::new(),
             string_index: HashMap::default(),
+            positions: Vec::new(),
+            position_index: HashMap::default(),
             casts: Casts::new(classes),
             n_ics: 0,
             assigned: HashSet::default(),
             key_lists: Vec::new(),
+            own_lists: Vec::new(),
+            own_index: HashMap::default(),
             array_types: Vec::new(),
             array_index: HashMap::default(),
             tuple_index: HashMap::default(),
             array_tys: Vec::new(),
         }
+    }
+
+    /// The location of `span` in `sources`, which gives the instructions'
+    /// places in stack traces.
+    pub(crate) fn loc(&mut self, sources: Option<&SourceMap>, span: Span) -> SourceLoc {
+        let Some(sources) = sources else {
+            return SourceLoc::NONE;
+        };
+        if (span.start == 0 && span.end == 0) || span.file.0 as usize >= sources.len() {
+            return SourceLoc::NONE;
+        }
+        let positions = &mut self.positions;
+        let index = *self
+            .position_index
+            .entry((span.file.0, span.start))
+            .or_insert_with(|| {
+                let (line, column) = sources.file(span.file).line_col(span.start);
+                positions.push(Position {
+                    file: span.file.0,
+                    line: line as u32 + 1,
+                    column: column as u32,
+                });
+                positions.len() as u32 - 1
+            });
+        SourceLoc::at(index as usize)
     }
 
     /// The index of function type `t` (see [`TypeTest::FnType`]).
@@ -84,6 +136,7 @@ impl Tables {
             elem: elem_kind(elem),
             check: None,
             index_checks: Vec::new(),
+            key: 0,
         });
         self.array_tys.push(elem);
         self.array_index.insert(elem, i);
@@ -119,6 +172,7 @@ impl Tables {
             elem: elem_kind(arr.elem().expect("array type")),
             check: None,
             index_checks: Vec::new(),
+            key: 0,
         });
         self.array_tys.push(t);
         self.tuple_index.insert(t, i);
@@ -147,6 +201,23 @@ impl Tables {
             };
             self.array_types[i].check = check(&mut self.casts, elem);
             self.array_types[i].index_checks = index;
+        }
+    }
+
+    /// Sets [`crate::ArrayType::key`] (in a program that others can go on
+    /// from).
+    pub(crate) fn array_keys(&mut self, prog: &hir::Program) {
+        let mut seen = std::collections::HashSet::new();
+        for (i, t) in self.array_types.iter_mut().enumerate() {
+            let ty = self.array_tys[i];
+            let Some(&key) = prog.type_keys.get(&ty) else {
+                continue;
+            };
+            let tuple = self.tuple_index.get(&ty) == Some(&(i as u32));
+            t.key = tsl_hir::fnv1a(if tuple { "tuple" } else { "array" }, key);
+            while !seen.insert(t.key) {
+                t.key = t.key.wrapping_add(1);
+            }
         }
     }
 

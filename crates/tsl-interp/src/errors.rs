@@ -10,11 +10,12 @@ use tsl_runtime::{
 pub(crate) fn make_error(
     heap: &mut Heap,
     prog: &Program,
-    class_types: &[tsl_runtime::GcTypeId],
+    first_class: u32,
     info: &tsl_bytecode::ErrorInfo,
     err: &RuntimeError,
 ) -> Raw {
     let class = match err.kind {
+        ErrorKind::Thrown(object) => return object,
         ErrorKind::RangeError => info.range_error,
         ErrorKind::TypeError => info.type_error,
         ErrorKind::SyntaxError => info.syntax_error,
@@ -22,7 +23,7 @@ pub(crate) fn make_error(
     };
     // Subclasses of `Error` keep its fields at the same offsets.
     let size = prog.classes[class as usize].size;
-    let obj = heap.alloc_object(class_types[class as usize], size);
+    let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), size);
     let name = heap.alloc_str(&err.name);
     let message = heap.alloc_str(&err.message);
     let empty = heap.alloc_str("");
@@ -116,13 +117,14 @@ pub(crate) fn no_itable() -> RuntimeError {
 #[inline(never)]
 pub(crate) fn fused_null_error(
     prog: &Program,
-    func: &tsl_bytecode::Function,
+    func: u32,
     pc: u32,
     v: Raw,
     regs: &[Raw],
 ) -> RuntimeError {
-    let i = func.null_sites.partition_point(|s| s.0 < pc);
-    let (_, what, aux) = func.null_sites.get(i).copied().unwrap_or((pc, 0, 0));
+    let sites = &prog.infos[func as usize].null_sites;
+    let i = sites.partition_point(|s| s.0 < pc);
+    let (_, what, aux) = sites.get(i).copied().unwrap_or((pc, 0, 0));
     let index = if what >> 2 == tsl_runtime::null_use::KEY_NAME {
         0
     } else {
@@ -145,7 +147,7 @@ pub(crate) fn null_use_error(
 ) -> RuntimeError {
     use tsl_runtime::null_use as null_key;
     let key = match what >> 2 {
-        null_key::KEY_NAME => Some(prog.strings[aux as usize].clone()),
+        null_key::KEY_NAME => Some(prog.strings[aux as usize].to_owned()),
         null_key::KEY_INDEX_I32 => Some((index as i32).to_string()),
         null_key::KEY_INDEX_F64 => Some(num::f64_to_string(f64::from_bits(index))),
         _ => None,

@@ -72,35 +72,9 @@ function __jsonCheckCycle(cur: unknown, stack: unknown[]): void {
   }
 }
 
-/**
- * Whether some value in the tree has a `toJSON` method (then the slow
- * writer runs; otherwise the native serializer does everything).
- */
-function __jsonNeedsWriter(val: unknown, stack: unknown[]): boolean {
-  if (val === null || typeof val !== "object") {
-    return false;
-  }
-  if (__jsonHasToJson(val)) {
-    return true;
-  }
-  __jsonCheckCycle(val, stack);
-  stack.push(val);
-  let found = false;
-  if (Array.isArray(val)) {
-    const n = __jsonLength(val);
-    for (let i = 0; i < n && !found; i++) {
-      found = __jsonNeedsWriter(__reflectGet(val, i), stack);
-    }
-  } else {
-    for (const k of __reflectKeys(val)) {
-      if (__jsonNeedsWriter(__reflectGet(val, k), stack)) {
-        found = true;
-        break;
-      }
-    }
-  }
-  stack.pop();
-  return found;
+/** Primitive `val` as JSON text. */
+function __jsonPrimitive(val: boolean | number | string): string {
+  return String(__jsonStringify(val, undefined, null));
 }
 
 /**
@@ -125,7 +99,7 @@ function __jsonWrite(
     return "null";
   }
   if (typeof cur === "boolean" || typeof cur === "number" || typeof cur === "string") {
-    return __jsonStringify(cur, undefined, null);
+    return __jsonPrimitive(cur);
   }
   if (typeof cur === "bigint") {
     throw new TypeError("Do not know how to serialize a BigInt");
@@ -152,14 +126,16 @@ function __jsonWrite(
       out = "[\n" + inner + parts.join(",\n" + inner) + "\n" + indent + "]";
     }
   } else {
+    // (Properties read as the program reads them: a getter is called.)
+    const from: any = cur;
     const names = allow !== null ? allow : __reflectKeys(cur);
     for (const k of names) {
       if (allow !== null && !__reflectHas(cur, k)) {
         continue;
       }
-      const v = __jsonWrite(k, __reflectGet(cur, k), replacer, allow, gap, inner, stack);
+      const v = __jsonWrite(k, from[k], replacer, allow, gap, inner, stack);
       if (v !== undefined) {
-        parts.push(__jsonStringify(k, undefined, null) + (gap === "" ? ":" : ": ") + v);
+        parts.push(__jsonPrimitive(k) + (gap === "" ? ":" : ": ") + v);
       }
     }
     if (parts.length === 0) {
@@ -280,17 +256,19 @@ class JSON {
     space?: number | string,
   ): string {
     const allow = Array.isArray(replacer) ? replacer : null;
-    let text: string | undefined;
-    if (typeof replacer === "function") {
-      text = __jsonWrite("", value, replacer, null, __jsonGap(space), "", []);
-    } else if (__jsonNeedsWriter(value, [])) {
-      text = __jsonWrite("", value, null, allow, __jsonGap(space), "", []);
-    } else {
+    const call = typeof replacer === "function" ? replacer : null;
+    let text: unknown = null;
+    if (call === null) {
+      // (`null` when code of the program is to run: a `toJSON` method or a
+      // getter.)
       text = __jsonStringify(value, space, allow);
+    }
+    if (text === null) {
+      text = __jsonWrite("", value, call, allow, __jsonGap(space), "", []);
     }
     // (Nothing to write, `undefined` or a function: `undefined`, as in
     // JavaScript, though typed `string` as in TypeScript.)
-    if (text === undefined || text === "undefined") {
+    if (typeof text !== "string") {
       let missing!: string;
       return missing;
     }

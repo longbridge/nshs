@@ -3,8 +3,11 @@
 use oxc_ast::ast as o;
 use tsl_diagnostics::{codes, Span};
 
-use super::{names::access, IntoOxcSpan, Lowerer};
-use crate::ast::*;
+use super::{locals::OUTER_THIS, names::access, IntoOxcSpan, Lowerer};
+use crate::{
+    ast::*,
+    visit::{walk_expr, walk_lambda, walk_stmt, VisitMut},
+};
 
 /// Whether the rest parameter `name` is used in `body` only as `for (... of
 /// name)` (at least once) and `name.length`, at the top function level (not
@@ -92,6 +95,14 @@ impl Lowerer {
         self.function_named(f, exported, None)
     }
 
+    /// A function declared inside a function.
+    pub(super) fn local_function(&mut self, f: &o::Function<'_>) -> Option<FnDecl> {
+        self.local_fn = f.this_param.is_some();
+        let f = self.function(f, false);
+        self.local_fn = false;
+        f
+    }
+
     pub(super) fn function_named(
         &mut self,
         f: &o::Function<'_>,
@@ -111,10 +122,6 @@ impl Lowerer {
             // An overload signature: kept for the implementation that
             // follows (or, if ambient, for `flush_ambient_fns`).
             let ambient = self.is_ambient(f.declare);
-            if (f.r#async || f.generator) && !ambient {
-                self.not_implemented("`async` or generator overload signatures", f.span);
-                return None;
-            }
             let mut params = self.params(&f.params)?;
             if let Some(this) = self.this_param(f)? {
                 params.insert(0, this);
@@ -135,7 +142,7 @@ impl Lowerer {
                 );
                 return None;
             };
-            let ret = self.type_expr(&ret.type_annotation)?;
+            let ret = self.ret_type(&params, &ret.type_annotation)?;
             let sig = OverloadSig {
                 type_params,
                 params,
@@ -156,12 +163,13 @@ impl Lowerer {
             self.overloads = rest;
             mine.into_iter().map(|(_, s)| s).collect()
         };
-        if !overloads.is_empty() && f.generator {
-            self.not_implemented("overloads of generator functions", f.span);
-            return None;
-        }
         let mut params = self.params(&f.params)?;
         let this = self.this_param(f)?;
+        let local = std::mem::take(&mut self.local_fn);
+        let (this, receiver) = match local {
+            true => (None, this.and_then(|p| p.ty)),
+            false => (this, None),
+        };
         let has_this = this.is_some();
         if let Some(this) = this {
             params.insert(0, this);
@@ -169,14 +177,17 @@ impl Lowerer {
         let ret = f
             .return_type
             .as_ref()
-            .and_then(|t| self.type_expr(&t.type_annotation));
+            .and_then(|t| self.ret_type(&params, &t.type_annotation));
         let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
         let rest_unrollable = !f.generator
             && !f.r#async
             && params.last().is_some_and(|p| {
                 p.rest && p.pattern.is_none() && rest_unrollable(&p.name.name, body)
             });
-        let body = self.body_with_this(body, has_this);
+        let body = match has_this {
+            true => self.body_with_this(body, true),
+            false => self.body_with_receiver(body, receiver, false),
+        };
         Some(FnDecl {
             name,
             type_params,
@@ -224,10 +235,11 @@ impl Lowerer {
                         span,
                     })
                 }
+                None => None,
                 _ => {
                     self.unsupported(
-                        codes::IMPLICIT_ANY,
-                        "an `async` generator function needs a return type annotation",
+                        codes::TYPE_MISMATCH,
+                        "the return type of an `async` generator function must be an `AsyncGenerator`",
                         "write the type of the values it yields, e.g. `: AsyncGenerator<number>`",
                         span,
                     );
@@ -253,10 +265,11 @@ impl Lowerer {
                         span,
                     })
                 }
+                None => None,
                 _ => {
                     self.unsupported(
-                        codes::IMPLICIT_ANY,
-                        "a generator function needs a return type annotation",
+                        codes::TYPE_MISMATCH,
+                        "the return type of a generator function must be a `Generator`",
                         "write the type of the values it yields, e.g. `: Generator<number>`",
                         span,
                     );
@@ -295,7 +308,47 @@ impl Lowerer {
         params: &o::FormalParameters<'_>,
         allow_properties: bool,
     ) -> Option<Vec<CtorParam>> {
-        let mut out = Vec::new();
+        let outer = self.param_types.len();
+        let out = self.params_in_scope(params, allow_properties);
+        self.param_types.truncate(outer);
+        out
+    }
+
+    /// The return type `ret` of a function with parameters `params`, which
+    /// it may name (`typeof p`).
+    pub(super) fn ret_type(&mut self, params: &[Param], ret: &o::TSType<'_>) -> Option<TypeExpr> {
+        let outer = self.param_types.len();
+        params.iter().for_each(|p| self.note_param_type(p));
+        let ret = self.type_expr(ret);
+        self.param_types.truncate(outer);
+        ret
+    }
+
+    /// Notes what `typeof p` is in the rest of a signature.
+    fn note_param_type(&mut self, p: &Param) {
+        let Some(ty) = p.ty.clone() else {
+            return;
+        };
+        let ty = if p.optional {
+            let undefined = Ident {
+                name: "undefined".into(),
+                span: p.span,
+            };
+            TypeExpr::Union(vec![ty, TypeExpr::Named(undefined)], p.span)
+        } else {
+            ty
+        };
+        self.param_types.push((p.name.name.clone(), ty));
+    }
+
+    /// [`Self::params_with_properties`], each parameter's type kept in
+    /// `param_types` for those after it.
+    fn params_in_scope(
+        &mut self,
+        params: &o::FormalParameters<'_>,
+        allow_properties: bool,
+    ) -> Option<Vec<CtorParam>> {
+        let mut out: Vec<CtorParam> = Vec::new();
         for p in &params.items {
             if !p.decorators.is_empty() {
                 self.unsupported(
@@ -354,6 +407,7 @@ impl Lowerer {
                 },
                 property,
             });
+            self.note_param_type(&out[out.len() - 1].param);
         }
         if let Some(rest) = &params.rest {
             let (name, pattern) = match &rest.rest.argument {
@@ -415,6 +469,7 @@ impl Lowerer {
                 name: self.ident(p.name.name.as_str(), p.name.span),
                 constraint,
                 default,
+                implicit: false,
             });
         }
         Some(out)
@@ -440,22 +495,7 @@ impl Lowerer {
         if self.ambient_generic_fn_type(d).is_some() {
             return true;
         }
-        let [decl] = d.declarations.as_slice() else {
-            return false;
-        };
-        if d.kind != o::VariableDeclarationKind::Const || decl.type_annotation.is_some() {
-            return false;
-        }
-        if !matches!(decl.id, o::BindingPattern::BindingIdentifier(_)) {
-            return false;
-        }
-        match decl.init.as_ref().map(|e| e.without_parentheses()) {
-            Some(o::Expression::ArrowFunctionExpression(a)) => a.type_parameters.is_some(),
-            Some(o::Expression::FunctionExpression(f)) => {
-                f.type_parameters.is_some() && f.this_param.is_none()
-            }
-            _ => false,
-        }
+        generic_fn_binding(d)
     }
 
     pub(super) fn lower_generic_fn_binding(
@@ -467,7 +507,7 @@ impl Lowerer {
             let name = self.ident(id.name.as_str(), id.span);
             let type_params = self.type_params(f.type_parameters.as_deref())?;
             let params = self.params(&f.params)?;
-            let ret = self.type_expr(&f.return_type.type_annotation)?;
+            let ret = self.ret_type(&params, &f.return_type.type_annotation)?;
             let sig = OverloadSig {
                 type_params,
                 params,
@@ -502,7 +542,7 @@ impl Lowerer {
         let type_params = self.type_params(a.type_parameters.as_deref())?;
         let params = self.params(&a.params)?;
         let ret = match &a.return_type {
-            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
             None => None,
         };
         let ret = self.resumable_ret(ret, false, a.r#async, a.span)?;
@@ -547,7 +587,7 @@ impl Lowerer {
         let type_params = self.type_params(f.type_parameters.as_deref())?;
         let params = self.params(&f.params)?;
         let ret = match &f.return_type {
-            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
             None => None,
         };
         let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
@@ -572,25 +612,207 @@ impl Lowerer {
         })
     }
 
-    /// Hoists a local generic function / generic arrow function into
-    /// `self.hoisted` and returns a `LocalGenericFn` statement binding it.
-    pub(super) fn local_generic_fn(&mut self, mut decl: FnDecl) -> StmtKind {
-        self.local_count += 1;
-        let name = decl.name.clone();
-        let qualified = if self.ns.is_empty() {
-            format!("#gfn#{}#{}", self.local_count, name.name)
-        } else {
-            format!("{}.#gfn#{}#{}", self.ns, self.local_count, name.name)
-        };
-        decl.name.name = qualified.clone();
+    /// A local generic function: hoisted to a module item, that the
+    /// statement binds its name to. One that captures variables is the
+    /// method [`CALL_METHOD`] of an object of a local class, which captures
+    /// them (its name is then a variable holding the object).
+    pub(super) fn local_generic_fn(&mut self, mut decl: FnDecl, out: &mut Vec<Stmt>) -> StmtKind {
+        let key = decl.type_params.first().map_or(0, |p| p.name.span.start);
+        let (reference, qualified) = self.local_names(&decl.name);
+        if self.locals.is_capturing_fn(decl.name.span.start) {
+            return self.capturing_fn(decl, key, reference, qualified, out);
+        }
+        let name = std::mem::replace(
+            &mut decl.name,
+            Ident {
+                name: qualified.clone(),
+                span: reference.span,
+            },
+        );
         decl.exported = false;
+        decl.type_params = self.with_outer_type_params(decl.type_params, key, name.span);
         self.hoisted.push(Item::Function(decl));
         StmtKind::LocalGenericFn { name, qualified }
     }
 
+    /// A generic function expression, or generic method of an object literal.
+    pub(super) fn generic_fn_value(&mut self, f: &o::Function<'_>) -> Option<ExprKind> {
+        let name = match &f.id {
+            Some(id) => self.ident(id.name.as_str(), id.span),
+            None => self.ident(GENERIC_VALUE, f.span),
+        };
+        let decl = self.lower_generic_fn_expr(name, f, false)?;
+        Some(self.generic_value(decl))
+    }
+
+    /// A generic function that is a value: `(() => { const f = ...; return f;
+    /// })()`.
+    fn generic_value(&mut self, decl: FnDecl) -> ExprKind {
+        let (span, name) = (decl.span, decl.name.clone());
+        let mut stmts = Vec::new();
+        let kind = self.local_generic_fn(decl, &mut stmts);
+        stmts.push(Stmt { kind, span });
+        let kind = ExprKind::Ident(name);
+        let kind = StmtKind::Return(Some(Expr { kind, span }));
+        stmts.push(Stmt { kind, span });
+        let stmts = stmts.into();
+        let mut value = super::class::run(Block { stmts, span }, None).kind;
+        // (The checker knows it by this name.)
+        if let ExprKind::Call { callee, .. } = &mut value {
+            if let ExprKind::Lambda(l) = &mut callee.kind {
+                l.inferred_name = Some(GENERIC_VALUE.into());
+            }
+        }
+        value
+    }
+
+    fn capturing_fn(
+        &mut self,
+        decl: FnDecl,
+        key: u32,
+        class: Ident,
+        qualified: String,
+        out: &mut Vec<Stmt>,
+    ) -> StmtKind {
+        let mut decl = decl;
+        let span = decl.span;
+        let uses = self.locals.class_uses(key);
+        let this = uses.captures.iter().any(|c| c == OUTER_THIS);
+        if this {
+            OuterThis.visit_fn(&mut decl);
+        }
+        let name = decl.name;
+        let stmt = |kind| Stmt { kind, span };
+        let expr = |kind| Expr { kind, span };
+        let let_ = |name: &Ident, init: Expr| StmtKind::Let {
+            kind: LetKind::Const,
+            name: name.clone(),
+            ty: None,
+            init: Some(init),
+        };
+        // (Its own name, for calls of itself.)
+        let mut body = vec![stmt(let_(&name, expr(ExprKind::This)))];
+        body.extend(decl.body.stmts.iter().cloned());
+        let type_params = self.with_outer_type_params(Vec::new(), key, span);
+        let mut method = MethodDecl {
+            name: Ident {
+                name: CALL_METHOD.into(),
+                span: name.span,
+            },
+            type_params: decl.type_params,
+            params: decl.params,
+            ret: decl.ret,
+            overloads: decl.overloads,
+            body: Some(Block {
+                stmts: body.into(),
+                span: decl.body.span,
+            }),
+            is_static: false,
+            access: Access::Public,
+            generator: decl.generator,
+            is_async: decl.is_async,
+            static_this: false,
+            decorators: Vec::new(),
+            span,
+        };
+        super::class::name_this(&mut method);
+        self.hoisted.push(Item::Class(ClassDecl {
+            name: Ident {
+                name: qualified.clone(),
+                span: name.span,
+            },
+            type_params,
+            extends: None,
+            implements: Vec::new(),
+            is_abstract: false,
+            fields: Vec::new(),
+            methods: vec![method],
+            index: None,
+            ctor: None,
+            static_blocks: Vec::new(),
+            exported: false,
+            captures: uses.captures.clone(),
+            reassigned: uses.reassigned,
+            statics: None,
+            span,
+        }));
+        if this {
+            let name = Ident {
+                name: OUTER_THIS.into(),
+                span,
+            };
+            out.push(stmt(let_(&name, expr(ExprKind::This))));
+        }
+        out.push(stmt(StmtKind::LocalClass {
+            name: class.clone(),
+            qualified,
+            uses: [uses.captures, uses.decls].concat(),
+            extends: None,
+            assigns: uses.assigns,
+        }));
+        let_(
+            &name,
+            expr(ExprKind::New {
+                class,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            }),
+        )
+    }
+
     /// The body of a function with its own `this` (not an arrow function).
     pub(super) fn function_body(&mut self, body: &o::FunctionBody<'_>) -> Block {
-        self.body_with_this(body, false)
+        self.body_with_receiver(body, None, false)
+    }
+
+    /// The body of a function whose `this` parameter, if it has one, is of
+    /// type `this`: what the call left for it (see `Module::receivers`), else
+    /// the object literal it is in (`of_object`).
+    fn body_with_receiver(
+        &mut self,
+        body: &o::FunctionBody<'_>,
+        this: Option<TypeExpr>,
+        of_object: bool,
+    ) -> Block {
+        let outer = std::mem::take(&mut self.static_this);
+        let outer_this = std::mem::replace(&mut self.fn_this, this.map(|t| (t, false)));
+        let of_ctor = self.ctor_body.take();
+        let outer_ctor = std::mem::replace(&mut self.in_ctor, of_ctor);
+        let mut block = self.body_with_this(body, false);
+        self.in_ctor = outer_ctor;
+        self.static_this = outer;
+        let this = std::mem::replace(&mut self.fn_this, outer_this);
+        if matches!(this, Some((_, true))) {
+            self.receivers = true;
+            let span = self.span(oxc_span::Span::empty(body.span.start));
+            let e = |kind| Expr { kind, span };
+            let take = e(ExprKind::Ident(Ident::prelude("__takeReceiver", span)));
+            let mut init = e(ExprKind::Call {
+                callee: Box::new(take),
+                type_args: Vec::new(),
+                args: Vec::new(),
+                optional: false,
+            });
+            if of_object {
+                init = e(ExprKind::Logical {
+                    op: LogicalOp::Coalesce,
+                    lhs: Box::new(init),
+                    rhs: Box::new(e(ExprKind::This)),
+                });
+            }
+            let kind = StmtKind::Let {
+                name: Ident {
+                    name: "#this".into(),
+                    span,
+                },
+                ty: None,
+                init: Some(init),
+                kind: LetKind::Const,
+            };
+            let first = Stmt { kind, span };
+            block.stmts = [vec![first], block.stmts.to_vec()].concat().into();
+        }
+        block
     }
 
     /// The body of an arrow function (the `this` of the enclosing code).
@@ -599,14 +821,13 @@ impl Lowerer {
     }
 
     pub(super) fn body_with_this(&mut self, body: &o::FunctionBody<'_>, this_param: bool) -> Block {
-        let mut stmts = Vec::new();
-        let saved = self.local_ns.take();
+        let mut stmts = self.early_vars(Some(body.span.start), &body.statements);
         let saved_this = std::mem::replace(&mut self.this_param, this_param);
         for s in &body.statements {
             self.stmt_into(s, &mut stmts);
         }
+        hoist_capturing(&mut stmts, |name| self.early.contains(name));
         self.this_param = saved_this;
-        self.local_ns = saved;
         Block {
             stmts: stmts.into(),
             span: self.span(body.span),
@@ -620,23 +841,25 @@ impl Lowerer {
         span: Span,
     ) -> Option<ExprKind> {
         if a.type_parameters.is_some() {
-            self.not_implemented("generic arrow functions", a.span);
-            return None;
+            let name = self.ident(GENERIC_VALUE, a.span);
+            let decl = self.lower_generic_arrow(name, a, false)?;
+            return Some(self.generic_value(decl));
         }
+        let params = self.params(&a.params)?;
         let ret = match &a.return_type {
-            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
             None => None,
         };
         if a.r#async {
             self.resumable_ret(ret.clone(), false, true, a.span)?;
         }
-        let params = self.params(&a.params)?;
         let body = match &a.body {
             o::ArrowFunctionBody::FunctionBody(b) => LambdaBody::Block(self.arrow_body(b)),
             other => LambdaBody::Expr(Box::new(self.expr(other.to_expression())?)),
         };
         Some(ExprKind::Lambda(Box::new(Lambda {
             name: None,
+            inferred_name: None,
             params,
             ret,
             body,
@@ -654,12 +877,13 @@ impl Lowerer {
         span: Span,
     ) -> Option<ExprKind> {
         if f.type_parameters.is_some() {
-            self.not_implemented("generic function expressions", f.span);
-            return None;
+            return self.generic_fn_value(f);
         }
+        let of_object = std::mem::take(&mut self.of_object);
+        let this = self.this_param(f)?.and_then(|p| p.ty);
         let params = self.params(&f.params)?;
         let mut ret = match &f.return_type {
-            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
             None => None,
         };
         let Some(body) = &f.body else {
@@ -669,17 +893,52 @@ impl Lowerer {
         if (f.r#async || f.generator) && ret.is_some() {
             ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
         }
+        let mut body = self.body_with_receiver(body, this, of_object);
+        // (The body of a generator runs later than its call, which is when
+        // `this` is given: `function (…) { const #this = …; return (function*
+        // () { … })(); }`.)
+        let given = f.generator
+            && matches!(body.stmts.first().map(|s| &s.kind),
+                Some(StmtKind::Let { name, .. }) if name.name == "#this");
+        if given {
+            let mut stmts = body.stmts.to_vec();
+            let first = stmts.remove(0);
+            let e = |kind| Expr { kind, span };
+            let generator = Lambda {
+                name: None,
+                inferred_name: None,
+                params: Vec::new(),
+                ret: ret.clone(),
+                body: LambdaBody::Block(Block {
+                    stmts: stmts.into(),
+                    span: body.span,
+                }),
+                is_arrow: true,
+                is_async: f.r#async,
+                is_generator: true,
+                span,
+            };
+            let call = e(ExprKind::Call {
+                callee: Box::new(e(ExprKind::Lambda(Box::new(generator)))),
+                type_args: Vec::new(),
+                args: Vec::new(),
+                optional: false,
+            });
+            let kind = StmtKind::Return(Some(call));
+            body.stmts = vec![first, Stmt { kind, span }].into();
+        }
         Some(ExprKind::Lambda(Box::new(Lambda {
             name: f
                 .id
                 .as_ref()
                 .map(|id| self.ident(id.name.as_str(), id.span)),
+            inferred_name: None,
             params,
             ret,
-            body: LambdaBody::Block(self.function_body(body)),
+            body: LambdaBody::Block(body),
             is_arrow: false,
-            is_async: f.r#async,
-            is_generator: f.generator,
+            is_async: f.r#async && !given,
+            is_generator: f.generator && !given,
             span,
         })))
     }
@@ -691,5 +950,177 @@ impl Lowerer {
             "use a rest parameter such as `...args: number[]`",
             s,
         );
+    }
+}
+
+/// The value of `f`, a function declared with a `this` parameter (see
+/// [`THIS_VALUE`]).
+pub(super) fn value_of_this_function(f: &FnDecl) -> Option<FnDecl> {
+    let (first, params) = f.params.split_first()?;
+    if first.name.name != "#this" || f.proto.is_some() || f.native.is_some() {
+        return None;
+    }
+    let span = f.name.span;
+    let e = |kind| Expr { kind, span };
+    let call = |callee, args| {
+        e(ExprKind::Call {
+            callee: Box::new(callee),
+            type_args: Vec::new(),
+            args,
+            optional: false,
+        })
+    };
+    let mut params = params.to_vec();
+    let take = e(ExprKind::Ident(Ident::prelude("__takeReceiver", span)));
+    let mut args = vec![call(take, Vec::new())];
+    for (i, p) in params.iter_mut().enumerate() {
+        if p.pattern.take().is_some() {
+            p.name.name = format!("#p{i}");
+        }
+        let value = e(ExprKind::Ident(p.name.clone()));
+        args.push(match p.rest {
+            true => e(ExprKind::Spread(Box::new(value))),
+            false => value,
+        });
+    }
+    let on = e(ExprKind::Member {
+        object: Box::new(e(ExprKind::Ident(f.name.clone()))),
+        property: Ident {
+            name: "call".into(),
+            span,
+        },
+        optional: false,
+    });
+    let result = Stmt {
+        kind: StmtKind::Return(Some(call(on, args))),
+        span,
+    };
+    let overloads = f.overloads.iter().map(|o| OverloadSig {
+        params: o.params[1..].to_vec(),
+        ..o.clone()
+    });
+    Some(FnDecl {
+        name: Ident {
+            name: format!("{}{THIS_VALUE}", f.name.name),
+            span,
+        },
+        params,
+        overloads: overloads.collect(),
+        body: Block {
+            stmts: vec![result].into(),
+            span,
+        },
+        exported: false,
+        generator: false,
+        is_async: false,
+        rest_unrollable: false,
+        ..f.clone()
+    })
+}
+
+/// Puts the variables of the static members of classes in a case of a `switch`
+/// first (what another case declares may use them). How many they are.
+pub(super) fn hoist_statics(stmts: &mut [Stmt]) -> usize {
+    let mut count = 0;
+    for i in 0..stmts.len() {
+        let of_class = |name: &str| super::locals::is_statics(name);
+        if matches!(&stmts[i].kind, StmtKind::Let { name, .. } if of_class(&name.name)) {
+            stmts[count..=i].rotate_right(1);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Moves the generic functions `declared` (by the names of their classes, see
+/// `Lowerer::local_generic_fn`), which may be called before they are
+/// written, to after the last statement declaring a variable they capture.
+pub(super) fn hoist_capturing(stmts: &mut [Stmt], declared: impl Fn(&str) -> bool) {
+    let mut at = 0;
+    while at < stmts.len() {
+        let StmtKind::LocalClass {
+            qualified, uses, ..
+        } = &stmts[at].kind
+        else {
+            at += 1;
+            continue;
+        };
+        if declared(qualified) {
+            let declares = |s: &Stmt| match &s.kind {
+                StmtKind::Let { name, .. } | StmtKind::LocalClass { name, .. } => {
+                    uses.contains(&name.name)
+                }
+                StmtKind::LetPattern { pattern, .. } => pattern_declares(pattern, uses),
+                _ => false,
+            };
+            let to = stmts[..at].iter().rposition(declares).map_or(0, |i| i + 1);
+            // (The class, then the variable.)
+            stmts[to..at + 2].rotate_right(2);
+            at += 1;
+        }
+        at += 1;
+    }
+}
+
+fn pattern_declares(p: &Pattern, names: &[String]) -> bool {
+    let rest = |r: &Option<Box<Pattern>>| r.as_ref().is_some_and(|r| pattern_declares(r, names));
+    match p {
+        Pattern::Target(t) => matches!(&t.kind, ExprKind::Ident(i) if names.contains(&i.name)),
+        Pattern::Array { elems, rest: r, .. } => {
+            let mut parts = elems.iter().flatten();
+            parts.any(|e| pattern_declares(&e.pattern, names)) || rest(r)
+        }
+        Pattern::Object { props, rest: r, .. } => {
+            let mut parts = props.iter();
+            parts.any(|(_, e)| pattern_declares(&e.pattern, names)) || rest(r)
+        }
+    }
+}
+
+/// Makes the `this` of arrow functions the constant [`OUTER_THIS`].
+struct OuterThis;
+
+impl VisitMut for OuterThis {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &s.kind {
+            // (Of a generic arrow function in this one: the same.)
+            StmtKind::Let { name, .. } if name.name == OUTER_THIS => s.kind = StmtKind::Empty,
+            StmtKind::Function(_) => {}
+            _ => walk_stmt(self, s),
+        }
+    }
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if matches!(e.kind, ExprKind::This) {
+            e.kind = ExprKind::Ident(Ident {
+                name: OUTER_THIS.into(),
+                span: e.span,
+            });
+        }
+        walk_expr(self, e);
+    }
+    fn visit_lambda(&mut self, l: &mut Lambda) {
+        if l.is_arrow {
+            walk_lambda(self, l);
+        }
+    }
+}
+
+/// `const f = <T>(x: T) => x;`: a constant that is a generic function.
+pub(super) fn generic_fn_binding(d: &o::VariableDeclaration<'_>) -> bool {
+    let [decl] = d.declarations.as_slice() else {
+        return false;
+    };
+    if d.kind != o::VariableDeclarationKind::Const || decl.type_annotation.is_some() {
+        return false;
+    }
+    if !matches!(decl.id, o::BindingPattern::BindingIdentifier(_)) {
+        return false;
+    }
+    match decl.init.as_ref().map(|e| e.without_parentheses()) {
+        Some(o::Expression::ArrowFunctionExpression(a)) => a.type_parameters.is_some(),
+        Some(o::Expression::FunctionExpression(f)) => {
+            f.type_parameters.is_some() && f.this_param.is_none()
+        }
+        _ => false,
     }
 }

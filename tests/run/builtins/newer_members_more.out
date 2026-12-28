@@ -1,0 +1,10 @@
+console.log: [ 'a', index: 0, input: 'ab', groups: undefined ] 2 1
+console.log: 0 "" false [ 1 ] 0
+console.log: { a: 1, b: 2, c: 3, d: 4 }
+console.log: { a: 1 } { x: 1 }
+console.log: true false
+console.log: [object Array] true
+console.log: 5 1,234.5 1,2
+console.log: A 1.099609375 12345n
+console.log: try 5
+console.log: any 2

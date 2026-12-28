@@ -1,0 +1,5 @@
+console.log: function add() { [native code] } function add() { [native code] } function add() { [native code] }
+console.log: function add() { [native code] } function add() { [native code] } function add() { [native code] } function () { [native code] }
+console.log: T! [object Object],1
+console.log: 10
+console.log: 3

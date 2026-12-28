@@ -331,6 +331,20 @@ pub(crate) fn expr_has_effect(e: &hir::Expr) -> bool {
         || children(e).into_iter().any(expr_has_effect)
 }
 
+/// Whether `e` only makes a new value of constants and functions.
+pub(crate) fn only_makes_value(e: &hir::Expr) -> bool {
+    let makes = match &e.kind {
+        ExprKind::Closure { captures, .. } => captures.is_empty(),
+        ExprKind::Const(_)
+        | ExprKind::ObjectLit { .. }
+        | ExprKind::ArrayLit(_)
+        | ExprKind::DictNew(_)
+        | ExprKind::BoxValue(_) => true,
+        _ => false,
+    };
+    makes && children(e).into_iter().all(only_makes_value)
+}
+
 fn stmt_has_effect(s: &hir::Stmt) -> bool {
     let (stmts, exprs) = stmt_parts(s);
     stmts.into_iter().any(stmt_has_effect) || exprs.into_iter().any(expr_has_effect)

@@ -1,0 +1,28 @@
+console.log: A 1
+console.log: B 2 3
+console.log: A 1
+console.log: B 2 3
+console.log: 2 B { x: 2, y: undefined, z: 3 }
+console.log: r1 5 5
+console.log: animal woof 7.0 animal woof dog dog
+console.log: rex woof 7 DogOwner {
+  pet: Dog { name: 'rex' },
+  count: 7,
+  pets: [ Dog { name: 'animal' } ],
+  say: [Function: say],
+  extra: 4
+}
+console.log: third 8 {"pet":{"name":"animal"},"count":5,"pets":[{"name":"animal"}],"extra":2}
+console.log: 6 5
+console.log: 18 NumCell { value: 9, tag: 'num' }
+console.log: M { v: 2, w: 'm' } 6
+console.log: HttpError HttpError: m NotFound: nothing 404
+console.log: 7
+console.log: 7
+console.log: 7
+console.log: 7
+console.log: 7
+console.log: 7 7
+console.log: Impl2 { on: [Function: on] }
+console.log: 7 2 2
+console.log: 3

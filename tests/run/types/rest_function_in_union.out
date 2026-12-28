@@ -1,0 +1,3 @@
+console.log: rest 2 Error: x
+console.log: one x
+console.log: plain

@@ -8,12 +8,13 @@ use tsl_bytecode::Program;
 use tsl_diagnostics::names::{setter, MemberName};
 use tsl_mir::{CastTarget, ClassKind, ElemKind, PrimKind};
 use tsl_runtime::{
-    array_get, array_len, array_prim, is_nullish, num, str_len, str_ref, ErrorKind, Heap, Raw,
-    RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
+    array_get, array_len, array_prim, is_nullish, num, str_len, ErrorKind, Heap, Raw, RuntimeError,
+    ValueKind, NULL, PRIM_REF, UNDEFINED,
 };
 
 use crate::{
     fields::field,
+    functions::{class_value_name, function_info},
     value::{instance_of, BOOL_TAG, F64_TAG},
 };
 
@@ -64,6 +65,7 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
             _ => "boolean".into(),
         },
         CastTarget::Str => "string".into(),
+        CastTarget::Object => "object".into(),
         CastTarget::Null => "null".into(),
         CastTarget::Undefined => "undefined".into(),
         CastTarget::Class(c) | CastTarget::Tuple { class: c, .. } => {
@@ -111,7 +113,8 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
 }
 
 /// Checks the write of `v` at `index` of array `arr` through a site of
-/// array type `ty` (`tsl_mir::Inst::ArrayStoreCheck`): when the array has
+/// array type `ty` (`tsl_mir::Inst::ArrayStoreCheck`; `None`: through an
+/// `any`): when the array has
 /// another type (a `Dog[]` used as an `Animal[]`), `v` must be a value of
 /// its element type (of its element at `index` for a tuple), with the same
 /// representation.
@@ -126,11 +129,11 @@ pub(crate) unsafe fn array_store_check(
     arr: Raw,
     index: i64,
     v: Raw,
-    ty: u32,
+    ty: Option<u32>,
 ) -> Result<(), RuntimeError> {
     // SAFETY: guaranteed by the caller.
     let tid = unsafe { tsl_runtime::type_id_of(arr) };
-    if tid == tsl_runtime::ARRAY_TY || tid == heap.array_type_id(ty) {
+    if tid == tsl_runtime::ARRAY_TY || ty.is_some_and(|ty| tid == heap.array_type_id(ty)) {
         return Ok(());
     }
     let Some(k) = heap.array_type_index(tid) else {
@@ -171,7 +174,7 @@ pub(crate) unsafe fn array_store_check(
         ErrorKind::TypeError,
         format!(
             "cannot store {what} in a `{name}`{at} (used as `{}`)",
-            prog.array_types[ty as usize]
+            ty.map_or("any", |ty| &prog.array_types[ty as usize])
         ),
     ))
 }
@@ -191,13 +194,12 @@ pub(crate) unsafe fn checked_cast(
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(v) };
     let fail = || {
+        let name = target_name(prog, target);
+        let name = tsl_diagnostics::without_modules(&name).unwrap_or(name);
+        let kind = describe(kind);
         RuntimeError::new(
             ErrorKind::TypeError,
-            format!(
-                "cannot convert {} to `{}`",
-                describe(kind),
-                target_name(prog, target)
-            ),
+            format!("cannot convert {kind} to `{name}`"),
         )
     };
     if tsl_runtime::is_nullish(v) {
@@ -214,7 +216,8 @@ pub(crate) unsafe fn checked_cast(
             | CastTarget::Tuple { .. }
             | CastTarget::Array(_)
             | CastTarget::Dict(_)
-            | CastTarget::Iface(..) => {
+            | CastTarget::Iface(..)
+            | CastTarget::Object => {
                 return Ok(v);
             }
             _ => {}
@@ -231,6 +234,7 @@ pub(crate) unsafe fn checked_cast(
         CastTarget::Rec(i) => unsafe {
             checked_cast(heap, prog, first_class, v, &prog.casts[*i as usize])
         },
+        CastTarget::Object if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),
         CastTarget::Str if kind == ValueKind::Str => Ok(v),
@@ -303,19 +307,13 @@ pub(crate) unsafe fn checked_cast(
             }
             Ok(obj)
         }
-        // A closure whose function is called as the target's are (the same
-        // parameters' and result's machine types, or a prefix of the
-        // parameters).
+        // A closure whose function is called as the target's are.
         CastTarget::Func { params, ret, .. } if matches!(kind, ValueKind::Object(t) if heap.is_closure_type(t)) =>
         {
             // SAFETY: a live closure.
-            let f = &prog.funcs[unsafe { tsl_runtime::aux_of(v) } as usize];
-            // (Fewer parameters, as in JavaScript: calls pass the rest,
-            // which the callee does not read.)
-            let same_params = !f.param_tys.is_empty()
-                && f.param_tys.len() <= params.len() + 1
-                && f.param_tys[1..] == params[..f.param_tys.len() - 1];
-            if same_params && (ret.is_none() || f.ret == *ret) {
+            let f = unsafe { tsl_runtime::aux_of(v) } as usize;
+            let (own, own_ret) = (prog.infos[f].param_tys.get(1..), prog.funcs[f].ret);
+            if own.is_some_and(|own| tsl_mir::called_alike(own, own_ret, params, *ret)) {
                 Ok(v)
             } else {
                 Err(fail())
@@ -453,12 +451,21 @@ pub(crate) unsafe fn checked_cast(
         // dictionary of its properties.
         CastTarget::Dict(value) if literal(kind).is_some() => {
             let class = literal(kind).expect("an object literal");
-            let mut keys = Vec::with_capacity(class.fields.len());
-            let mut values = Vec::with_capacity(class.fields.len());
-            for (name, ..) in &class.fields {
-                if name.contains('#') {
-                    continue;
+            let mut names: Vec<String> = Vec::with_capacity(class.fields.len());
+            // SAFETY: a live object of the class, and its dynamic area.
+            unsafe {
+                crate::own::each_own_field(heap, class, v, &mut |field, _| {
+                    if crate::own::property_of(&field.0) == Some(&field.0) {
+                        names.push(field.0.clone());
+                    }
+                });
+                if let Some(area) = heap.ext_area(v) {
+                    names.extend(heap.dyn_props(area, false).into_iter().map(|p| p.0));
                 }
+            }
+            let mut keys = Vec::with_capacity(names.len());
+            let mut values = Vec::with_capacity(names.len());
+            for name in &names {
                 // SAFETY: a live object of the heap.
                 let x = unsafe { dyn_get(heap, prog, first_class, v, name, u32::MAX) }?;
                 let y = match value.as_deref() {
@@ -553,7 +560,11 @@ fn class_field(
             return Some(at);
         }
     }
-    let (_, off, elem, _) = class.fields.iter().find(|f| f.0 == name)?;
+    // (A method of an object literal is in field `m#fn`.)
+    let fields = &class.fields;
+    let field = fields.iter().find(|f| f.0 == name);
+    let field = field.or_else(|| fields.iter().find(|f| f.0.method_of() == Some(name)));
+    let (_, off, elem, _) = field?;
     let code = tsl_runtime::native::field_code(*off as u16, elem.size(), elem.is_ref());
     let at = (elem.prim_tag() as u32) << 24 | code;
     if let Some(entry) = heap.ics.get_mut(ic as usize) {
@@ -671,28 +682,52 @@ pub(crate) unsafe fn dyn_get(
         }
         ValueKind::Object(t) if prog.class_of_type(t, first_class).is_some() => {
             let class = prog.class_of_type(t, first_class).expect("a class");
-            if let Some(rest) = class
-                .name
-                .strip_prefix("#class:")
-                .filter(|_| class.kind == ClassKind::ClassValue)
-            {
-                if name == "name" {
-                    let short = rest.rsplit('.').next().unwrap_or(rest);
-                    return Ok(heap.alloc_str(short));
-                }
+            if let Some(short) = class_value_name(class).filter(|_| name == "name") {
+                return Ok(heap.alloc_str(short));
             }
             let Some(at) = class_field(heap, class, t, name, ic) else {
                 // SAFETY: a live object.
-                return Ok(unsafe { ext_data(heap, obj, name) }.unwrap_or(0));
+                return Ok(unsafe {
+                    match ext_data(heap, obj, name) {
+                        Some(v) => v,
+                        None => function_property(heap, prog, first_class, obj, name),
+                    }
+                });
             };
             // SAFETY: a field of the object's class.
             Ok(unsafe { read_class_field(heap, obj, at) })
         }
         // SAFETY: a live object.
-        ValueKind::Object(_) | ValueKind::Array => {
-            Ok(unsafe { ext_data(heap, obj, name) }.unwrap_or(0))
-        }
+        ValueKind::Object(_) | ValueKind::Array => Ok(unsafe {
+            match ext_data(heap, obj, name) {
+                Some(v) => v,
+                None => function_property(heap, prog, first_class, obj, name),
+            }
+        }),
         _ => Ok(0),
+    }
+}
+
+/// `name` and `length` of a function, `undefined` for other values.
+///
+/// # Safety
+///
+/// `f` must be a live object of `heap`.
+unsafe fn function_property(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    f: Raw,
+    name: &str,
+) -> Raw {
+    if !matches!(name, "name" | "length") {
+        return UNDEFINED;
+    }
+    // SAFETY: guaranteed by the caller.
+    match unsafe { function_info(heap, prog, first_class, f) } {
+        None => UNDEFINED,
+        Some(info) if name == "name" => heap.alloc_str(&info.name),
+        Some(info) => heap.alloc_prim(F64_TAG, f64::from(info.length).to_bits()),
     }
 }
 
@@ -708,6 +743,46 @@ pub(crate) unsafe fn ext_data(heap: &Heap, obj: Raw, name: &str) -> Option<Raw> 
         let d = heap.ext_area(obj)?;
         heap.dyn_slot_value(d, name)
     }
+}
+
+/// Writes `value` converted to its type to `field` of `obj`, an instance of
+/// `class`; a value it does not take is a `TypeError`.
+///
+/// # Safety
+///
+/// `obj` must be a live instance of `class` of `heap`, and `value` 0 or a
+/// live object.
+pub(crate) unsafe fn set_class_field(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    obj: Raw,
+    class: &tsl_bytecode::Class,
+    (name, off, elem, param): &crate::own::Field,
+    value: Raw,
+) -> Result<(), RuntimeError> {
+    // SAFETY: guaranteed by the caller; the offset is of the class.
+    unsafe {
+        let raw = match param {
+            tsl_mir::DynParam::Any => value,
+            tsl_mir::DynParam::Cast(i) => {
+                let target = &prog.casts[*i as usize];
+                checked_cast(heap, prog, first_class, value, target)?
+            }
+            tsl_mir::DynParam::Unsupported => {
+                let text = format!(
+                    "field `{name}` of class `{}` cannot be set by reflection",
+                    class.name
+                );
+                return Err(RuntimeError::new(ErrorKind::TypeError, text));
+            }
+        };
+        if elem.is_ref() {
+            heap.write_barrier(obj, raw);
+        }
+        crate::json::write_field(obj, *off, *elem, raw);
+    }
+    Ok(())
 }
 
 /// What remains to do for `dyn_set`: nothing, or calling a setter.
@@ -764,6 +839,12 @@ pub(crate) unsafe fn dyn_set(
             heap.dict_set(obj, key, v);
             return Ok(SetOutcome::Done);
         }
+        if kind == ValueKind::Array && name == "length" {
+            let number = CastTarget::Prim(PrimKind::F64);
+            let len = checked_cast(heap, prog, first_class, value, &number)?;
+            heap.set_length(obj, f64::from_bits(len))?;
+            return Ok(SetOutcome::Done);
+        }
         let area = if heap.is_dyn(obj) {
             obj
         } else {
@@ -774,39 +855,8 @@ pub(crate) unsafe fn dyn_set(
                     let own = |f: &&(String, u32, ElemKind, tsl_mir::DynParam)| {
                         f.0 == name && !name.is_compiler_field()
                     };
-                    if let Some((_, off, elem, param)) = class.fields.iter().find(own) {
-                        let raw = match param {
-                            tsl_mir::DynParam::Any => value,
-                            tsl_mir::DynParam::Cast(i) => checked_cast(
-                                heap,
-                                prog,
-                                first_class,
-                                value,
-                                &prog.casts[*i as usize],
-                            )?,
-                            tsl_mir::DynParam::Unsupported => {
-                                return type_error(format!(
-                                    "field `{name}` of class `{}` cannot be set by reflection",
-                                    class.name
-                                ));
-                            }
-                        };
-                        let off = *off as u16;
-                        match elem {
-                            ElemKind::U8 | ElemKind::Bool => {
-                                crate::fields::set_field::<u8>(obj, off, raw as u8)
-                            }
-                            ElemKind::I32 | ElemKind::F32 => {
-                                crate::fields::set_field::<u32>(obj, off, raw as u32)
-                            }
-                            ElemKind::I64 | ElemKind::F64 => {
-                                crate::fields::set_field::<u64>(obj, off, raw)
-                            }
-                            ElemKind::Ref | ElemKind::NullableRef => {
-                                heap.write_barrier(obj, raw);
-                                tsl_runtime::write_ref_field(obj, off, raw);
-                            }
-                        }
+                    if let Some(field) = class.fields.iter().find(own) {
+                        set_class_field(heap, prog, first_class, obj, class, field, value)?;
                         return Ok(SetOutcome::Done);
                     }
                     let setter = setter(name);
@@ -842,26 +892,106 @@ pub(crate) unsafe fn dyn_set(
     }
 }
 
-/// A number (an `any` value) as an index.
+/// The key of a property, as JavaScript has it.
+pub(crate) enum PropertyKey {
+    /// An array index (also written as a string, `"0"`).
+    Index(u32),
+    Name(String),
+}
+
+/// The key `k` (an `any` value) is.
 ///
 /// # Safety
 ///
-/// `i` must be 0 or a live object of `heap`.
-unsafe fn index_of(heap: &mut Heap, prog: &Program, fc: u32, i: Raw) -> Result<i64, RuntimeError> {
-    let target = CastTarget::Prim(tsl_mir::PrimKind::F64);
+/// `k` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn property_key(heap: &Heap, k: Raw) -> PropertyKey {
     // SAFETY: guaranteed by the caller.
-    let x = f64::from_bits(unsafe { checked_cast(heap, prog, fc, i, &target) }?);
-    if x.fract() != 0.0 || !(i32::MIN as f64..=i32::MAX as f64).contains(&x) {
-        return Err(RuntimeError::range(format!(
-            "index {} is not a valid integer index",
-            num::f64_to_string(x)
-        )));
+    let name = unsafe { crate::value::union_to_string(heap, k) };
+    match name.parse::<u32>() {
+        Ok(i) if i != u32::MAX && i.to_string() == name => PropertyKey::Index(i),
+        _ => PropertyKey::Name(name),
     }
-    Ok(x as i64)
 }
 
-/// `obj[i]` on `any` values: elements of arrays (boxed when primitive);
-/// with a string `i`, the property of that name.
+/// Element `i` of `obj` (an `any` value) when it is an array or a string:
+/// boxed when primitive, `undefined` past the end.
+///
+/// # Safety
+///
+/// `obj` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn dyn_element(
+    heap: &mut Heap,
+    obj: Raw,
+    i: u32,
+) -> Option<Result<Raw, RuntimeError>> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match heap.kind_of(obj) {
+            ValueKind::Str => Some(heap.str_index(obj, f64::from(i))),
+            ValueKind::Array => Some(Ok(match (array_get(obj, i64::from(i)), array_prim(obj)) {
+                (None, _) => tsl_runtime::UNDEFINED,
+                (Some(raw), PRIM_REF) => raw,
+                (Some(raw), tag) => heap.alloc_prim(tag, raw),
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// The elements of `arr` as `any` values.
+///
+/// # Safety
+///
+/// `arr` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn array_items(heap: &mut Heap, arr: Raw) -> Result<Vec<Raw>, RuntimeError> {
+    // SAFETY: guaranteed by the caller (allocating does not collect).
+    unsafe {
+        if heap.kind_of(arr) != ValueKind::Array {
+            return Ok(Vec::new());
+        }
+        (0..array_len(arr))
+            .filter_map(|i| dyn_element(heap, arr, i))
+            .collect()
+    }
+}
+
+/// `arr[i] = value` on an `any` value that is an array: converted to its
+/// elements' representation, or checked to be of their type (as a write
+/// through an array of a supertype is); past the end it grows.
+///
+/// # Safety
+///
+/// `arr` must be a live array of `heap`, `value` 0 or a live object of it.
+pub(crate) unsafe fn dyn_set_element(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    arr: Raw,
+    i: u32,
+    value: Raw,
+) -> Result<(), RuntimeError> {
+    let index = i64::from(i);
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let v = match array_prim(arr) {
+            PRIM_REF => {
+                array_store_check(heap, prog, first_class, arr, index, value, None)?;
+                value
+            }
+            tag => {
+                let elem = CastTarget::Prim(PrimKind::ALL[tag as usize]);
+                checked_cast(heap, prog, first_class, value, &elem)?
+            }
+        };
+        if heap.array_set_shaded(arr, index, v) || heap.array_set_grow(arr, index, v)? {
+            return Ok(());
+        }
+        Err(crate::errors::array_index_error(arr, index))
+    }
+}
+
+/// `obj[i]` on `any` values: elements of arrays (boxed when primitive) and
+/// strings, otherwise the property of that name.
 ///
 /// # Safety
 ///
@@ -875,26 +1005,14 @@ pub(crate) unsafe fn dyn_index(
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        // `obj["name"]`: a property, as `obj.name`.
-        if heap.kind_of(i) == ValueKind::Str {
-            let name = str_ref(i);
-            return dyn_get(heap, prog, first_class, obj, &name, NO_IC);
-        }
-        let kind = heap.kind_of(obj);
-        if kind != ValueKind::Array {
-            return Err(RuntimeError::new(
-                ErrorKind::TypeError,
-                format!("{} cannot be indexed by reflection", describe(kind)),
-            ));
-        }
-        let index = index_of(heap, prog, first_class, i)?;
-        let Some(raw) = array_get(obj, index) else {
-            return Err(crate::errors::array_index_error(obj, index));
+        let name = match property_key(heap, i) {
+            PropertyKey::Index(i) => match dyn_element(heap, obj, i) {
+                Some(v) => return v,
+                None => i.to_string(),
+            },
+            PropertyKey::Name(name) => name,
         };
-        Ok(match array_prim(obj) {
-            PRIM_REF => raw,
-            tag => heap.alloc_prim(tag, raw),
-        })
+        dyn_get(heap, prog, first_class, obj, &name, NO_IC)
     }
 }
 

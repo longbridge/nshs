@@ -1,0 +1,6 @@
+console.log: 0 [ 'a', 'a' ] [ '', '-b-', '' ] z-b-z z-b-z 2 aa-b-aa
+console.log: 0 [ 'a', index: 0, input: 'a-b-a', groups: undefined ] [ '', '-b-', '' ] z-b-a z-b-z 2 aa-b-a
+console.log: [ 'a', 'b' ]
+console.log: 0 [ 'a', 'a' ] [ '', '-b-', '' ] z-b-z z-b-z aa-b-aa
+console.log: 0 [ 'a', index: 0, input: 'a-b-a', groups: undefined ] [ '', '-b-', '' ] z-b-a z-b-z aa-b-a
+console.log: 1 [ '1', index: 1, input: 'a1b', groups: undefined ] [ 'a', 'b' ] azb azb a11b

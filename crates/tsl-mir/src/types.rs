@@ -217,6 +217,11 @@ pub enum DynRet {
 /// argument, a string known only at run time (`reflect.callMethod`).
 pub const DYN_METHOD_NAME: &str = "#method";
 
+/// The name of a `DynCall` whose first argument is the name of a method, or
+/// `undefined` to call the value itself, and whose last one is an array of
+/// the last arguments (`f(...args)`).
+pub const DYN_SPREAD_NAME: &str = "#spread";
+
 /// The name of a `DynCall` reading property `args[1]` of `args[0]` as
 /// JavaScript does (an accessor property calls its getter; design doc
 /// 11.17).
@@ -237,10 +242,17 @@ pub struct DynSig {
     /// from its position on; set for closures).
     #[serde(default)]
     pub rest: bool,
+    /// The function calls through `any` call instead, if any (see
+    /// `hir::Program::any_entries`).
+    #[serde(default)]
+    pub entry: Option<u32>,
     /// The types of the closures made of the function (see
     /// [`TypeTest::FnType`]).
     #[serde(default)]
     pub types: Vec<u32>,
+    /// Of a closure's function: what it is as a value.
+    #[serde(default)]
+    pub closure: tsl_hir::ClosureInfo,
 }
 
 /// A static type described for the runtime library (`Program::types`,
@@ -254,6 +266,10 @@ pub enum TypeDesc {
     Str,
     /// A string, one of these (string literal types).
     StrIn(Vec<String>),
+    /// A number, one of these (number literal types, as bits).
+    NumIn(Vec<u64>),
+    /// This boolean.
+    BoolIs(bool),
     OrNullish {
         inner: u32,
         null: bool,
@@ -272,9 +288,11 @@ pub enum TypeDesc {
     /// A union value of one of the members (none nullish).
     Union(Vec<u32>),
     /// An object of class `class`; properties by field name.
+    /// (`others`: the type of the others kept, its index signature's.)
     Object {
         class: u32,
         fields: Vec<(String, u32)>,
+        others: Option<u32>,
     },
     /// A type with no description yet: its name, and why.
     Other {
@@ -286,7 +304,10 @@ pub enum TypeDesc {
 impl TypeDesc {
     /// Whether values are references (not raw primitives).
     pub fn is_ref(&self) -> bool {
-        !matches!(self, TypeDesc::Prim(_))
+        !matches!(
+            self,
+            TypeDesc::Prim(_) | TypeDesc::NumIn(_) | TypeDesc::BoolIs(_)
+        )
     }
 }
 
@@ -318,6 +339,8 @@ pub enum CastTarget {
     Iface(u32, String),
     /// A string with one of these values (a string literal type).
     StrIn(Vec<String>),
+    /// Anything but a primitive value or a string (`object`).
+    Object,
     /// A value of one of the targets (none of them `OrNullish`); the
     /// result is a union value (primitives boxed).
     Union(Vec<CastTarget>),
@@ -341,6 +364,16 @@ pub enum CastTarget {
     },
 }
 
+/// Whether a function taking `own` (after the closure object) and returning
+/// `own_ret` can be called as one of `params` and `ret` is (see
+/// [`CastTarget::Func`]): the same machine types, or a prefix of the
+/// parameters (as in JavaScript: the callee does not read the rest).
+pub fn called_alike(own: &[MTy], own_ret: Option<MTy>, params: &[MTy], ret: Option<MTy>) -> bool {
+    // (A string may be where any reference may.)
+    let returns = |to| own_ret == Some(to) || (own_ret, to) == (Some(MTy::Str), MTy::Ref);
+    params.starts_with(own) && ret.is_none_or(returns)
+}
+
 /// A runtime type test on a union value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TypeTest {
@@ -355,6 +388,8 @@ pub enum TypeTest {
     Array,
     /// See `tsl_hir::TypeTest::RefArray`.
     RefArray,
+    /// See `tsl_hir::TypeTest::PrimArray`.
+    PrimArray(PrimKind),
     Function,
     /// See `tsl_hir::TypeTest::TypeOf`.
     TypeOf(TypeOfTag),
@@ -380,6 +415,7 @@ impl TypeTest {
             | TypeTest::Str
             | TypeTest::Array
             | TypeTest::RefArray
+            | TypeTest::PrimArray(_)
             | TypeTest::Function
             | TypeTest::FnType(_)
             | TypeTest::TypeOf(_)

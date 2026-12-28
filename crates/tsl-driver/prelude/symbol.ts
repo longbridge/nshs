@@ -27,14 +27,28 @@
 
 const __symReg = new Map<string, __symbol>();
 const __symRev = new Map<__symbol, string>();
+/** The symbols by the names of the properties they are the keys of. */
+const __symNames = new Map<string, WeakRef<__symbol>>();
+let __symCount = 0;
 
 class __symbol {
-  static readonly iterator: __symbol = new __symbol("Symbol.iterator");
-  static readonly asyncIterator: __symbol = new __symbol("Symbol.asyncIterator");
-  static readonly dispose: __symbol = new __symbol("Symbol.dispose");
-  static readonly asyncDispose: __symbol = new __symbol("Symbol.asyncDispose");
-  static readonly toStringTag: __symbol = new __symbol("Symbol.toStringTag");
-  constructor(readonly description: string | undefined) {}
+  static readonly iterator: __symbol = new __symbol("Symbol.iterator", "@@iterator");
+  static readonly asyncIterator: __symbol = new __symbol("Symbol.asyncIterator", "@@asyncIterator");
+  static readonly dispose: __symbol = new __symbol("Symbol.dispose", "@@dispose");
+  static readonly asyncDispose: __symbol = new __symbol("Symbol.asyncDispose", "@@asyncDispose");
+  static readonly toStringTag: __symbol = new __symbol("Symbol.toStringTag", "@@toStringTag");
+  /** The name of the property this is the key of. */
+  #name: string = "";
+  constructor(readonly description: string | undefined, name?: string) {
+    this.named(name ?? `@@sym:~${__symCount++}:${description ?? ""}`);
+  }
+  named(name: string): void {
+    this.#name = name;
+    __symNames.set(name, new WeakRef(this));
+  }
+  static nameOf(sym: __symbol): string {
+    return sym.#name;
+  }
   toString(): string {
     return "Symbol(" + (this.description ?? "") + ")";
   }
@@ -43,7 +57,7 @@ class __symbol {
     if (existing !== undefined) {
       return existing;
     }
-    const s = new __symbol(key);
+    const s = new __symbol(key, `@@for:${key}`);
     __symReg.set(key, s);
     __symRev.set(s, key);
     return s;
@@ -180,6 +194,28 @@ interface AsyncDisposable {
  */
 function Symbol(description?: string): __symbol {
   return new __symbol(description);
+}
+
+/** What the key of a property is. */
+type PropertyKey = string | number | symbol;
+
+/** `sym`, the value of a constant whose properties the compiler names
+ * `name`. */
+function __namedSymbol(sym: __symbol, name: string): __symbol {
+  sym.named(name);
+  return sym;
+}
+
+/** The name of the property whose key is `sym`. */
+function __symbolName(sym: __symbol): string {
+  return __symbol.nameOf(sym);
+}
+
+__nameOfSymbol = (sym) => (sym instanceof __symbol ? __symbol.nameOf(sym) : "");
+
+/** `key` as what a property is found by: the name for a symbol. */
+function __propertyKey(key: any): any {
+  return key instanceof __symbol ? __symbol.nameOf(key) : key;
 }
 
 /**

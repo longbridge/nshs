@@ -1,6 +1,8 @@
 //! The host functions: those every VM has, and the signatures of others read
 //! from declarations.
 
+use std::sync::Arc;
+
 use tsl_diagnostics::{Diagnostics, FileId, SourceMap};
 use tsl_hir::{HostKind, HostSig, InstPrim, Intrinsic as I, MathOp, Prim, Ty};
 
@@ -37,6 +39,11 @@ macro_rules! prims {
     };
 }
 
+thread_local! {
+    /// Who may import what only the prelude does.
+    static PRELUDE: Arc<[String]> = Arc::new([tsl_types::PRELUDE_IMPORTER.into()]);
+}
+
 fn prim(module: &str, name: &str, params: Vec<Ty>, ret: Ty, prim: Prim) -> HostSig {
     HostSig {
         module: Some(module.into()),
@@ -44,7 +51,7 @@ fn prim(module: &str, name: &str, params: Vec<Ty>, ret: Ty, prim: Prim) -> HostS
         name: name.into(),
         params,
         ret,
-        allowed_importers: Some(vec![tsl_types::PRELUDE_IMPORTER.into()]),
+        allowed_importers: Some(PRELUDE.with(Arc::clone)),
         prim: Some(prim),
     }
 }
@@ -96,8 +103,10 @@ fn prelude_prims() -> Vec<HostSig> {
             "parseInt"(STR, F64) -> F64, I::ParseInt;
             "parseFloat"(STR) -> F64, I::ParseFloat;
             "now"() -> F64, I::PerfNow;
+            "date"() -> F64, I::DateNow;
             "toString"(F64, F64) -> STR, I::NumToString;
             "toFixed"(F64, F64) -> STR, I::NumToFixed;
+            "toExponential"(F64, F64) -> STR, I::NumToExponential;
         }
         // The methods of strings: the receiver first.
         "native:string" {
@@ -119,6 +128,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "padStart"(STR, F64, STR) -> STR, I::StrPadStart;
             "padEnd"(STR, F64, STR) -> STR, I::StrPadEnd;
             "repeat"(STR, F64) -> STR, I::StrRepeat;
+            "normalize"(STR, STR) -> STR, I::StrNormalize;
             "charCodeAt"(STR, F64) -> F64, InstPrim::StrCodeUnit;
             "compare"(STR, STR) -> F64, I::StrCompare;
             "fromCharCode"(F64) -> STR, I::StrFromCharCode;
@@ -130,7 +140,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "inspect"(UNKNOWN) -> STR, I::Inspect;
         }
         "native:json" {
-            "stringify"(UNKNOWN, UNKNOWN, UNKNOWN) -> STR, I::JsonStringify;
+            "stringify"(UNKNOWN, UNKNOWN, UNKNOWN) -> UNKNOWN, I::JsonStringify;
             "parse"(STR, I32) -> UNKNOWN, I::JsonParse;
         }
         // Type reflection: `typeOf<T>()` is the index of the description
@@ -145,6 +155,11 @@ fn prelude_prims() -> Vec<HostSig> {
         }
         "native:date" {
             "now"() -> F64, I::DateNow;
+            "localOffset"(F64) -> F64, I::DateLocalOffset;
+        }
+        // `call(op, spec, value)`: see `tsl_runtime::Intl`.
+        "native:intl" {
+            "call"(STR, STR, STR) -> STR, I::Intl;
         }
         "native:regexp" {
             "compile"(STR, STR) -> F64, I::RegexCompile;
@@ -171,6 +186,9 @@ fn prelude_prims() -> Vec<HostSig> {
         }
         "native:array" {
             "reserve"(UNKNOWN, F64) -> VOID, I::ArrayReserve;
+            "vacate"(UNKNOWN, F64) -> VOID, I::ArrayVacate;
+            "move"(UNKNOWN, I32, I32, I32) -> BOOL, I::ArrayMove;
+            "append"(UNKNOWN, UNKNOWN, I32, I32) -> BOOL, I::ArrayAppend;
         }
         "native:regexp" {
             "execArray"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
@@ -180,9 +198,11 @@ fn prelude_prims() -> Vec<HostSig> {
         // Properties of objects' dynamic areas (design doc 11.17), for
         // `Object.defineProperty` and friends.
         "native:object" {
-            "define"(UNKNOWN, STR, UNKNOWN, UNKNOWN, UNKNOWN, I32) -> VOID, I::AnyDefine;
+            "define"(UNKNOWN, STR, UNKNOWN, UNKNOWN, UNKNOWN, I32) -> BOOL, I::AnyDefine;
             "deleteProperty"(UNKNOWN, STR) -> BOOL, I::AnyDelete;
-            "ownKeys"(UNKNOWN) -> Ty::array(STR), I::OwnKeys;
+            "hasOwn"(UNKNOWN, STR) -> BOOL, I::AnyHasOwn;
+            "symbolNames"(UNKNOWN) -> Ty::array(STR), I::AnySymbols;
+            "classNames"(UNKNOWN) -> Ty::array(STR), I::ClassNames;
         }
         // Typed loads and stores in a `u8[]` (`prelude/arraybuffer.ts`): the
         // bytes, the index, (the value,) and whether they are little-endian.

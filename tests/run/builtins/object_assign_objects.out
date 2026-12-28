@@ -1,0 +1,6 @@
+console.log: E1 m true
+console.log: x
+console.log: 1 1 true {"a":1,"b":"q"}
+console.log: { a: 5, b: 2 } 5
+console.log: 9 3 C { x: 9, y: 3 }
+console.log: { on: false, n: 3 }

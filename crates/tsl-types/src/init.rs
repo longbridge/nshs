@@ -3,6 +3,7 @@
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
+    names::LOCAL_NS,
     Diagnostic, Span,
 };
 use tsl_hir as hir;
@@ -10,8 +11,9 @@ use tsl_hir::{ExprKind, FuncId, GlobalId, HostFnId, Ty};
 use tsl_syntax::ast;
 
 use super::{
-    class, closure, evolve, generator, hirwalk, layout::object_literal_init, narrow, Binding,
-    CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode,
+    class, closure, evolve, generator, hir_build::mk, hirwalk, layout::object_literal_init, narrow,
+    synth::SynthFunc, typeops::has_typeof, Binding, CheckState, Checker, FnCtx, FuncInfo,
+    FuncSource, GlobalInfo, RetMode,
 };
 
 impl<'a> Checker<'a> {
@@ -172,6 +174,10 @@ impl<'a> Checker<'a> {
                             hinted.push((id, name));
                         }
                     }
+                    if let Some(f) = init.as_ref().and_then(tsl_syntax::expando::declared) {
+                        let ns = name.name.rfind('.').map_or("", |i| &name.name[..=i]);
+                        self.expando_fns.insert(id, format!("{ns}{f}"));
+                    }
                     self.globals.push(GlobalInfo {
                         name: name.name.clone(),
                         ty,
@@ -242,6 +248,7 @@ impl<'a> Checker<'a> {
             self.declare_module_name(&q, Binding::Func(FuncId(id as u32)));
         }
         self.link_modules(true);
+        self.name_generics_again();
         for (id, name) in hinted {
             if let Some(t) = self.resolve_layout_name(&name) {
                 self.globals[id.0 as usize].ty = Some(t);
@@ -266,21 +273,71 @@ impl<'a> Checker<'a> {
         }
         for (index, item) in module.items.iter().enumerate() {
             if let ast::Item::TypeAlias {
-                name, type_params, ..
+                name,
+                type_params,
+                ty,
+                ..
             } = item
             {
-                if type_params.is_empty() {
+                // (`typeof x` of a function's variable: see
+                // `note_local_type`.)
+                let in_function = name.name.contains(LOCAL_NS) && has_typeof(ty);
+                if type_params.is_empty() && !in_function {
                     self.resolve_alias(name, index);
                 }
             }
         }
     }
 
+    /// `const g = f;` of a module for a generic function `f`: `g` is
+    /// another name of it, generic as `f` is (it has no one value).
+    fn name_generics_again(&mut self) {
+        let module = self.module;
+        let ns = std::mem::take(&mut self.ns);
+        for (index, item) in module.items.iter().enumerate() {
+            let ast::Item::Stmt(ast::Stmt { kind, .. }) = item else {
+                continue;
+            };
+            let ast::StmtKind::Let {
+                kind: ast::LetKind::Const,
+                ty: None,
+                init: Some(init),
+                ..
+            } = kind
+            else {
+                continue;
+            };
+            let ast::ExprKind::Ident(of) = &init.kind else {
+                continue;
+            };
+            self.ns = self.item_ns(index);
+            let f = match self.module_get(&of.name) {
+                Some(f @ Binding::Func(id))
+                    if !self.funcs[id.0 as usize].type_params.is_empty() =>
+                {
+                    Some(f)
+                }
+                _ => None,
+            };
+            let (Some(f), Some(&id)) = (f, self.let_globals.get(&index)) else {
+                continue;
+            };
+            let named = |b: &&mut Binding| matches!(b, Binding::Global { id: g, .. } if *g == id);
+            let scopes = (self.module_scope.values_mut()).chain(self.module_exports.values_mut());
+            scopes.filter(named).for_each(|b| *b = f);
+            self.renamed_generics.insert(index);
+        }
+        self.ns = ns;
+    }
+
     /// The type of a parameter with a type annotation (`T | null` for an
     /// optional parameter `x?: T`).
     pub(crate) fn param_type_of(&mut self, p: &ast::Param, t: &ast::TypeExpr) -> Ty {
         let ty = self.resolve_type(t);
-        if p.optional && ty != Ty::Error {
+        if p.rest && ty == Ty::Any {
+            // (`...args: any`: whatever is given.)
+            Ty::array(Ty::Any)
+        } else if p.optional && ty != Ty::Error {
             Ty::union([ty, Ty::Undefined])
         } else {
             ty
@@ -332,7 +389,11 @@ impl<'a> Checker<'a> {
             Ty::Error,
         );
         let mut body = Vec::new();
-        self.init_range(&mut ctx, 0, module.items.len(), &mut body);
+        match self.link {
+            Some(_) => self.init_files(&mut ctx, &mut body),
+            None if !module.lazy_modules.is_empty() => self.init_modules(&mut ctx, &mut body),
+            None => self.init_range(&mut ctx, 0, module.items.len(), &mut body),
+        }
         self.resolve_late_sigs(usize::MAX);
         self.ns = String::new();
         let mut f = hir::Function {
@@ -345,14 +406,230 @@ impl<'a> Checker<'a> {
             captures: None,
         };
         if f.body.iter().any(hirwalk::stmt_suspends) && !self.has_errors_since(0) {
+            // (The prelude's constants are made before anything waits: the
+            // calls making them are the start function's, see `reach`.)
+            let constant = |s: &hir::Stmt| {
+                let hir::Stmt::Expr(e) = s else { return false };
+                matches!(e.kind, ExprKind::Call { func, .. } if self.is_constant_init(func))
+            };
+            let (constants, rest) = f.body.into_iter().partition(constant);
+            f.body = rest;
             if let Some(outer) = self.end_resumable(&mut ctx, Ty::Undefined, f.clone()) {
                 f = outer;
             }
+            f.body.splice(0..0, constants as Vec<hir::Stmt>);
         }
         if f.locals.is_empty() {
             f.locals = ctx.locals;
         }
         self.init = Some(f);
+    }
+
+    /// The type of the functions that run modules
+    /// ([`Checker::lazy_runs`]): `() => Promise<undefined> | undefined`.
+    fn module_run_result(&mut self) -> Ty {
+        let promise = self.promise_of(Ty::Undefined, Span::default());
+        Ty::union([promise, Ty::Undefined])
+    }
+
+    /// Declares [`Checker::lazy_runs`]. (Not in a program others go on
+    /// from, all of whose modules run at the start: a new version of one
+    /// takes its place then.)
+    pub(super) fn declare_lazy_runs(&mut self) {
+        if self.link.is_some() {
+            return;
+        }
+        let module = self.module;
+        for ns in module.lazy_modules.iter().flat_map(|(_, runs)| runs) {
+            if self.lazy_runs.contains_key(ns) {
+                continue;
+            }
+            let ret = Some(self.module_run_result());
+            let func = self.push_synth_func(SynthFunc {
+                name: format!("<module {ns}>"),
+                params: Vec::new(),
+                ret,
+                hir: None,
+                this_class: None,
+                class_scope: None,
+            });
+            self.lazy_runs.insert(ns.clone(), func);
+        }
+    }
+
+    /// The functions that run what the hidden import `import` of an
+    /// `import()` names, in order: none for a module run at the start.
+    pub(crate) fn module_runs(&mut self, import: &str, span: Span) -> hir::Expr {
+        let module = self.module;
+        let ns = match self.module_get(import) {
+            Some(Binding::Namespace(i)) => module.namespaces[i].as_str(),
+            _ => "",
+        };
+        let lazy = module.lazy_modules.iter().find(|(n, _)| n == ns);
+        let mut runs = Vec::new();
+        for ns in lazy.map_or(&[][..], |(_, runs)| runs) {
+            if let Some(&f) = self.lazy_runs.get(ns) {
+                runs.push(self.function_value(Binding::Func(f), span));
+            }
+        }
+        let run = Ty::func(Vec::new(), self.module_run_result());
+        mk(ExprKind::ArrayLit(runs), Ty::array(run), span)
+    }
+
+    /// Checks the module's items as [`Checker::init_range`] does: the code
+    /// of the modules only `import()` reaches into functions of their own
+    /// ([`Checker::lazy_runs`]), that of the others in the order they run.
+    fn init_modules(&mut self, ctx: &mut FnCtx, body: &mut Vec<hir::Stmt>) {
+        let module = self.module;
+        let n = module.items.len();
+        let mut parts: Vec<(usize, Vec<hir::Stmt>)> = Vec::new();
+        let mut start = 0;
+        while start < n {
+            let Some(first) = (start..n).find(|&i| self.running_file(i).is_some()) else {
+                self.init_range(ctx, start, n, body);
+                break;
+            };
+            let file = self.running_file(first);
+            let other = |i: &usize| self.running_file(*i).is_some_and(|f| Some(f) != file);
+            let end = (start..n).find(other).unwrap_or(n);
+            let ns = self.item_ns(first);
+            let ns = ns.split('.').next().unwrap_or_default();
+            if let Some(&func) = self.lazy_runs.get(ns) {
+                self.init_lazy_module(ctx, func, start..end);
+            } else {
+                let place = match module.run_order.iter().position(|m| m == ns) {
+                    Some(place) => place + 1,
+                    None if file.is_some_and(|f| module.prelude_files.contains(&f)) => 0,
+                    None => usize::MAX,
+                };
+                let mut code = Vec::new();
+                self.init_range(ctx, start, end, &mut code);
+                parts.push((place, code));
+            }
+            start = end;
+        }
+        parts.sort_by_key(|(place, _)| *place);
+        body.extend(parts.into_iter().flat_map(|(_, code)| code));
+    }
+
+    /// The code of a module, `items`, as function `func`: a promise when it
+    /// waits (a top-level `await`).
+    fn init_lazy_module(&mut self, main: &mut FnCtx, func: FuncId, items: std::ops::Range<usize>) {
+        let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
+        ctx.boxed_names = main.boxed_names.clone();
+        ctx.closure_assigned = main.closure_assigned.clone();
+        ctx.declared_globals = main.declared_globals.clone();
+        let mode = generator::Mode::Async;
+        self.begin_resumable(&mut ctx, mode, Ty::Undefined, Ty::Undefined, Ty::Error);
+        let mut body = Vec::new();
+        self.init_range(&mut ctx, items.start, items.end, &mut body);
+        main.declared_globals.clone_from(&ctx.declared_globals);
+        let ret = self.module_run_result();
+        let mut f = hir::Function {
+            name: self.funcs[func.0 as usize].name.clone(),
+            params: Vec::new(),
+            ret,
+            locals: Vec::new(),
+            body,
+            span: Span::default(),
+            captures: None,
+        };
+        if f.body.iter().any(hirwalk::stmt_suspends) && !self.has_errors_since(0) {
+            // (Its promise is what `import()` waits for.)
+            ctx.is_init = false;
+            f.ret = self.promise_of(Ty::Undefined, Span::default());
+            if let Some(outer) = self.end_resumable(&mut ctx, Ty::Undefined, f.clone()) {
+                f = outer;
+            }
+            f.ret = ret;
+        } else {
+            let none = mk(ExprKind::Const(hir::Const::Undefined), ret, Span::default());
+            f.body.push(hir::Stmt::Return(Some(none)));
+        }
+        if f.locals.is_empty() {
+            f.locals = ctx.locals;
+        }
+        self.funcs[func.0 as usize].hir = Some(f);
+    }
+
+    /// Checks the module's items as [`Checker::init_range`] does, the code
+    /// of each file as code that runs once in a program and those that go on
+    /// from it.
+    fn init_files(&mut self, ctx: &mut FnCtx, body: &mut Vec<hir::Stmt>) {
+        let n = self.module.items.len();
+        let mut start = 0;
+        while start < n {
+            let file = (start..n).find_map(|i| self.running_file(i));
+            let other = |i: &usize| self.running_file(*i).is_some_and(|f| Some(f) != file);
+            let end = (start..n).find(other).unwrap_or(n);
+            let mut code = Vec::new();
+            self.init_range(ctx, start, end, &mut code);
+            start = end;
+            let Some((file, key)) = file.and_then(|f| Some((f, self.file_key(f)?))) else {
+                body.append(&mut code);
+                continue;
+            };
+            if self.module.prelude_files.contains(&file) {
+                // Of the prelude's constants only those are made that
+                // something reads: one that nothing did in the program
+                // before may be needed now.
+                let mut rest = Vec::new();
+                for stmt in code {
+                    match stmt {
+                        hir::Stmt::InitGlobal { global, ref init }
+                            if !matches!(init.kind, ExprKind::Const(_))
+                                && hirwalk::only_makes_value(init) =>
+                        {
+                            let info = &self.globals[global.0 as usize];
+                            let (name, span) = (info.name.clone(), init.span);
+                            let stmt = self.run_once(file, &format!("{key} {name}"), vec![stmt]);
+                            body.push(self.constant_init(&name, stmt, span));
+                        }
+                        stmt => rest.push(stmt),
+                    }
+                }
+                code = rest;
+            }
+            if !code.is_empty() {
+                let stmt = self.run_once(file, &key, code);
+                body.push(stmt);
+            }
+        }
+    }
+
+    /// A call of a function of its own that makes the constant `name` with
+    /// `stmt` (see [`hir::LAZY_INIT`]).
+    fn constant_init(&mut self, name: &str, stmt: hir::Stmt, span: Span) -> hir::Stmt {
+        let name = format!("{}{name}>", hir::LAZY_INIT);
+        let func = self.push_synth_func(SynthFunc {
+            name: name.clone(),
+            params: Vec::new(),
+            ret: Some(Ty::Void),
+            hir: Some(hir::Function {
+                name,
+                params: Vec::new(),
+                ret: Ty::Void,
+                locals: Vec::new(),
+                body: vec![stmt],
+                span,
+                captures: None,
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        hir::Stmt::Expr(hir::Expr {
+            kind: ExprKind::Call {
+                func,
+                args: Vec::new(),
+            },
+            ty: Ty::Void,
+            span,
+        })
+    }
+
+    /// Whether function `f` is one of [`Checker::constant_init`].
+    fn is_constant_init(&self, f: FuncId) -> bool {
+        self.funcs[f.0 as usize].name.starts_with(hir::LAZY_INIT)
     }
 
     /// The first item before which the signatures waiting for the results
@@ -387,14 +664,9 @@ impl<'a> Checker<'a> {
     /// Resolves the signatures waiting (see `late_sigs`) to be resolved
     /// before item `index` (all of them past the last item).
     fn resolve_late_sigs(&mut self, index: usize) {
-        if self.late_sigs.is_empty() {
-            return;
-        }
-        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_sigs)
-            .into_iter()
-            .partition(|&(_, _, ready)| ready <= index);
-        self.late_sigs = later;
-        for (id, item, _) in now {
+        // (One may need another's: see `settle_sig`.)
+        while let Some(i) = self.late_sigs.iter().position(|e| e.2 <= index) {
+            let (id, item, _) = self.late_sigs.remove(i);
             self.resolve_late_sig(id, item);
         }
     }
@@ -422,7 +694,7 @@ impl<'a> Checker<'a> {
 
     /// The type of `init` (whose closures refer to the variable it
     /// initializes) from a first pass, or `None` if it has errors.
-    pub(super) fn self_referring_type(
+    pub(crate) fn self_referring_type(
         &mut self,
         ctx: &mut FnCtx,
         name: &ast::Ident,
@@ -449,7 +721,7 @@ impl<'a> Checker<'a> {
                     Ty::Never
                 };
                 let guess = Ty::func_rest(params.clone(), never, rest);
-                let name = name.clone();
+                let name = closure::own_ident(name);
                 let mut ty = None;
                 self.probe(ctx, Some(init.span), |this, ctx| {
                     ctx.scopes.push(HashMap::default());
@@ -474,7 +746,29 @@ impl<'a> Checker<'a> {
         self.probe(ctx, Some(init.span), |this, ctx| {
             ty = Some(this.check_expr(ctx, init, None).ty);
         });
-        ty.filter(|t| *t != Ty::Error && t.is_value())
+        // (Of a function with an error in its signature, the check that
+        // follows reports it.)
+        let wrong = |t: Ty| {
+            let parts = t.signature().map(|(params, ret)| (params, vec![ret]));
+            (parts.into_iter()).any(|(p, r)| p.into_iter().chain(r).any(|t| t == Ty::Error))
+        };
+        let known = |ty: Option<Ty>| ty.filter(|&t| t != Ty::Error && t.is_value() && !wrong(t));
+        if let Some(t) = known(ty) {
+            return Some(t);
+        }
+        // (No overload took a closure using the variable, whose type is not
+        // known: again with one of any type.)
+        ty = None;
+        let name = closure::own_ident(name);
+        self.probe(ctx, Some(init.span), |this, ctx| {
+            ctx.scopes.push(HashMap::default());
+            let id = ctx.add_local(&name.name, Ty::Any);
+            let mutable = false;
+            this.declare_local(ctx, &name, Binding::Local { id, mutable });
+            ty = Some(this.check_expr(ctx, init, None).ty);
+            ctx.scopes.pop();
+        });
+        known(ty).filter(|t| *t != Ty::Any)
     }
 
     /// Checks module items `start..end` as part of the init function,
@@ -530,11 +824,18 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Checks module item `index` as part of the init function.
+    /// Checks module item `index` as part of the init function. (Nothing is
+    /// kept of a module imported for its types: it does not run.)
     fn init_item(&mut self, ctx: &mut FnCtx, index: usize, body: &mut Vec<hir::Stmt>) {
         let module = self.module;
         let item = &module.items[index];
         self.ns = self.item_ns(index);
+        let file_ns = self.ns.split('.').next().unwrap_or_default();
+        let mut dropped = Vec::new();
+        let body = match module.types_only.iter().any(|ns| ns == file_ns) {
+            true => &mut dropped,
+            false => body,
+        };
         if let ast::Item::Class(c) = item {
             self.init_statics(ctx, c, body);
             return;
@@ -543,12 +844,12 @@ impl<'a> Checker<'a> {
             return;
         };
         if let ast::StmtKind::Let {
-            kind,
-            name,
-            ty,
-            init,
+            kind, name, init, ..
         } = &stmt.kind
         {
+            if self.renamed_generics.contains(&index) {
+                return;
+            }
             let id = self.let_globals[&index];
             if *kind == ast::LetKind::Const {
                 if let Some(init_e) = init {
@@ -563,7 +864,12 @@ impl<'a> Checker<'a> {
                 declared = self.evolving_type(ctx, at, init.is_none());
                 self.globals[id.0 as usize].ty = declared;
                 if ctx.probing {
-                    ctx.evolving.push((evolve::Slot::Global(id), at));
+                    let slot = evolve::Slot::Global(id);
+                    ctx.evolving.push((slot, at));
+                    if init.is_none() && *kind != ast::LetKind::Var {
+                        ctx.narrow
+                            .insert(crate::narrow::NKey::Unassigned(slot), Ty::Never);
+                    }
                 }
             }
             let Some(init) = init else {
@@ -622,9 +928,24 @@ impl<'a> Checker<'a> {
                 None => {
                     self.keep_literals = *kind == ast::LetKind::Const;
                     let e = self.check_expr(ctx, init, None);
-                    self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
-                    e
+
+                    self.storable(e)
                 }
+            };
+            // (A symbol: known by the name its properties have here.)
+            let named = (*kind == ast::LetKind::Const && self.is_symbol(value.ty))
+                .then(|| crate::symkeys::unique_symbol_key(&name.name, init));
+            let value = match named.flatten() {
+                Some(name) => {
+                    let args = vec![value, Self::str_const(&name, init.span)];
+                    self.call_prelude_fn_hir(
+                        crate::prelude::PreludeFn::NamedSymbol,
+                        &[],
+                        args,
+                        init.span,
+                    )
+                }
+                None => value,
             };
             if declared.is_none() {
                 self.globals[id.0 as usize].ty = Some(value.ty);
@@ -661,12 +982,83 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Moves the making of the prelude's constants out of the module's
+    /// code, each into a function of its own (see [`hir::LAZY_INIT`]).
+    pub(super) fn split_constants(&self, init: &mut hir::Function, funcs: &mut Vec<hir::Function>) {
+        for stmt in &mut init.body {
+            let hir::Stmt::InitGlobal {
+                global,
+                init: value,
+            } = stmt
+            else {
+                continue;
+            };
+            let global = &self.globals[global.0 as usize];
+            if !self.in_prelude(global.span)
+                || matches!(value.kind, ExprKind::Const(_))
+                || !hirwalk::only_makes_value(value)
+            {
+                continue;
+            }
+            let span = value.span;
+            let call = hir::Expr {
+                kind: ExprKind::Call {
+                    func: FuncId(funcs.len() as u32),
+                    args: Vec::new(),
+                },
+                ty: Ty::Void,
+                span,
+            };
+            funcs.push(hir::Function {
+                name: format!("{}{}>", hir::LAZY_INIT, global.name),
+                params: Vec::new(),
+                ret: Ty::Void,
+                locals: Vec::new(),
+                body: vec![std::mem::replace(stmt, hir::Stmt::Expr(call))],
+                span,
+                captures: None,
+            });
+        }
+    }
+
     /// Initializes the static fields of a class in the module init code.
     fn init_statics(&mut self, ctx: &mut FnCtx, c: &ast::ClassDecl, body: &mut Vec<hir::Stmt>) {
         let Some(Binding::Class(idx)) = self.decl_binding(&c.name) else {
             return;
         };
         self.init_statics_for(ctx, idx, c, body);
+    }
+
+    /// `static x?: T;` and `static x: T;`: `undefined` until it is set.
+    fn uninitialized_static(
+        &mut self,
+        ctx: &mut FnCtx,
+        f: &ast::FieldDecl,
+        global: hir::GlobalId,
+        declared: Option<Ty>,
+        body: &mut Vec<hir::Stmt>,
+    ) {
+        let Some(ty) = declared else {
+            self.implicit_any_field(f);
+            return;
+        };
+        if let Some(slot) = ctx.declared_globals.get_mut(global.0 as usize) {
+            *slot = true;
+        }
+        self.globals[global.0 as usize].maybe_unset = ty.is_reference() && !ty.is_nullable();
+        let init = self.missing_value(ty, f.span);
+        body.push(hir::Stmt::InitGlobal { global, init });
+    }
+
+    fn implicit_any_field(&mut self, f: &ast::FieldDecl) {
+        self.error(
+            codes::CANNOT_INFER,
+            format!(
+                "field `{}` needs a type annotation or an initializer",
+                f.name.name
+            ),
+            f.name.span,
+        );
     }
 
     pub(crate) fn init_statics_for(
@@ -688,21 +1080,24 @@ impl<'a> Checker<'a> {
                 else {
                     continue;
                 };
+                let declared = this.globals[global.0 as usize].ty;
                 let Some(init) = &f.init else {
-                    this.uninitialized(&f.name);
+                    this.uninitialized_static(ctx, f, global, declared, body);
                     continue;
                 };
-                let declared = this.globals[global.0 as usize].ty;
                 let saved = ctx.class_scope.replace(idx);
+                let outer = ctx.static_this.replace(idx);
                 let value = match declared {
                     Some(t) => this.check_expr_coerce(ctx, init, t),
                     None => {
+                        this.keep_literals = f.readonly;
                         let e = this.check_expr(ctx, init, None);
-                        this.check_storable(&e, f.name.span);
-                        e
+
+                        this.storable(e)
                     }
                 };
                 ctx.class_scope = saved;
+                ctx.static_this = outer;
                 if declared.is_none() {
                     this.globals[global.0 as usize].ty = Some(value.ty);
                 }
@@ -732,12 +1127,14 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let saved = ctx.class_scope.replace(idx);
+            let outer = ctx.static_this.replace(idx);
             let s = ast::Stmt {
                 kind: ast::StmtKind::Block(block.clone()),
                 span: block.span,
             };
             self.check_stmt(ctx, &s, body);
             ctx.class_scope = saved;
+            ctx.static_this = outer;
         }
     }
 }

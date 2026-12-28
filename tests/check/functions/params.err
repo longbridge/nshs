@@ -22,7 +22,7 @@ error[TSL2001]: expected `number`, found `string`
 9 | k("a", 1);
   |   ^^^
 
-error[TSL0900]: spread arguments are only implemented for rest parameters
+error[TSL2001]: a spread argument must have a tuple type or be passed to a rest parameter
   --> params.ts:11:3
    |
 11 | g(...arr);

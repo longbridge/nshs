@@ -1,0 +1,7 @@
+console.log: x1,y1,x3,2
+console.log: 3
+console.log: 1
+console.log: 2 3
+console.log: null
+console.log: one
+console.log: 2

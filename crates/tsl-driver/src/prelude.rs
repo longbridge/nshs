@@ -43,12 +43,21 @@ pub(crate) const PRELUDES: &[Prelude] = preludes! {
     "collections";
     "object";
     "console";
-    // Binary data uses `bigint` (`BigInt64Array`, `DataView.getBigInt64`).
-    "bigint" if |text| uses_bigint(text) || uses_binary(text);
+    "modules" if |text| text.contains("import(");
+    // Binary data uses `bigint` (`BigInt64Array`, `DataView.getBigInt64`), and
+    // `Intl` writes them.
+    "bigint" if |text| uses_bigint(text) || uses_binary(text) || uses_float16(text) || uses_intl(text);
     "symbol" if uses_symbol;
-    "date" if |text| text.contains("Date");
+    "date" if uses_intl;
+    "intl" if uses_intl;
     "regexp" if uses_regexp;
-    "arraybuffer" if uses_binary;
+    "arraybuffer" if |text| uses_binary(text) || uses_float16(text);
+    "atomics" if uses_atomics;
+    "html" if uses_html;
+    "base64" if uses_base64;
+    "float16" if uses_float16;
+    "esnext" if |text| uses_esnext(text) || uses_disposable(text);
+    "disposable" if uses_disposable;
 };
 
 /// All built-in prelude TypeScript sources (`(logical_name, source)`), for API
@@ -91,10 +100,45 @@ fn uses_regexp(text: &str) -> bool {
     false
 }
 
+/// Whether `text` mentions memory other threads could share.
+fn uses_atomics(text: &str) -> bool {
+    text.contains("SharedArrayBuffer") || text.contains("Atomics")
+}
+
+/// Whether `text` may call one of the methods that make HTML.
+fn uses_html(text: &str) -> bool {
+    const METHODS: [&str; 13] = [
+        ".anchor(",
+        ".big(",
+        ".blink(",
+        ".bold(",
+        ".fixed(",
+        ".fontcolor(",
+        ".fontsize(",
+        ".italics(",
+        ".link(",
+        ".small(",
+        ".strike(",
+        ".sub(",
+        ".sup(",
+    ];
+    METHODS.iter().any(|m| text.contains(m))
+}
+
+/// Whether `text` mentions `Intl` or writes for people (`Date` does).
+fn uses_intl(text: &str) -> bool {
+    text.contains("Intl")
+        || text.contains("Locale")
+        || text.contains("locale")
+        || text.contains("Date")
+}
+
 fn uses_symbol(text: &str) -> bool {
     text.contains("Symbol(")
         || text.contains("Symbol.")
         || text.contains("symbol")
+        || text.contains("PropertyKey")
+        || text.contains("PropertySymbols")
         || text.contains("Disposable")
         || text.contains("AsyncDisposable")
         || text.contains("using ")
@@ -105,6 +149,7 @@ fn uses_symbol(text: &str) -> bool {
 fn uses_binary(text: &str) -> bool {
     [
         "ArrayBuffer",
+        "Atomics",
         "DataView",
         "Int8Array",
         "Uint8Array",
@@ -119,6 +164,74 @@ fn uses_binary(text: &str) -> bool {
         "BigUint64Array",
     ])
     .any(|w| text.contains(w))
+}
+
+/// Whether `text` mentions something of `prelude/esnext.ts`.
+fn uses_esnext(text: &str) -> bool {
+    const NAMES: [&str; 45] = [
+        "with(",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "copyWithin",
+        "toLocaleString",
+        ".flat(",
+        "fromAsync",
+        "WellFormed",
+        "substr(",
+        "normalize(",
+        "toExponential",
+        "toPrecision",
+        "groupBy",
+        "getOrInsert",
+        "getOwnProperty",
+        "Object.create",
+        "isFrozen",
+        "isSealed",
+        "isExtensible",
+        "isPrototypeOf",
+        "instanceof Object",
+        "propertyIsEnumerable",
+        "union(",
+        "intersection(",
+        "ifference(",
+        "isSubsetOf",
+        "isSupersetOf",
+        "isDisjointFrom",
+        "ReadonlySetLike",
+        "FinalizationRegistry",
+        "escape(",
+        // (The methods of generators: those of arrays are the others'.)
+        "values()",
+        "keys()",
+        "entries()",
+        "matchAll(",
+        "Generator",
+        "function*",
+        "function *",
+        "Iterator",
+        "take(",
+        "drop(",
+        "toArray(",
+        "[Symbol.iterator]",
+        "yield",
+    ];
+    NAMES.iter().any(|w| text.contains(w))
+}
+
+/// Whether `text` mentions the base64 or hexadecimal text of a `Uint8Array`.
+fn uses_base64(text: &str) -> bool {
+    let methods = ["toBase64", "fromBase64", "FromBase64"];
+    let hex = [".toHex(", "Array.fromHex(", ".setFromHex("];
+    text.contains("Uint8Array") && methods.iter().chain(&hex).any(|w| text.contains(w))
+}
+
+fn uses_float16(text: &str) -> bool {
+    text.contains("Float16") || text.contains("f16round")
+}
+
+fn uses_disposable(text: &str) -> bool {
+    text.contains("DisposableStack") || text.contains("SuppressedError")
 }
 
 /// Whether `text` mentions `bigint`, `BigInt` or a bigint literal (`12n`).

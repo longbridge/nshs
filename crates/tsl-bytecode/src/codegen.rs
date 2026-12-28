@@ -2,9 +2,16 @@
 
 use std::{collections::HashMap, fmt};
 
-use tsl_mir::{self as mir, BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp};
+use tsl_mir::{
+    self as mir,
+    table::{Lists, Table, Texts, Words},
+    BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
+};
 
-use crate::{Class, ExtOp, Function, Handler, HostSig, LoopEntry, Op, Program, Reg, NO_REG};
+use crate::{
+    Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITable, LoopEntry, Op,
+    Program, Reg, NO_REG,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError(pub String);
@@ -25,29 +32,131 @@ const REGALLOC_BATCH: usize = 8192;
 pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     let mut consts = Consts::default();
     let mut funcs = Vec::with_capacity(prog.funcs.len());
+    let mut infos = Vec::with_capacity(prog.funcs.len());
     // (Registers on several threads; the code in order, sharing constants.)
     for batch in prog.funcs.chunks(REGALLOC_BATCH) {
         let allocs = tsl_diagnostics::timing::part("bytecode: regalloc", || {
             mir::par::map(batch, |_, f| crate::regalloc::allocate(f))
         });
         for (f, alloc) in batch.iter().zip(allocs) {
-            funcs.push(gen_function(f, alloc, &mut consts)?);
+            let (func, info) = gen_function(f, alloc, &mut consts)?;
+            funcs.push(func);
+            infos.push(info);
         }
     }
-    let n_ifaces = prog.n_ifaces;
-    // Rows of the classes, then of the built-in types.
-    let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize + prog.array_types.len();
-    let itable_index = crate::ItableIndex::new(
-        rows,
-        n_ifaces as usize,
-        prog.itables
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.class, t.iface, i as u32)),
-    );
-    let mut itables = Vec::new();
+    if prog.n_ifaces > u16::MAX as u32 {
+        return Err(CodegenError("too many interfaces".into()));
+    }
+    let classes: Vec<Class> = (prog.classes.iter())
+        .map(|c| Class {
+            name: c.name.clone(),
+            kind: c.kind,
+            parent: c.parent,
+            size: c.size,
+            fields: c
+                .field_names
+                .iter()
+                .zip(&c.fields)
+                .zip(&c.field_casts)
+                .map(|((n, (off, k)), cast)| (n.clone(), *off, *k, cast.clone()))
+                .collect(),
+            methods: c.methods.clone(),
+            init: c.initial_words(),
+            own: Default::default(),
+            key: c.key,
+        })
+        .collect();
+    let array_checks: Vec<_> = (prog.array_types.iter())
+        .map(|t| (t.check, t.index_checks.clone()))
+        .collect();
+    let dyn_sigs: Vec<_> = prog.funcs.iter().map(|f| f.dyn_sig.clone()).collect();
+    let closures: Vec<_> = prog.funcs.iter().zip(0..).filter_map(closure).collect();
+    let mut layouts = Layouts::default();
+    let type_layouts = (prog.classes.iter().map(|c| c.ptr_offsets.clone()))
+        .chain(closures.iter().map(|(_, refs)| refs.clone()))
+        .chain(
+            prog.array_types
+                .iter()
+                .map(|_| tsl_runtime::ARRAY_REFS.to_vec()),
+        )
+        .map(|refs| layouts.number(refs))
+        .collect();
+    Ok(Program {
+        funcs: Table::new(&funcs),
+        infos: Table::new(&infos),
+        dyn_sigs: Table::new(&dyn_sigs),
+        errors: prog.errors,
+        n_ifaces: prog.n_ifaces,
+        dispatch: dispatch(prog)?,
+        ifaces: Table::new(&prog.ifaces),
+        array_types: Texts::new(prog.array_types.iter().map(|t| &t.name)),
+        array_checks: Table::new(&array_checks),
+        classes: Table::new(&classes),
+        layouts: Lists::new(layouts.list),
+        type_layouts: Words::new(type_layouts),
+        closures: Lists::new(closures.iter().map(|(entry, _)| entry)),
+        consts: consts.list,
+        strings: Texts::new(&prog.strings),
+        globals: prog.globals.clone(),
+        global_keys: prog.global_keys.clone(),
+        array_keys: match prog.global_keys.is_empty() {
+            true => Vec::new(),
+            false => prog.array_types.iter().map(|t| t.key).collect(),
+        },
+        modules: Vec::new(),
+        init: prog.init.0,
+        casts: Table::new(&prog.casts),
+        types: Table::new(&prog.types),
+        key_lists: Lists::new(
+            (prog.key_lists.iter()).map(|l| l.iter().map(|k| k.0).collect::<Vec<_>>()),
+        ),
+        own_lists: Lists::new((prog.own_lists.iter()).map(|l| tsl_runtime::with_split(l))),
+        n_ics: prog.n_ics,
+        places: mir::Places::new(prog),
+        hosts: Table::new(
+            &(prog.hosts.iter())
+                .map(|h| HostSig {
+                    name: h.name.clone(),
+                    params: h.params.clone(),
+                    ret: h.ret,
+                })
+                .collect::<Vec<_>>(),
+        ),
+    })
+}
+
+/// Different layouts, by number.
+#[derive(Default)]
+struct Layouts {
+    list: Vec<Vec<u32>>,
+    numbers: HashMap<Vec<u32>, u32>,
+}
+
+impl Layouts {
+    fn number(&mut self, refs: Vec<u32>) -> u32 {
+        let next = self.list.len() as u32;
+        *(self.numbers.entry(refs)).or_insert_with_key(|refs| {
+            self.list.push(refs.clone());
+            next
+        })
+    }
+}
+
+/// The entry of function `f`, number `i`, in [`Program::closures`], and
+/// where the references are in a closure of it.
+fn closure((f, i): (&mir::Function, u32)) -> Option<([u32; 4], Vec<u32>)> {
+    let captures = f.captures.as_ref()?;
+    let refs = captures.iter().zip(1..).filter(|(is_ref, _)| **is_ref);
+    let info = &f.dyn_sig.closure;
+    let [low, high] = [info.key as u32, (info.key >> 32) as u32];
+    let refs = refs.map(|(_, slot)| 8 * slot).collect();
+    Some(([i, info.identity as u32, low, high], refs))
+}
+
+fn dispatch(prog: &mir::Program) -> Result<Dispatch, CodegenError> {
+    let mut itables = Vec::with_capacity(prog.itables.len());
     for t in &prog.itables {
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(t.fields.len());
         for &(off, elem) in &t.fields {
             // (Size 0: a property the class does not have, read by name.)
             fields.push(match off {
@@ -55,72 +164,24 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 _ => (field_offset("<itable>", off)?, elem.size(), elem.is_ref()),
             });
         }
-        itables.push(crate::ITable {
-            fields,
+        itables.push(ITable {
+            row: t.class,
+            iface: t.iface,
             methods: t.methods.iter().map(|f| f.0).collect(),
+            fields,
         });
     }
-    if n_ifaces > u16::MAX as u32 {
-        return Err(CodegenError("too many interfaces".into()));
-    }
-    Ok(Program {
-        funcs,
-        errors: prog.errors,
-        n_ifaces,
-        itables,
-        itable_index,
-        ifaces: prog.ifaces.clone(),
-        array_types: prog.array_types.iter().map(|t| t.name.clone()).collect(),
-        array_checks: prog
-            .array_types
-            .iter()
-            .map(|t| (t.check, t.index_checks.clone()))
-            .collect(),
-        classes: prog
-            .classes
-            .iter()
-            .map(|c| Class {
-                name: c.name.clone(),
-                kind: c.kind,
-                parent: c.parent,
-                size: c.size,
-                ptr_offsets: c.ptr_offsets.clone(),
-                vtable: c.vtable.iter().map(|f| f.0).collect(),
-                fields: c
-                    .field_names
-                    .iter()
-                    .zip(&c.fields)
-                    .zip(&c.field_casts)
-                    .map(|((n, (off, k)), cast)| (n.clone(), *off, *k, cast.clone()))
-                    .collect(),
-                methods: c.methods.clone(),
-                init: c.initial_words(),
-            })
-            .collect(),
-        consts: consts.list,
-        strings: prog.strings.clone(),
-        globals: prog.globals.clone(),
-        init: prog.init.0,
-        casts: prog.casts.clone(),
-        types: prog.types.clone(),
-        key_lists: prog
-            .key_lists
-            .iter()
-            .map(|l| l.iter().map(|k| k.0).collect())
-            .collect(),
-        n_ics: prog.n_ics,
-        source_files: prog.source_files.clone(),
-        inline_locs: prog.inline_locs.clone(),
-        hosts: prog
-            .hosts
-            .iter()
-            .map(|h| HostSig {
-                name: h.name.clone(),
-                params: h.params.clone(),
-                ret: h.ret,
-            })
-            .collect(),
-    })
+    let vtables: Vec<Vec<u32>> = (prog.classes.iter())
+        .map(|c| c.vtable.iter().map(|f| f.0).collect())
+        .collect();
+    // Rows of the classes, then of the built-in types.
+    let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize + prog.array_types.len();
+    Ok(Dispatch::new(
+        &vtables,
+        &itables,
+        rows,
+        prog.n_ifaces as usize,
+    ))
 }
 
 /// `x` as a narrower operand field, or an error naming `what` in function
@@ -133,7 +194,7 @@ fn gen_function(
     f: &mir::Function,
     alloc: crate::regalloc::RegAlloc,
     consts: &mut Consts,
-) -> Result<Function, CodegenError> {
+) -> Result<(Function, FunctionInfo), CodegenError> {
     if alloc.n_regs >= NO_REG as u32 {
         return Err(CodegenError(format!(
             "function `{}` needs {} registers; the limit is {}",
@@ -243,24 +304,26 @@ fn gen_function(
     let is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
     fuse_loop_backedges(&mut em.code, &is_target);
     let loops = loop_entries(&em.code, &block_start, &alloc);
-    Ok(Function {
-        dyn_sig: f.dyn_sig.clone(),
+    let info = FunctionInfo {
         name: f.name.clone(),
-        n_regs: alloc.n_regs,
-        n_params: f.params.len() as u32,
         param_tys: f.params.iter().map(|p| f.vars[p.0 as usize]).collect(),
-        ret: f.ret,
-        code: em.code,
-        ext: em.ext,
-        arg_pool: em.arg_pool,
-        ptr_regs: alloc.ptr_regs,
         captures: f.captures.clone(),
-        handlers,
         source: f.source,
         line_table,
         null_sites,
+    };
+    let func = Function {
+        n_regs: alloc.n_regs,
+        n_params: f.params.len() as u32,
+        ret: f.ret,
+        code: em.code.into(),
+        ext: em.ext.into(),
+        arg_pool: em.arg_pool.into(),
+        ptr_regs: alloc.ptr_regs.into(),
+        handlers: handlers.into(),
         loops,
-    })
+    };
+    Ok((func, info))
 }
 
 /// The fusion of the trailing compare of `block` into its branch:
@@ -954,10 +1017,13 @@ impl Emitter<'_> {
             Op::Ext { idx }
         };
         match inst {
-            Inst::NewObject { dst, class } => code.push(Op::New {
-                d: reg(*dst),
-                class: *class,
-            }),
+            Inst::NewObject { dst, class, own } => {
+                let d = reg(*dst);
+                code.push(Op::New { d, class: *class });
+                if *own != 0 {
+                    code.push(Op::SetOwn { o: d, own: *own });
+                }
+            }
             Inst::FieldGet {
                 dst,
                 object,

@@ -1,0 +1,15 @@
+console.log: []
+console.log: { a: [ 1 ] }
+console.log: { a: [ 2 ] }
+console.log: { a: [ 3 ] }
+console.log: { a: [ 9 ] } [ 9 ]
+console.log: { a: [ 1 ], b: [] }
+console.log: { a: [ 1 ] }
+console.log: { a: [ 2 ] } [ 2 ] [ 2 ]
+console.log: [ 2 ]
+console.log: { a: [ 3 ] }
+console.log: [ 3 ] { a: [ 3 ] }
+console.log: { a: [ 3 ] }
+console.log: { a: [ 3 ], n: 4, s: 'x' }
+console.log: [ 5 ] 6 d f true true
+console.log: { a: { v: 1 } } { v: 1 } none 1

@@ -13,7 +13,7 @@ impl Lowerer {
     fn jsx_element_type(&mut self, span: oxc_span::Span) -> TypeExpr {
         let name = match self.jsx_import_source.clone() {
             Some(source) => {
-                let alias = self.import_alias(&format!("{source}/jsx-runtime"), span);
+                let alias = self.import_value(&format!("{source}/jsx-runtime"), span, false);
                 format!("{alias}.JSX.Element")
             }
             None => "JSX.Element".to_string(),
@@ -70,6 +70,10 @@ impl Lowerer {
                     attrs.push(JsxAttr::Named {
                         name,
                         value,
+                        braces: matches!(
+                            a.value,
+                            Some(o::JSXAttributeValue::ExpressionContainer(_))
+                        ),
                         span: self.span(a.span),
                     });
                 }
@@ -120,8 +124,8 @@ impl Lowerer {
                     raw: t.value.to_string(),
                     span: self.span(t.span),
                 }),
-                o::JSXChild::Element(e) => items.push(JsxChild::Expr(self.jsx_element(e)?)),
-                o::JSXChild::Fragment(f) => items.push(JsxChild::Expr(self.jsx_fragment(f)?)),
+                o::JSXChild::Element(e) => items.push(JsxChild::Element(self.jsx_element(e)?)),
+                o::JSXChild::Fragment(f) => items.push(JsxChild::Element(self.jsx_fragment(f)?)),
                 o::JSXChild::ExpressionContainer(c) => match &c.expression {
                     o::JSXExpression::EmptyExpression(_) => {}
                     other => items.push(JsxChild::Expr(self.expr(other.as_expression()?)?)),
@@ -137,7 +141,7 @@ impl Lowerer {
     fn jsx_tag(&mut self, name: &o::JSXElementName<'_>) -> Option<JsxName> {
         Some(match name {
             o::JSXElementName::IdentifierReference(i) => {
-                JsxName::Ident(self.ident(&i.name, i.span))
+                JsxName::Ident(self.reference(&i.name, i.span))
             }
             o::JSXElementName::Identifier(i) => JsxName::Ident(self.ident(&i.name, i.span)),
             o::JSXElementName::MemberExpression(m) => {
@@ -153,7 +157,7 @@ impl Lowerer {
     fn jsx_member(&mut self, m: &o::JSXMemberExpression<'_>) -> Option<Expr> {
         let object = match &m.object {
             o::JSXMemberExpressionObject::IdentifierReference(i) => Expr {
-                kind: ExprKind::Ident(self.ident(&i.name, i.span)),
+                kind: ExprKind::Ident(self.reference(&i.name, i.span)),
                 span: self.span(i.span),
             },
             o::JSXMemberExpressionObject::MemberExpression(inner) => self.jsx_member(inner)?,

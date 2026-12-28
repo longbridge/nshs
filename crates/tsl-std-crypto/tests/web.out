@@ -1,0 +1,21 @@
+digest b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
+hmac 0ba06f1f9a6300461e43454535dc3c4223e47b1d357073d7536eae90ec095be1 true {"key_ops":["sign","verify"],"ext":true,"alg":"HS256","k":"a2V5","kty":"oct"}
+AES-CBC 16 hello world
+AES-GCM 27 hello world
+AES-CTR 11 hello world
+P-256 64 true false true true
+P-384 96 true false true true
+P-521 132 true false true true
+ed 64 true 32 Ed25519
+x25519 true
+rsa 256 true 2048 Uint8Array(3) [ 1, 0, 1 ] PS256
+oaep hello world
+pbkdf2 120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+hkdf b069c08f611a5338fa31e7c0985e3acca8889340601776f1605aeb78e9b5543e
+wrap true
+not extractable InvalidAccessError
+usage SyntaxError
+alg NotSupportedError
+len OperationError
+data DataError
+[object SubtleCrypto] true true

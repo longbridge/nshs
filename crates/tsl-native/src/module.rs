@@ -1,5 +1,7 @@
 //! What an extension registers: [`HostModule`]s in an [`Extension`].
 
+use std::borrow::Cow;
+
 use super::{
     class::{ClassDef, HostClass},
     values::{HostCx, HostError},
@@ -125,7 +127,7 @@ pub struct Extension {
     /// `(module, is_private)` — private by default so only this extension's
     /// embedded TypeScript modules can import it.
     pub(super) modules: Vec<(HostModule, bool)>,
-    pub(super) ts_modules: Vec<(String, String)>,
+    pub(super) ts_modules: Vec<(String, Cow<'static, str>)>,
     pub(super) requires: Vec<String>,
 }
 
@@ -160,7 +162,11 @@ impl Extension {
 
     /// Adds an embedded TypeScript virtual module (ignored if one with the
     /// same name is already present).
-    pub fn ts_module(mut self, name: impl Into<String>, source: impl Into<String>) -> Self {
+    pub fn ts_module(
+        mut self,
+        name: impl Into<String>,
+        source: impl Into<Cow<'static, str>>,
+    ) -> Self {
         let name = name.into();
         if !self.ts_modules.iter().any(|(n, _)| *n == name) {
             self.ts_modules.push((name, source.into()));
@@ -169,7 +175,7 @@ impl Extension {
     }
 
     /// Adds multiple embedded TypeScript virtual modules.
-    pub fn ts_modules<const N: usize>(mut self, mods: [(&str, &str); N]) -> Self {
+    pub fn ts_modules<const N: usize>(mut self, mods: [(&str, &'static str); N]) -> Self {
         for (name, source) in mods {
             self = self.ts_module(name, source);
         }

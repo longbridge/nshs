@@ -1,6 +1,6 @@
 //! The C descriptors of an extension, and the calls through them.
 
-use std::ffi::c_void;
+use std::{borrow::Cow, ffi::c_void};
 
 use tsl_abi::{
     fn_flags, module_flags, TslClassDesc, TslCx, TslError, TslExtensionDesc, TslFnDesc, TslHostApi,
@@ -17,6 +17,13 @@ use super::{
 /// Leaks `s` (descriptors live as long as the process).
 fn leak_str(s: String) -> TslStr {
     TslStr::new(Box::leak(s.into_boxed_str()))
+}
+
+fn leak_text(s: Cow<'static, str>) -> TslStr {
+    match s {
+        Cow::Borrowed(s) => TslStr::new(s),
+        Cow::Owned(s) => leak_str(s),
+    }
 }
 
 unsafe extern "C" fn free_message(message: TslStr) {
@@ -142,7 +149,7 @@ pub(super) fn extension_desc(ext: Extension) -> &'static TslExtensionDesc {
         .map(|(name, source)| TslTsModuleDesc {
             size: std::mem::size_of::<TslTsModuleDesc>() as u32,
             name: leak_str(name),
-            source: leak_str(source),
+            source: leak_text(source),
         });
     let (ts_modules, n_ts_modules) = leak(ts_modules.collect());
     let (requires, n_requires) = leak(ext.requires.into_iter().map(leak_str).collect());

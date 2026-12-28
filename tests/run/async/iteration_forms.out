@@ -1,0 +1,27 @@
+console.log: 1
+console.log: 2
+console.log: 3
+console.log: 4
+console.log: { value: 1, done: false } { value: 2, done: false } { value: [ 5, 14 ], done: true } { value: undefined, done: true }
+console.log: 1 2
+console.log: 0 x
+console.log: [ 1 ]
+console.log: 3
+console.log: [ 1, 'x' ]
+console.log: 4
+console.log: 4
+console.log: 5
+console.log: 3
+console.log: n3
+console.log: 3
+console.log: 9 3
+console.log: 8
+console.log: 3
+console.log: no
+console.log: { then: 5 }
+console.log: p 3
+console.log: 3
+console.log: p s
+console.log: s
+console.log: 6
+console.log: 1

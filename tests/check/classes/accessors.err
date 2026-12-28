@@ -22,12 +22,6 @@ error[TSL2010]: property `onlySet` has a setter but no getter
 20 | const v = a.onlySet;
    |             ^^^^^^^
 
-error[TSL0900]: using a generic method as a value is not implemented yet
-  --> accessors.ts:21:13
-   |
-21 | const p = a.pick;
-   |             ^^^^
-
 error[TSL2001]: expected `string`, found `number`
   --> accessors.ts:22:19
    |

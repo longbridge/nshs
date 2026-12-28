@@ -171,6 +171,64 @@ impl Checker<'_> {
         Ok(field)
     }
 
+    /// Whether a value of type `t` is a regular expression or a string
+    /// known only at run time: `string | RegExp`, `any`.
+    fn is_some_pattern(&self, t: Ty) -> bool {
+        self.regexp_class().is_some()
+            && (t == Ty::Any
+                || t.is_union()
+                    && (t.members().iter()).all(|&m| m.widened() == Ty::Str || self.is_regexp(m)))
+    }
+
+    /// [`Self::string_pattern_call`] with a pattern
+    /// [known at run time](Self::is_some_pattern): `p instanceof RegExp ?
+    /// s.name(p, ...) : s.name(p, ...)`, each checked with the pattern it has.
+    #[allow(clippy::too_many_arguments)]
+    fn string_pattern_test(
+        &mut self,
+        ctx: &mut FnCtx,
+        recv: hir::Expr,
+        pattern: hir::Expr,
+        name: &str,
+        args: &[ast::Expr],
+        mut stmts: Vec<hir::Stmt>,
+        span: Span,
+    ) -> PatternCall {
+        let any = pattern.ty == Ty::Any;
+        let recv = self.bind_temp(ctx, recv, &mut stmts);
+        let pattern = self.bind_temp(ctx, pattern, &mut stmts);
+        let at = |kind| ast::Expr { kind, span };
+        let call = |pattern: ast::Expr| {
+            let mut all = vec![pattern];
+            all.extend(args.iter().skip(1).cloned());
+            let callee = crate::destructure::member(&recv, name, span);
+            at(ast::ExprKind::Call {
+                callee: Box::new(callee),
+                type_args: Vec::new(),
+                args: all,
+                optional: false,
+            })
+        };
+        let text = match any {
+            true => at(ast::ExprKind::Template {
+                quasis: vec![String::new(), String::new()],
+                exprs: vec![pattern.clone()],
+            }),
+            false => pattern.clone(),
+        };
+        let choice = at(ast::ExprKind::Cond {
+            cond: Box::new(at(ast::ExprKind::InstanceOf {
+                expr: Box::new(pattern.clone()),
+                class: ast::Ident::prelude("RegExp", span),
+            })),
+            then: Box::new(call(pattern)),
+            else_: Box::new(call(text)),
+        });
+        let value = self.check_expr(ctx, &choice, None);
+        let ty = value.ty;
+        PatternCall::Done(seq(stmts, value, ty, span))
+    }
+
     /// `s.match(p)`, `s.matchAll(p)`, `s.search(p)`, `s.replace(p, r)`,
     /// `s.replaceAll(p, r)`, `s.split(p, limit)` with a pattern that is not
     /// a string literal (or a replacement function).
@@ -184,11 +242,18 @@ impl Checker<'_> {
     ) -> PatternCall {
         let mut stmts = Vec::new();
         let recv_hir = self.temp(ctx, obj, &mut stmts);
-        let first = self.check_expr(ctx, &args[0], None);
+        let mut first = self.check_expr(ctx, &args[0], None);
         if first.ty == Ty::Error {
             return PatternCall::Done(error_expr(span));
         }
+        // (One of some literals, `"," | ";"`.)
+        if first.ty.widened() == Ty::Str {
+            first.ty = Ty::Str;
+        }
         let is_re = self.is_regexp(first.ty);
+        if self.is_some_pattern(first.ty) {
+            return self.string_pattern_test(ctx, recv_hir, first, name, args, stmts, span);
+        }
         if !is_re && first.ty != Ty::Str {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -307,15 +372,10 @@ impl Checker<'_> {
                         };
                     }
                     Some(n) => {
-                        if n > 6 {
-                            self.error(
-                                codes::NOT_IMPLEMENTED,
-                                "a replacement function with more than 6 parameters (or a rest parameter) is not supported",
-                                args[1].span,
-                            );
-                            return PatternCall::Done(error_expr(span));
-                        }
-                        let helper_name = format!("__strReplace{}", n.max(1));
+                        let helper_name = match n {
+                            7.. => "__strReplaceAll".to_string(),
+                            _ => format!("__strReplace{}", n.max(1)),
+                        };
                         let rep = if is_lambda {
                             let expected_cb = self
                                 .prelude_static_func(PreludeClass::RegExp, &helper_name)

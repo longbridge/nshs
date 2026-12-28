@@ -1,0 +1,3 @@
+console.log: 9:9-:false 6:1r:true
+console.log: 25:16r:false
+console.log: 49

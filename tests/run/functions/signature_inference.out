@@ -1,0 +1,14 @@
+console.log: xy
+console.log: [ 1, 2 ]
+console.log: 3
+console.log: 0
+console.log: 1
+console.log: 2
+console.log: { value: 1, done: false } { value: 'a', done: false } { value: true, done: true }
+console.log: [ 'i', 'j' ]
+console.log: [ 1, 2 ]
+console.log: [ 3, 2, 1 ]
+console.log: got ret
+console.log: [ 0, 1, 9 ]
+console.log: ag 1
+console.log: ag 2

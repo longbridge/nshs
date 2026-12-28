@@ -144,7 +144,7 @@ impl Vm {
         options: &JsOptions,
     ) -> Result<JsProgram> {
         self.validate_extension_requires()?;
-        let file = self.sources.add(name, source);
+        let file = self.sources.add(name, source.to_owned());
         let checked =
             tsl_driver::check_modules(&mut self.sources, file, &self.host_sigs, &self.project);
         // (What is slow in ts-lite's own VM is not in the engine's.)
@@ -161,7 +161,7 @@ impl Vm {
             .collect();
         // (Every module's names: what is only a type may come from any.)
         let sources = &self.sources;
-        let all = (sources.iter()).map(|(_, f)| (f.name.as_str(), f.text.as_str()));
+        let all = (sources.iter()).map(|(_, f)| (f.name.as_str(), &*f.text));
         // (The embedder's modules hold what they declare.)
         let host = |path: &str| !modules.files.iter().any(|f| sources.file(*f).name == path);
         let program = Program::with_hosts(all, &host, &|from, spec| {

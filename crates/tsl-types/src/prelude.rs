@@ -78,9 +78,30 @@ pub(crate) enum PreludeFn {
     ToNumber,
     AnyAdd,
     AnyCompare,
+    BigintCompare,
     AnyElems,
+    TypeofMember,
+    MethodOr,
+    Iterated,
+    AsyncIterated,
+    ValuesOf,
+    AsyncValuesOf,
+    AwaitedValuesOf,
     NoSetter,
+    SignatureMismatch,
     SpreadInto,
+    ClassNamed,
+    ConstructorOf,
+    AnyConstructor,
+    IsClass,
+    RestItem,
+    RestFrom,
+    RestWith,
+    RestGiven,
+    /// A symbol constant given the name of its properties.
+    NamedSymbol,
+    SymbolName,
+    PropertyKey,
 }
 
 impl PreludeFn {
@@ -89,9 +110,29 @@ impl PreludeFn {
             Self::ToNumber => "__toNumber",
             Self::AnyAdd => "__anyAdd",
             Self::AnyCompare => "__anyCompare",
+            Self::BigintCompare => "__bigintCompare",
             Self::AnyElems => "__anyElems",
+            Self::TypeofMember => "__typeofMember",
+            Self::MethodOr => "__methodOr",
+            Self::Iterated => "__iterated",
+            Self::AsyncIterated => "__asyncIterated",
+            Self::ValuesOf => "__valuesOf",
+            Self::AsyncValuesOf => "__asyncValuesOf",
+            Self::AwaitedValuesOf => "__awaitedValuesOf",
             Self::NoSetter => "__noSetter",
+            Self::SignatureMismatch => "__signatureMismatch",
             Self::SpreadInto => "__spreadInto",
+            Self::ClassNamed => "__classNamed",
+            Self::ConstructorOf => "__constructorOf",
+            Self::AnyConstructor => "__anyConstructor",
+            Self::IsClass => "__isClass",
+            Self::RestItem => "__restItem",
+            Self::RestFrom => "__restFrom",
+            Self::RestWith => "__restWith",
+            Self::RestGiven => "__restGiven",
+            Self::NamedSymbol => "__namedSymbol",
+            Self::SymbolName => "__symbolName",
+            Self::PropertyKey => "__propertyKey",
         }
     }
 }
@@ -492,7 +533,7 @@ impl Checker<'_> {
                     span,
                 };
                 if which == IntrinsicFn::IsIterable {
-                    let it = self.iter_elem(t, span).is_some();
+                    let it = self.spread_elem(t, span).is_some();
                     return known(it, x);
                 }
                 if t.elem().is_some() || crate::typeops::tuple_elems(t).is_some() {
@@ -536,24 +577,31 @@ impl Checker<'_> {
             x.ty = target;
             return x;
         }
+        self.fail_as(ctx, x, target, "unreachable: types differ", span)
+    }
+
+    /// `x` where a `target` is wanted that it cannot be: a `TypeError` with
+    /// `message` when it gets there.
+    pub(crate) fn fail_as(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+        message: &str,
+        span: Span,
+    ) -> hir::Expr {
         let e = |kind| ast::Expr { kind, span };
         let fail = ast::Stmt {
             kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
                 class: crate::namespace::prelude_ident("TypeError", span),
                 type_args: Vec::new(),
-                args: vec![e(ast::ExprKind::Str("unreachable: types differ".into()))],
+                args: vec![e(ast::ExprKind::Str(message.into()))],
             })),
             span,
         };
         let mut stmts = vec![hir::Stmt::Expr(x)];
         self.check_stmt(ctx, &fail, &mut stmts);
-        hir::Expr {
-            kind: hir::ExprKind::Seq {
-                stmts,
-                value: Box::new(crate::stmt::zero_value(target, span)),
-            },
-            ty: target,
-            span,
-        }
+        let value = crate::stmt::zero_value(target, span);
+        crate::hir_build::seq(stmts, value, target, span)
     }
 }

@@ -5,12 +5,6 @@ function* a(): Generator<number> {
 function* f(): Generator<number> {
   yield* ["a"];
 }
-const g1 = function* () {
-  yield 1;
-};
-const g2 = async function* () {
-  yield 1;
-};
 function* badRet(): Generator<number> {
   yield 1;
   return 42;

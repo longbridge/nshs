@@ -2,9 +2,9 @@ caught boom (Error)
 undefined
 from level1: deep
 TypeError: deep
-    at level3 (exceptions.ts:18)
-    at level2 (exceptions.ts:21)
-    at <module> (exceptions.ts:33)
+    at level3 (exceptions.ts:18:9)
+    at level2 (exceptions.ts:21:3)
+    at <module> (exceptions.ts:33:3)
 ok caught tftcf
 b0f0f1b2f2f3
 inner-finally outer-caught RangeError
@@ -13,4 +13,4 @@ catch without a binding
 from a closure
 second after first
 uncaught ValidationError: invalid final
-    at <module> (exceptions.ts:129)
+    at <module> (exceptions.ts:129:7)

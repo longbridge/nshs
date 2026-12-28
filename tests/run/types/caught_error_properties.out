@@ -1,0 +1,14 @@
+console.log: ERR
+console.log: no 1 ERR
+console.log: TypeError: cannot convert a number to `string`
+console.log: no 2 5
+console.log: undefined
+console.log: no 0 undefined
+console.log: 3
+console.log: TypeError: cannot convert a number to `string`
+console.log: a,b x 1
+console.log: 1|x
+console.log: 2 false,true,true
+console.log: TypeError: Cannot read properties of undefined (reading 'length')
+console.log: NaN
+console.log: 5 boolean

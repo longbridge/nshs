@@ -2,12 +2,17 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
 };
+
+use tsl_mir::table::Bytes;
 
 use crate::{CompiledModule, Input, Inputs, LoadTimings, Result, Vm};
 
-const MAGIC: &[u8; 8] = b"TSLCACH1";
+const MAGIC: &[u8; 8] = b"TSLCACH3";
 
 /// A 128-bit hash of what a cached module depends on.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,8 +30,22 @@ impl Hash {
     }
 
     fn feed(&mut self, bytes: &[u8]) {
-        // (By words: sources are long.)
-        let (words, rest) = bytes.as_chunks::<8>();
+        // (By words, and of long texts four at a time: a compiled module has
+        // tens of megabytes, and a processor multiplies several at once.)
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        if !blocks.is_empty() {
+            let mut lanes = [0, 1, 2, 3].map(|i| Self(self.0 ^ i));
+            for b in blocks {
+                for (lane, w) in lanes.iter_mut().zip(b.as_chunks::<8>().0) {
+                    lane.mix(u64::from_le_bytes(*w));
+                }
+            }
+            for lane in lanes {
+                self.mix(lane.0 as u64);
+                self.mix((lane.0 >> 64) as u64);
+            }
+        }
+        let (words, rest) = rest.as_chunks::<8>();
         for w in words {
             self.mix(u64::from_le_bytes(*w));
         }
@@ -94,18 +113,8 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
 }
 
 impl Vm {
-    /// Like [`Vm::load`], keeping the compiled module in directory `dir`:
-    /// the next load of the same module takes it from there, as long as
-    /// nothing it was compiled from changed (`source`, the files it
-    /// imports, the modules and host functions registered, and the program
-    /// itself, whose ts-lite may be another). Returns whether it did.
-    ///
-    /// `options` tells apart what ts-lite cannot see into: the settings of
-    /// the project's transforms, for one. The files in `dir` are trusted as
-    /// those given to [`Vm::load_bytes`] are. A cache that cannot be read
-    /// or written is no error: the module is compiled.
-    ///
-    /// The compiler's warnings ([`Vm::warnings`]) are not kept.
+    /// Like [`Vm::load`], through [`Vm::compile_cached`]. Returns whether
+    /// the module came from the cache.
     pub fn load_cached(
         &mut self,
         name: &str,
@@ -114,6 +123,42 @@ impl Vm {
         options: &str,
     ) -> Result<bool> {
         let start = std::time::Instant::now();
+        let (module, cached) = self.compile_cached(name, source, dir, options)?;
+        let took = start.elapsed();
+        let timings = if cached {
+            LoadTimings {
+                decode: took,
+                ..LoadTimings::default()
+            }
+        } else {
+            LoadTimings {
+                compile: took,
+                ..LoadTimings::default()
+            }
+        };
+        self.load_compiled_inner(module, timings, &[])
+            .map(|()| cached)
+    }
+
+    /// Like [`Vm::compile`], keeping the compiled module in directory
+    /// `dir`: the next time the same module is taken from there, as long as
+    /// nothing it was compiled from changed (`source`, the files it
+    /// imports, the modules and host functions registered, and the program
+    /// itself, whose ts-lite may be another). Returns whether it was.
+    ///
+    /// `options` tells apart what ts-lite cannot see into: the settings of
+    /// the project's transforms, for one. The files in `dir` are trusted as
+    /// those given to [`Vm::load_bytes`] are. A cache that cannot be read
+    /// or written is no error: the module is compiled.
+    ///
+    /// The compiler's warnings ([`Vm::warnings`]) are not kept.
+    pub fn compile_cached(
+        &mut self,
+        name: &str,
+        source: &str,
+        dir: &Path,
+        options: &str,
+    ) -> Result<(CompiledModule, bool)> {
         let key = self.cache_key(name, source, options);
         let file = {
             let mut h = Hash::new();
@@ -121,34 +166,28 @@ impl Vm {
             h.add(options.as_bytes());
             dir.join(format!("{:032x}.tslcache", h.0))
         };
-        if let Some(module) = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| self.cached_module(&bytes, key))
-        {
-            let timings = LoadTimings {
-                decode: start.elapsed(),
-                ..LoadTimings::default()
-            };
-            return self.load_compiled_inner(module, timings).map(|()| true);
+        if let Some(module) = self.kept_module(&file, key) {
+            return Ok((module, true));
         }
         let inputs = Arc::new(Mutex::new(Vec::new()));
         let given = std::mem::replace(&mut self.project.inputs, Inputs(Some(inputs.clone())));
         let compiled = self.compile(name, source);
         self.project.inputs = given;
-        let module = compiled?;
-        let compile = start.elapsed();
+        let mut module = compiled?;
         let inputs = std::mem::take(&mut *inputs.lock().expect("the inputs"));
         // (The embedder's own list.)
         if let Some(list) = &self.project.inputs.0 {
             list.lock().expect("the inputs").extend(inputs.clone());
         }
         // (Best effort: see above.)
-        let _ = write(&file, key, inputs, &module);
-        let timings = LoadTimings {
-            compile,
-            ..LoadTimings::default()
-        };
-        self.load_compiled_inner(module, timings).map(|()| false)
+        if write(&file, key, inputs, &module).is_ok() {
+            // (The one in the file takes less memory.)
+            if let Some(kept) = self.kept_module(&file, key) {
+                let warnings = std::mem::take(&mut module.warnings);
+                module = CompiledModule { warnings, ..kept };
+            }
+        }
+        Ok((module, false))
     }
 
     /// What a cached module depends on besides the files read.
@@ -180,7 +219,14 @@ impl Vm {
 
     /// The module in cache file `bytes`, if it is the one `key` names and
     /// the files it was compiled from are as they were.
-    fn cached_module(&self, bytes: &[u8], key: Hash) -> Option<CompiledModule> {
+    fn kept_module(&self, file: &Path, key: Hash) -> Option<CompiledModule> {
+        // SAFETY: nothing changes a file of the cache that is in place
+        // ([`write`] puts another there); the directory is trusted.
+        let bytes = unsafe { map_file(file) }.ok()?;
+        self.cached_module(&bytes, key)
+    }
+
+    fn cached_module(&self, bytes: &Bytes, key: Hash) -> Option<CompiledModule> {
         let mut r = Reader(bytes);
         if r.take(8)? != MAGIC || r.hash()? != key {
             return None;
@@ -204,9 +250,40 @@ impl Vm {
         }
         // (Whole: a file cut short does not decode as another module.)
         let hash = r.hash()?;
+        r.take(padding(bytes.len() - r.0.len()))?;
         (Hash::of(r.0) == hash).then_some(())?;
-        self.decode(r.0).ok()
+        let module = bytes.slice(bytes.len() - r.0.len()..bytes.len());
+        self.decode(&module).ok()
     }
+}
+
+/// The bytes of `file`, which are not in memory of the process's own: the
+/// system reads those that are used, and can drop them again.
+///
+/// # Safety
+///
+/// Nothing may write to the file or shorten it as long as the bytes are used
+/// (another can take its place).
+pub unsafe fn map_file(file: &Path) -> std::io::Result<Bytes> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let file = std::fs::File::open(file)?;
+        if file.metadata()?.len() == 0 {
+            return Ok(Bytes::from(Vec::new()));
+        }
+        // SAFETY: guaranteed by the caller.
+        let bytes = unsafe { memmap2::Mmap::map(&file) }?;
+        // SAFETY: a mapping stays where it is.
+        Ok(unsafe { Bytes::of(bytes) })
+    }
+    #[cfg(target_family = "wasm")]
+    std::fs::read(file).map(Bytes::from)
+}
+
+/// The bytes left free before the module that `at` bytes come before: it is
+/// aligned in the file.
+fn padding(at: usize) -> usize {
+    at.wrapping_neg() % 16
 }
 
 fn write(
@@ -238,12 +315,16 @@ fn write(
     }
     let bytes = module.to_bytes().map_err(std::io::Error::other)?;
     out.extend(Hash::of(&bytes).0.to_le_bytes());
+    out.resize(out.len() + padding(out.len()), 0);
     out.extend(bytes);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Written whole, then put in place: another process may read it.
-    let temp = file.with_extension(format!("{}.tmp", std::process::id()));
+    // Written whole, then put in place: another process or thread may read
+    // it, or write it too.
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    let temp = file.with_extension(format!("{}-{n}.tmp", std::process::id()));
     std::fs::write(&temp, out)?;
     std::fs::rename(&temp, file).inspect_err(|_| {
         let _ = std::fs::remove_file(&temp);

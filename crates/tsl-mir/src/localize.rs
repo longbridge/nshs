@@ -503,6 +503,7 @@ mod tests {
             itables: vec![],
             array_types: Vec::new(),
             globals: vec![],
+            global_keys: vec![],
             strings: vec![],
             init: FuncId(0),
             hosts: vec![],
@@ -510,7 +511,9 @@ mod tests {
             types: vec![],
             n_ics: 0,
             key_lists: vec![],
+            own_lists: Vec::new(),
             source_files: vec![],
+            positions: vec![],
             inline_locs: vec![],
         }
     }
@@ -642,7 +645,9 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: SourceLoc::NONE,
         };
@@ -726,7 +731,9 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::Bool),
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: SourceLoc::NONE,
         };

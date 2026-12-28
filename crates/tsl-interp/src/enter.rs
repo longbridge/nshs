@@ -6,7 +6,7 @@ use native::Env;
 use tsl_bytecode::Program;
 use tsl_runtime::{
     native::{pending, NativeCode, NativeFn, VmCtx},
-    GcTypeId, Heap, Raw, RuntimeError,
+    Heap, Raw, RuntimeError,
 };
 
 use super::{
@@ -39,11 +39,10 @@ pub(crate) struct Loaded {
     pub hosts: Vec<HostFn>,
     pub pins: SharedPins,
     /// GC type of each class.
-    pub class_types: Vec<GcTypeId>,
     /// GC type id of the first class; class `i` has id `first_class + i`.
     pub first_class: u32,
     /// GC type of each closure function's closure objects.
-    pub closure_types: Vec<Option<GcTypeId>>,
+    pub closure_types: tsl_mem::Zeroed<u32>,
     /// GC type ids of closures: `first_closure..end_closure`.
     pub closure_range: (u32, u32),
     /// Natively compiled functions, if any.
@@ -166,7 +165,9 @@ pub(crate) fn call_entry(
                 .iter()
                 .flat_map(|&entry| {
                     let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-                    env.vm.prog.frames(f, tsl_bytecode::SourceLoc::unpack(loc))
+                    env.vm
+                        .prog
+                        .frames(f, tsl_bytecode::SourceLoc::from_bits(loc))
                 })
                 .collect();
             Err(Unwind::Error(err))
@@ -193,14 +194,14 @@ pub(crate) fn outer_names(
         let fstack = unsafe { std::slice::from_raw_parts((*ctx).fstack, end as usize) };
         for &entry in fstack[s.fbase as usize..].iter().rev() {
             let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-            prog.push_frames(f, tsl_bytecode::SourceLoc::unpack(loc), out);
+            prog.push_frames(f, tsl_bytecode::SourceLoc::from_bits(loc), out);
         }
         if let Some((c, _, pc)) = s.cur {
-            let loc = prog.funcs[c as usize].loc_at(pc.saturating_sub(1) as u32);
+            let loc = prog.infos[c as usize].loc_at(pc.saturating_sub(1) as u32);
             prog.push_frames(c, loc, out);
         }
         for f in s.frames.iter().rev() {
-            let loc = prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32);
+            let loc = prog.infos[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32);
             prog.push_frames(f.func, loc, out);
         }
         at = s.entered_at;
@@ -255,14 +256,14 @@ pub(crate) fn invoke_native(
     let (prog, seg) = (&vm.prog, &env.seg);
     let callers = seg.frames.iter().rev().map(|f| (f.func, f.pc));
     for (f, pc) in seg.cur.map(|(f, _, pc)| (f, pc)).into_iter().chain(callers) {
-        let loc = prog.funcs[f as usize].loc_at(pc.saturating_sub(1) as u32);
+        let loc = prog.infos[f as usize].loc_at(pc.saturating_sub(1) as u32);
         prog.push_frames(f, loc, &mut err.stack);
     }
     outer_names(prog, ctx, seg.entered_at, seg.parent, &mut err.stack);
     let Some(info) = prog.errors.as_ref().filter(|_| !err.is_uncatchable()) else {
         return Err(Unwind::Error(err));
     };
-    let exc = make_error(env.heap, prog, &vm.class_types, info, &err);
+    let exc = make_error(env.heap, prog, vm.first_class, info, &err);
     fill_stack(env.heap, info, exc, &err.stack);
     Err(Unwind::Thrown(exc))
 }

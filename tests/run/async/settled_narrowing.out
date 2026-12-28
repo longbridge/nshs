@@ -1,0 +1,7 @@
+console.log: E1
+console.log: mE1 2
+console.log: E2 true
+console.log: 1
+console.log: Error: mE2 mE2
+console.log: [ 1 ]
+console.log: E2

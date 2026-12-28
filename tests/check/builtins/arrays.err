@@ -29,9 +29,3 @@ error[TSL2013]: a value of type `number` cannot be iterated with `for...of`
    |
 11 | for (const c of 5) {
    |                 ^
-
-error[TSL2001]: arrays cannot hold `void` values
-  --> arrays.ts:13:8
-   |
-13 | let v: void[] = [];
-   |        ^^^^

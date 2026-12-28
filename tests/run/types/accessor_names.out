@@ -1,0 +1,10 @@
+console.log: 3 {"x":1,"y":2,"size":3}
+console.log: { x: 1, y: 2, size: 4 }
+console.log: 16 20 16/grid 4/undefined 20/none/undefined undefined/none/undefined
+console.log: 9/grid 3/o9 9/none/o9
+console.log: 1/none/undefined 2/none/undefined 3
+console.log: 9/grid 3/o9 9/none/o9 4/none/undefined undefined/t/undefined
+console.log: 28 28,9,2
+console.log: 28 n
+console.log: 28 { name: 'n' }
+console.log: 2999/grid 54.76312628037227/o2999

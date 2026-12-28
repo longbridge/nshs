@@ -1,6 +1,10 @@
 //! Object, array and tuple literals.
 
-use tsl_diagnostics::{codes, names::MemberName, Diagnostic, Span};
+use tsl_diagnostics::{
+    codes,
+    names::{getter, setter, MemberName},
+    Diagnostic, Span,
+};
 use tsl_hir as hir;
 use tsl_hir::{Const, ExprKind, Lit, Ty};
 use tsl_syntax::ast;
@@ -131,6 +135,7 @@ impl Checker<'_> {
         let lambda = ast::Expr {
             kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
                 name: None,
+                inferred_name: None,
                 params: vec![ast::Param {
                     name: node,
                     ty: None,
@@ -172,8 +177,8 @@ impl Checker<'_> {
         })
     }
 
-    /// Checks an array literal whose expected type is a tuple (as an object
-    /// literal with index keys).
+    /// Checks an array literal as a tuple: of the tuple type expected, or
+    /// (as with `as const`) of the types of its items.
     pub(crate) fn check_tuple_literal(
         &mut self,
         ctx: &mut FnCtx,
@@ -181,20 +186,62 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        let props: Vec<(ast::Ident, ast::Expr)> = items
-            .iter()
-            .enumerate()
-            .map(|(i, x)| {
-                (
-                    ast::Ident {
-                        name: i.to_string(),
-                        span: x.span,
-                    },
-                    x.clone(),
-                )
-            })
-            .collect();
-        self.object_literal(ctx, &props, expected, span)
+        let target = self.tuple_target(ctx, items, expected, span);
+        let elems = target.and_then(crate::typeops::tuple_elems);
+        let mut values: Vec<(String, hir::Expr)> = Vec::new();
+        for (i, x) in items.iter().enumerate() {
+            let value = match (&elems, target) {
+                (Some(elems), Some(t)) => match elems.get(i) {
+                    Some(&elem) => self.check_expr_coerce(ctx, x, elem),
+                    None => {
+                        let message = format!("type `{t}` has no property `{i}`");
+                        self.error(codes::NO_PROPERTY, message, x.span);
+                        self.check_expr(ctx, x, None)
+                    }
+                },
+                _ => self.untyped_property(ctx, x, expected),
+            };
+            values.push((i.to_string(), value));
+        }
+        // (The optional elements it leaves out.)
+        let mut omitted = Vec::new();
+        for (i, &elem) in elems.iter().flatten().enumerate().skip(items.len()) {
+            if !elem.is_nullable() {
+                let t = target.expect("a tuple type");
+                let message = format!("property `{i}` is missing in an object of type `{t}`");
+                self.error(codes::NO_PROPERTY, message, span);
+            }
+            let undefined = ExprKind::Const(hir::Const::Undefined);
+            omitted.push(i.to_string());
+            values.push((i.to_string(), mk(undefined, elem, span)));
+        }
+        if values.iter().any(|(_, e)| e.ty == Ty::Error) {
+            return error_expr(span);
+        }
+        let shape = Ty::tuple(values.iter().map(|(_, e)| e.ty).collect());
+        self.shape_object(target.unwrap_or(shape), values, &omitted, span)
+    }
+
+    /// The tuple type of those of `expected` an array literal of `items` is
+    /// created as: the first it can be.
+    fn tuple_target(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Ty> {
+        // (Of several tuples of its length, the first it is one of:
+        // `["stock", "In stock"] | ["sale", "On sale"]`.)
+        let targets = tuple_targets(expected, items.len());
+        if targets.len() < 2 {
+            return targets.first().copied();
+        }
+        let fits = targets.iter().copied().find(|&t| {
+            let (_, d) = self.speculate(|c| c.check_tuple_literal(ctx, items, Some(t), span));
+            !d.has_errors()
+        });
+        Some(fits.unwrap_or(targets[0]))
     }
 
     /// An object literal spreading a value of a union of object types
@@ -296,7 +343,10 @@ impl Checker<'_> {
     ) -> hir::Expr {
         // If expected type is a dictionary or any spread operand is a
         // dictionary (`Record<string, V>`), build a dictionary literal.
-        let is_dict_target = expected.is_some_and(|t| t.non_null().dict_value().is_some());
+        let is_dict_target = expected.is_some_and(|t| {
+            t.non_null().dict_value().is_some()
+                || t.is_union() && self.spreads_for_record(ctx, t, props)
+        });
         let has_dict_spread = is_dict_target
             || props.iter().any(|(k, v)| {
                 k.name == "..."
@@ -315,15 +365,33 @@ impl Checker<'_> {
                     }
                 })
                 .collect();
+            if let Some(e) = self.ordered_dict(ctx, &entries, expected, span) {
+                return e;
+            }
             return self.build_dict_literal(ctx, &entries, expected, span);
+        }
+        if let Some(value) = self.any_spread(ctx, props, expected, span) {
+            return value;
+        }
+        // (A copy of an object with an index signature has it too.)
+        let mut expected = expected;
+        let told = expected.filter(|t| t.is_union());
+        if let Some(m) = told.and_then(|t| self.spread_target(t, props)) {
+            expected = Some(m);
+        }
+        if let ([(_, copied)], None) = (props, expected) {
+            let (ty, _) = self.speculate(|c| c.check_expr(ctx, copied, None).ty);
+            expected = self.index_type(ty).map(|_| ty);
         }
         let mut stmts = Vec::new();
         let mut dynamic = Vec::new();
-        let Some(plain) = self.expand_object_spread(ctx, props, expected, &mut stmts, &mut dynamic)
+        let Some((plain, names)) =
+            self.expand_object_spread(ctx, props, expected, &mut stmts, &mut dynamic)
         else {
             return error_expr(span);
         };
-        let value = self.object_literal(ctx, &plain, expected, span);
+        let mut value = self.object_literal(ctx, &plain, expected, span);
+        self.order_properties(&mut value, &names);
         let ty = value.ty;
         // The spreads of values of unknown properties: copied into the
         // object once created (declared fields converted when written).
@@ -357,6 +425,99 @@ impl Checker<'_> {
             self.check_expr(ctx, &obj, None)
         };
         seq(stmts, value, ty, span)
+    }
+
+    /// Whether an object literal with spreads is, of union `t`, its record:
+    /// none of the other object types has all its properties.
+    fn spreads_for_record(
+        &mut self,
+        ctx: &mut FnCtx,
+        t: Ty,
+        props: &[(ast::Ident, ast::Expr)],
+    ) -> bool {
+        let records = (t.members().into_iter()).filter(|m| m.dict_value().is_some());
+        if records.count() != 1 {
+            return false;
+        }
+        let ((plain, dynamic), diags) = self.speculate(|c| {
+            let (mut stmts, mut dynamic) = (Vec::new(), Vec::new());
+            let plain = c.expand_object_spread(ctx, props, None, &mut stmts, &mut dynamic);
+            (plain, dynamic)
+        });
+        match plain {
+            Some((plain, _)) if dynamic.is_empty() && !diags.has_errors() => {
+                self.literal_fits(t, &plain).is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// `{ ...a, b: 1 }` with an `a` of type `any`: an `any`, as in
+    /// TypeScript, its properties set one after the other (converted where
+    /// an `expected` type has properties only `a` can give). `None` for
+    /// others, and with accessors or methods using `this`.
+    fn any_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let plain = |(k, v): &(ast::Ident, ast::Expr)| {
+            !k.name.is_accessor() && !matches!(&v.kind, ast::ExprKind::Lambda(l) if !l.is_arrow)
+        };
+        if !props.iter().all(plain) {
+            return None;
+        }
+        let of_any = props.iter().any(|(k, v)| {
+            let of_any = |c: &mut Self| c.check_expr(ctx, v, None).ty == Ty::Any;
+            k.name == "..." && self.speculate(of_any).0
+        });
+        if !of_any {
+            return None;
+        }
+        if let Some(t) = expected.filter(|t| !t.is_dynamic()) {
+            let named: Vec<_> = props.iter().filter(|(k, _)| k.name != "...").collect();
+            let missing = (self.fields_of(t.non_null()).unwrap_or_default().iter())
+                .any(|f| !f.1.is_nullable() && named.iter().all(|(k, _)| k.name != f.0));
+            if !missing {
+                return None;
+            }
+        }
+        let expr = |kind| ast::Expr { kind, span };
+        let mut stmts = Vec::new();
+        let empty = self.check_expr_coerce(ctx, &expr(ast::ExprKind::Object(Vec::new())), Ty::Any);
+        let object = self.bind_temp(ctx, empty, &mut stmts);
+        for (name, value) in props {
+            let set = if name.name == "..." {
+                let target = self.check_expr(ctx, &object, None);
+                let src = self.check_expr_coerce(ctx, value, Ty::Unknown);
+                let skip = mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Str), span);
+                let into = crate::prelude::PreludeFn::SpreadInto;
+                self.call_prelude_fn_hir(into, &[], vec![target, src, skip], span)
+            } else {
+                let target = Box::new(expr(ast::ExprKind::Member {
+                    object: Box::new(object.clone()),
+                    property: name.clone(),
+                    optional: false,
+                }));
+                let value = Box::new(value.clone());
+                let op = None;
+                self.check_expr(
+                    ctx,
+                    &expr(ast::ExprKind::Assign { op, target, value }),
+                    None,
+                )
+            };
+            stmts.push(hir::Stmt::Expr(set));
+        }
+        let value = self.check_expr(ctx, &object, None);
+        let value = match expected {
+            Some(t) => self.coerce_value(ctx, value, t),
+            None => value,
+        };
+        let ty = value.ty;
+        Some(seq(stmts, value, ty, span))
     }
 
     pub(super) fn check_object_computed(
@@ -397,8 +558,15 @@ impl Checker<'_> {
                             v.clone(),
                         ));
                     }
-                    ast::ObjEntry::Computed(k, v) => match self.static_prop_key(ctx, k) {
-                        Some(name) => plain.push((ast::Ident { name, span: k.span }, v.clone())),
+                    ast::ObjEntry::Computed(k, v, kind) => match self.static_prop_key(ctx, k) {
+                        Some(name) => {
+                            let name = match kind {
+                                ast::EntryKind::Value => name,
+                                ast::EntryKind::Getter => getter(&name),
+                                ast::EntryKind::Setter => setter(&name),
+                            };
+                            plain.push((ast::Ident { name, span: k.span }, v.clone()));
+                        }
                         None => {
                             all_static = false;
                             break;
@@ -414,7 +582,13 @@ impl Checker<'_> {
                 return self.check_expr(ctx, &expr, expected);
             }
         }
+        if let Some(e) = self.indexed_literal(ctx, entries, expected, span) {
+            return e;
+        }
         if let Some(e) = self.literal_key_object(ctx, entries, expected, span) {
+            return e;
+        }
+        if let Some(e) = self.ordered_dict(ctx, entries, expected, span) {
             return e;
         }
         self.build_dict_literal(ctx, entries, expected, span)
@@ -458,7 +632,10 @@ impl Checker<'_> {
                     },
                     v.clone(),
                 )),
-                ast::ObjEntry::Computed(k, v) => {
+                ast::ObjEntry::Computed(_, _, ast::EntryKind::Getter | ast::EntryKind::Setter) => {
+                    return None;
+                }
+                ast::ObjEntry::Computed(k, v, ast::EntryKind::Value) => {
                     if let Some(name) = self.static_prop_key(ctx, k) {
                         plain.push((ast::Ident { name, span: k.span }, v.clone()));
                         continue;
@@ -649,6 +826,60 @@ impl Checker<'_> {
         seq(stmts, array, Ty::array(elem), span)
     }
 
+    /// The type of object literal `expr`, which `target` accepts: each
+    /// property of the type its value has where `target`'s is expected
+    /// (rather than `target` itself, whose objects have room for every
+    /// property that a value may have).
+    pub(super) fn satisfying(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        target: Ty,
+    ) -> Option<Ty> {
+        let ast::ExprKind::Object(props) = &expr.kind else {
+            return None;
+        };
+        let plain = |k: &ast::Ident| k.name != "..." && !k.name.contains(['#', '@']);
+        if !props.iter().all(|(k, _)| plain(k)) {
+            return None;
+        }
+        // (Of a union, the member the literal is of: `T | T[] | undefined`.)
+        let members = target.members();
+        if members.len() > 1 {
+            return (members.into_iter())
+                .filter(|m| !m.is_nullish() && m.elem().is_none())
+                .find_map(|m| self.satisfying(ctx, expr, m));
+        }
+        let fields = match target.dict_value() {
+            Some(v) => props.iter().map(|(k, _)| (k.name.clone(), v)).collect(),
+            None => {
+                let (_, diags) = self.speculate(|c| c.check_expr_coerce(ctx, expr, target));
+                if diags.has_errors() {
+                    return None;
+                }
+                self.fields_of(target)?
+            }
+        };
+        let mut own = Vec::new();
+        for (k, value) in props {
+            let want = fields.iter().find(|f| f.0 == k.name)?.1;
+            let (have, diags) = self.speculate(|c| {
+                if let Some(t) = c.satisfying(ctx, value, want.without(Ty::Undefined)) {
+                    return t;
+                }
+                let x = c.check_expr(ctx, value, Some(want));
+                let ty = x.ty;
+                if c.coerce(x, want).ty == Ty::Error {
+                    return Ty::Error;
+                }
+                ty
+            });
+            let fits = !diags.has_errors() && have != Ty::Error;
+            own.push((k.name.clone(), if fits { have } else { want }));
+        }
+        Some(Ty::object(own))
+    }
+
     /// Checks `expr as const`: array literals infer exact tuple types (and
     /// nested object/array literals propagate `as const` recursively) unless an
     /// explicit non-empty array type is expected.
@@ -673,24 +904,12 @@ impl Checker<'_> {
                 if items.is_empty() {
                     return mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Never), span);
                 }
-                let props: Vec<(ast::Ident, ast::Expr)> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| {
-                        let wrapped = ast::Expr {
-                            kind: ast::ExprKind::ConstAssert(Box::new(x.clone())),
-                            span: x.span,
-                        };
-                        (
-                            ast::Ident {
-                                name: i.to_string(),
-                                span: x.span,
-                            },
-                            wrapped,
-                        )
-                    })
-                    .collect();
-                self.object_literal(ctx, &props, expected, span)
+                let wrapped = |x: &ast::Expr| ast::Expr {
+                    kind: ast::ExprKind::ConstAssert(Box::new(x.clone())),
+                    span: x.span,
+                };
+                let items: Vec<ast::Expr> = items.iter().map(wrapped).collect();
+                self.check_tuple_literal(ctx, &items, expected, span)
             }
             ast::ExprKind::Object(props) => {
                 // (Spread values as they are: their properties keep their
@@ -797,6 +1016,27 @@ impl Checker<'_> {
         None
     }
 
+    /// The type an array literal written for `t` is of: its one array type,
+    /// or an array of what its one iterable interface gives
+    /// (`Iterable<[string, string]>`).
+    fn array_expected(&mut self, t: Ty) -> Ty {
+        let array = one_array_of(t);
+        if array.elem().is_some() {
+            return array;
+        }
+        let mut found = Vec::new();
+        for m in t.members() {
+            if matches!(m.kind_ref(), hir::TyKind::Interface(_)) && self.has_method(m, "@@iterator")
+            {
+                found.extend(self.iter_elem(m, Span::default()));
+            }
+        }
+        match found[..] {
+            [elem] => Ty::array(elem),
+            _ => array,
+        }
+    }
+
     pub(super) fn array_literal(
         &mut self,
         ctx: &mut FnCtx,
@@ -804,7 +1044,7 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        let expected = expected.map(one_array_of);
+        let expected = expected.map(|t| self.array_expected(t));
         if expected == Some(Ty::Error) {
             // The annotation was already reported.
             for item in items {
@@ -818,7 +1058,7 @@ impl Checker<'_> {
                 Some(e) => mk(ExprKind::ArrayLit(Vec::new()), Ty::array(e), span),
                 // Where any value goes (`expect(xs).toEqual([])`; `never[]`
                 // in TypeScript): an `unknown[]` (read back as `unknown[]`).
-                None if matches!(expected, Some(Ty::Unknown | Ty::Any)) => {
+                None if self.literal_to_any || matches!(expected, Some(Ty::Unknown | Ty::Any)) => {
                     mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Unknown), span)
                 }
                 None => {
@@ -858,6 +1098,7 @@ impl Checker<'_> {
                         )
                     }));
                     let x = self.check_expr(ctx, item, hint);
+                    let x = self.storable(x);
                     ty = Some(match ty {
                         None => x.ty,
                         Some(t) => crate::typeops::common_type(t, x.ty),
@@ -921,7 +1162,7 @@ impl Checker<'_> {
         }
         // (A literal with getters is of a class of its own: its fields.)
         let fields_of = |t: Ty| match t.kind() {
-            tsl_hir::TyKind::Object(fields) => Some(fields),
+            tsl_hir::TyKind::Object(fields, _) => Some(fields),
             _ => self.class_index(t).map(|c| {
                 self.classes[c]
                     .fields
@@ -952,7 +1193,7 @@ impl Checker<'_> {
         let checked: Vec<Ty> = checked.iter().map(|x| getters_as_fields(x.ty)).collect();
         let names = |t: Ty| {
             let mut v: Vec<String> = match t.kind() {
-                tsl_hir::TyKind::Object(f) => f.into_iter().map(|x| x.0).collect(),
+                tsl_hir::TyKind::Object(f, _) => f.into_iter().map(|x| x.0).collect(),
                 _ => Vec::new(),
             };
             v.sort();

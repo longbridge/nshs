@@ -1,0 +1,9 @@
+console.log: true false true true
+console.log: true true
+console.log: C D true true Uint8Array
+console.log: 6 6 7
+console.log: true D D
+console.log: Array String Object Map Number Error TypeError
+console.log: true true true
+console.log: true false false false false true
+console.log: [ 2, 3 ] [object Array] true

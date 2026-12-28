@@ -22,6 +22,10 @@ import { getField, lengthOf } from "reflect";
 export const kMaxLength: number = 2147483647;
 /** Maximum number of bytes shown when formatting a `Buffer` with `util.inspect`. */
 export const INSPECT_MAX_BYTES: number = 50;
+/** The largest sizes: of a `Buffer` (`MAX_LENGTH`, in bytes) and of a string (`MAX_STRING_LENGTH`, in UTF-16 code units). */
+export const constants = { MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: 536870888 };
+/** The largest length of a string, `constants.MAX_STRING_LENGTH`. */
+export const kStringMaxLength: number = constants.MAX_STRING_LENGTH;
 
 /**
  * Decodes a Base64-encoded ASCII string into a binary (Latin-1) string.
@@ -80,6 +84,21 @@ function viewBytes(view: Uint8Array): u8[] {
     out.push(b[i]);
   }
   return out;
+}
+
+/**
+ * The bytes of `source` (internal, for host functions): its buffer's when it
+ * has all of them, else a copy; a string in `encoding` (UTF-8 by default).
+ */
+export function _bytesOf(source: string | ArrayBuffer | ArrayBufferView, encoding?: string): u8[] {
+  if (typeof source === "string") {
+    return Buffer.from(source, encoding !== undefined ? encoding : "utf8")._raw();
+  }
+  if (source instanceof ArrayBuffer) return source.__bytes;
+  const all = source.buffer.__bytes;
+  const start = source.byteOffset;
+  const end = start + source.byteLength;
+  return start === 0 && end === all.length ? all : all.slice(start, end);
 }
 
 function checkRange(offset: number, size: number, len: number): void {
@@ -1421,6 +1440,11 @@ export class Buffer extends Uint8Array {
     return BigInt(_core.bytesToBigint64Str(this.__bytes, this.__offset + i32(off), true, false));
   }
 
+  /** {@link readBigUInt64LE} (its other name). */
+  readBigUint64LE(offset?: number): bigint {
+    return this.readBigUInt64LE(offset);
+  }
+
   /**
    * Reads an unsigned 64-bit big-endian `bigint` at `offset`.
    *
@@ -1431,6 +1455,11 @@ export class Buffer extends Uint8Array {
     const off = offset !== undefined ? Math.trunc(offset) : 0;
     checkRange(off, 8, f64(this.__len));
     return BigInt(_core.bytesToBigint64Str(this.__bytes, this.__offset + i32(off), false, false));
+  }
+
+  /** {@link readBigUInt64BE} (its other name). */
+  readBigUint64BE(offset?: number): bigint {
+    return this.readBigUInt64BE(offset);
   }
 
   /**
@@ -1487,6 +1516,11 @@ export class Buffer extends Uint8Array {
     return off + 8;
   }
 
+  /** {@link writeBigUInt64LE} (its other name). */
+  writeBigUint64LE(value: bigint, offset?: number): number {
+    return this.writeBigUInt64LE(value, offset);
+  }
+
   /**
    * Writes an unsigned 64-bit big-endian `bigint` (`0n..2^64 - 1n`) at `offset`.
    *
@@ -1511,6 +1545,11 @@ export class Buffer extends Uint8Array {
       this.__bytes[this.__offset + i32(off) + i] = bs[i];
     }
     return off + 8;
+  }
+
+  /** {@link writeBigUInt64BE} (its other name). */
+  writeBigUint64BE(value: bigint, offset?: number): number {
+    return this.writeBigUInt64BE(value, offset);
   }
 
   /**
@@ -1934,6 +1973,8 @@ export default {
   Buffer,
   Blob,
   kMaxLength,
+  kStringMaxLength,
+  constants,
   INSPECT_MAX_BYTES,
   atob,
   btoa,

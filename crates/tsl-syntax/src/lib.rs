@@ -6,6 +6,7 @@
 
 pub mod ast;
 pub mod expando;
+mod fn_names;
 pub mod jsx;
 mod lower;
 mod mapped;
@@ -13,6 +14,7 @@ mod spans;
 pub mod visit;
 
 pub use jsx::jsx_text;
+pub use lower::statics::own_when_set;
 pub use mapped::mapped_rewrites;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -76,6 +78,7 @@ pub fn parse_file_with(
         diags.extend(jsx::desugar(&mut module));
     }
     expando::rewrite(&mut module);
+    fn_names::infer(&mut module);
     (module, diags)
 }
 
@@ -126,7 +129,7 @@ fn parse_only(
     let options = parse_options();
     let (src, mapped_keyof) = mapped_rewrites(path, text);
     let text = src.as_str();
-    let ret = Parser::new(&allocator, text, source_type(path))
+    let mut ret = Parser::new(&allocator, text, source_type(path))
         .with_options(options)
         .parse();
     let mut diags = syntax_errors(file, ret.diagnostics.into_vec());
@@ -139,7 +142,7 @@ fn parse_only(
     lowerer.jsx_import_source = jsx_import_source.map(str::to_string);
     lowerer.mapped_keyof = mapped_keyof;
     lowerer.enter_module_ns(ns);
-    let module = lowerer.module(&ret.program);
+    let module = lowerer.module(&allocator, &mut ret.program);
     diags.extend(lowerer.diags);
     (module, diags)
 }
@@ -295,7 +298,7 @@ mod tests {
         assert!(codes_of("const f = <T>(x: T): T => x;").is_empty());
         assert!(codes_of("type F = <T>(x: T) => T;").is_empty());
         assert_eq!(
-            codes_of("class C { [k: string]: number; }"),
+            codes_of("function f(x: this): void {}"),
             vec![codes::NOT_IMPLEMENTED]
         );
     }

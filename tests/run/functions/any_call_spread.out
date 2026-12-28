@@ -1,0 +1,6 @@
+console.log: got 3
+console.log: 3
+console.log: TypeError
+console.log: 3 9
+console.log: a-b-c 5
+console.log: 1 2 true

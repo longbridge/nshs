@@ -12,14 +12,14 @@ fn host(prim: Option<Prim>, allowed: Option<Vec<String>>) -> HostSig {
         kind: HostKind::Function,
         params: vec![Ty::F64],
         ret: Ty::F64,
-        allowed_importers: allowed,
+        allowed_importers: allowed.map(Into::into),
         prim,
     }
 }
 
 fn compile(src: &str, hosts: &[HostSig]) -> Result<tsl_driver::Compiled, String> {
     let mut sources = SourceMap::new();
-    let file = sources.add("main.ts", src);
+    let file = sources.add("main.ts", src.to_owned());
     let mut all = hosts.to_vec();
     all.extend(tsl_driver::builtin_hosts());
     tsl_driver::compile(&mut sources, file, &all).map_err(|d| format!("{d:?}"))

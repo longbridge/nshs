@@ -1,12 +1,12 @@
 //! `JSON.parse<T>`: JSON text as values of the representation of a type.
 
 use tsl_bytecode::Program;
-use tsl_mir::{ClassKind, ElemKind, PrimKind, TypeDesc};
+use tsl_mir::{table::Table, ClassKind, ElemKind, PrimKind, TypeDesc};
 use tsl_runtime::{ErrorKind, Heap, Raw, RuntimeError, NULL};
 
 use super::parse::{token_kind, Parser};
 
-fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
+fn type_name(types: &Table<TypeDesc>, ty: &TypeDesc) -> String {
     match ty {
         TypeDesc::Unknown => "any value".into(),
         TypeDesc::Prim(PrimKind::Bool) => "a boolean".into(),
@@ -16,6 +16,14 @@ fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
             let quoted: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
             quoted.join(" or ")
         }
+        TypeDesc::NumIn(values) => {
+            let shown: Vec<String> = values
+                .iter()
+                .map(|v| f64::from_bits(*v).to_string())
+                .collect();
+            shown.join(" or ")
+        }
+        TypeDesc::BoolIs(b) => b.to_string(),
         TypeDesc::OrNullish { inner, null, .. } => {
             let inner = type_name(types, &types[*inner as usize]);
             if *null {
@@ -45,7 +53,7 @@ fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
 
 /// The first type reachable from `types[t]` that values cannot be parsed
 /// into (`TypeDesc::Other`): its name and why.
-fn unparsable(types: &[TypeDesc], t: u32) -> Option<(&str, &str)> {
+fn unparsable(types: &Table<TypeDesc>, t: u32) -> Option<(&str, &str)> {
     let mut seen = vec![false; types.len()];
     let mut stack = vec![t];
     while let Some(t) = stack.pop() {
@@ -58,8 +66,15 @@ fn unparsable(types: &[TypeDesc], t: u32) -> Option<(&str, &str)> {
             TypeDesc::Array { elem, .. } => stack.push(*elem),
             TypeDesc::Dict { value, .. } => stack.push(*value),
             TypeDesc::Union(members) => stack.extend(members),
-            TypeDesc::Object { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
-            TypeDesc::Unknown | TypeDesc::Prim(_) | TypeDesc::Str | TypeDesc::StrIn(_) => {}
+            TypeDesc::Object { fields, others, .. } => {
+                stack.extend(fields.iter().map(|f| f.1).chain(*others))
+            }
+            TypeDesc::Unknown
+            | TypeDesc::Prim(_)
+            | TypeDesc::Str
+            | TypeDesc::StrIn(_)
+            | TypeDesc::NumIn(_)
+            | TypeDesc::BoolIs(_) => {}
         }
     }
     None
@@ -188,6 +203,8 @@ impl<'p> TypedParser<'_, '_, 'p> {
         let v = unsafe { self.value(t)? };
         Ok(match &self.prog.types[t as usize] {
             TypeDesc::Prim(k) => self.p.heap.alloc_prim(k.tag(), v),
+            TypeDesc::NumIn(_) => self.p.heap.alloc_prim(PrimKind::F64.tag(), v),
+            TypeDesc::BoolIs(_) => self.p.heap.alloc_prim(PrimKind::Bool.tag(), v),
             _ => v,
         })
     }
@@ -246,6 +263,27 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 Ok(self.p.heap.alloc_built(&s))
             }
+            TypeDesc::NumIn(values) => {
+                if !matches!(c, Some('-' | '0'..='9')) {
+                    return self.mismatch(ty);
+                }
+                let x = self.p.number()?;
+                if !values.iter().any(|v| f64::from_bits(*v) == x) {
+                    return Err(self.type_error(format!(
+                        "expected {}, got {x}",
+                        type_name(&self.prog.types, ty)
+                    )));
+                }
+                Ok(crate::dynamic::from_f64(PrimKind::F64.tag(), x))
+            }
+            TypeDesc::BoolIs(b) => {
+                let word = if *b { "true" } else { "false" };
+                if !self.p.rest_starts_with(word) {
+                    return self.mismatch(ty);
+                }
+                self.p.i += word.len();
+                Ok(Raw::from(*b))
+            }
             TypeDesc::OrNullish { inner, null, .. } => {
                 if *null && c == Some('n') && self.p.rest_starts_with("null") {
                     self.p.i += 4;
@@ -258,7 +296,9 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 let types = &self.prog.types;
                 let fits = |m: &&u32| match (&types[**m as usize], c) {
                     (TypeDesc::Prim(PrimKind::Bool), Some('t' | 'f')) => true,
+                    (TypeDesc::BoolIs(b), Some(c)) => c == if *b { 't' } else { 'f' },
                     (TypeDesc::Prim(k), Some('-' | '0'..='9')) => *k != PrimKind::Bool,
+                    (TypeDesc::NumIn(_), Some('-' | '0'..='9')) => true,
                     (TypeDesc::Str | TypeDesc::StrIn(_), Some('"')) => true,
                     (TypeDesc::Array { .. }, Some('[')) => true,
                     (TypeDesc::Object { .. } | TypeDesc::Dict { .. }, Some('{')) => true,
@@ -358,7 +398,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
             }
             // A tuple stored as an object, from an array: its elements in
             // order (a missing one `undefined`, extra ones ignored).
-            TypeDesc::Object { class, fields }
+            TypeDesc::Object { class, fields, .. }
                 if c == Some('[')
                     && self.prog.classes[*class as usize].kind == ClassKind::Tuple =>
             {
@@ -408,7 +448,11 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 Ok(obj)
             }
-            TypeDesc::Object { class, fields } => {
+            TypeDesc::Object {
+                class,
+                fields,
+                others,
+            } => {
                 if c != Some('{') {
                     return self.mismatch(ty);
                 }
@@ -422,11 +466,15 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 // `undefined`: a missing property reads as `undefined`, as
                 // in JavaScript.)
                 unsafe { crate::machine::init_fields(obj, &meta.init) };
+                // The object's own properties, in their order.
+                let mut own: Vec<u32> = Vec::with_capacity(fields.len());
                 self.p.ws();
                 if self.p.peek() == Some('}') {
                     self.p.i += 1;
                 } else {
                     loop {
+                        self.p.ws();
+                        let key = self.p.i;
                         let found = self.p.key(fields.iter().map(|(n, _)| n.as_str()))?;
                         self.p.eat(':')?;
                         match found {
@@ -437,16 +485,35 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                 let v = v.map_err(|e| self.at(e, || format!(".{name}")))?;
                                 // The shape class has the properties in the
                                 // same order.
-                                let (_, off, ek, _) = match meta.fields.get(f) {
-                                    Some(m) if m.0 == *name => m,
-                                    _ => meta
-                                        .fields
-                                        .iter()
-                                        .find(|m| m.0 == *name)
+                                let at = match meta.fields.get(f) {
+                                    Some(m) if m.0 == *name => f,
+                                    _ => (meta.fields.iter())
+                                        .position(|m| m.0 == *name)
                                         .expect("shape field"),
                                 };
+                                let (_, off, ek, _) = &meta.fields[at];
                                 // SAFETY: the offset is inside the object.
                                 unsafe { write_field(obj, *off, *ek, v) };
+                                if !own.contains(&(at as u32)) {
+                                    own.push(at as u32);
+                                }
+                            }
+                            // One of the index signature: in the dynamic
+                            // area.
+                            None if others.is_some() => {
+                                let colon = std::mem::replace(&mut self.p.i, key);
+                                let name = self.p.string()?.units().to_string_lossy();
+                                self.p.i = colon;
+                                // SAFETY: guaranteed by the caller.
+                                let v = unsafe { self.union_member(others.expect("checked")) };
+                                let v = v.map_err(|e| self.at(e, || format!(".{name}")))?;
+                                // SAFETY: a new object, its area and a
+                                // parsed value.
+                                unsafe {
+                                    let area = self.p.heap.ext_area_or_new(obj);
+                                    let area = area.expect("an object");
+                                    self.p.heap.dyn_put(area, &name, v)?;
+                                }
                             }
                             // Unknown properties are ignored.
                             None => {
@@ -463,6 +530,10 @@ impl<'p> TypedParser<'_, '_, 'p> {
                             _ => return self.p.fail(),
                         }
                     }
+                }
+                if !own.iter().copied().eq(0..meta.fields.len() as u32) {
+                    // SAFETY: a new object of the class.
+                    unsafe { self.p.heap.set_own_list(obj, &own) };
                 }
                 Ok(obj)
             }

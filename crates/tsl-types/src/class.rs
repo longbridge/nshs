@@ -3,13 +3,16 @@
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
-    names::MemberName,
+    names::{getter, own_version, setter, MemberName},
     Diagnostic, Span,
 };
-use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, Place, Ty};
+use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty};
 use tsl_syntax::ast::{self, Access};
 
-use crate::{Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode};
+use crate::{
+    hir_build::mk, synth::SynthFunc, Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
+    GlobalInfo, RetMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolveState {
@@ -42,11 +45,26 @@ pub(crate) struct FieldInfo {
     pub readonly: bool,
     pub access: Access,
     pub owner: usize,
+    /// The class whose constructor gives it its value here: `owner`, or a
+    /// subclass declaring it again.
+    pub set_by: usize,
+    /// The type a subclass declares it again with (`readonly kind: "a"` for
+    /// `kind: string`); values of `ty` are stored, and converted when read.
+    pub narrowed: Option<Ty>,
     pub span: Span,
     /// Checked initializer (its only free variable is `this`, local 0).
     pub init: Option<hir::Expr>,
     /// Index of the constructor parameter for parameter properties.
     pub param: Option<usize>,
+}
+
+impl FieldInfo {
+    /// The type of the values it has in this class, where they are the
+    /// stored ones.
+    pub(crate) fn seen_ty(&self) -> Ty {
+        let same = |t: &Ty| t.is_reference() && self.ty.is_reference();
+        self.narrowed.filter(same).unwrap_or(self.ty)
+    }
 }
 
 #[derive(Clone)]
@@ -57,6 +75,8 @@ pub(crate) struct MethodInfo {
     pub owner: usize,
     pub access: Access,
     pub is_abstract: bool,
+    /// Of an instance of a generic method.
+    pub type_args: Option<Vec<Ty>>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +127,9 @@ pub(crate) struct ClassInfo {
     pub late_slots: Vec<crate::overriding::LateSlot>,
     /// The operators it implements, own and inherited (see `operator`).
     pub operators: Vec<crate::operator::ClassOp>,
+    /// The type of the properties its index signature covers, own or
+    /// inherited.
+    pub index: Option<Ty>,
 }
 
 /// A generic method of a class.
@@ -154,6 +177,7 @@ impl<'a> Checker<'a> {
 impl Checker<'_> {
     /// First pass: one skeleton per class so that type names resolve.
     pub(crate) fn declare_class(&mut self, item: usize, c: &ast::ClassDecl) {
+        self.self_names.insert(c.name.span);
         let idx = self.classes.len();
         // The prelude's `__bigint` / `__symbol` are shown as `bigint` /
         // `symbol`.
@@ -183,6 +207,7 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             late_slots: Vec::new(),
             operators: Vec::new(),
+            index: None,
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
         let ty = self.classes[idx].ty;
@@ -197,7 +222,7 @@ impl Checker<'_> {
             let Some(name) = m.name.name.accessor_of() else {
                 continue;
             };
-            self.accessor_names.insert(name.to_string());
+            self.note_accessor(name);
             let clash = c
                 .fields
                 .iter()
@@ -226,70 +251,25 @@ impl Checker<'_> {
         }
         self.classes[idx].state = ResolveState::Done;
         let decl = self.class_decl(idx);
-        for (mi, m) in decl.methods.iter().enumerate().filter(|(_, m)| m.is_static) {
-            if self.classes[idx].statics.contains_key(&m.name.name) {
-                self.error(
-                    codes::DUPLICATE,
-                    format!("static member `{}` is declared more than once", m.name.name),
-                    m.name.span,
-                );
-                continue;
-            }
-            if !m.type_params.is_empty() {
-                self.classes[idx].generic_methods.push(GenericMethod {
-                    name: m.name.name.clone(),
-                    owner: idx,
-                    mi,
-                    access: m.access,
-                    is_static: true,
-                });
-                continue;
-            }
-            let params = self.param_types(&m.params);
-            let ret = if m.name.name.is_setter() {
-                Some(Ty::Void)
-            } else {
-                m.ret.as_ref().map(|t| self.resolve_type(t))
-            };
-            let sigs = self.pending_sigs(
-                &m.params,
-                m.ret.as_ref(),
-                &m.overloads,
-                self.classes[idx].type_args.clone(),
-            );
-            let func = FuncId(self.funcs.len() as u32);
-            self.register_sigs(func, sigs);
-            self.funcs.push(FuncInfo {
-                name: format!("{}.{}", self.classes[idx].name, m.name.name),
-                source: FuncSource::Method {
-                    class: idx,
-                    method: mi,
-                },
-                params,
-                ret,
-                state: CheckState::Pending,
-                hir: None,
-                exported: false,
-                this_class: None,
-                class_scope: Some(idx),
-                type_params: Vec::new(),
-                type_args: Vec::new(),
-            });
-            self.classes[idx].statics.insert(
-                m.name.name.clone(),
-                StaticMember::Method {
-                    func,
-                    access: m.access,
-                    owner: idx,
-                },
-            );
+        // (Those of its base class, which this one may declare again.)
+        let base = decl.extends.as_ref().map(|(name, _)| &name.name[..]);
+        let mut inherited = HashMap::default();
+        let mut generic = Vec::new();
+        if let Some(Binding::Class(base)) = base.and_then(|n| self.type_get(n)) {
+            self.resolve_class(base);
+            let ns = self.class_ns(base);
+            self.with_ns(ns, |this| this.resolve_template_statics(base));
+            inherited.clone_from(&self.classes[base].statics);
+            generic.clone_from(&self.classes[base].generic_methods);
         }
+        // (First all, without their types: a type may need a class that
+        // extends this one, which inherits them.)
+        let mut fields = Vec::new();
         for f in decl.fields.iter().filter(|f| f.is_static) {
-            let ty = f.ty.as_ref().map(|t| self.resolve_type(t));
             let global = GlobalId(self.globals.len() as u32);
             self.globals.push(GlobalInfo {
                 name: format!("{}.{}", decl.name.name, f.name.name),
-                ty,
+                ty: None,
                 span: f.span,
                 maybe_unset: false,
             });
@@ -310,7 +290,98 @@ impl Checker<'_> {
                     owner: idx,
                 },
             );
+            fields.push((global, &f.ty));
         }
+        let mut methods = Vec::new();
+        for (mi, m) in decl.methods.iter().enumerate().filter(|(_, m)| m.is_static) {
+            if self.classes[idx].statics.contains_key(&m.name.name) {
+                self.error(
+                    codes::DUPLICATE,
+                    format!("static member `{}` is declared more than once", m.name.name),
+                    m.name.span,
+                );
+                continue;
+            }
+            if !m.type_params.is_empty() {
+                self.classes[idx].generic_methods.push(GenericMethod {
+                    name: m.name.name.clone(),
+                    owner: idx,
+                    mi,
+                    access: m.access,
+                    is_static: true,
+                });
+                continue;
+            }
+            let func = FuncId(self.funcs.len() as u32);
+            methods.push((func, m));
+            self.funcs.push(FuncInfo {
+                name: format!("{}.{}", self.classes[idx].name, m.name.name),
+                source: FuncSource::Method {
+                    class: idx,
+                    method: mi,
+                },
+                params: Vec::new(),
+                ret: None,
+                state: CheckState::Pending,
+                hir: None,
+                exported: false,
+                this_class: None,
+                class_scope: Some(idx),
+                type_params: Vec::new(),
+                type_args: Vec::new(),
+            });
+            self.classes[idx].statics.insert(
+                m.name.name.clone(),
+                StaticMember::Method {
+                    func,
+                    access: m.access,
+                    owner: idx,
+                },
+            );
+        }
+        for (func, m) in methods {
+            let params = self.method_params(decl, m);
+            self.note_late_setter(decl, m, idx, func);
+            self.note_late_defaults(idx, decl, &m.params, func);
+            let ret = if m.name.name.is_setter() {
+                Some(Ty::Void)
+            } else {
+                m.ret.as_ref().map(|t| self.resolve_type(t))
+            };
+            let sigs = self.pending_sigs(
+                &m.params,
+                m.ret.as_ref(),
+                &m.overloads,
+                self.classes[idx].type_args.clone(),
+            );
+            self.register_sigs(func, sigs);
+            // (Its versions for the classes that inherited it since.)
+            let versions = (self.static_versions.iter()).filter(|((of, _), _)| *of == func);
+            let mut same: Vec<FuncId> = versions.map(|(_, &f)| f).collect();
+            same.sort_unstable();
+            for &f in &same {
+                self.same_signatures(f, func);
+            }
+            for f in same.into_iter().chain([func]) {
+                let info = &mut self.funcs[f.0 as usize];
+                (info.params, info.ret) = (params.clone(), ret);
+            }
+        }
+        for (global, ty) in fields {
+            let ty = ty.as_ref().map(|t| self.resolve_type(t));
+            self.globals[global.0 as usize].ty = ty;
+        }
+        let class = &mut self.classes[idx];
+        for (name, member) in inherited {
+            if !class.generic_methods.iter().any(|m| m.name == name) {
+                class.statics.entry(name).or_insert(member);
+            }
+        }
+        generic.retain(|g| {
+            let own = class.generic_methods.iter().any(|m| m.name == g.name);
+            g.is_static && !own && !class.statics.contains_key(&g.name)
+        });
+        class.generic_methods.extend(generic);
     }
 
     /// Whether objects of `class` are instances of `of` at run time: a
@@ -480,7 +551,7 @@ impl Checker<'_> {
             | hir::TyKind::MatchIndices(_)
             | hir::TyKind::Dict(_)
             | hir::TyKind::Interface(_)
-            | hir::TyKind::Object(_)
+            | hir::TyKind::Object(..)
             | hir::TyKind::Func(..) => true,
             hir::TyKind::Class(_) => !["__bigint", "__symbol"].into_iter().any(|p| {
                 matches!(self.prelude_get(p).as_ref(),
@@ -538,15 +609,20 @@ impl Checker<'_> {
         let parent = self.classes[idx].parent;
         let (mut generic_methods, mut fields, mut methods, mut vtable) =
             self.inherited_members(parent);
+        if let Some(parent) = parent {
+            self.inherit_fields_of_this(parent, idx, &mut fields);
+        }
         // Variables of the function a local class uses: hidden fields,
         // initialized first (see `localclass`).
-        for name in self.captured_fields(&decl.captures, &fields) {
+        for name in self.captured_fields(decl, &fields) {
             fields.push(FieldInfo {
                 name,
                 ty: Ty::Undefined,
                 readonly: true,
                 access: ast::Access::Public,
                 owner: idx,
+                set_by: idx,
+                narrowed: None,
                 span: decl.name.span,
                 init: None,
                 param: None,
@@ -554,13 +630,16 @@ impl Checker<'_> {
         }
         let mut seen: HashMap<String, Span> = HashMap::default();
         let mut add_field = |this: &mut Self, f: FieldInfo, fields: &mut Vec<FieldInfo>| {
-            // An inherited field declared again with its type (as tsc
-            // allows): the inherited one.
-            if !seen.contains_key(&f.name)
-                && fields
-                    .iter()
-                    .any(|g| g.name == f.name && g.owner != idx && g.ty == f.ty && f.init.is_none())
-            {
+            // An inherited field declared again: the inherited one, with
+            // the type and the value given here.
+            let inherited = fields
+                .iter_mut()
+                .find(|g| g.name == f.name && g.owner != idx && !seen.contains_key(&f.name));
+            if let Some(g) = inherited {
+                seen.insert(f.name, f.span);
+                g.narrowed = (f.ty != Ty::Error).then_some(f.ty);
+                (g.readonly, g.access) = (f.readonly, f.access);
+                (g.set_by, g.span, g.param) = (idx, f.span, f.param);
                 return;
             }
             if fields.iter().any(|g| g.name == f.name) || seen.contains_key(&f.name) {
@@ -575,11 +654,16 @@ impl Checker<'_> {
             fields.push(f);
         };
 
+        self.classes[idx].index = match &decl.index {
+            Some(ty) => Some(self.resolve_type(ty)),
+            None => parent.and_then(|p| self.classes[p].index),
+        };
+
         // Constructor signature and parameter properties.
         let ctor_params: Vec<Ty> = match &decl.ctor {
             Some(c) => {
                 let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
-                let tys = self.param_types(&params);
+                let tys = self.waiting_params(decl, |c| c.param_types(&params));
                 for (i, p) in c.params.iter().enumerate() {
                     if let Some((access, readonly)) = p.property {
                         add_field(
@@ -590,6 +674,8 @@ impl Checker<'_> {
                                 readonly,
                                 access,
                                 owner: idx,
+                                set_by: idx,
+                                narrowed: None,
                                 span: p.param.span,
                                 init: None,
                                 param: Some(i),
@@ -644,6 +730,8 @@ impl Checker<'_> {
                     readonly: f.readonly,
                     access: f.access,
                     owner: idx,
+                    set_by: idx,
+                    narrowed: None,
                     span: f.name.span,
                     init: None,
                     param: None,
@@ -654,9 +742,19 @@ impl Checker<'_> {
 
         // Inherit parent static members (a subclass may override them with
         // its own static declarations of the same name).
-        if let Some(p) = parent {
-            let inherited = self.classes[p].statics.clone();
+        // Those of a generic class are its template's, which all its instances
+        // share.
+        let template = self.classes[idx].template;
+        if let Some(of) = template.or(parent) {
+            if template.is_some() {
+                let ns = self.class_ns(of);
+                self.with_ns(ns, |this| this.resolve_template_statics(of));
+            }
+            let inherited = self.classes[of].statics.clone();
             self.classes[idx].statics.extend(inherited);
+            if template.is_none() {
+                self.inherit_statics_of_this(idx);
+            }
         }
         let mut own_statics: tsl_diagnostics::map::HashSet<String> =
             tsl_diagnostics::map::HashSet::default();
@@ -671,9 +769,23 @@ impl Checker<'_> {
             &mut methods,
             &mut vtable,
         );
+        self.inherit_into_statics(idx, &fields, &mut methods, &mut vtable);
 
         // Static fields become module globals.
-        self.resolve_static_fields(idx, decl, &mut own_statics);
+        if template.is_none() {
+            self.resolve_static_fields(idx, decl, &mut own_statics);
+        }
+        // (An accessor takes the place of an inherited field, and a field
+        // that of accessors.)
+        self.classes[idx].statics.retain(|name, _| {
+            own_statics.contains(name)
+                || match name.accessor_of() {
+                    Some(field) => !own_statics.contains(field),
+                    None => {
+                        !own_statics.contains(&getter(name)) && !own_statics.contains(&setter(name))
+                    }
+                }
+        });
 
         // Constructor function.
         let ctor = self.declare_ctor_func(idx, decl, ctor_params);
@@ -749,7 +861,7 @@ impl Checker<'_> {
         }
     }
 
-    /// The members a class inherits from `parent`: its instance generic
+    /// The members a class inherits from `parent`: its generic
     /// methods, fields (without initializers), methods and vtable.
     #[allow(clippy::type_complexity)]
     fn inherited_members(
@@ -762,12 +874,7 @@ impl Checker<'_> {
         Vec<FuncId>,
     ) {
         let generic_methods: Vec<GenericMethod> = match parent {
-            Some(p) => self.classes[p]
-                .generic_methods
-                .iter()
-                .filter(|g| !g.is_static)
-                .cloned()
-                .collect(),
+            Some(p) => self.classes[p].generic_methods.clone(),
             None => Vec::new(),
         };
         let (fields, methods, vtable) = match parent {
@@ -782,6 +889,8 @@ impl Checker<'_> {
                             readonly: f.readonly,
                             access: f.access,
                             owner: f.owner,
+                            set_by: f.set_by,
+                            narrowed: f.narrowed,
                             span: f.span,
                             init: None,
                             param: None,
@@ -794,6 +903,132 @@ impl Checker<'_> {
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
         (generic_methods, fields, methods, vtable)
+    }
+
+    /// Whether `func` is a static method that uses `this`.
+    pub(crate) fn uses_static_this(&self, func: FuncId) -> bool {
+        match self.funcs[func.0 as usize].source {
+            FuncSource::Method { class, method } => {
+                self.class_decl(class).methods[method].static_this
+            }
+            _ => false,
+        }
+    }
+
+    /// The static methods of class `idx` that use `this`, in order.
+    pub(crate) fn statics_of_this(&self, idx: usize) -> Vec<(String, StaticMember, FuncId)> {
+        let mut uses: Vec<(String, StaticMember, FuncId)> = Vec::new();
+        for (name, member) in &self.classes[idx].statics {
+            let StaticMember::Method { func, .. } = *member else {
+                continue;
+            };
+            if self.uses_static_this(func) {
+                uses.push((name.clone(), *member, func));
+            }
+        }
+        uses.sort_by_key(|u| u.2 .0);
+        uses
+    }
+
+    /// Has class `idx` its own version of each static method it inherits that
+    /// uses `this`, the class it is called on.
+    fn inherit_statics_of_this(&mut self, idx: usize) {
+        // (Those of a local class with an object for its static members are
+        // methods of that: see `inherit_into_statics`.)
+        if self.class_decl(idx).statics.is_some() {
+            return;
+        }
+        let uses = self.statics_of_this(idx);
+        for (name, member, of) in uses {
+            let StaticMember::Method { access, owner, .. } = member else {
+                unreachable!("a method")
+            };
+            let member = StaticMember::Method {
+                func: self.static_version(of, idx),
+                access,
+                owner,
+            };
+            self.classes[idx].statics.insert(name, member);
+        }
+    }
+
+    /// The version of static method `of` whose `this` is class `receiver`.
+    pub(crate) fn static_version(&mut self, of: FuncId, receiver: usize) -> FuncId {
+        let info = &self.funcs[of.0 as usize];
+        let FuncSource::Method { class, method } = info.source else {
+            return of;
+        };
+        if self.static_receiver(of) == Some(receiver)
+            || !self.class_decl(class).methods[method].static_this
+        {
+            return of;
+        }
+        if let Some(&f) = self.static_versions.get(&(of, receiver)) {
+            return f;
+        }
+        let holder = self.statics_holder(receiver);
+        let func = self.new_static_version(of, receiver, holder);
+        self.static_versions.insert((of, receiver), func);
+        func
+    }
+
+    /// A version of static method `of` whose `this` is class `receiver`,
+    /// which finds what that captures in an object of class `holder`.
+    pub(crate) fn new_static_version(
+        &mut self,
+        of: FuncId,
+        receiver: usize,
+        holder: Option<usize>,
+    ) -> FuncId {
+        let info = &self.funcs[of.0 as usize];
+        let version = FuncInfo {
+            name: info.name.clone(),
+            source: info.source,
+            params: info.params.clone(),
+            // (One that was inferred is of the class it is declared in.)
+            ret: self.declared_static_ret(of),
+            state: CheckState::Pending,
+            hir: None,
+            exported: false,
+            this_class: holder,
+            class_scope: info.class_scope,
+            type_params: info.type_params.clone(),
+            type_args: info.type_args.clone(),
+        };
+        let func = FuncId(self.funcs.len() as u32);
+        self.funcs.push(version);
+        if let Some(&depth) = self.func_inst_depth.get(&of) {
+            self.func_inst_depth.insert(func, depth);
+        }
+        self.same_signatures(func, of);
+        self.static_receivers.insert(func, receiver);
+        func
+    }
+
+    /// The return type written for static method `func`, if there is one.
+    fn declared_static_ret(&self, func: FuncId) -> Option<Ty> {
+        let info = &self.funcs[func.0 as usize];
+        let FuncSource::Method { class, method } = info.source else {
+            return info.ret;
+        };
+        let m = &self.class_decl(class).methods[method];
+        info.ret
+            .filter(|_| m.ret.is_some() || m.name.name.is_setter())
+    }
+
+    /// The class `this` is in function `id`, a static method.
+    pub(crate) fn static_receiver(&self, id: FuncId) -> Option<usize> {
+        let info = &self.funcs[id.0 as usize];
+        let own = info.class_scope.filter(|_| info.this_class.is_none());
+        self.static_receivers.get(&id).copied().or(own)
+    }
+
+    /// Has `this` in `func`, made from static method `of`, be what it is
+    /// there.
+    pub(crate) fn same_receiver(&mut self, func: FuncId, of: FuncId) {
+        if let Some(&c) = self.static_receivers.get(&of) {
+            self.static_receivers.insert(func, c);
+        }
     }
 
     /// Declares the methods of class `idx`: generic methods, static methods,
@@ -810,7 +1045,11 @@ impl Checker<'_> {
         vtable: &mut Vec<FuncId>,
     ) {
         let mut method_names: HashMap<String, Span> = HashMap::default();
+        let instance = self.classes[idx].template.is_some();
         for (mi, m) in decl.methods.iter().enumerate() {
+            if instance && m.is_static && m.type_params.is_empty() {
+                continue; // its template's
+            }
             if m.is_static {
                 if !own_statics.insert(m.name.name.clone()) {
                     self.error(
@@ -834,7 +1073,7 @@ impl Checker<'_> {
             }
             if !m.type_params.is_empty() {
                 // Generic: instances are created when it is called.
-                if methods.iter().any(|x| x.name == m.name.name) {
+                if !m.is_static && methods.iter().any(|x| x.name == m.name.name) {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(
@@ -867,7 +1106,7 @@ impl Checker<'_> {
                 );
                 continue;
             }
-            let params = self.param_types(&m.params);
+            let params = self.method_params(decl, m);
             let ret = if m.name.name.is_setter() {
                 Some(Ty::Void)
             } else {
@@ -898,11 +1137,16 @@ impl Checker<'_> {
                 self.classes[idx].type_args.clone(),
             );
             let func = FuncId(self.funcs.len() as u32);
+            self.note_late_setter(decl, m, idx, func);
+            self.note_late_defaults(idx, decl, &m.params, func);
             self.register_sigs(func, sigs);
             self.funcs.push(FuncInfo {
                 name: format!("{}.{}", self.classes[idx].name, m.name.name),
                 source: if is_abstract {
-                    FuncSource::Abstract
+                    FuncSource::AbstractMethod {
+                        class: idx,
+                        method: mi,
+                    }
                 } else {
                     FuncSource::Method {
                         class: idx,
@@ -928,12 +1172,20 @@ impl Checker<'_> {
             }
             if m.is_static {
                 own_statics.insert(m.name.name.clone());
+                generic_methods.retain(|x| x.name != m.name.name || !x.is_static);
+                // (For its own version of an inherited field, those of that.)
+                let field = m.name.name.accessor_of().and_then(|name| {
+                    let own = own_version(name);
+                    (decl.fields.iter().any(|f| f.name.name == own))
+                        .then(|| self.inherited_static(idx, m.name.name.as_str(), name))?
+                });
+                let (access, owner) = field.unwrap_or((m.access, idx));
                 self.classes[idx].statics.insert(
                     m.name.name.clone(),
                     StaticMember::Method {
                         func,
-                        access: m.access,
-                        owner: idx,
+                        access,
+                        owner,
                     },
                 );
                 continue;
@@ -957,6 +1209,7 @@ impl Checker<'_> {
                         owner: idx,
                         access: m.access,
                         is_abstract,
+                        type_args: None,
                     });
                 }
             }
@@ -971,7 +1224,11 @@ impl Checker<'_> {
         own_statics: &mut tsl_diagnostics::map::HashSet<String>,
     ) {
         for f in decl.fields.iter().filter(|f| f.is_static) {
-            let ty = f.ty.as_ref().map(|t| self.resolve_type(t));
+            let mut ty = f.ty.as_ref().map(|t| self.resolve_type(t));
+            if let (Some(t), true) = (&mut ty, f.optional) {
+                *t = Ty::union([*t, Ty::Undefined]);
+            }
+            self.static_index |= f.name.name == ast::STATIC_INDEX;
             let global = GlobalId(self.globals.len() as u32);
             self.globals.push(GlobalInfo {
                 name: format!("{}.{}", decl.name.name, f.name.name),
@@ -1028,6 +1285,10 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: self.classes[idx].type_args.clone(),
         });
+        if let Some(c) = &decl.ctor {
+            let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
+            self.note_late_defaults(idx, decl, &params, ctor);
+        }
         ctor
     }
 
@@ -1083,8 +1344,27 @@ impl Checker<'_> {
     }
 
     /// Instantiates the generic method `mi` of class `owner` with type
-    /// arguments `args`.
+    /// arguments `args`; a static one for the class it is called on.
     pub(crate) fn instantiate_method(
+        &mut self,
+        owner: usize,
+        mi: usize,
+        args: Vec<Ty>,
+        span: Span,
+    ) -> Option<FuncId> {
+        let func = self.method_instance(owner, mi, args, span)?;
+        Some(match self.static_callee {
+            Some(c)
+                if self.funcs[func.0 as usize].this_class.is_none()
+                    && self.is_subclass(c, owner) =>
+            {
+                self.static_version(func, c)
+            }
+            _ => func,
+        })
+    }
+
+    fn method_instance(
         &mut self,
         owner: usize,
         mi: usize,
@@ -1138,7 +1418,10 @@ impl Checker<'_> {
                 crate::generics::type_list(&args)
             ),
             source: if is_abstract {
-                FuncSource::Abstract
+                FuncSource::AbstractMethod {
+                    class: owner,
+                    method: mi,
+                }
             } else {
                 FuncSource::Method {
                     class: owner,
@@ -1194,9 +1477,22 @@ impl Checker<'_> {
     }
 
     /// Checks instance field initializers of every class (after all
-    /// classes are resolved) and infers unannotated field types.
+    /// classes are resolved) and infers unannotated field types. Before that,
+    /// for a function whose result a declaration needs: of those resolved.
     pub(crate) fn check_field_initializers(&mut self) {
-        for idx in 0..self.classes.len() {
+        self.settle_setters(None);
+        // (Base classes first: a field declared again converts to the type
+        // of the inherited one.)
+        let ancestors = |mut idx: usize| {
+            let mut n = 0;
+            while let Some(p) = self.classes[idx].parent {
+                (idx, n) = (p, n + 1);
+            }
+            n
+        };
+        let mut order: Vec<usize> = (0..self.classes.len()).collect();
+        order.sort_by_key(|&idx| ancestors(idx));
+        for &idx in &order {
             let c = &self.classes[idx];
             if c.anonymous || !c.type_params.is_empty() || c.template.is_some() {
                 // Instances are checked when they are created.
@@ -1206,17 +1502,38 @@ impl Checker<'_> {
                 // Checked at the class declaration (`bind_class_captures`).
                 continue;
             }
+            let resolved = self.classes[idx].state == ResolveState::Done;
+            if !resolved || !self.fields_inferred.insert(idx) {
+                continue;
+            }
             self.check_class_initializers(idx);
         }
+        self.settle_defaults(None);
         // Subclasses copied field types before inference; refresh them.
-        for idx in 0..self.classes.len() {
-            if let Some(p) = self.classes[idx].parent {
-                let parent_tys: Vec<Ty> = self.classes[p].fields.iter().map(|f| f.ty).collect();
-                for (i, t) in parent_tys.into_iter().enumerate() {
-                    self.classes[idx].fields[i].ty = t;
-                }
+        for idx in order {
+            self.refresh_inherited_fields(idx);
+        }
+    }
+
+    /// Takes the types of the inherited fields of class `idx` from its
+    /// parent again, inferred since they were copied.
+    pub(crate) fn refresh_inherited_fields(&mut self, idx: usize) {
+        let Some(p) = self.classes[idx].parent else {
+            return;
+        };
+        let types: Vec<_> = (self.classes[p].fields.iter())
+            .map(|f| (f.ty, f.narrowed))
+            .collect();
+        for (f, (ty, narrowed)) in self.classes[idx].fields.iter_mut().zip(types) {
+            f.ty = ty;
+            if f.set_by != idx {
+                f.narrowed = narrowed;
             }
         }
+        let mut fields = std::mem::take(&mut self.classes[idx].fields);
+        let (inherited, _) = fields.split_at_mut(self.classes[p].fields.len());
+        self.inherit_fields_of_this(p, idx, inherited);
+        self.classes[idx].fields = fields;
     }
 
     /// Checks the instance field initializers of one class.
@@ -1229,6 +1546,7 @@ impl Checker<'_> {
     }
 
     fn check_class_initializers_inner(&mut self, idx: usize) {
+        self.refresh_inherited_fields(idx);
         {
             let decl = self.class_decl(idx);
             for f in decl.fields.iter().filter(|f| !f.is_static) {
@@ -1238,22 +1556,98 @@ impl Checker<'_> {
                 let Some((fi, info)) = self.classes[idx].field(&f.name.name) else {
                     continue;
                 };
-                if info.owner != idx {
+                if info.set_by != idx {
                     continue;
                 }
-                let declared = info.ty;
+                let inherited = (info.owner != idx).then_some(info.ty);
+                let declared = info.narrowed.unwrap_or(info.ty);
                 let mut ctx = self.method_ctx(Some(idx), Some(idx), RetMode::Known(Ty::Void));
                 let e = if f.ty.is_some() {
                     self.check_expr_coerce(&mut ctx, init, declared)
                 } else {
+                    // (`readonly kind = "a"` is of type `"a"`, as a `const`.)
+                    self.keep_literals = f.readonly;
                     let e = self.check_expr(&mut ctx, init, None);
-                    self.check_storable(&e, f.name.span);
-                    self.classes[idx].fields[fi].ty = e.ty;
+                    let e = self.storable(e);
+                    let field = &mut self.classes[idx].fields[fi];
+                    match inherited {
+                        Some(_) => field.narrowed = Some(e.ty),
+                        None => field.ty = e.ty,
+                    }
                     e
                 };
+                let e = match inherited {
+                    Some(ty) if self.redeclares(idx, fi) => self.coerce(e, ty),
+                    _ => e,
+                };
+                let e = self.initializer(idx, &f.name, ctx, e);
                 self.classes[idx].fields[fi].init = Some(e);
             }
+            // (Those declared again without an initializer.)
+            for fi in 0..self.classes[idx].fields.len() {
+                let f = &self.classes[idx].fields[fi];
+                if f.set_by == idx && f.owner != idx && f.init.is_none() {
+                    self.redeclares(idx, fi);
+                }
+            }
         }
+    }
+
+    /// The initializer `value` of field `name` of class `idx`, checked in
+    /// `ctx`, for its constructors: a call of a method of its own when it
+    /// has variables (those of `a()?.b ?? c`).
+    fn initializer(
+        &mut self,
+        idx: usize,
+        name: &ast::Ident,
+        ctx: FnCtx,
+        value: hir::Expr,
+    ) -> hir::Expr {
+        if ctx.locals.len() == 1 || value.ty == Ty::Error {
+            return value;
+        }
+        let (ty, span) = (value.ty, value.span);
+        let method = format!("{}.{} initializer", self.classes[idx].name, name.name);
+        let this = mk(
+            ExprKind::Load(Place::Local(LocalId(0))),
+            ctx.locals[0].ty,
+            span,
+        );
+        let func = self.push_synth_func(SynthFunc {
+            name: method.clone(),
+            params: Vec::new(),
+            ret: Some(ty),
+            hir: Some(hir::Function {
+                name: method,
+                params: vec![LocalId(0)],
+                ret: ty,
+                locals: ctx.locals,
+                body: vec![hir::Stmt::Return(Some(value))],
+                span,
+                captures: None,
+            }),
+            this_class: Some(idx),
+            class_scope: Some(idx),
+        });
+        let args = vec![this];
+        mk(ExprKind::Call { func, args }, ty, span)
+    }
+
+    /// Whether inherited field `fi`, declared again by class `idx`, has a
+    /// type that converts to the inherited one (reported otherwise).
+    fn redeclares(&mut self, idx: usize, fi: usize) -> bool {
+        let f = &self.classes[idx].fields[fi];
+        let (name, ty, span) = (f.name.clone(), f.ty, f.span);
+        let narrowed = f.narrowed.unwrap_or(ty);
+        if narrowed == Ty::Error || ty == Ty::Error || self.can_coerce_to(narrowed, ty) {
+            return true;
+        }
+        self.error(
+            codes::TYPE_MISMATCH,
+            format!("field `{name}` has type `{narrowed}`, but `{ty}` in the base class"),
+            span,
+        );
+        false
     }
 
     /// A context for checking code inside a class: `this` is local 0 when
@@ -1318,16 +1712,25 @@ impl Checker<'_> {
         };
         let class_ty = self.classes[class].ty;
         let mut setup = Vec::new();
-        for (fi, f) in self.classes[class].fields.iter().enumerate() {
-            if f.owner != class {
+        // (What it captures first: the initializers use it.)
+        let fields = &self.classes[class].fields;
+        let mut order: Vec<usize> = (0..fields.len()).collect();
+        order.sort_by_key(|&fi| !fields[fi].name.is_captured());
+        for fi in order {
+            let f = &self.classes[class].fields[fi];
+            if f.set_by != class {
                 continue;
             }
+            let (ty, span) = (f.ty, f.span);
             let value = match (f.param, &f.init) {
-                (Some(pi), _) => hir::Expr {
-                    kind: ExprKind::Load(Place::Local(params[pi + 1])),
-                    ty: f.ty,
-                    span: f.span,
-                },
+                (Some(pi), _) => {
+                    let value = hir::Expr {
+                        kind: ExprKind::Load(Place::Local(params[pi + 1])),
+                        ty: param_tys[pi],
+                        span,
+                    };
+                    self.coerce(value, ty)
+                }
                 (None, Some(init)) => init.clone(),
                 (None, None) => continue,
             };
@@ -1340,8 +1743,8 @@ impl Checker<'_> {
                     },
                     value: Box::new(value),
                 },
-                ty: f.ty,
-                span: f.span,
+                ty,
+                span,
             }));
         }
 
@@ -1408,6 +1811,7 @@ impl Checker<'_> {
                 && f.init.is_none()
                 && !f.ty.is_nullable()
                 && !assigned.contains(&f.name)
+                && !f.name.is_captured()
                 && !decl
                     .fields
                     .iter()
@@ -1450,14 +1854,25 @@ impl Checker<'_> {
         // Members are private to the class declaration: every instance of
         // a generic class shares it.
         let decl_of = |c: usize| self.classes[c].template.unwrap_or(c);
-        let same_decl = ctx
+        // (The static members of a local class are methods of another.)
+        let scope = ctx
             .class_scope
-            .is_some_and(|c| decl_of(c) == decl_of(owner));
+            .map(|c| self.class_of_statics(decl_of(c)).unwrap_or(c));
+        let same_decl = scope.is_some_and(|c| decl_of(c) == decl_of(owner));
         let ok = match access {
             Access::Public => true,
-            Access::Private => same_decl,
+            Access::Private => same_decl || self.is_own_version(scope, name, span),
             Access::Protected => {
-                same_decl || ctx.class_scope.is_some_and(|c| self.is_subclass(c, owner))
+                // (A static method of a generic class is in none of its
+                // instances.)
+                let extends = |c: usize| {
+                    self.is_subclass(c, owner)
+                        || !self.classes[c].type_params.is_empty()
+                            && (0..self.classes.len()).any(|i| {
+                                self.classes[i].template == Some(c) && self.is_subclass(i, owner)
+                            })
+                };
+                same_decl || scope.is_some_and(extends)
             }
         };
         if !ok {
@@ -1471,6 +1886,38 @@ impl Checker<'_> {
                 format!("`{name}` is {what} to class `{}`", self.classes[owner].name),
                 span,
             );
+        }
+    }
+
+    /// The local class whose static members are those of `holder` (see
+    /// `ast::Statics`).
+    pub(crate) fn class_of_statics(&self, holder: usize) -> Option<usize> {
+        let name = &self.classes[holder].name;
+        match self.module_get(name.strip_suffix(ast::STATICS_CLASS)?)? {
+            Binding::Class(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The access to the static field `name` that class `idx` inherits, or to
+    /// its base's `accessor` for it, and the class that is of.
+    fn inherited_static(&self, idx: usize, accessor: &str, name: &str) -> Option<(Access, usize)> {
+        let statics = &self.classes[idx].statics;
+        match statics.get(name).or_else(|| statics.get(accessor))? {
+            StaticMember::Field { access, owner, .. }
+            | StaticMember::Method { access, owner, .. } => Some((*access, *owner)),
+        }
+    }
+
+    /// Whether the static member `name` is used at `span` by the accessors that
+    /// give class `scope` its own version of it (`tsl_syntax::own_when_set`).
+    fn is_own_version(&self, scope: Option<usize>, name: &str, span: Span) -> bool {
+        let of = |c: usize| self.classes[c].statics.get(&own_version(name));
+        match scope.and_then(of) {
+            Some(StaticMember::Field { global, .. }) => {
+                self.globals[global.0 as usize].span == span
+            }
+            _ => false,
         }
     }
 
@@ -1506,8 +1953,22 @@ impl Checker<'_> {
         if info.kind != hir::ClassKind::Plain {
             return info.kind;
         }
+        if info
+            .generic_methods
+            .iter()
+            .any(|m| m.name == ast::CALL_METHOD)
+        {
+            return hir::ClassKind::Function;
+        }
         let decl = info.template.unwrap_or(c);
         prelude.get(&decl).copied().unwrap_or(hir::ClassKind::Plain)
+    }
+
+    /// Whether field `f` is only declared (see `ast::FieldDecl::declared`).
+    pub(crate) fn is_declared(&self, f: &FieldInfo) -> bool {
+        self.classes[f.owner].item != usize::MAX
+            && (self.class_decl(f.owner).fields.iter())
+                .any(|d| d.declared && !d.is_static && d.name.name == f.name)
     }
 
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
@@ -1526,10 +1987,13 @@ impl Checker<'_> {
                     .map(|f| hir::Field {
                         name: f.name.clone(),
                         ty: f.ty,
+                        declared: self.is_declared(f),
                     })
                     .collect(),
                 vtable: c.vtable.clone(),
+                any_methods: (self.any_methods.get(&i)).map_or_else(Vec::new, |m| m.clone()),
                 is_abstract: c.is_abstract,
+                key: 0,
             })
             .collect()
     }

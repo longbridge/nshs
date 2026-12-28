@@ -51,7 +51,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     let Loaded {
         prog,
         strings,
-        class_types,
         closure_types,
         native,
         ..
@@ -63,7 +62,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     let mut frames: Vec<Frame> = Vec::new();
     let mut cur = entry;
     let mut func = &prog.funcs[cur as usize];
-    let mut code = func.code.as_slice();
+    let mut code = &func.code[..];
     let mut base = 0usize;
     if regs.len() < func.n_regs as usize {
         regs.resize(func.n_regs as usize, 0);
@@ -205,7 +204,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             });
             cur = callee_id;
             func = callee;
-            code = callee.code.as_slice();
+            code = &callee.code[..];
             base = new_base;
             pc = 0;
             if !func.ptr_regs.is_empty() {
@@ -221,12 +220,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             if let Some(info) = prog.errors.as_ref().filter(|i| !has_stack(i, exc)) {
                 let mut names = prog.frames(
                     cur,
-                    prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
+                    prog.infos[cur as usize].loc_at(pc.saturating_sub(1) as u32),
                 );
                 names.extend(frames.iter().rev().flat_map(|f| {
                     prog.frames(
                         f.func,
-                        prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
+                        prog.infos[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
                     )
                 }));
                 outer_names(prog, ctx, entered_at, outer, &mut names);
@@ -243,7 +242,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Some(f) => {
                         cur = f.func;
                         func = &prog.funcs[cur as usize];
-                        code = func.code.as_slice();
+                        code = &func.code[..];
                         pc = f.pc;
                         base = f.base;
                     }
@@ -260,7 +259,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             let mut err: RuntimeError = $e;
             match &prog.errors {
                 Some(info) if !err.is_uncatchable() => {
-                    let exc = make_error(heap, prog, class_types, info, &err);
+                    let exc = make_error(heap, prog, first_class, info, &err);
                     throw_value!(exc)
                 }
                 _ => {
@@ -268,11 +267,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     // handlers do not catch): back to the host.
                     prog.push_frames(
                         cur,
-                        prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32), &mut err.stack);
+                        prog.infos[cur as usize].loc_at(pc.saturating_sub(1) as u32), &mut err.stack);
                     for f in frames.iter().rev() {
                         prog.push_frames(
                             f.func,
-                            prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32), &mut err.stack);
+                            prog.infos[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32), &mut err.stack);
                     }
                     outer_names(prog, ctx, entered_at, outer, &mut err.stack);
                     return Err(Unwind::Error(err));
@@ -399,7 +398,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             if is_nullish(__v) {
                 fail!(fused_null_error(
                     prog,
-                    func,
+                    cur,
                     (pc - 1) as u32,
                     __v,
                     &regs[base..]
@@ -443,7 +442,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 };
                 cur = f.func;
                 func = &prog.funcs[cur as usize];
-                code = func.code.as_slice();
+                code = &func.code[..];
                 pc = f.pc;
                 base = f.base;
                 match done {
@@ -737,26 +736,21 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     let receiver = r!(unsafe { *func.arg_pool.get_unchecked(args as usize) });
                     // SAFETY: the receiver is a live object of `heap`.
                     let class = unsafe { type_id_of(receiver) } - first_class;
-                    let callee = unsafe {
-                        *prog
-                            .classes
-                            .get_unchecked(class as usize)
-                            .vtable
-                            .get_unchecked(slot as usize)
-                    };
+                    let callee = unsafe { prog.dispatch.vtable_unchecked(class, slot.into()) };
                     invoke!(d, callee, args as u32)
                 }
                 Op::New { d, class } => {
                     let c = unsafe { prog.classes.get_unchecked(class as usize) };
-                    let obj = heap.alloc_object(
-                        unsafe { *class_types.get_unchecked(class as usize) },
-                        c.size,
-                    );
+                    let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), c.size);
                     if !c.init.is_empty() {
                         unsafe { init_fields(obj, &c.init) };
                     }
                     set!(d, obj);
                     safepoint!();
+                }
+                Op::SetOwn { o, own } => {
+                    // SAFETY: `o` was just allocated.
+                    unsafe { heap.set_own_list_number(r!(o), own) };
                 }
                 // SAFETY (field ops): reference registers hold live objects of
                 // `heap`, and the compiler only emits offsets inside the
@@ -867,7 +861,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
                 }
                 Op::DictKeys { d, o } => {
-                    let ks = unsafe { heap.dict_keys(r!(o)) };
+                    let ks = unsafe { heap.dict_keys(r!(o), false) };
                     set!(d, ks);
                     safepoint!();
                 }
@@ -958,7 +952,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                                 r!(a),
                                 r!(i) as i32 as i64,
                                 r!(v),
-                                ty,
+                                Some(ty),
                             )
                         };
                         if let Err(e) = r {
@@ -974,7 +968,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         let receiver = r!(func.arg_pool[args as usize]);
                         // SAFETY: the receiver is a live object of `heap`.
                         let class = unsafe { type_id_of(receiver) } - first_class;
-                        let callee = prog.classes[class as usize].vtable[slot as usize];
+                        let callee = prog.dispatch.vtable(class, slot);
                         invoke!(d, callee, args)
                     }
                     ExtOp::Concat { d, args, n } => {
@@ -1073,7 +1067,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                             }
                             continue;
                         };
-                        let callee = t.methods[method as usize];
+                        let callee = t.method(method as usize);
                         invoke!(d, callee, args)
                     }
                     ExtOp::NewClo {
@@ -1082,7 +1076,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         args,
                         n,
                     } => {
-                        let ty = closure_types[f as usize].expect("closure function");
+                        let ty = tsl_runtime::GcTypeId(closure_types[f as usize]);
                         let obj = heap.alloc_object_aux(ty, 8 + 8 * n as u32, f);
                         for k in 0..n as usize {
                             let v = r!(func.arg_pool[args as usize + k]);
@@ -1167,8 +1161,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                                 native::dynamic::dyn_get_ic(ctx, argv[0], name, ic)
                             }
                             ExtOp::DynCall { name, .. } => {
-                                let name = (name != u32::MAX)
-                                    .then(|| prog.strings[name as usize].as_str());
+                                let name = (name != u32::MAX).then(|| &prog.strings[name as usize]);
                                 native::dynamic::dyn_call(ctx, name, &argv)
                             }
                             _ => unreachable!(),
@@ -1347,7 +1340,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         Some(f) => {
                             cur = f.func;
                             func = unsafe { prog.funcs.get_unchecked(cur as usize) };
-                            code = func.code.as_slice();
+                            code = &func.code[..];
                             pc = f.pc;
                             base = f.base;
                             if f.ret_dst != NO_REG {
@@ -1361,7 +1354,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Some(f) => {
                         cur = f.func;
                         func = unsafe { prog.funcs.get_unchecked(cur as usize) };
-                        code = func.code.as_slice();
+                        code = &func.code[..];
                         pc = f.pc;
                         base = f.base;
                     }

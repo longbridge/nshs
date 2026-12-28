@@ -1,0 +1,4 @@
+console.log: 3
+console.log: 3
+console.log: { n: 6, add: [Function: add], twice: [Function: twice] } 6
+console.log: 2 a|b [ 'items', 'push', 'size', 'toString' ]

@@ -1,0 +1,4 @@
+console.log: TypeError cannot convert an object to `Sq`
+console.log: TypeError cannot convert an array to `Sq[]`
+console.log: stored
+console.log: 1 9

@@ -2,6 +2,7 @@
 
 use oxc_ast::ast as o;
 use oxc_span::GetSpan;
+use tsl_diagnostics::names::number_text;
 
 use super::Lowerer;
 use crate::ast::*;
@@ -30,6 +31,7 @@ pub(super) fn well_known_symbol(m: &o::StaticMemberExpression<'_>) -> Option<&'s
         "asyncDispose" => "@@asyncDispose",
         "toStringTag" => "@@toStringTag",
         "toPrimitive" => "@@toPrimitive",
+        "hasInstance" => "@@hasInstance",
         _ => return None,
     })
 }
@@ -66,6 +68,58 @@ pub(super) fn access(a: Option<o::TSAccessibility>) -> Access {
     }
 }
 
+/// A constant.
+enum Constant {
+    Text(String),
+    Number(f64),
+}
+
+impl Constant {
+    fn text(self) -> String {
+        match self {
+            Self::Text(s) => s,
+            Self::Number(n) => number_text(n),
+        }
+    }
+}
+
+/// The string that expression `e` of constants is (`"a" + 1`).
+pub(super) fn constant_text(e: &o::Expression<'_>) -> Option<String> {
+    constant(e).map(Constant::text)
+}
+
+fn constant(e: &o::Expression<'_>) -> Option<Constant> {
+    Some(match e {
+        o::Expression::StringLiteral(s) => Constant::Text(s.value.as_str()?.to_string()),
+        o::Expression::NumericLiteral(n) => Constant::Number(n.value),
+        o::Expression::ParenthesizedExpression(p) => constant(&p.expression)?,
+        o::Expression::TSAsExpression(a) => constant(&a.expression)?,
+        o::Expression::UnaryExpression(u) if u.operator == o::UnaryOperator::UnaryNegation => {
+            match constant(&u.argument)? {
+                Constant::Number(n) => Constant::Number(-n),
+                Constant::Text(_) => return None,
+            }
+        }
+        o::Expression::BinaryExpression(b) if b.operator == o::BinaryOperator::Addition => {
+            match (constant(&b.left)?, constant(&b.right)?) {
+                (Constant::Number(a), Constant::Number(b)) => Constant::Number(a + b),
+                (a, b) => Constant::Text(a.text() + &b.text()),
+            }
+        }
+        o::Expression::TemplateLiteral(t) => {
+            let mut text = String::new();
+            for (i, quasi) in t.quasis.iter().enumerate() {
+                text.push_str(quasi.value.cooked.as_ref()?.as_str()?);
+                if let Some(e) = t.expressions.get(i) {
+                    text.push_str(&constant_text(e)?);
+                }
+            }
+            Constant::Text(text)
+        }
+        _ => return None,
+    })
+}
+
 impl Lowerer {
     /// Returns the property key name when it is statically known without
     /// emitting diagnostics; `None` for computed expressions.
@@ -86,7 +140,10 @@ impl Lowerer {
             {
                 Some(self.ident(&format!("{}", n.value as i64), n.span))
             }
-            _ => None,
+            key => {
+                let e = key.as_expression()?;
+                Some(self.ident(&constant_text(e)?, e.span()))
+            }
         }
     }
 
@@ -118,10 +175,44 @@ impl Lowerer {
             {
                 Some(self.ident(&format!("{}", n.value as i64), n.span))
             }
+            // `[key]: v`: of a constant (see `tsl_types::symkeys`).
+            o::PropertyKey::Identifier(id) => {
+                Some(self.ident(&format!("{COMPUTED_KEY}{}", id.name), id.span))
+            }
+            o::PropertyKey::CallExpression(c) if registered_symbol(c).is_some() => {
+                Some(self.ident(&format!("@@for:{}", registered_symbol(c)?), c.span))
+            }
+            // `[Color.Red]: v`: of an enum's member, or a constant of a
+            // namespace.
+            o::PropertyKey::StaticMemberExpression(m)
+                if matches!(&m.object, o::Expression::Identifier(_)) =>
+            {
+                let o::Expression::Identifier(object) = &m.object else {
+                    unreachable!("just seen")
+                };
+                let object = self.reference(&object.name, object.span).name;
+                let name = format!("{COMPUTED_KEY}{object}.{}", m.property.name);
+                Some(self.ident(&name, m.span))
+            }
             other => {
-                self.not_implemented("computed or literal member names", other.span());
-                None
+                let constant = other.as_expression().and_then(constant_text);
+                if constant.is_none() {
+                    self.not_implemented("computed or literal member names", other.span());
+                }
+                Some(self.ident(&constant?, other.span()))
             }
         }
+    }
+}
+
+/// `Symbol.for("key")`: its key.
+fn registered_symbol<'a>(c: &o::CallExpression<'a>) -> Option<&'a str> {
+    let o::Expression::StaticMemberExpression(m) = &c.callee else {
+        return None;
+    };
+    let symbol = matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol");
+    match c.arguments.as_slice() {
+        [o::Argument::StringLiteral(s)] if symbol && m.property.name == "for" => s.value.as_str(),
+        _ => None,
     }
 }

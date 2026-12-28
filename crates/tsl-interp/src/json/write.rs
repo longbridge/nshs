@@ -1,14 +1,18 @@
 //! `JSON.stringify`.
 
+use std::collections::HashMap;
+
 use tsl_bytecode::Program;
+use tsl_diagnostics::names::MemberName;
 use tsl_mir::{ClassKind, ElemKind};
 use tsl_runtime::{
-    array_get, array_len, array_prim, num, str_ref, ErrorKind, Heap, Raw, RuntimeError, Units,
-    ValueKind, PRIM_REF,
+    array_get, array_len, array_prim, num, str_ref, ErrorKind, Heap, Raw, RuntimeError, StrBuilder,
+    Units, ValueKind, NULL, PRIM_REF, UNDEFINED,
 };
 
 use crate::{
     fields::field,
+    own::property_of,
     read::{own_fields, Own},
 };
 
@@ -91,6 +95,9 @@ pub(super) fn prim(k: u8, raw: Raw, out: &mut String) {
     }
 }
 
+/// The method that gives what is written for an object.
+const TO_JSON: &str = "toJSON";
+
 struct Writer<'a> {
     heap: &'a Heap,
     prog: &'a Program,
@@ -100,9 +107,16 @@ struct Writer<'a> {
     allowlist: Option<Vec<String>>,
     /// Objects being written (to detect cycles).
     stack: Vec<Raw>,
+    /// Whether an object has a `toJSON` method or a getter: what is written
+    /// is of no use.
+    calls: bool,
+    /// Whether the objects of a class call code of the program so.
+    calling_classes: HashMap<u32, bool>,
 }
 
-/// `JSON.stringify(v, allowlist, space)`.
+/// `JSON.stringify(v, allowlist, space)`: a string, `undefined` when there
+/// is nothing to write, or `null` when a `toJSON` method or a getter is to
+/// be called (which the prelude's writer does).
 ///
 /// # Safety
 ///
@@ -154,15 +168,56 @@ pub(crate) unsafe fn stringify(
             indent,
             allowlist,
             stack: Vec::new(),
+            calls: false,
+            calling_classes: HashMap::new(),
         };
         let mut out = String::new();
         let written = w.value(v, 0, &mut out)?;
-        // (`undefined` in JavaScript.)
-        Ok(heap.alloc_str(if written { out } else { "undefined".into() }))
+        if w.calls {
+            return Ok(NULL);
+        }
+        Ok(if written {
+            heap.alloc_str(out)
+        } else {
+            UNDEFINED
+        })
     }
 }
 
 impl Writer<'_> {
+    /// Whether writing object `raw`, of type `t`, calls code of the program.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live object of the heap.
+    unsafe fn calls_code(&mut self, raw: Raw, t: u32) -> bool {
+        // SAFETY: guaranteed by the caller; the area is a dynamic object.
+        unsafe {
+            if self.heap.is_dict(raw) {
+                let key = StrBuilder::from(TO_JSON);
+                return tsl_runtime::dict_get(raw, key.units()).is_some();
+            }
+            let dynamic =
+                |d: Raw| self.heap.dyn_prop(d, TO_JSON).is_some() || self.heap.has_dyn_accessors(d);
+            if self.heap.is_dyn(raw) {
+                return dynamic(raw);
+            }
+            let Some(class) = self.prog.class_of_type(t, self.first_class) else {
+                return false;
+            };
+            let by_class = || {
+                let field = |name: &str| {
+                    property_of(name) == Some(TO_JSON)
+                        || name.method_of().is_some_and(|m| m.is_getter())
+                };
+                class.fields.iter().any(|f| field(&f.0))
+                    || class.methods.iter().any(|m| m.0 == TO_JSON)
+            };
+            *self.calling_classes.entry(t).or_insert_with(by_class)
+                || self.heap.ext_area(raw).is_some_and(dynamic)
+        }
+    }
+
     fn newline(&self, depth: usize, out: &mut String) {
         if !self.indent.is_empty() {
             out.push('\n');
@@ -260,7 +315,11 @@ impl Writer<'_> {
                     out.push(']');
                     self.stack.pop();
                 }
-                ValueKind::Object(_) => {
+                ValueKind::Object(t) => {
+                    self.calls = self.calls || self.calls_code(raw, t);
+                    if self.calls {
+                        return Ok(true);
+                    }
                     let start = out.len();
                     let heap = self.heap;
                     let (prog, first_class) = (self.prog, self.first_class);

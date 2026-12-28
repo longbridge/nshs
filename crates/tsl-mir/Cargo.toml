@@ -8,4 +8,5 @@ license.workspace = true
 [dependencies]
 tsl-diagnostics.workspace = true
 tsl-hir.workspace = true
+tsl-mem.workspace = true
 serde.workspace = true

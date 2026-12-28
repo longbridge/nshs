@@ -1,0 +1,6 @@
+console.log: [ 'MyComp', 'Arr5', '' ] 5 <t>
+console.log: 0 3
+console.log: 9
+console.log: 20 6
+console.log: MyComp true
+console.log: { title: 'x' }

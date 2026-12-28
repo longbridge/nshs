@@ -11,13 +11,13 @@
 
 use tsl_diagnostics::{
     codes,
-    names::{getter, MemberName},
+    names::{array_index, getter, setter, sort_index_names, MemberName},
     Span,
 };
 use tsl_hir::{Const, FuncId, Lit, Ty, TyKind};
 use tsl_syntax::ast;
 
-use crate::{Binding, Checker};
+use crate::{class::StaticMember, Binding, Checker, FnCtx, RetMode};
 
 /// The literal values a type expression allows, if it is a literal type or
 /// a union of them.
@@ -43,18 +43,20 @@ pub(crate) fn lit_const(l: &ast::LitType) -> Const {
     }
 }
 
-/// The fields of a tuple type `[A, B]` as an object type (`[]` is `never[]`).
+fn literal_const(l: &Lit) -> Const {
+    match l {
+        Lit::Bool(b) => Const::Bool(*b),
+        Lit::Num(bits) => Const::F64(f64::from_bits(*bits)),
+        Lit::Str(s) => Const::Str(s.clone()),
+    }
+}
+
+/// The tuple type `[A, B]` (`[]` is `never[]`).
 pub(crate) fn tuple_type(elems: Vec<Ty>) -> Ty {
     if elems.is_empty() {
         return Ty::array(Ty::Never);
     }
-    Ty::object(
-        elems
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (i.to_string(), t))
-            .collect(),
-    )
+    Ty::tuple(elems)
 }
 
 /// The common type of two values, e.g. of the elements of an array
@@ -85,7 +87,7 @@ pub(crate) fn normalized_objects(a: Ty, b: Ty) -> Option<Ty> {
 /// joined (`{ value: "all" }` and `{ value: "losers" }`: `"all" |
 /// "losers"`), for the items of an array literal.
 pub(crate) fn normalized_objects_with(a: Ty, b: Ty, join_literals: bool) -> Option<Ty> {
-    let (TyKind::Object(fa), TyKind::Object(fb)) = (a.kind(), b.kind()) else {
+    let (TyKind::Object(fa, _), TyKind::Object(fb, _)) = (a.kind(), b.kind()) else {
         return None;
     };
     if a == b || tuple_elems(a).is_some() || tuple_elems(b).is_some() {
@@ -129,8 +131,7 @@ pub(crate) fn tuple_union(ty: Ty) -> Option<Ty> {
     elems.into_iter().reduce(common_type)
 }
 
-/// The element types of a tuple type (an object type whose fields are
-/// exactly `"0"` .. `"n-1"`, or `never[]` for the empty tuple `[]`).
+/// The element types of a tuple type (`never[]` is the empty tuple `[]`).
 pub(crate) fn tuple_elems(ty: Ty) -> Option<Vec<Ty>> {
     if ty == Ty::array(Ty::Never) {
         return Some(Vec::new());
@@ -165,10 +166,57 @@ impl Checker<'_> {
         }
     }
 
+    /// The values of property `name` of `ty` (an object type, interface or
+    /// class) when they tell it apart from others: as declared with literal
+    /// types, or those its type has (`readonly kind = "a"`, `kind: Kind`).
+    pub(crate) fn discriminant(&mut self, ty: Ty, name: &str) -> Option<Vec<Const>> {
+        if let Some(values) = self.discriminants.get(&(ty, name.to_string())) {
+            return Some(values.clone());
+        }
+        let field = match self.class_index(ty) {
+            Some(c) => {
+                let (_, field) = self.classes[c].field(name)?;
+                field.narrowed.unwrap_or(field.ty)
+            }
+            None if ty.elem().is_some() || ty.dict_value().is_some() => return None,
+            None => {
+                let members = self.members_of(ty)?;
+                members.fields.iter().find(|f| f.0 == name)?.1
+            }
+        };
+        let of = |m: Ty| match m {
+            Ty::Null => Some(vec![Const::Null]),
+            Ty::Undefined => Some(vec![Const::Undefined]),
+            m => Some(m.literals()?.1.iter().map(literal_const).collect()),
+        };
+        let values: Option<Vec<Vec<Const>>> = (field.members()).into_iter().map(of).collect();
+        values.map(|v| v.concat()).filter(|v| !v.is_empty())
+    }
+
+    /// Sorts the properties of object type `ty` as its literals have them.
+    /// (Without one: array indices first, as in any object.)
+    pub(crate) fn in_source_order<T>(&self, ty: Ty, fields: &mut [T], name: impl Fn(&T) -> &str) {
+        if let Some(&c) = self.shape_classes.get(&ty) {
+            let order = &self.classes[c].fields;
+            fields.sort_by_key(|f| {
+                order
+                    .iter()
+                    .position(|o| o.name == name(f))
+                    .unwrap_or(usize::MAX)
+            });
+        } else {
+            sort_index_names(fields, |f| array_index(name(f)));
+        }
+    }
+
     /// The fields of a structural type or class: name, type.
     pub(crate) fn fields_of(&mut self, ty: Ty) -> Option<Vec<(String, Ty)>> {
         if let Some(c) = self.class_index(ty) {
             self.resolve_class(c);
+            // (A declaration's type: of the fields without one inferred now.)
+            if !self.declared && self.classes[c].fields.iter().any(|f| f.ty == Ty::Error) {
+                self.check_field_initializers();
+            }
             return Some(
                 self.classes[c]
                     .fields
@@ -190,17 +238,93 @@ impl Checker<'_> {
                 }
             }
         }
-        // Object literals of this type: their properties' source order.
-        if let Some(&c) = self.shape_classes.get(&ty) {
-            let order = &self.classes[c].fields;
-            fields.sort_by_key(|(n, _)| {
-                order
-                    .iter()
-                    .position(|f| &f.name == n)
-                    .unwrap_or(usize::MAX)
-            });
-        }
+        self.in_source_order(ty, &mut fields, |f| &f.0);
         Some(fields)
+    }
+
+    /// The names of the properties of a structural type or class, as `keyof`
+    /// gives them: its fields, accessors and methods.
+    pub(crate) fn property_names(&mut self, ty: Ty) -> Option<Vec<String>> {
+        let mut names: Vec<String> = self.fields_of(ty)?.into_iter().map(|f| f.0).collect();
+        let methods: Vec<String> = match self.class_index(ty) {
+            Some(c) => {
+                let class = &self.classes[c];
+                names.retain(|n| {
+                    let field = class.field(n);
+                    field.is_some_and(|(_, f)| f.access == ast::Access::Public)
+                        && !n.is_compiler_field()
+                });
+                let public = class.methods.iter();
+                let public = public.filter(|m| m.access == ast::Access::Public);
+                let generic = class.generic_methods.iter();
+                let generic = generic.filter(|g| !g.is_static).map(|g| g.name.clone());
+                public.map(|m| m.name.clone()).chain(generic).collect()
+            }
+            None => {
+                let m = self.members_of(ty)?;
+                let generic = m.generic.iter().map(|g| g.0.clone());
+                m.methods
+                    .iter()
+                    .map(|m| m.0.clone())
+                    .chain(generic)
+                    .collect()
+            }
+        };
+        for m in methods {
+            let name = m.accessor_of().unwrap_or(&m);
+            // (Not those whose keys are symbols, nor the compiler's.)
+            let hidden = name.contains('#') || name.starts_with("@@");
+            if !hidden && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        Some(names)
+    }
+
+    /// The type of property `name` of a structural type or class: a method's
+    /// is a function type.
+    fn property_of(&mut self, ty: Ty, name: &str, span: Span) -> Option<Ty> {
+        let fields = self.fields_of(ty)?;
+        if let Some((_, t)) = fields.into_iter().find(|f| f.0 == name) {
+            return Some(t);
+        }
+        let Some(c) = self.class_index(ty) else {
+            let m = self.members_of(ty)?;
+            let i = m.methods.iter().position(|m| m.0 == name)?;
+            let s = m.signature(i);
+            return Some(Self::value_type(s.params, s.ret, s.rest).0);
+        };
+        if let Some(get) = self.classes[c].method(&getter(name)).map(|m| m.func) {
+            return Some(self.method_ret(get, span));
+        }
+        if let Some(set) = self.classes[c].method(&setter(name)).map(|m| m.func) {
+            return self.funcs[set.0 as usize].params.first().copied();
+        }
+        let f = self.classes[c].method(name)?.func;
+        let ret = self.method_ret(f, span);
+        let (params, rest) = (self.value_params(f).0, self.func_shape(f).rest);
+        Some(Self::value_type(params, ret, rest).0)
+    }
+
+    /// The properties of a structural type or class, with its accessors and
+    /// methods.
+    fn properties_of(&mut self, ty: Ty, span: Span) -> Option<Vec<(String, Ty)>> {
+        let mut out = Vec::new();
+        for n in self.property_names(ty)? {
+            let Some(t) = self.property_of(ty, &n, span) else {
+                continue;
+            };
+            // (Its objects have a method for it.)
+            let method = match self.class_index(ty) {
+                Some(c) => self.classes[c].method(&n).is_some(),
+                None => (self.members_of(ty)).is_some_and(|m| m.methods.iter().any(|m| m.0 == n)),
+            };
+            if method {
+                self.note_accessor(&n);
+            }
+            out.push((n, t));
+        }
+        Some(out)
     }
 
     /// The literal keys named by a key type expression: `"a" | "b"`,
@@ -208,7 +332,7 @@ impl Checker<'_> {
     pub(crate) fn key_names(&mut self, te: &ast::TypeExpr) -> Option<Vec<String>> {
         if let ast::TypeExpr::KeyOf(inner, _) = te {
             let t = self.resolve_type(inner);
-            return Some(self.fields_of(t)?.into_iter().map(|f| f.0).collect());
+            return self.property_names(t);
         }
         if let ast::TypeExpr::Named(id) = te {
             if id.name == "never" {
@@ -218,7 +342,7 @@ impl Checker<'_> {
                 return Some(vec![k.clone()]);
             }
             // An alias of a literal union.
-            if let Some(Binding::Alias(item)) = self.module_get(&id.name) {
+            if let Some(Binding::Alias(item)) = self.type_get(&id.name) {
                 let module = self.module;
                 if let ast::Item::TypeAlias {
                     ty, type_params, ..
@@ -376,8 +500,9 @@ impl Checker<'_> {
     }
 
     /// The instance of generic function `f` for its type parameters'
-    /// constraints (or `unknown`), for `typeof f`.
-    fn typeof_generic_instance(&mut self, f: FuncId, span: Span) -> Option<FuncId> {
+    /// constraints (or `any`: a call gives what it was given), for
+    /// `typeof f`.
+    pub(crate) fn typeof_generic_instance(&mut self, f: FuncId, span: Span) -> Option<FuncId> {
         let crate::FuncSource::Function(item) = self.funcs[f.0 as usize].source else {
             return None;
         };
@@ -395,7 +520,7 @@ impl Checker<'_> {
                         this.with_type_env(&e, |this| this.resolve_type(c))
                     })
                 }
-                None => Ty::Unknown,
+                None => Ty::Any,
             };
             env.push((p.name.name.clone(), t));
         }
@@ -410,6 +535,35 @@ impl Checker<'_> {
     /// `typeof a.b` where `a.b` is not a declaration: the type of property
     /// `b` of the value `a`, or of the default export of module namespace
     /// `a` (an `export =` value, as `typeof import("path").basename`).
+    /// The type of static member `name` of `class`, or of its `prototype`.
+    fn static_member_type(&mut self, class: usize, name: &str) -> Option<Ty> {
+        if name == "prototype" {
+            return Some(self.classes[class].ty);
+        }
+        if let Some(object) = self.statics_holder(class) {
+            let object = self.classes[object].ty;
+            return self.value_member_type(object, name);
+        }
+        self.resolve_class(class);
+        let statics = &self.classes[class].statics;
+        let (func, is_getter) = match statics.get(name).copied() {
+            Some(StaticMember::Field { global, .. }) => {
+                let known = self.globals[global.0 as usize].ty;
+                return Some(known.unwrap_or_else(|| self.static_field_ty(class, name, global)));
+            }
+            Some(StaticMember::Method { func, .. }) => (func, false),
+            None => match statics.get(&getter(name)).copied()? {
+                StaticMember::Method { func, .. } => (func, true),
+                StaticMember::Field { .. } => return None,
+            },
+        };
+        let s = self.func_signature(func);
+        match is_getter {
+            true => Some(s.ret),
+            false => Some(Self::value_type(s.params, s.ret, s.rest).0),
+        }
+    }
+
     fn typeof_property(&mut self, name: &str, missing: bool) -> Option<Ty> {
         let (head, member) = name.rsplit_once('.')?;
         let value_ty = |this: &mut Self, b: Option<Binding>| match b {
@@ -418,6 +572,10 @@ impl Checker<'_> {
                 .or_else(|| this.global_type_on_demand(id, false)),
             _ => None,
         };
+        // (`typeof C.s`, `typeof C.prototype`.)
+        if let Some(Binding::Class(c)) = self.module_get(head) {
+            return self.static_member_type(c, member);
+        }
         // (A local's property, `typeof slice.content`, or a property's,
         // `typeof a.b.c`, as well.)
         let mut obj = self.typeof_locals.get(head).copied();
@@ -431,6 +589,9 @@ impl Checker<'_> {
             obj = self.typeof_property(head, missing);
         }
         let obj = obj?;
+        if self.class_index(obj).is_some() {
+            return self.property_of(obj, member, Span::default());
+        }
         // (An object type not yet declared as an interface: its fields.)
         if let Some(t) = self
             .fields_of(obj)
@@ -449,6 +610,48 @@ impl Checker<'_> {
             *r,
             m.rest_methods.contains(member),
         ))
+    }
+
+    /// The type that property or method `name` of a value of type `obj` has
+    /// as a value itself.
+    fn value_member_type(&mut self, obj: Ty, name: &str) -> Option<Ty> {
+        const VALUE: &str = "#value";
+        self.type_in_module(|this, ctx| {
+            let id = ctx.add_local(VALUE, obj);
+            let binding = Binding::Local { id, mutable: false };
+            let scope = ctx.scopes.last_mut().expect("scope");
+            scope.insert(VALUE.to_string(), binding);
+            let span = Span::default();
+            let ident = |name: &str| ast::Ident {
+                name: name.into(),
+                span,
+            };
+            let object = ast::Expr {
+                kind: ast::ExprKind::Ident(ident(VALUE)),
+                span,
+            };
+            let kind = ast::ExprKind::Member {
+                object: Box::new(object),
+                property: ident(name),
+                optional: false,
+            };
+            this.check_expr(ctx, &ast::Expr { kind, span }, None).ty
+        })
+    }
+
+    /// The type that `of` finds in a function of the module's own (`None`
+    /// when it has errors).
+    pub(crate) fn type_in_module(
+        &mut self,
+        of: impl FnOnce(&mut Self, &mut FnCtx) -> Ty,
+    ) -> Option<Ty> {
+        let before = self.diags.len();
+        let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), false, self.globals.len());
+        let mut ty = Ty::Error;
+        self.probe(&mut ctx, None, |this, ctx| ty = of(this, ctx));
+        let failed = self.has_errors_since(before);
+        self.diags.truncate(before);
+        (ty != Ty::Error && !failed).then_some(ty)
     }
 
     /// Resolves the type forms added in M7.7.
@@ -506,6 +709,7 @@ impl Checker<'_> {
                         .chain(rest_elems)
                         .reduce(common_type)
                         .unwrap_or(Ty::Error);
+                    self.variadic_tuples.insert(Ty::array(common));
                     return Ty::array(common);
                 }
                 tuple_type(fixed)
@@ -514,15 +718,12 @@ impl Checker<'_> {
                 let t = self.resolve_type(inner);
                 // The property names of an object type or interface of
                 // properties (as in TypeScript); `string` otherwise.
-                let props_only = t.is_structural()
-                    && self.members_of(t).is_some_and(|m| {
-                        m.ctor.is_none()
-                            && m.generic.is_empty()
-                            && m.methods.iter().all(|f| f.0.is_accessor())
-                    });
-                match self.fields_of(t) {
-                    Some(fields) if props_only && !fields.is_empty() => {
-                        Ty::literal(Ty::Str, fields.into_iter().map(|f| Lit::Str(f.0)).collect())
+                let props_only = (t.is_structural() || self.class_index(t).is_some())
+                    && self.index_type(t).is_none()
+                    && self.ctor_sig_of(t).is_none();
+                match self.property_names(t) {
+                    Some(names) if props_only && !names.is_empty() => {
+                        Ty::literal(Ty::Str, names.into_iter().map(Lit::Str).collect())
                     }
                     _ => Ty::Str,
                 }
@@ -555,7 +756,7 @@ impl Checker<'_> {
                 },
                 Some(Binding::Func(f)) => {
                     // A generic function: its instance for its type
-                    // parameters' constraints (or `unknown`).
+                    // parameters' constraints (or `any`).
                     let f = if self.funcs[f.0 as usize].type_params.is_empty() {
                         f
                     } else {
@@ -593,6 +794,13 @@ impl Checker<'_> {
                     }
                 }
                 Some(Binding::Class(c)) => self.class_typeof(c, name.span),
+                Some(Binding::Enum(e)) => self.enum_object_type(e, name.span),
+                // (Of its functions, once their signatures are declared.)
+                Some(Binding::Namespace(_)) if self.typeof_waits.is_some() => {
+                    self.typeof_later = true;
+                    Ty::Error
+                }
+                Some(b @ Binding::Namespace(_)) => self.namespace_type(b, name),
                 // (A function declared after the one whose signature is
                 // being declared: resolved once all are, see `late_sigs`.)
                 None if self.typeof_waits.is_some()
@@ -634,7 +842,9 @@ impl Checker<'_> {
                                     self.ensure_checked(inst, Some(*span));
                                 }
                                 let info = &self.funcs[inst.0 as usize];
-                                Ty::func(info.params.clone(), info.ret.unwrap_or(Ty::Error))
+                                let ret = info.ret.unwrap_or(Ty::Error);
+                                let params = info.params.clone();
+                                Ty::func_rest(params, ret, self.func_shape(inst).rest)
                             }
                             None => Ty::Error,
                         }
@@ -721,8 +931,11 @@ impl Checker<'_> {
                 // Homomorphic over an array (`{ [P in keyof T]: F<T[P]> }` with
                 // `T = U[]`): an array of `F<U>`, as in TypeScript (`[]`
                 // stays `[]`).
+                // (Over a tuple: a tuple.)
+                let mut source = None;
                 if let (ast::TypeExpr::KeyOf(inner, _), None) = (&**keys, as_name) {
                     let t = self.resolve_type(inner);
+                    source = Some(t);
                     if t == Ty::array(Ty::Never) || t == Ty::Error {
                         return t;
                     }
@@ -741,6 +954,28 @@ impl Checker<'_> {
                     }
                 }
                 let Some(names) = self.key_names(keys) else {
+                    // (`[K in string]`, `[K in `on${string}`]`: an index
+                    // signature.)
+                    let k = self.resolve_type(keys);
+                    let named = |m: &Ty| {
+                        *m == Ty::Str
+                            || m.is_numeric()
+                            || m.literals().is_some()
+                            || self.is_symbol(*m)
+                    };
+                    if as_name.is_none() && k.members().iter().all(named) {
+                        let env = vec![(param.name.clone(), k)];
+                        let v = self.with_type_env(&env, |this| this.resolve_type(value));
+                        return match v {
+                            Ty::Error => v,
+                            _ if *optional == Some(false) => Ty::dict(v.non_null()),
+                            _ if *optional == Some(true) => Ty::dict(Ty::union([v, Ty::Undefined])),
+                            _ => Ty::dict(v),
+                        };
+                    }
+                    if k == Ty::Error {
+                        return k;
+                    }
                     self.error(
                         codes::NOT_IMPLEMENTED,
                         "the keys of a mapped type must be `keyof T` or string literals",
@@ -751,7 +986,8 @@ impl Checker<'_> {
                 let mut fields = Vec::new();
                 for n in names {
                     self.mapped_keys.push((param.name.clone(), n.clone()));
-                    let env = vec![(param.name.clone(), Ty::Str)];
+                    let key = Ty::lit(tsl_hir::Lit::Str(n.as_str().into()));
+                    let env = vec![(param.name.clone(), key)];
                     let target_keys = if let Some(remap) = as_name {
                         let res = self.with_type_env(&env, |this| this.key_names(remap));
                         match res {
@@ -784,7 +1020,24 @@ impl Checker<'_> {
                         fields.push((k, t));
                     }
                 }
-                Ty::object(fields)
+                // (Of an index signature too.)
+                let index = match (source, as_name) {
+                    (Some(t), None) => self.index_type(t),
+                    _ => None,
+                };
+                if index.is_some() {
+                    let env = vec![(param.name.clone(), Ty::Str)];
+                    let v = self.with_type_env(&env, |this| this.resolve_type(value));
+                    return match v {
+                        Ty::Error => v,
+                        _ if *optional == Some(false) => self.indexed_object(fields, v.non_null()),
+                        _ => self.indexed_object(fields, v),
+                    };
+                }
+                match source {
+                    Some(t) => t.object_like(fields),
+                    None => Ty::object(fields),
+                }
             }
             _ => unreachable!("not a type operator"),
         }
@@ -886,6 +1139,15 @@ impl Checker<'_> {
                 return v;
             }
         }
+        // (By a string or number, or `keyof` of a type with an index
+        // signature: any of its properties.)
+        if self.index_type(obj).is_some() {
+            let of_keys = matches!(index, ast::TypeExpr::KeyOf(..));
+            let key = self.resolve_type(index);
+            if of_keys || key == Ty::Str || key == Ty::F64 {
+                return self.index_value(obj);
+            }
+        }
         // (Also a type parameter bound to string literals: `Tokens[K]`.)
         let names = self.key_names(index).or_else(|| {
             let idx = self.resolve_type(index);
@@ -907,6 +1169,14 @@ impl Checker<'_> {
         });
         if let Some(names) = names {
             let Some(fields) = self.fields_of(obj) else {
+                // (`string["length"]`, `T[]["push"]`: of a built-in value.)
+                let members: Option<Vec<Ty>> = names
+                    .iter()
+                    .map(|n| self.value_member_type(obj, n))
+                    .collect();
+                if let Some(members) = members {
+                    return Ty::union(members);
+                }
                 self.error(
                     codes::TYPE_MISMATCH,
                     format!("`{obj}` has no properties"),
@@ -915,9 +1185,13 @@ impl Checker<'_> {
                 return Ty::Error;
             };
             let mut tys = Vec::new();
+            let index = self.index_type(obj);
             for n in names {
-                match fields.iter().find(|f| f.0 == n) {
-                    Some((_, t)) => tys.push(*t),
+                let field = fields.iter().find(|f| f.0 == n).map(|f| f.1);
+                let field = field.or_else(|| self.property_of(obj, &n, span));
+                let field = field.or(index).or_else(|| self.value_member_type(obj, &n));
+                match field.or(index) {
+                    Some(t) => tys.push(t),
                     None => {
                         self.error(
                             codes::NO_PROPERTY,
@@ -935,6 +1209,10 @@ impl Checker<'_> {
             };
         }
         let idx = self.resolve_type(index);
+        // (A value read by a key of any type.)
+        if idx == Ty::Any {
+            return Ty::Any;
+        }
         self.error(
             codes::NOT_IMPLEMENTED,
             format!("indexing type `{obj}` with `{idx}` is not supported"),
@@ -963,8 +1241,9 @@ impl Checker<'_> {
         if let (Some(x), Some(y)) = (self.class_index(a), self.class_index(b)) {
             return self.is_subclass(x, y);
         }
-        // A literal extends its base type.
-        if a != a.widened() && a.widened() == b {
+        // A literal extends its base type, and a union of literals that has
+        // it (one type, `"a" | "b"`).
+        if a.lit_within(b) {
             return true;
         }
         // Arrays and tuples by their elements (`number[] extends readonly
@@ -991,7 +1270,7 @@ impl Checker<'_> {
             }
             return matches!(self.structural_mismatch(a, b), Some(None));
         }
-        false
+        self.function_extends(a, b)
     }
 
     /// Evaluates one branch of `checked extends extends_te ? then : else_`,
@@ -1055,6 +1334,90 @@ impl Checker<'_> {
         self.resolve_type(else_)
     }
 
+    /// Matches the template literal type of `quasis` around `types` against
+    /// `text`: each type takes what is before the next quasi (one character
+    /// before an empty one), the last the rest.
+    fn match_template(
+        &mut self,
+        quasis: &[String],
+        types: &[ast::TypeExpr],
+        text: &str,
+        bindings: &mut tsl_diagnostics::map::HashMap<String, Ty>,
+    ) -> bool {
+        // (A type that is one string, `${D}`: part of the quasis.)
+        let mut parts = vec![quasis.first().cloned().unwrap_or_default()];
+        let mut holes: Vec<(&ast::TypeExpr, Option<Ty>)> = Vec::new();
+        for (i, te) in types.iter().enumerate() {
+            let quasi = quasis.get(i + 1).cloned().unwrap_or_default();
+            let ty = match te {
+                ast::TypeExpr::Infer { constraint, .. } => {
+                    constraint.as_ref().map(|c| self.resolve_type(c))
+                }
+                _ => {
+                    let ty = self.resolve_type(te);
+                    if let Some((_, [Lit::Str(s)])) =
+                        ty.literals().as_ref().map(|l| (l.0, &l.1[..]))
+                    {
+                        let last = parts.last_mut().expect("a part");
+                        last.push_str(s);
+                        last.push_str(&quasi);
+                        continue;
+                    }
+                    Some(ty)
+                }
+            };
+            holes.push((te, ty));
+            parts.push(quasi);
+        }
+        let Some(mut rest) = text.strip_prefix(parts[0].as_str()) else {
+            return false;
+        };
+        let count = holes.len();
+        for (i, (te, bound)) in holes.into_iter().enumerate() {
+            let next = &parts[i + 1];
+            let end = if i + 1 == count {
+                match rest.strip_suffix(next.as_str()) {
+                    Some(taken) => taken.len(),
+                    None => return false,
+                }
+            } else if next.is_empty() {
+                match rest.chars().next() {
+                    Some(c) => c.len_utf8(),
+                    None => return false,
+                }
+            } else {
+                match rest.find(next.as_str()) {
+                    Some(at) => at,
+                    None => return false,
+                }
+            };
+            let taken = &rest[..end];
+            rest = &rest[end + next.len()..];
+            // (`${infer N extends number}`: the number written.)
+            let number = || {
+                let n: f64 = taken.parse().ok()?;
+                (tsl_diagnostics::names::number_text(n) == taken).then(|| Ty::lit(Lit::num(n)))
+            };
+            let found = match bound {
+                Some(t) if t.is_numeric() => number(),
+                Some(Ty::Bool) => match taken {
+                    "true" | "false" => Some(Ty::lit(Lit::Bool(taken == "true"))),
+                    _ => None,
+                },
+                _ => Some(Ty::lit(Lit::Str(taken.to_string()))),
+            };
+            let Some(found) = found else {
+                return false;
+            };
+            if matches!(te, ast::TypeExpr::Infer { .. }) {
+                self.match_infer(te, found, bindings);
+            } else if bound.is_some_and(|b| !self.extends_ty(found, b)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Structurally matches `pattern` (containing `TypeExpr::Infer`) against
     /// concrete type `ty`, populating `bindings`.
     fn match_infer(
@@ -1076,6 +1439,15 @@ impl Checker<'_> {
                     }
                 }
                 true
+            }
+            ast::TypeExpr::TemplateLiteral { quasis, types, .. } => {
+                let Some((_, lits)) = ty.literals() else {
+                    return false;
+                };
+                let [Lit::Str(text)] = &lits[..] else {
+                    return false;
+                };
+                self.match_template(quasis, types, text, bindings)
             }
             ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
                 if let Some(arr_el) = ty.elem() {
@@ -1281,6 +1653,14 @@ impl Checker<'_> {
                                 return false;
                             }
                         }
+                        // (`T extends { [k: string]: infer V }`: the values of
+                        // all of them.)
+                        ast::MemberSig::Index(vt) => {
+                            let values = self.index_value(ty);
+                            if !self.match_infer(vt, values, bindings) {
+                                return false;
+                            }
+                        }
                         _ => return false,
                     }
                 }
@@ -1345,11 +1725,14 @@ impl Checker<'_> {
             .filter(|(t, _)| *t == members[0])
             .map(|(_, n)| n.clone())
             .collect();
+        let fields = self.fields_of(members[0]).unwrap_or_default();
+        names.extend(fields.into_iter().map(|f| f.0));
         names.sort();
+        names.dedup();
         'names: for name in names {
             let mut split: Vec<(Ty, Vec<Const>)> = Vec::new();
             for &m in &members {
-                let Some(values) = self.discriminants.get(&(m, name.clone())) else {
+                let Some(values) = self.discriminant(m, &name) else {
                     continue 'names;
                 };
                 if split
@@ -1358,7 +1741,7 @@ impl Checker<'_> {
                 {
                     continue 'names;
                 }
-                split.push((m, values.clone()));
+                split.push((m, values));
             }
             split.sort_by_key(|(_, vs)| vs.len() > 1);
             return Some((name, split));
@@ -1434,7 +1817,7 @@ impl Checker<'_> {
         let mut kept = Vec::new();
         let mut known = false;
         for m in &members {
-            let keep = match self.discriminants.get(&(*m, name.to_string())) {
+            let keep = match self.discriminant(*m, name) {
                 None => true,
                 Some(values) => {
                     known = true;
@@ -1465,7 +1848,7 @@ impl Checker<'_> {
         if ty.is_union() {
             return self.discriminate(ty, name, value, false);
         }
-        match self.discriminants.get(&(ty, name.to_string())) {
+        match self.discriminant(ty, name) {
             Some(values) if values.len() == 1 && values[0] == *value => Some(Ty::Never),
             _ => None,
         }
@@ -1478,20 +1861,13 @@ impl Checker<'_> {
         if members.len() < 2 {
             return None;
         }
-        let getter = getter(name);
         let mut tys = Vec::new();
         for m in members {
             if !m.is_structural() || m.elem().is_some() || m.dict_value().is_some() {
                 return None;
             }
             let ms = self.members_of(m)?;
-            let t = ms
-                .fields
-                .iter()
-                .find(|f| f.0 == name)
-                .map(|f| f.1)
-                .or_else(|| ms.methods.iter().find(|x| x.0 == getter).map(|x| x.2))?;
-            tys.push(t);
+            tys.push(ms.property(name)?);
         }
         Some(Ty::object(vec![(name.to_string(), Ty::union(tys))]))
     }
@@ -1551,7 +1927,7 @@ impl Checker<'_> {
         args: &[ast::TypeExpr],
     ) -> Option<Ty> {
         // (`Array` is also a value: only a type of that name shadows it.)
-        let shadowed = match self.module_get(&name.name) {
+        let shadowed = match self.type_get(&name.name) {
             Some(Binding::Class(_) | Binding::Interface(_) | Binding::Alias(_)) => true,
             Some(_) => name.name != "Array",
             None => false,
@@ -1576,9 +1952,13 @@ impl Checker<'_> {
             if t == Ty::Error {
                 return Ty::Error;
             }
-            // (`object` has no known properties: `{}`, as in TypeScript.)
+            // (`object` has no known properties: `{}`, as in TypeScript, and
+            // `any` whatever one asks for.)
             if t == Ty::AnyObject {
                 return Ty::object(Vec::new());
+            }
+            if t == Ty::Any {
+                return Ty::dict(Ty::Any);
             }
             // (Over a union, of each member, as TypeScript's homomorphic
             // mapped types: `Partial<A | B>` is `Partial<A> | Partial<B>`;
@@ -1590,10 +1970,10 @@ impl Checker<'_> {
                         out.push(m);
                         continue;
                     }
-                    match this.fields_of(m) {
-                        Some(fields) => out.push(Ty::object(
-                            fields.into_iter().map(|(n, ft)| (n, f(ft))).collect(),
-                        )),
+                    match this.properties_of(m, span) {
+                        Some(fields) => out.push(
+                            m.object_like(fields.into_iter().map(|(n, ft)| (n, f(ft))).collect()),
+                        ),
                         None => {
                             out.clear();
                             break;
@@ -1604,8 +1984,15 @@ impl Checker<'_> {
                     return Ty::union(out);
                 }
             }
-            match this.fields_of(t) {
-                Some(fields) => Ty::object(fields.into_iter().map(|(n, ft)| (n, f(ft))).collect()),
+            let index = this.index_type(t);
+            match this.properties_of(t, span) {
+                Some(fields) => {
+                    let fields = fields.into_iter().map(|(n, ft)| (n, f(ft))).collect();
+                    match index {
+                        Some(index) => this.indexed_object(fields, f(index)),
+                        None => t.object_like(fields),
+                    }
+                }
                 None => {
                     this.error(
                         codes::TYPE_MISMATCH,
@@ -1651,7 +2038,8 @@ impl Checker<'_> {
                     return Some(e);
                 }
                 let t = self.resolve_type(&args[0]);
-                if t.elem().is_some() || t == Ty::Error {
+                // (Assigning to its properties is not refused.)
+                if t.elem().is_some() || t == Ty::Error || self.fields_of(t).is_some() {
                     return Some(t);
                 }
                 map_fields(self, &|t| t)
@@ -1752,7 +2140,14 @@ impl Checker<'_> {
                     );
                     return Some(Ty::Error);
                 };
-                let Some(fields) = self.fields_of(t) else {
+                let pick = name.name == "Pick";
+                if t == Ty::Any {
+                    return Some(match pick {
+                        true => Ty::object(keys.into_iter().map(|k| (k, Ty::Any)).collect()),
+                        false => Ty::dict(Ty::Any),
+                    });
+                }
+                let Some(fields) = self.properties_of(t, span) else {
                     if t != Ty::Error {
                         self.error(
                             codes::TYPE_MISMATCH,
@@ -1762,7 +2157,6 @@ impl Checker<'_> {
                     }
                     return Some(Ty::Error);
                 };
-                let pick = name.name == "Pick";
                 if pick {
                     for k in &keys {
                         if !fields.iter().any(|f| &f.0 == k) {
@@ -1793,6 +2187,11 @@ impl Checker<'_> {
                 }
                 let t = self.resolve_type(&args[0]);
                 let u = self.resolve_type(&args[1]);
+                // (`any extends U ? any : never`: both branches, as in
+                // TypeScript.)
+                if t == Ty::Any {
+                    return Some(Ty::Any);
+                }
                 // (A union of literals of one base is one type: each literal
                 // on its own, `Exclude<"a" | "b" | "c", "c">`.)
                 let members: Vec<Ty> = t
@@ -1823,43 +2222,64 @@ impl Checker<'_> {
 
 /// Whether type expression `te` contains `typeof x`.
 pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
+    any_typeof(te, &mut |_| true)
+}
+
+/// The variables (`x` of `typeof x` and `typeof x.y`) type expression `te`
+/// names.
+pub(crate) fn typeof_names(te: &ast::TypeExpr, out: &mut tsl_diagnostics::map::HashSet<String>) {
+    any_typeof(te, &mut |name| {
+        let head = name.name.split('.').next().unwrap_or(&name.name);
+        out.insert(head.to_string());
+        false
+    });
+}
+
+/// Whether `f` holds for the name of a `typeof x` in type expression `te`.
+fn any_typeof(te: &ast::TypeExpr, f: &mut dyn FnMut(&ast::Ident) -> bool) -> bool {
+    use ast::TypeExpr as T;
     match te {
-        ast::TypeExpr::TypeOf(_) | ast::TypeExpr::TypeOfGeneric { .. } => true,
-        ast::TypeExpr::Named(_) | ast::TypeExpr::Literal(..) | ast::TypeExpr::Internal(..) => false,
-        ast::TypeExpr::Array(e, _)
-        | ast::TypeExpr::ReadonlyArray(e, _)
-        | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
-        ast::TypeExpr::Generic { args, .. }
-        | ast::TypeExpr::Union(args, _)
-        | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
-        ast::TypeExpr::Tuple(elems, _) => elems.iter().any(|e| has_typeof(e.ty())),
-        ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
-            ast::MemberSig::Property { ty, .. } => has_typeof(ty),
+        T::TypeOf(name) => f(name),
+        T::TypeOfGeneric { name, args, .. } => f(name) || args.iter().any(|a| any_typeof(a, f)),
+        T::Named(_) | T::Literal(..) | T::Internal(..) => false,
+        T::Array(e, _) | T::ReadonlyArray(e, _) | T::KeyOf(e, _) => any_typeof(e, f),
+        T::Generic { args, .. } | T::Union(args, _) | T::Intersection(args, _) => {
+            args.iter().any(|a| any_typeof(a, f))
+        }
+        T::Tuple(elems, _) => elems.iter().any(|e| any_typeof(e.ty(), f)),
+        T::Object(members, _) => members.iter().any(|m| match m {
+            ast::MemberSig::Property { ty, .. } | ast::MemberSig::Index(ty) => any_typeof(ty, f),
             ast::MemberSig::Method { params, ret, .. }
             | ast::MemberSig::Ctor { params, ret, .. } => {
-                has_typeof(ret) || params.iter().any(|p| p.ty.as_ref().is_some_and(has_typeof))
+                let mut types = params.iter().filter_map(|p| p.ty.as_ref());
+                any_typeof(ret, f) || types.any(|t| any_typeof(t, f))
             }
         }),
-        ast::TypeExpr::Func { params, ret, .. } | ast::TypeExpr::Ctor { params, ret, .. } => {
-            has_typeof(ret) || params.iter().any(has_typeof)
+        T::Func { params, ret, .. } | T::Ctor { params, ret, .. } => {
+            any_typeof(ret, f) || params.iter().any(|p| any_typeof(p, f))
         }
-        ast::TypeExpr::Index { object, index, .. } => has_typeof(object) || has_typeof(index),
-        ast::TypeExpr::Conditional {
+        T::Index { object, index, .. } => any_typeof(object, f) || any_typeof(index, f),
+        T::Conditional {
             check,
             extends,
             then,
             else_,
             ..
-        } => [check, extends, then, else_].iter().any(|x| has_typeof(x)),
-        ast::TypeExpr::Mapped {
+        } => [check, extends, then, else_]
+            .iter()
+            .any(|x| any_typeof(x, f)),
+        T::Mapped {
             keys,
             as_name,
             value,
             ..
-        } => has_typeof(keys) || as_name.as_deref().is_some_and(has_typeof) || has_typeof(value),
-        ast::TypeExpr::TemplateLiteral { types, .. } => types.iter().any(has_typeof),
-        ast::TypeExpr::Infer { constraint, .. } => constraint.as_deref().is_some_and(has_typeof),
-        ast::TypeExpr::Predicate(p) => p.ty.as_ref().is_some_and(has_typeof),
+        } => [Some(keys), as_name.as_ref(), Some(value)]
+            .into_iter()
+            .flatten()
+            .any(|x| any_typeof(x, f)),
+        T::TemplateLiteral { types, .. } => types.iter().any(|t| any_typeof(t, f)),
+        T::Infer { constraint, .. } => constraint.as_deref().is_some_and(|c| any_typeof(c, f)),
+        T::Predicate(p) => p.ty.as_ref().is_some_and(|t| any_typeof(t, f)),
     }
 }
 
@@ -1890,7 +2310,9 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
         ast::TypeExpr::Object(members, _) => {
             for m in members {
                 match m {
-                    ast::MemberSig::Property { ty, .. } => collect_infer_vars(ty, out),
+                    ast::MemberSig::Property { ty, .. } | ast::MemberSig::Index(ty) => {
+                        collect_infer_vars(ty, out)
+                    }
                     ast::MemberSig::Method { params, ret, .. }
                     | ast::MemberSig::Ctor { params, ret, .. } => {
                         for p in params {

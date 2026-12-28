@@ -647,11 +647,16 @@ impl<'p> Flow<'p> {
                 self.sets.one(Origin::Str)
             }
             Inst::Intrinsic {
-                op: Intrinsic::AnyDefine | Intrinsic::AnyDelete,
+                op: op @ (Intrinsic::AnyDefine | Intrinsic::AnyDelete),
                 args,
                 ..
             } => {
-                self.extend(at(&args[0]));
+                // (A declared property deleted is `undefined`.)
+                if *op == Intrinsic::AnyDelete {
+                    self.rewrite(at(&args[0]));
+                } else {
+                    self.extend(at(&args[0]));
+                }
                 self.lose_all(vars, &args[1..]);
                 Sets::EMPTY
             }
@@ -687,6 +692,7 @@ impl<'p> Flow<'p> {
             } => {
                 if name.is_some_and(|n| prog.strings[n.0 as usize] == crate::DYN_SET_NAME) {
                     self.rewrite(at(callee));
+                    self.rewrite_elems(at(callee), at(args.last().expect("the value")));
                 }
                 self.lose(at(callee));
                 self.lose_all(vars, args);
@@ -818,6 +824,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::StrPadStart
         | I::StrPadEnd
         | I::StrRepeat
+        | I::StrNormalize
         | I::StrReplace
         | I::StrReplaceAll
         | I::StrCompare
@@ -825,6 +832,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::StrFromCodePoint
         | I::NumToString
         | I::NumToFixed
+        | I::NumToExponential
         | I::ParseInt
         | I::ParseFloat
         | I::ConsoleLog
@@ -833,9 +841,17 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::HashStr
         | I::HashRef
         | I::HashValue
+        | I::FnName
+        | I::FnLength
         | I::DateNow
         | I::PerfNow
+        | I::DateLocalOffset
+        | I::Intl
         | I::ArrayReserve
+        | I::ArrayVacate
+        // (The library's functions also have the loop that does the same.)
+        | I::ArrayMove
+        | I::ArrayAppend
         | I::SetLength
         | I::RegexCompile
         | I::RegexReplace => Keeps::Nothing,
@@ -857,7 +873,8 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::BytesElemIndex
         | I::BytesElemSlot => Keeps::Nothing,
         I::AnyKeys
-        | I::OwnKeys
+        | I::AnySymbols
+        | I::ClassNames
         | I::StrSplit
         | I::RegexExec
         | I::RegexExecParts

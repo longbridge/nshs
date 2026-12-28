@@ -258,19 +258,22 @@ pub unsafe fn dict_entries(d: Raw) -> (Raw, Raw) {
 }
 
 impl Heap {
-    /// The keys of `d` in insertion order, as a new `string[]`.
+    /// The keys of `d` in the order of an object's properties, as a new
+    /// `string[]`; those that are symbols if `symbols`.
     ///
     /// # Safety
     ///
     /// `d` must be a live dictionary.
-    pub unsafe fn dict_keys(&mut self, d: Raw) -> Raw {
+    pub unsafe fn dict_keys(&mut self, d: Raw, symbols: bool) -> Raw {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let (keys, _, _) = parts(d);
-            let live: Vec<Raw> = (0..array_len(keys) as i64)
+            let mut live: Vec<Raw> = (0..array_len(keys) as i64)
                 .map(|i| array_get(keys, i).expect("in bounds"))
                 .filter(|k| *k != 0)
+                .filter(|k| symbols || !tsl_diagnostics::names::is_symbol(&crate::str_ref(*k)))
                 .collect();
+            crate::sort_index_names(&mut live, |k| crate::array_index(&crate::str_ref(*k)));
             let out = self.alloc_array(KEYS, live.len() as u32);
             for (i, k) in live.iter().enumerate() {
                 array_set(out, i as i64, *k);

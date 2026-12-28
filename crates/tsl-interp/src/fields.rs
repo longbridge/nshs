@@ -12,7 +12,7 @@ pub(crate) fn itable<'p>(
     obj: Raw,
     first_class: u32,
     iface: u16,
-) -> Option<&'p tsl_bytecode::ITable> {
+) -> Option<tsl_bytecode::Entries<'p>> {
     // SAFETY: interface registers hold live objects.
     let tid = unsafe { type_id_of(obj) };
     let n_classes = prog.classes.len() as u32;
@@ -28,16 +28,15 @@ pub(crate) fn itable<'p>(
         }
         None => return None,
     };
-    let lookup = |row: u32| prog.itable_index.get(row, iface as u32);
+    let lookup = |row: u32| prog.dispatch.itable(row, iface as u32);
     // An array without a row of its own type (used as another array type
     // the checker did not see, e.g. through `any`): the row of its element
     // representation, if all such arrays implement the interface alike.
-    let i = lookup(row).or_else(|| {
+    lookup(row).or_else(|| {
         array_type?;
         // SAFETY: as above.
         lookup(n_classes + tsl_mir::array_row(unsafe { tsl_runtime::array_prim(obj) }))
-    })?;
-    prog.itables.get(i as usize)
+    })
 }
 
 /// Reads member `member` of interface `iface` from `obj` (the interpreter's
@@ -58,7 +57,7 @@ pub(crate) unsafe fn iface_read(
 ) -> Option<Raw> {
     // (No itable: an object an `as` gave the type, read by name.)
     let t = itable(prog, heap, obj, first_class, iface)?;
-    let (off, size, is_ref) = t.fields[member as usize];
+    let (off, size, is_ref) = tsl_runtime::native::field_of(t.field(member as usize));
     if size == 0 {
         return None;
     }
@@ -98,7 +97,7 @@ pub(crate) unsafe fn iface_write(
     let Some(t) = itable(prog, heap, obj, first_class, iface) else {
         return false;
     };
-    let (off, size, is_ref) = t.fields[member as usize];
+    let (off, size, is_ref) = tsl_runtime::native::field_of(t.field(member as usize));
     if size == 0 {
         return false;
     }

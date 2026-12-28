@@ -120,10 +120,10 @@ fn probe_executable_memory() -> bool {
 /// Compiles native code; falls back to interpreting everything when the
 /// JIT is unavailable on this platform or fails.
 #[cfg(feature = "jit")]
-fn compile_native(mir: &tsl_mir::Packed, config: &VmConfig) -> Option<NativeCode> {
+fn compile_native(module: &CompiledModule, config: &VmConfig) -> Option<NativeCode> {
     let select = config.jit_select.as_ref().map(|f| f as tsl_jit::Select<'_>);
     tsl_jit::compile(
-        mir,
+        module.mir.as_ref()?,
         &tsl_interp::helper_table(),
         &tsl_jit::Config {
             select,
@@ -132,13 +132,15 @@ fn compile_native(mir: &tsl_mir::Packed, config: &VmConfig) -> Option<NativeCode
             inline_alloc: !config.gc_stress,
             tier_calls: config.jit_tier_calls,
             loop_rounds: config.jit_loop_rounds,
+            background: config.jit_background && config.jit_lazy && config.jit_tier_calls > 0,
+            places: &module.bytecode.places,
         },
     )
     .ok()
 }
 
 #[cfg(not(feature = "jit"))]
-fn compile_native(_: &tsl_mir::Packed, _: &VmConfig) -> Option<NativeCode> {
+fn compile_native(_: &CompiledModule, _: &VmConfig) -> Option<NativeCode> {
     None
 }
 
@@ -157,9 +159,7 @@ impl Vm {
             ExecMode::Auto => self.config.jit && jit_available(),
             ExecMode::Jit => true,
         };
-        let code = (module.mir.as_ref())
-            .filter(|_| wanted)
-            .and_then(|mir| compile_native(mir, &self.config));
+        let code = (wanted.then(|| compile_native(module, &self.config))).flatten();
         if required && code.is_none() {
             return Err(Error::State(
                 "ExecMode::Jit requested, but module has no MIR or native compilation failed"

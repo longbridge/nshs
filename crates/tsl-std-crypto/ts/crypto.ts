@@ -19,7 +19,7 @@
  */
 
 import * as _crypto from "native:crypto";
-import { Buffer } from "buffer";
+import { Buffer, _bytesOf } from "buffer";
 
 /** RSA padding and PSS salt-length constants exposed on {@link constants}. */
 export interface CryptoConstants {
@@ -167,7 +167,7 @@ export interface PemKeyPairResult {
 }
 
 /** Binary-compatible input accepted by most cryptographic functions. */
-export type BinaryLike = string | Buffer;
+export type BinaryLike = string | ArrayBuffer | ArrayBufferView;
 /** Flexible key input accepted by asymmetric signing, verification, encryption, and key APIs. */
 export type KeyInput = string | Buffer | KeyObject | KeyObjectInput;
 
@@ -175,13 +175,10 @@ function toBytes(data: BinaryLike | KeyObject | null | undefined, encoding?: str
   if (data === null || data === undefined) {
     return [];
   }
-  if (data instanceof Buffer) {
-    return data._raw();
-  }
   if (data instanceof KeyObject) {
     return data._bytes;
   }
-  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._raw();
+  return _bytesOf(data, encoding);
 }
 
 interface ExtractedKey {
@@ -1881,20 +1878,70 @@ export function randomBytes(size: number): Buffer {
  * @example
  * ```ts
  * import { randomFillSync } from "crypto";
- * import { Buffer } from "buffer";
+ * import { Buffer, _bytesOf } from "buffer";
  *
  * const buf = Buffer.alloc(16);
  * randomFillSync(buf, 4, 8);
  * ```
  */
-export function randomFillSync(buffer: Buffer, offset?: number, size?: number): Buffer {
-  const off = offset !== undefined ? Math.trunc(offset) : 0;
-  const len = size !== undefined ? Math.trunc(size) : buffer.length - off;
-  const rnd = _crypto.randomBytes(f64(len));
-  for (let i: number = 0; i < rnd.length && off + f64(i) < buffer.length; i++) {
-    buffer[f64(off) + i] = f64(rnd[i]);
+export function randomFillSync<T extends ArrayBufferView>(buffer: T, offset?: number, size?: number): T {
+  const at = offset !== undefined ? Math.trunc(offset) : 0;
+  if (!(at >= 0 && at <= buffer.byteLength)) {
+    throw new RangeError('The value of "offset" is out of range');
   }
+  const count = size !== undefined ? Math.trunc(size) : buffer.byteLength - at;
+  if (!(count >= 0 && at + count <= buffer.byteLength)) {
+    throw new RangeError('The value of "size + offset" is out of range');
+  }
+  const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + at, count);
+  const random = _crypto.randomBytes(f64(count));
+  for (let i = 0; i < count; i++) bytes[i] = random[i];
   return buffer;
+}
+
+/**
+ * Like {@link randomFillSync}, then calls `callback` (with an error, or `null` and the buffer).
+ *
+ * @param buffer - Target buffer to mutate in place.
+ * @param offset - Starting byte offset (or the callback).
+ * @param size - Number of bytes to write (or the callback).
+ * @param callback - Called once the bytes are written.
+ */
+export function randomFill<T extends ArrayBufferView>(
+  buffer: T,
+  offset: number | ((err: Error | null, buf: T) => void),
+  size?: number | ((err: Error | null, buf: T) => void),
+  callback?: (err: Error | null, buf: T) => void
+): void {
+  const done = typeof offset === "function" ? offset : typeof size === "function" ? size : callback;
+  if (done === undefined) throw new TypeError("Callback required");
+  const at = typeof offset === "number" ? offset : undefined;
+  const count = typeof size === "number" ? size : undefined;
+  setTimeout(() => {
+    try {
+      randomFillSync(buffer, at, count);
+    } catch (e) {
+      done(e, buffer);
+      return;
+    }
+    done(null, buffer);
+  }, 0);
+}
+
+/**
+ * Fills an integer typed array (65536 bytes at most) with random bytes, as Web Crypto's.
+ *
+ * @param array - The array to fill.
+ * @returns `array`.
+ */
+export function getRandomValues<T extends ArrayBufferView>(array: T): T {
+  if (array instanceof Float32Array || array instanceof Float64Array || array instanceof DataView) {
+    throw new TypeError("getRandomValues requires an integer TypedArray");
+  }
+  if (array.byteLength > 65536) {
+    throw new RangeError("The requested length exceeds 65,536 bytes");
+  }
+  return randomFillSync(array);
 }
 
 /**
@@ -1952,7 +1999,7 @@ export function randomInt(min: number, max?: number): number {
  * @example
  * ```ts
  * import { createHmac, timingSafeEqual } from "crypto";
- * import { Buffer } from "buffer";
+ * import { Buffer, _bytesOf } from "buffer";
  *
  * const expected = createHmac("sha256", "secret").update("body").digest();
  * const received = Buffer.from(expected.toString("hex"), "hex");
@@ -1961,8 +2008,8 @@ export function randomInt(min: number, max?: number): number {
  * }
  * ```
  */
-export function timingSafeEqual(a: Buffer, b: Buffer): boolean {
-  return _crypto.timingSafeEqual(a._raw(), b._raw());
+export function timingSafeEqual(a: ArrayBufferView, b: ArrayBufferView): boolean {
+  return _crypto.timingSafeEqual(_bytesOf(a), _bytesOf(b));
 }
 
 /**
@@ -2342,8 +2389,19 @@ class CryptoModule {
   randomBytes(size: number): Buffer {
     return randomBytes(size);
   }
-  randomFillSync(buf: Buffer, off?: number, size?: number): Buffer {
+  randomFillSync<T extends ArrayBufferView>(buf: T, off?: number, size?: number): T {
     return randomFillSync(buf, off, size);
+  }
+  randomFill<T extends ArrayBufferView>(
+    buf: T,
+    off: number | ((err: Error | null, buf: T) => void),
+    size?: number | ((err: Error | null, buf: T) => void),
+    callback?: (err: Error | null, buf: T) => void
+  ): void {
+    randomFill(buf, off, size, callback);
+  }
+  getRandomValues<T extends ArrayBufferView>(array: T): T {
+    return getRandomValues(array);
   }
   randomUUID(): string {
     return randomUUID();
@@ -2351,7 +2409,7 @@ class CryptoModule {
   randomInt(min: number, max?: number): number {
     return randomInt(min, max);
   }
-  timingSafeEqual(a: Buffer, b: Buffer): boolean {
+  timingSafeEqual(a: ArrayBufferView, b: ArrayBufferView): boolean {
     return timingSafeEqual(a, b);
   }
   pbkdf2Sync(p: BinaryLike, s: BinaryLike, it: number, kl: number, d: string): Buffer {

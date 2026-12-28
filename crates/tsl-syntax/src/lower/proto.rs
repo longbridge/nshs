@@ -2,7 +2,7 @@
 
 use oxc_ast::ast as o;
 use oxc_span::GetSpan;
-use tsl_diagnostics::{codes, Diagnostic};
+use tsl_diagnostics::codes;
 
 use super::{function::rest_unrollable, names::well_known_symbol, Lowerer};
 use crate::ast::*;
@@ -76,7 +76,7 @@ pub(super) fn has_this(f: &FnDecl) -> bool {
 
 impl Lowerer {
     /// Marks the functions assigned to prototypes (`X.prototype.m = f;`) as
-    /// methods (`FnDecl::proto`); functions with a `this` parameter must be.
+    /// methods (`FnDecl::proto`).
     pub(super) fn link_proto_aliases(&mut self, items: &mut [Item]) {
         for (name, class, method, span) in std::mem::take(&mut self.proto_aliases) {
             let f = items.iter_mut().find_map(|it| match it {
@@ -91,20 +91,6 @@ impl Lowerer {
                     f.proto = Some((class, method));
                 }
                 None => self.prototype(span),
-            }
-        }
-        for it in items.iter() {
-            if let Item::Function(f) = it {
-                if has_this(f) && f.proto.is_none() {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::NOT_IMPLEMENTED,
-                            "a function with a `this` parameter must be a prototype method"
-                                .to_string(),
-                        )
-                        .with_span(f.name.span),
-                    );
-                }
             }
         }
     }
@@ -152,7 +138,7 @@ impl Lowerer {
         let mut params = vec![self.this_param(f)??];
         params.extend(self.params(&f.params)?);
         let ret = match &f.return_type {
-            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
             None => None,
         };
         let rest_unrollable = params

@@ -290,7 +290,9 @@ mod tests {
                 params: Vec::new(),
                 ret: mir::DynRet::Void,
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: mir::SourceLoc::NONE,
         };

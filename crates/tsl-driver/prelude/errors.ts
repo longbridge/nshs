@@ -92,6 +92,17 @@ class Error {
     }
   }
 
+  /** Whether `value` is an error. */
+  static isError(value: unknown): value is Error {
+    return value instanceof Error;
+  }
+
+  /** How many calls V8's stacks have at most; not used. */
+  static stackTraceLimit: number = 10;
+
+  /** The stack of an error is written when it is thrown. */
+  static captureStackTrace(_error: object, _constructor?: unknown): void {}
+
   /** `name: message` (just one of them when the other is empty). */
   toString(): string {
     if (this.name === "") {

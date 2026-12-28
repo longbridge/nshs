@@ -1,6 +1,6 @@
 //! Assignments, plain and compound, and the places they write.
 
-use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_diagnostics::{codes, names::setter, Diagnostic, Span};
 use tsl_hir as hir;
 use tsl_hir::{ExprKind, Lit, Place, Ty};
 use tsl_syntax::ast;
@@ -10,10 +10,17 @@ use crate::{
     accessor::Write,
     class::StaticMember,
     destructure::e,
+    evolve,
     hir_build::{error_expr, mk, seq},
     narrow::NKey,
     Binding, Checker, FnCtx,
 };
+
+/// `lhs op rhs`.
+fn binary(op: ast::BinaryOp, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> ast::Expr {
+    let (lhs, rhs) = (Box::new(lhs.clone()), Box::new(rhs.clone()));
+    e(ast::ExprKind::Binary { op, lhs, rhs }, span)
+}
 
 impl Checker<'_> {
     /// The type of a computed key `k` with its literal types kept (`c ?
@@ -28,17 +35,15 @@ impl Checker<'_> {
         t
     }
 
-    /// `o[k] = v` with `k` a union of string literals naming properties of
-    /// `o` of one type (`loaded[name] = sound`): `k === "a" ? (o.a = v) :
-    /// ...`, `o` and `k` evaluated once (variables or property reads).
-    pub(super) fn literal_key_assign(
+    /// The names `k` may be and the type of the properties, for `o[k]` with
+    /// `k` a union of string literals naming properties of `o` of one type,
+    /// both read without effects.
+    fn literal_keys(
         &mut self,
         ctx: &mut FnCtx,
         object: &ast::Expr,
         index: &ast::Expr,
-        value: &ast::Expr,
-        span: Span,
-    ) -> Option<hir::Expr> {
+    ) -> Option<(Vec<String>, Ty)> {
         if !crate::defaults::simple_operand(object) || !crate::defaults::simple_operand(index) {
             return None;
         }
@@ -68,9 +73,90 @@ impl Checker<'_> {
             .map(|k| fields.iter().find(|f| f.0 == *k).map(|f| f.1))
             .collect::<Option<_>>()?;
         let t = tys[0];
-        if tys.iter().any(|x| *x != t) {
+        tys.iter().all(|x| *x == t).then_some((keys, t))
+    }
+
+    /// `o[k]` where only the run knows which property of `o` that is, `k` an
+    /// `any` value or one of several names of properties with different types:
+    /// the target `(o as any)[k]`, which checks what is written against the
+    /// property, and the type of the values (`None`: any).
+    fn run_time_key(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+    ) -> Option<(ast::Expr, Option<Ty>)> {
+        let ast::ExprKind::Index {
+            object,
+            index,
+            optional: false,
+        } = &target.kind
+        else {
+            return None;
+        };
+        let (of, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+        if !(of.is_structural() || self.class_index(of).is_some())
+            || of.elem().is_some()
+            || of.dict_value().is_some()
+            || crate::typeops::tuple_elems(of).is_some()
+            || self.index_type(of).is_some()
+        {
             return None;
         }
+        let key = self.key_literal_type(ctx, index);
+        let ty = if key == Ty::Any {
+            None
+        } else {
+            let (_, keys) = key.literals().filter(|k| k.1.len() > 1)?;
+            let fields = self.fields_of(of)?;
+            let of_key = |k: &Lit| match k {
+                Lit::Str(s) => fields.iter().find(|f| f.0 == *s).map(|f| f.1),
+                _ => None,
+            };
+            Some(Ty::union(
+                keys.iter().map(of_key).collect::<Option<Vec<_>>>()?,
+            ))
+        };
+        let any = ast::TypeExpr::Internal(Ty::Any.to_raw(), object.span);
+        let object = e(
+            ast::ExprKind::As {
+                expr: object.clone(),
+                ty: any,
+            },
+            object.span,
+        );
+        let kind = ast::ExprKind::Index {
+            object: Box::new(object),
+            index: index.clone(),
+            optional: false,
+        };
+        Some((e(kind, target.span), ty))
+    }
+
+    /// Whether `target` is an `o[k]` of [`Checker::literal_keys`], which is
+    /// updated as `o[k] = o[k] + v`.
+    fn is_literal_key_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> bool {
+        match &target.kind {
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } => self.literal_keys(ctx, object, index).is_some(),
+            _ => false,
+        }
+    }
+
+    /// `o[k] = v` with `k` a union of string literals naming properties of
+    /// `o` of one type (`loaded[name] = sound`): `k === "a" ? (o.a = v) :
+    /// ...`, `o` and `k` evaluated once (variables or property reads).
+    pub(super) fn literal_key_assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        index: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let (keys, t) = self.literal_keys(ctx, object, index)?;
         let mut stmts = Vec::new();
         let o = self.check_expr(ctx, object, None);
         let o = self.bind_temp(ctx, o, &mut stmts);
@@ -227,12 +313,17 @@ impl Checker<'_> {
         prefix: bool,
         span: Span,
     ) -> hir::Expr {
-        if let Some(t) = self.ns_rewrite(ctx, target) {
+        let global = self.global_target(ctx, target);
+        if let Some(t) = global.or_else(|| self.ns_rewrite(ctx, target)) {
             return self.update(ctx, &t, increment, prefix, span);
+        }
+        if self.is_literal_key_target(ctx, target) {
+            return self.update_by_assign(ctx, target, target, increment, prefix, span);
         }
         if let ast::ExprKind::Ident(id) = &target.kind {
             if self.resolve_name(ctx, &id.name).is_none() {
-                if let Some((get_f, set_f, elem_ty)) = self.captured_by_class_mut(ctx, &id.name) {
+                if let Some((of, get_f, set_f, elem_ty)) = self.captured_by_class_mut(ctx, &id.name)
+                {
                     if !elem_ty.is_numeric() && elem_ty != Ty::Error {
                         self.error(
                             codes::BAD_OPERANDS,
@@ -247,7 +338,7 @@ impl Checker<'_> {
                             optional: false,
                             callee: Box::new(e(
                                 ast::ExprKind::Member {
-                                    object: Box::new(e(ast::ExprKind::This, span)),
+                                    object: Box::new(e(of.clone(), span)),
                                     property: ast::Ident { name: get_f, span },
                                     optional: false,
                                 },
@@ -286,7 +377,7 @@ impl Checker<'_> {
                             optional: false,
                             callee: Box::new(e(
                                 ast::ExprKind::Member {
-                                    object: Box::new(e(ast::ExprKind::This, span)),
+                                    object: Box::new(e(of.clone(), span)),
                                     property: ast::Ident { name: set_f, span },
                                     optional: false,
                                 },
@@ -305,50 +396,22 @@ impl Checker<'_> {
             }
         }
         let mut stmts = Vec::new();
+        if let Some((target, _)) = self.union_target(ctx, target, &mut stmts) {
+            let value = self.update(ctx, &target, increment, prefix, span);
+            self.forget_target(ctx, &target);
+            let ty = value.ty;
+            return seq(stmts, value, ty, span);
+        }
         if let Some(target) = self.once(ctx, target, &mut stmts) {
             let value = self.update(ctx, &target, increment, prefix, span);
             let ty = value.ty;
             return seq(stmts, value, ty, span);
         }
         if self.is_dict_entry(ctx, target) {
-            // `d[k]++`: `d[k] = d[k] + 1`.
-            let cur = self.check_expr(ctx, target, None);
-            let ty = cur.ty;
-            if !ty.is_numeric() {
-                if ty != Ty::Error {
-                    self.error(
-                        codes::BAD_OPERANDS,
-                        format!("`++`/`--` needs a numeric variable, found `{ty}`"),
-                        target.span,
-                    );
-                }
-                return error_expr(span);
-            }
-            let old = self.bind_temp(ctx, cur, &mut stmts);
-            let next = e(
-                ast::ExprKind::Binary {
-                    op: if increment {
-                        ast::BinaryOp::Add
-                    } else {
-                        ast::BinaryOp::Sub
-                    },
-                    lhs: Box::new(old.clone()),
-                    rhs: Box::new(e(
-                        ast::ExprKind::Number {
-                            value: 1.0,
-                            is_int: true,
-                        },
-                        span,
-                    )),
-                },
-                span,
-            );
-            let next = self.check_expr_coerce(ctx, &next, ty);
-            let next = self.bind_temp(ctx, next, &mut stmts);
-            let set = self.assign(ctx, None, target, &next, span);
-            stmts.push(hir::Stmt::Expr(set));
-            let res = self.check_expr(ctx, if prefix { &next } else { &old }, None);
-            return seq(stmts, res, ty, span);
+            return self.update_by_assign(ctx, target, target, increment, prefix, span);
+        }
+        if let Some((target, _)) = self.run_time_key(ctx, target) {
+            return self.update(ctx, &target, increment, prefix, span);
         }
         let write = Write::Update { increment, prefix };
         if let Some(e) = self.any_compound(ctx, target, write, span) {
@@ -357,12 +420,20 @@ impl Checker<'_> {
         if let Some(e) = self.index_op_write(ctx, target, write, span) {
             return e;
         }
+        if self.narrowed_property(ctx, target) {
+            return self.update_by_assign(ctx, target, target, increment, prefix, span);
+        }
         if let Some(e) = self.accessor_write(ctx, target, write, span) {
+            self.forget_target(ctx, target);
             return e;
         }
         let Some((place, ty)) = self.place(ctx, target) else {
             return error_expr(span);
         };
+        if self.reads_narrowed(ctx, target, ty) {
+            return self.update_by_assign(ctx, target, target, increment, prefix, span);
+        }
+        self.forget_target(ctx, target);
         if !ty.is_numeric() && ty != Ty::Error {
             return self.operator_update(ctx, place, ty, increment, prefix, target.span, span);
         }
@@ -375,6 +446,113 @@ impl Checker<'_> {
             ty,
             span,
         )
+    }
+
+    /// `x!++`: `x = x! + 1`.
+    pub(crate) fn update_asserted(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        increment: bool,
+        prefix: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        let once = self.once(ctx, target, &mut stmts);
+        let target = once.as_ref().unwrap_or(target);
+        let read = e(ast::ExprKind::NonNull(Box::new(target.clone())), span);
+        let value = self.update_by_assign(ctx, target, &read, increment, prefix, span);
+        let ty = value.ty;
+        seq(stmts, value, ty, span)
+    }
+
+    /// `x++` as `x = x + 1`, with `read` what reads `x`: of an entry of a
+    /// dictionary, or a variable or property read at another type than it
+    /// is written.
+    fn update_by_assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        read: &ast::Expr,
+        increment: bool,
+        prefix: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        let mut cur = self.check_expr(ctx, read, None);
+        if cur.ty == Ty::Any {
+            let number = crate::prelude::PreludeFn::ToNumber;
+            cur = self.call_prelude_fn_hir(number, &[], vec![cur], span);
+        }
+        let ty = cur.ty;
+        if !ty.is_numeric() && ty != Ty::Any {
+            if ty != Ty::Error {
+                self.error(
+                    codes::BAD_OPERANDS,
+                    format!("`++`/`--` needs a numeric variable, found `{ty}`"),
+                    target.span,
+                );
+            }
+            return error_expr(span);
+        }
+        let old = self.bind_temp(ctx, cur, &mut stmts);
+        let next = e(
+            ast::ExprKind::Binary {
+                op: if increment {
+                    ast::BinaryOp::Add
+                } else {
+                    ast::BinaryOp::Sub
+                },
+                lhs: Box::new(old.clone()),
+                rhs: Box::new(e(
+                    ast::ExprKind::Number {
+                        value: 1.0,
+                        is_int: true,
+                    },
+                    span,
+                )),
+            },
+            span,
+        );
+        let next = self.check_expr_coerce(ctx, &next, ty);
+        let next = self.bind_temp(ctx, next, &mut stmts);
+        let set = self.assign(ctx, None, target, &next, span);
+        stmts.push(hir::Stmt::Expr(set));
+        let res = self.check_expr(ctx, if prefix { &next } else { &old }, None);
+        seq(stmts, res, ty, span)
+    }
+
+    /// Whether `target` is a property known not to be `null` / `undefined`
+    /// here, though it may hold them.
+    fn narrowed_property(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> bool {
+        let (key, known) = match self.path_of(ctx, target) {
+            Some((key @ NKey::Field(..), t)) if ctx.narrow.contains_key(&key) => (key, t),
+            _ => return false,
+        };
+        let fact = ctx.narrow.remove(&key);
+        let declared = self.path_of(ctx, target);
+        ctx.narrow.extend(fact.map(|t| (key, t)));
+        !known.is_nullable() && declared.is_some_and(|(_, t)| t.is_nullable())
+    }
+
+    /// Whether `target`, a variable or property of declared type `ty`, is
+    /// read as a type without the `null` / `undefined` it may hold: narrowed
+    /// (`let x: number | null`, after `x != null`), or declared so again by
+    /// a subclass.
+    fn reads_narrowed(&mut self, ctx: &mut FnCtx, target: &ast::Expr, ty: Ty) -> bool {
+        ty.is_nullable()
+            && matches!(
+                target.kind,
+                ast::ExprKind::Ident(_)
+                    | ast::ExprKind::Member {
+                        optional: false,
+                        ..
+                    }
+            )
+            && self.path_of(ctx, target).is_some_and(|(key, t)| {
+                let t = ctx.narrow.get(&key).copied().unwrap_or(t);
+                t != ty && !t.is_nullable()
+            })
     }
 
     /// Resolves an assignable name.
@@ -397,9 +575,7 @@ impl Checker<'_> {
                             name: prop_name,
                             span: index.span,
                         };
-                        let place = self.member_place(ctx, object, &prop, target.span);
-                        self.forget_field(ctx, &prop.name);
-                        return place;
+                        return self.member_place(ctx, object, &prop, target.span);
                     }
                 }
             }
@@ -410,9 +586,7 @@ impl Checker<'_> {
                         name: prop_name,
                         span: index.span,
                     };
-                    let place = self.member_place(ctx, object, &prop, target.span);
-                    self.forget_field(ctx, &prop.name);
-                    return place;
+                    return self.member_place(ctx, object, &prop, target.span);
                 }
             }
             let idx = self.check_index(ctx, index);
@@ -473,9 +647,7 @@ impl Checker<'_> {
             object, property, ..
         } = &target.kind
         {
-            let place = self.member_place(ctx, object, property, target.span);
-            self.forget_field(ctx, &property.name);
-            return place;
+            return self.member_place(ctx, object, property, target.span);
         }
         let ast::ExprKind::Ident(id) = &target.kind else {
             self.error(
@@ -554,6 +726,19 @@ impl Checker<'_> {
         );
     }
 
+    /// `target` when it is of the global object (`globalThis.x`, or an `x`
+    /// that `declare global` declares).
+    fn global_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<ast::Expr> {
+        if let ast::ExprKind::Ident(id) = &target.kind {
+            let declared = self.module.global.vars.iter().any(|v| v.0 == id.name);
+            if !declared || self.resolve_name(ctx, &id.name).is_some() {
+                return None;
+            }
+            return self.global_var_named(id, true);
+        }
+        self.strip_global_this(ctx, target, true)
+    }
+
     pub(crate) fn assign(
         &mut self,
         ctx: &mut FnCtx,
@@ -562,7 +747,8 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
-        if let Some(t) = self.ns_rewrite(ctx, target) {
+        let global = self.global_target(ctx, target);
+        if let Some(t) = global.or_else(|| self.ns_rewrite(ctx, target)) {
             return self.assign(ctx, op, &t, value, span);
         }
         if op.is_some() {
@@ -572,6 +758,9 @@ impl Checker<'_> {
                 let ty = value.ty;
                 return seq(stmts, value, ty, span);
             }
+        }
+        if let Some(e) = self.union_assign(ctx, op, target, value, span) {
+            return e;
         }
         let op = match op {
             Some(ast::AssignOp::Logical(op)) => {
@@ -583,6 +772,11 @@ impl Checker<'_> {
                     },
                     span,
                 );
+                return self.assign(ctx, None, target, &value, span);
+            }
+            Some(ast::AssignOp::Asserted(op)) => {
+                let read = e(ast::ExprKind::NonNull(Box::new(target.clone())), span);
+                let value = binary(op, &read, value, span);
                 return self.assign(ctx, None, target, &value, span);
             }
             Some(ast::AssignOp::Binary(op)) => Some(op),
@@ -601,10 +795,34 @@ impl Checker<'_> {
                 return e;
             }
         }
+        if let Some(op) = op.filter(|_| self.is_literal_key_target(ctx, target)) {
+            let value = binary(op, target, value, span);
+            return self.assign(ctx, None, target, &value, span);
+        }
+        if let Some((place, ty)) = self.run_time_key(ctx, target) {
+            let mut stmts = Vec::new();
+            let value = match (&value.kind, ty.filter(|_| op.is_none())) {
+                // (`o[k] ??= v`: `v` is for the property `k` names.)
+                (ast::ExprKind::Logical { op, lhs, rhs }, _) if lhs.span == target.span => {
+                    let (op, lhs, rhs) = (*op, Box::new(place.clone()), rhs.clone());
+                    e(ast::ExprKind::Logical { op, lhs, rhs }, value.span)
+                }
+                (_, Some(ty)) => {
+                    let value = self.check_expr_coerce(ctx, value, ty);
+                    self.bind_temp(ctx, value, &mut stmts)
+                }
+                _ => value.clone(),
+            };
+            let op = op.map(ast::AssignOp::Binary);
+            let value = self.assign(ctx, op, &place, &value, span);
+            let ty = value.ty;
+            return seq(stmts, value, ty, span);
+        }
         // Mutably captured variable inside a local class (`x = v` / `x += v`).
         if let ast::ExprKind::Ident(id) = &target.kind {
             if self.resolve_name(ctx, &id.name).is_none() {
-                if let Some((get_f, set_f, elem_ty)) = self.captured_by_class_mut(ctx, &id.name) {
+                if let Some((of, get_f, set_f, elem_ty)) = self.captured_by_class_mut(ctx, &id.name)
+                {
                     let rhs_ast = match op {
                         Some(bop) => {
                             let get_call = e(
@@ -612,7 +830,7 @@ impl Checker<'_> {
                                     optional: false,
                                     callee: Box::new(e(
                                         ast::ExprKind::Member {
-                                            object: Box::new(e(ast::ExprKind::This, span)),
+                                            object: Box::new(e(of.clone(), span)),
                                             property: ast::Ident { name: get_f, span },
                                             optional: false,
                                         },
@@ -642,7 +860,7 @@ impl Checker<'_> {
                             optional: false,
                             callee: Box::new(e(
                                 ast::ExprKind::Member {
-                                    object: Box::new(e(ast::ExprKind::This, span)),
+                                    object: Box::new(e(of.clone(), span)),
                                     property: ast::Ident { name: set_f, span },
                                     optional: false,
                                 },
@@ -661,14 +879,7 @@ impl Checker<'_> {
             }
         }
         if let Some(op) = op.filter(|_| self.is_dict_entry(ctx, target)) {
-            let next = e(
-                ast::ExprKind::Binary {
-                    op,
-                    lhs: Box::new(target.clone()),
-                    rhs: Box::new(value.clone()),
-                },
-                span,
-            );
+            let next = binary(op, target, value, span);
             return self.assign(ctx, None, target, &next, span);
         }
         if let Some(e) = self.any_compound(ctx, target, Write::Assign(op, value), span) {
@@ -677,7 +888,12 @@ impl Checker<'_> {
         if let Some(e) = self.index_op_write(ctx, target, Write::Assign(op, value), span) {
             return e;
         }
+        if let Some(op) = op.filter(|_| self.narrowed_property(ctx, target)) {
+            let next = binary(op, target, value, span);
+            return self.assign(ctx, None, target, &next, span);
+        }
         if let Some(e) = self.accessor_write(ctx, target, Write::Assign(op, value), span) {
+            self.property_written(ctx, target, e.ty);
             return e;
         }
         // `d[k] = value` / `d.k = value` on a dictionary.
@@ -721,6 +937,11 @@ impl Checker<'_> {
                 }
             }
         }
+        if op.is_none() {
+            if let Some(e) = self.index_write(ctx, target, value, span) {
+                return e;
+            }
+        }
         // `a.name = value` / `a[k] = value` on an `any` value: written at
         // run time (P2001; design doc 11.17).
         if op.is_none() {
@@ -742,9 +963,18 @@ impl Checker<'_> {
                     let obj = self.check_expr(ctx, object, None);
                     let key = match key {
                         Err(p) => Self::str_const(&p.name, p.span),
-                        Ok(i) => self.check_expr(ctx, i, None),
+                        Ok(i) => {
+                            let key = self.check_expr(ctx, i, None);
+                            self.runtime_key(key)
+                        }
                     };
+                    let literal = matches!(
+                        value.kind,
+                        ast::ExprKind::Array(_) | ast::ExprKind::Object(_)
+                    );
+                    let outer = std::mem::replace(&mut self.literal_to_any, literal);
                     let value = self.check_expr(ctx, value, None);
+                    self.literal_to_any = outer;
                     self.perf(
                         codes::PERF_ANY_ACCESS,
                         "property of an `any` value written at run time".into(),
@@ -836,21 +1066,31 @@ impl Checker<'_> {
                 Place::Capture(i) | Place::CaptureBox(i) => Some(NKey::Capture(*i)),
                 // `this.p = v` narrows `this.p` (as `this.p !== undefined`
                 // does).
-                // (Not in the steps of a generator or async function: its
-                // fields change while it is suspended.)
-                Place::Field { .. } | Place::IfaceField { .. } if ctx.resumable.is_none() => self
-                    .path_of(ctx, target)
-                    .map(|(k, _)| k)
-                    .filter(|k| matches!(k, NKey::Field(..))),
+                // (Reads check it, as other code may change it, also while
+                // a generator or async function is suspended. The object of
+                // a generator itself changes then.)
+                Place::Field { .. } | Place::IfaceField { .. }
+                    if !crate::generator::is_state(target) =>
+                {
+                    self.path_of(ctx, target)
+                        .map(|(k, _)| k)
+                        .filter(|k| matches!(k, NKey::Field(..)))
+                }
                 _ => None,
             };
-            if let Place::Local(l) = &place {
-                ctx.narrow.remove(&NKey::Unassigned(*l));
+            let slot = match &place {
+                Place::Local(l) => Some(evolve::Slot::Local(*l)),
+                Place::Global(g) => Some(evolve::Slot::Global(*g)),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                ctx.narrow.remove(&NKey::Unassigned(slot));
             }
             // (A local closures assign keeps no narrowing from an
             // assignment: any call may change it.)
             let closure_assigned = matches!(&place, Place::Local(_))
                 && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.closure_assigned.contains(&id.name));
+            self.forget_target(ctx, target);
             let mut narrowed = None;
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
@@ -881,25 +1121,13 @@ impl Checker<'_> {
             self.check_expr(ctx, value, None);
             return error_expr(span);
         }
-        // `x op= v` on a variable narrowed from a nullable declared type
-        // (`let x: number | null`, after `x != null`): `x = x op v`, read
-        // at its narrowed type as in TypeScript.
-        if matches!(&target.kind, ast::ExprKind::Ident(_))
-            && ty.is_nullable()
-            && self
-                .path_of(ctx, target)
-                .is_some_and(|(_, t)| t != ty && !t.is_nullable())
-        {
-            let next = e(
-                ast::ExprKind::Binary {
-                    op,
-                    lhs: Box::new(target.clone()),
-                    rhs: Box::new(value.clone()),
-                },
-                span,
-            );
+        // `x op= v`, read at its narrowed type as in TypeScript: `x = x op
+        // v`.
+        if self.reads_narrowed(ctx, target, ty) {
+            let next = binary(op, target, value, span);
             return self.assign(ctx, None, target, &next, span);
         }
+        self.forget_target(ctx, target);
         // `b op= v` with `b` of a class implementing `op`.
         if crate::operator::binary_key(op).is_some_and(|k| self.class_op(ty, k, 1).is_some()) {
             return self.operator_compound(ctx, place, ty, op, value, span);
@@ -933,6 +1161,181 @@ impl Checker<'_> {
         )
     }
 
+    /// `u.p = v` and `u.p op= v` where `u` is of one of several object
+    /// types (see [`Self::union_target`]).
+    fn union_assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: Option<ast::AssignOp>,
+        target: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let mut stmts = Vec::new();
+        let (place, _) = self.union_target(ctx, target, &mut stmts)?;
+        let value = self.assign(ctx, op, &place, value, span);
+        self.property_written(ctx, target, value.ty);
+        let ty = value.ty;
+        Some(seq(stmts, value, ty, span))
+    }
+
+    /// `delete o.p`, `p` an optional property of an object type or class
+    /// (or of each member of a union of them): of the object at run time,
+    /// which then does not have the property.
+    pub(super) fn delete_property(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &target.kind
+        else {
+            return None;
+        };
+        let of = self.object_ty(ctx, object)?;
+        for m in of.members() {
+            let ty = self.written_property(ctx, m, property)?;
+            if !(ty == Ty::Error || ty.has_member(Ty::Undefined)) {
+                return None;
+            }
+        }
+        let object = self.check_expr(ctx, object, None);
+        self.forget_target(ctx, target);
+        if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, target) {
+            ctx.narrow.insert(key, Ty::Undefined);
+        }
+        let args = vec![object, Self::str_const(&property.name, property.span)];
+        Some(self.intrinsic(hir::Intrinsic::AnyDelete, args, Ty::Bool, span))
+    }
+
+    /// Property `target` got a value of type `value`, which it now has, as
+    /// in TypeScript.
+    fn property_written(&mut self, ctx: &mut FnCtx, target: &ast::Expr, value: Ty) {
+        self.forget_target(ctx, target);
+        if let Some((key @ NKey::Field(..), declared)) = self.path_of(ctx, target) {
+            if value != declared && self.extends_ty(value, declared) {
+                ctx.narrow.insert(key, value);
+            }
+        }
+    }
+
+    /// Drops what is known of `target`, which is written: of a property,
+    /// through whatever name; of a variable's properties.
+    pub(super) fn forget_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
+        match &target.kind {
+            ast::ExprKind::Member { property, .. } => self.forget_field(ctx, &property.name),
+            ast::ExprKind::Index { index, .. } => {
+                self.forget_elements(ctx);
+                if let Some(name) = self.static_prop_key(ctx, index) {
+                    self.forget_field(ctx, &name);
+                }
+            }
+            ast::ExprKind::Ident(_) => match self.path_of(ctx, target) {
+                Some((NKey::Local(l), _)) => self.forget_local(ctx, l),
+                Some((NKey::Global(g), _)) => self.forget_global(ctx, g),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// `target` when it is a property of a value of a union of object types
+    /// and classes that all have it: the property of the value (moved to
+    /// `stmts`) as an object with only that property, of the type values
+    /// written to it must have, that of each member of the union; with the
+    /// type it is read as.
+    fn union_target(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        stmts: &mut Vec<hir::Stmt>,
+    ) -> Option<(ast::Expr, Ty)> {
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &target.kind
+        else {
+            return None;
+        };
+        let of = self.object_ty(ctx, object).filter(|t| t.is_union())?;
+        let types: Vec<Ty> = (of.members().into_iter())
+            .map(|m| self.written_property(ctx, m, property))
+            .collect::<Option<_>>()?;
+        let declared = Ty::union(types.iter().copied());
+        let fits = |m: &Ty| {
+            let within = |t: &Ty| t.members().iter().any(|n| m == n || m.lit_within(*n));
+            types.iter().all(within)
+        };
+        let written = Ty::union(declared.members().into_iter().filter(fits));
+        if written == Ty::Never {
+            return None;
+        }
+        let view = Ty::object(vec![(property.name.clone(), written)]);
+        let mut value = self.check_expr(ctx, object, None);
+        if self.retypes_to(value.ty, view) {
+            value = self.coerce(value, view);
+        } else {
+            self.perf(
+                codes::PERF_OPEN_IFACE,
+                format!(
+                    "property `{}` of `{}` is written by name at run time",
+                    property.name, value.ty
+                ),
+                target.span,
+                "narrow the value first (`in`, a discriminant)",
+            );
+            self.open_ifaces_of(&[view]);
+            value.ty = view;
+        }
+        let object = Box::new(self.bind_temp(ctx, value, stmts));
+        let place = ast::ExprKind::Member {
+            object,
+            property: property.clone(),
+            optional: false,
+        };
+        Some((e(place, target.span), declared))
+    }
+
+    /// The type of property `property` of objects of type `of` when it can be
+    /// written (one that cannot is reported).
+    fn written_property(&mut self, ctx: &FnCtx, of: Ty, property: &ast::Ident) -> Option<Ty> {
+        let (ty, readonly) = if let Some(class) = self.class_index(of) {
+            let setter = setter(&property.name);
+            match self.classes[class].field(&property.name) {
+                Some((_, f)) => {
+                    let (ty, readonly, access, owner) = (f.ty, f.readonly, f.access, f.owner);
+                    self.check_access(ctx, access, owner, &property.name, property.span);
+                    (ty, readonly)
+                }
+                None => {
+                    let set = self.classes[class].method(&setter)?.func;
+                    (*self.funcs[set.0 as usize].params.last()?, false)
+                }
+            }
+        } else if of.is_structural() && of.elem().is_none() && of.dict_value().is_none() {
+            let members = self.members_of(of)?;
+            let setter = setter(&property.name);
+            match members.fields.iter().find(|f| f.0 == property.name) {
+                Some(f) => (f.1, f.2),
+                None => {
+                    let set = members.methods.iter().find(|m| m.0 == setter)?;
+                    (*set.1.first()?, false)
+                }
+            }
+        } else {
+            return None;
+        };
+        if readonly {
+            self.readonly(property);
+        }
+        Some(ty)
+    }
+
     /// `target`, to be read and then written, with what must run only once
     /// for it moved to `stmts`: its object, unless a path names it, and its
     /// key. `None` when there is nothing to move.
@@ -945,7 +1348,7 @@ impl Checker<'_> {
         use ast::ExprKind as E;
         fn no_effects(key: &ast::Expr) -> bool {
             match &key.kind {
-                E::Ident(_) | E::This | E::Str(_) | E::Number { .. } => true,
+                E::Ident(_) | E::This | E::Super | E::Str(_) | E::Number { .. } => true,
                 E::Unary { expr, .. } | E::NonNull(expr) | E::As { expr, .. } => no_effects(expr),
                 E::Binary { lhs, rhs, .. } => no_effects(lhs) && no_effects(rhs),
                 E::Template { exprs, .. } => exprs.iter().all(no_effects),
@@ -967,7 +1370,7 @@ impl Checker<'_> {
         };
         let key_once = key.is_some_and(|k| !no_effects(k));
         let object_once = match (&object.kind, self.path_of(ctx, object)) {
-            (E::This, _) => false,
+            (E::This | E::Super, _) => false,
             // (A name that is no variable: a class.)
             (E::Ident(_), path) => key_once && path.is_some(),
             (_, path) => key_once || path.is_none(),
@@ -993,13 +1396,13 @@ impl Checker<'_> {
     }
 
     /// The type of the object of an assignment's target, when it is a value.
-    fn object_ty(&mut self, ctx: &mut FnCtx, object: &ast::Expr) -> Option<Ty> {
+    pub(super) fn object_ty(&mut self, ctx: &mut FnCtx, object: &ast::Expr) -> Option<Ty> {
         if let Some((_, t)) = self.path_of(ctx, object) {
             return Some(t);
         }
         let is_value = match &object.kind {
             // (`this`, a class or a namespace, and a member of one.)
-            ast::ExprKind::Ident(_) | ast::ExprKind::This => false,
+            ast::ExprKind::Ident(_) | ast::ExprKind::This | ast::ExprKind::Super => false,
             ast::ExprKind::Member { object, .. } => self.object_ty(ctx, object).is_some(),
             _ => true,
         };
@@ -1023,6 +1426,7 @@ impl Checker<'_> {
             return false;
         };
         (self.path_of(ctx, object)).is_some_and(|(_, t)| t.dict_value().is_some())
+            || self.is_index_entry(ctx, target)
     }
 
     /// Assignable member: an instance field or a static field.
@@ -1087,11 +1491,12 @@ impl Checker<'_> {
             return None;
         };
         let (ty, readonly, access, owner) = (f.ty, f.readonly, f.access, f.owner);
+        let set_by = f.set_by;
         self.check_access(ctx, access, owner, &property.name, property.span);
         if readonly {
             // Readonly fields may only be assigned through `this` in a
             // constructor of the declaring class.
-            let in_own_ctor = ctx.in_ctor && ctx.this_class == Some(owner);
+            let in_own_ctor = ctx.in_ctor && ctx.this_class == Some(set_by);
             if !(in_own_ctor && matches!(object.kind, ast::ExprKind::This)) {
                 self.readonly(property);
                 return None;

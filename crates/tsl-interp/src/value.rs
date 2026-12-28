@@ -53,7 +53,7 @@ pub(crate) fn typeof_tag(
         ValueKind::Object(t) if t >= first_class => {
             let class = prog.class_of_type(t, first_class);
             match class.map(|c| c.kind) {
-                Some(ClassKind::ClassValue) => "function",
+                Some(ClassKind::ClassValue | ClassKind::Function) => "function",
                 // The prelude's classes for the `bigint` and `symbol`
                 // primitives.
                 Some(ClassKind::BigInt) => "bigint",
@@ -132,6 +132,11 @@ pub(crate) unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
             // Numbers of different kinds (from `any`) compare by value.
             (ValueKind::Prim(x), ValueKind::Prim(y)) if x != BOOL_TAG && y != BOOL_TAG => {
                 dynamic::to_f64(x, field::<u64>(a, 8)) == dynamic::to_f64(y, field::<u64>(b, 8))
+            }
+            (ValueKind::Object(x), ValueKind::Object(y))
+                if heap.is_closure_type(x) || heap.is_closure_type(y) =>
+            {
+                heap.same_function(a, b)
             }
             _ => false,
         }
@@ -305,13 +310,16 @@ pub(crate) unsafe fn type_test(
             kind == ValueKind::Array
                 && unsafe { tsl_runtime::array_prim(v) } == tsl_runtime::PRIM_REF
         }
+        // SAFETY: as above.
+        TypeTest::PrimArray(p) => {
+            kind == ValueKind::Array && unsafe { tsl_runtime::array_prim(v) } == p.tag()
+        }
         TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
         TypeTest::TypeOf(t) => typeof_tag(prog, first_class, kind, closures) == t.name(),
         TypeTest::FnType(i) => {
             // SAFETY: a closure's word names its function.
             matches!(kind, ValueKind::Object(t) if is_closure(t))
-                && prog.funcs[unsafe { aux_of(v) } as usize]
-                    .dyn_sig
+                && prog.dyn_sigs[unsafe { aux_of(v) } as usize]
                     .types
                     .contains(&i)
         }

@@ -21,9 +21,28 @@
 declare module "native:array" {
   /** Makes room for `capacity` elements in `array` without changing it. */
   export function reserve<T>(array: readonly T[], capacity: number): void;
+  /** Lets go of element `index` of `array`, which is not read again before
+   * it is written. */
+  export function vacate<T>(array: readonly T[], index: number): void;
+  /**
+   * Moves `count` elements of `array` from index `from` on to `to` on, all
+   * of them within its length. False: they have to be written one by one
+   * (to a tuple, each of whose elements has a type of its own).
+   */
+  export function move<T>(array: readonly T[], to: i32, from: i32, count: i32): boolean;
+  /**
+   * Appends the elements `from` to before `end` of `other` to `array`.
+   * False: they have to be pushed one by one (stored in another way).
+   */
+  export function append<T, U>(array: readonly T[], other: readonly U[], from: i32, end: i32): boolean;
 }
 
-import { reserve as __arrayReserve } from "native:array";
+import {
+  append as __arrayAppend,
+  move as __arrayMove,
+  reserve as __arrayReserve,
+  vacate as __arrayVacate,
+} from "native:array";
 
 /**
  * A relative index (truncated; negative: from the end), clamped to
@@ -420,8 +439,10 @@ Array.prototype.concat = function <T, U extends readonly unknown[] | []>(
 /** Appends `v` to `out`: its elements if it is an array, else itself. */
 function __concatAdd<T, V>(out: T[], v: V): i32 {
   if (Array.isArray(v)) {
-    for (const x of v) {
-      out.push(x);
+    if (!__arrayAppend(out, v, 0, v.length)) {
+      for (const x of v) {
+        out.push(x);
+      }
     }
   } else {
     out.push(v);
@@ -434,8 +455,10 @@ Array.prototype.slice = function <T>(this: readonly T[], start: number = 0, end:
   const from = __arrayIndex(start, this.length);
   const to = __arrayIndex(end, this.length);
   const out: T[] = [];
-  for (let i: i32 = from; i < to; i++) {
-    out.push(this[i]);
+  if (from < to && !__arrayAppend(out, this, from, to)) {
+    for (let i: i32 = from; i < to; i++) {
+      out.push(this[i]);
+    }
   }
   return out;
 };
@@ -522,8 +545,10 @@ Array.prototype.shift = function <T>(this: T[]): T | undefined {
     return undefined;
   }
   const first = this[0];
-  for (let i: i32 = 1; i < this.length; i++) {
-    this[i - 1] = this[i];
+  if (!__arrayMove(this, 0, 1, this.length - 1)) {
+    for (let i: i32 = 1; i < this.length; i++) {
+      this[i - 1] = this[i];
+    }
   }
   this.pop();
   return first;
@@ -539,8 +564,10 @@ Array.prototype.unshift = function <T>(this: T[], ...items: T[]): number {
   for (let i: i32 = 0; i < n; i++) {
     this.push(items[0]);
   }
-  for (let i: i32 = old - 1; i >= 0; i--) {
-    this[i + n] = this[i];
+  if (!__arrayMove(this, n, 0, old)) {
+    for (let i: i32 = old - 1; i >= 0; i--) {
+      this[i + n] = this[i];
+    }
   }
   for (let i: i32 = 0; i < n; i++) {
     this[i] = items[i];
@@ -562,22 +589,31 @@ Array.prototype.splice = function <T>(
   const from = __arrayIndex(start, len);
   const d = deleteCount !== deleteCount || deleteCount < 0 ? 0 : deleteCount;
   const count: i32 = d < len - from ? i32(d) : len - from;
-  const removed: T[] = [];
-  for (let i: i32 = 0; i < count; i++) {
-    removed.push(this[from + i]);
+  const removed = this.slice(from, from + count);
+  const n = items.length;
+  if (n !== count) {
+    // What follows goes to its new place.
+    for (let i: i32 = count; i < n; i++) {
+      this.push(items[0]);
+    }
+    const tail = len - from - count;
+    if (!__arrayMove(this, from + n, from + count, tail)) {
+      if (n < count) {
+        for (let i: i32 = 0; i < tail; i++) {
+          this[from + n + i] = this[from + count + i];
+        }
+      } else {
+        for (let i: i32 = tail - 1; i >= 0; i--) {
+          this[from + n + i] = this[from + count + i];
+        }
+      }
+    }
+    if (n < count) {
+      this.length = len - count + n;
+    }
   }
-  const tail: T[] = [];
-  for (let i: i32 = from + count; i < len; i++) {
-    tail.push(this[i]);
-  }
-  while (this.length > from) {
-    this.pop();
-  }
-  for (const x of items) {
-    this.push(x);
-  }
-  for (const x of tail) {
-    this.push(x);
+  for (let i: i32 = 0; i < n; i++) {
+    this[from + i] = items[i];
   }
   return removed;
 };
@@ -639,6 +675,18 @@ class __Array {
     return a.includes(x);
   }
 
+  /** `[...out, ...more]` in `out`, with room for `room` elements after. */
+  static append<T>(out: T[], more: readonly T[], room: number): void {
+    if (room > 0) {
+      __arrayReserve(out, out.length + more.length + room);
+    }
+    if (!__arrayAppend(out, more, 0, more.length)) {
+      for (const x of more) {
+        out.push(x);
+      }
+    }
+  }
+
   /** `new Array<T>(n)` / `new Array<T>(n).fill(zero)`, every element `zero`. */
   static newFilled<T>(n: number, zero: T): T[] {
     if (!(n >= 0 && n <= 4294967295 && n === Math.trunc(n))) {
@@ -668,9 +716,9 @@ class __Array {
 }
 
 /** What `Array.from` passes to its function: elements, or `undefined`. */
-type __FromElem<S> = S extends Iterable<infer T> ? T : undefined;
+type __FromElem<S> = unknown extends S ? any : S extends Iterable<infer T> ? T : undefined;
 /** The array part of `T` (`unknown` stays `unknown`). */
-type __ArrayPart<T> = unknown extends T ? T : object extends T ? T : Extract<T, readonly unknown[]>;
+type __ArrayPart<T> = unknown extends T ? any : object extends T ? any : Extract<T, readonly unknown[]>;
 
 /** The static functions of `Array`. */
 namespace Array {

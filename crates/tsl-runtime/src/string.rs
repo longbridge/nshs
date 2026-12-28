@@ -1106,6 +1106,7 @@ mod tests {
         Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            burst_heap: 0,
             incremental: false,
             memory_limit: 0,
             verify: false,

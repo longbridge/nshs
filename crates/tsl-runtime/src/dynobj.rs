@@ -60,6 +60,8 @@ struct Shape {
     parent: u32,
     /// Whether its slots are all data properties that are enumerable.
     plain: bool,
+    /// Whether a name of its properties is an array index.
+    indexed: bool,
     /// Shape after adding a property.
     next: HashMap<String, u32>,
 }
@@ -97,6 +99,7 @@ impl Shapes {
             && ![GETTER_KEY, SETTER_KEY, HIDDEN_KEY]
                 .iter()
                 .any(|p| key.starts_with(p));
+        let indexed = shape.indexed || crate::array_index(key).is_some();
         let mut names = shape.names;
         let own = &self.names[names as usize];
         if own.keys.len() > len as usize {
@@ -119,6 +122,7 @@ impl Shapes {
             len: len + 1,
             parent: from,
             plain,
+            indexed,
             next: HashMap::new(),
         });
         self.list[from as usize].next.insert(key.to_string(), id);
@@ -159,7 +163,8 @@ impl Shapes {
         (get.is_some() || set.is_some()).then_some(DynProp::Accessor { get, set })
     }
 
-    /// The properties of objects of `shape` in the order they were added
+    /// The properties of objects of `shape` in the order JavaScript gives
+    /// them (array indices first, then in the order they were added)
     /// (with `hidden`, also those that are not enumerable).
     pub fn props(&self, shape: u32, hidden: bool) -> Vec<(String, DynProp)> {
         let mut out = Vec::new();
@@ -172,13 +177,21 @@ impl Shapes {
     /// Calls `f` with each of [`Shapes::props`].
     pub fn each_prop(&self, shape: u32, hidden: bool, f: &mut dyn FnMut(&str, DynProp)) {
         let keys = self.keys(shape);
-        if self.list[shape as usize].plain {
-            for (slot, name) in keys.iter().enumerate() {
+        let info = &self.list[shape as usize];
+        let mut order: Vec<usize> = Vec::new();
+        if info.indexed {
+            order.extend(0..keys.len());
+            crate::sort_index_names(&mut order, |&slot| crate::array_index(&keys[slot]));
+        }
+        let place = |i: usize| order.get(i).copied().unwrap_or(i);
+        let slots = (0..keys.len()).map(place).map(|slot| (slot, &keys[slot]));
+        if info.plain {
+            for (slot, name) in slots {
                 f(name, DynProp::Data(slot as u32));
             }
             return;
         }
-        for (slot, k) in keys.iter().enumerate() {
+        for (slot, k) in slots {
             if k.starts_with(HIDDEN_KEY) {
                 continue;
             }
@@ -276,6 +289,23 @@ impl Heap {
     pub unsafe fn dyn_props(&self, obj: Raw, hidden: bool) -> Vec<(String, DynProp)> {
         // SAFETY: guaranteed by the caller.
         self.shapes.props(unsafe { dyn_shape(obj) }, hidden)
+    }
+
+    /// Whether dynamic object `obj` has an enumerable accessor property.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn has_dyn_accessors(&self, obj: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let shape = unsafe { dyn_shape(obj) };
+        let mut found = false;
+        if !self.shapes.list[shape as usize].plain {
+            self.shapes.each_prop(shape, false, &mut |_, p| {
+                found |= matches!(p, DynProp::Accessor { .. });
+            });
+        }
+        found
     }
 
     /// Calls `f` with the name and value of each enumerable data property

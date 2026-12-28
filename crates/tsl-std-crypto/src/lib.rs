@@ -4,19 +4,22 @@ mod aria;
 mod asymmetric;
 mod ciphers;
 mod hashes;
+mod webcrypto;
 
 use tsl_native::{spawn_blocking, ts_module, Extension, HostError, HostModule};
 
 use crate::hashes::HashAlg;
 
 pub const CRYPTO_TS: &str = include_str!("../ts/crypto.ts");
+pub const WEB_CRYPTO_TS: &str = include_str!("../ts/webcrypto.ts");
 
-/// Builds the `tsl-std-crypto` extension (`crypto`).
+/// Builds the `tsl-std-crypto` extension (`crypto`, `crypto/web`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-crypto")
         .requires("buffer")
         .host_module(host_module())
         .ts_module("crypto", CRYPTO_TS)
+        .ts_module("crypto/web", WEB_CRYPTO_TS)
 }
 
 tsl_native::define_extension!(extension());
@@ -475,5 +478,39 @@ mod host_crypto {
         other_pub: &[u8],
     ) -> std::result::Result<Vec<u8>, HostError> {
         asymmetric::ecdh_compute_secret(id, other_pub)
+    }
+
+    /// The numbers of a key in DER (see [`webcrypto::numbers`]).
+    #[ts_fn]
+    pub fn key_numbers(der: &[u8], is_private: bool) -> std::result::Result<Vec<u8>, HostError> {
+        webcrypto::numbers(der, is_private)
+    }
+
+    #[ts_fn]
+    pub fn key_from_numbers(kind: &str, packed: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
+        webcrypto::from_numbers(kind, packed)
+    }
+
+    #[ts_fn]
+    pub fn key_from_point(curve: &str, point: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
+        webcrypto::from_point(curve, point)
+    }
+
+    #[ts_fn]
+    pub async fn generate_rsa(
+        bits: i32,
+        exponent: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        spawn_blocking(move || webcrypto::generate_rsa(bits.max(0) as usize, &exponent)).await
+    }
+
+    #[ts_fn]
+    pub fn aes_ctr(
+        key: &[u8],
+        counter: &[u8],
+        width: i32,
+        data: &[u8],
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        webcrypto::aes_ctr(key, counter, width.max(0) as u32, data)
     }
 }

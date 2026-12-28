@@ -2,7 +2,7 @@
 
 use native::Env;
 use tsl_mir::ElemKind;
-use tsl_runtime::{aux_of, native::VmCtx, str_ref, Heap, Raw, RuntimeError};
+use tsl_runtime::{aux_of, native::VmCtx, str_ref, ErrorKind, Heap, Raw, RuntimeError};
 
 use super::{errors::error_of_object, native};
 use crate::{enter::Unwind, read::ValueRef};
@@ -87,6 +87,20 @@ pub(crate) fn call_host_fn(
     }
 }
 
+thread_local! {
+    /// See [`HostCx::as_current`]; null for none.
+    static CURRENT: std::cell::Cell<*mut VmCtx> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Sets [`CURRENT`] back when dropped (also when a panic unwinds).
+struct Restore(*mut VmCtx);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.set(self.0);
+    }
+}
+
 const _: () = assert!(tsl_mir::UNDEFINED_F64_BITS == tsl_runtime::UNDEFINED_F64);
 
 impl HostCx<'_> {
@@ -98,7 +112,29 @@ impl HostCx<'_> {
         }
     }
 
-    fn env(&mut self) -> &mut Env<'_> {
+    /// Runs `f` with this context the thread's current one, which
+    /// [`HostCx::current`] gives: for code called without the context (a
+    /// trait's method, a destructor).
+    pub fn as_current<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let _restore = Restore(CURRENT.replace(self.ctx));
+        f()
+    }
+
+    /// Runs `f` with the thread's current context ([`HostCx::as_current`]);
+    /// `None` outside of one, and while `f` of another `current` runs (it
+    /// has the context).
+    pub fn current<R>(f: impl FnOnce(&mut HostCx<'_>) -> R) -> Option<R> {
+        let ctx = CURRENT.replace(std::ptr::null_mut());
+        if ctx.is_null() {
+            return None;
+        }
+        // (Set by `as_current`, which holds the context exclusively until
+        // it returns, and taken here, so nothing else uses it meanwhile.)
+        let _restore = Restore(ctx);
+        Some(f(&mut HostCx::new(ctx)))
+    }
+
+    pub(crate) fn env(&mut self) -> &mut Env<'_> {
         // SAFETY: `ctx.env` points to the environment of this call.
         unsafe { native::env(self.ctx) }
     }
@@ -150,17 +186,35 @@ impl HostCx<'_> {
         unsafe {
             let callee = aux_of(closure);
             let r = native::calls::call_func(self.ctx, callee, &all);
-            let c = &mut *self.ctx;
-            c.trace_len = 0;
-            let e = native::env(self.ctx);
-            match e.take_pending(c) {
+            match self.take_pending() {
                 None => Ok(r),
-                Some(Unwind::Error(err)) => Err(err),
-                Some(Unwind::Thrown(exc)) => {
-                    let info = e.vm.prog.errors.as_ref().expect("error classes");
+                Some(
+                    Unwind::Error(RuntimeError {
+                        kind: ErrorKind::Thrown(exc),
+                        ..
+                    })
+                    | Unwind::Thrown(exc),
+                ) => {
+                    let info = self.env().vm.prog.errors.as_ref().expect("error classes");
                     Err(error_of_object(info, exc))
                 }
+                Some(Unwind::Error(err)) => Err(err),
             }
+        }
+    }
+
+    /// The context, for a helper that may run TypeScript code.
+    pub(crate) fn enter(&mut self) -> *mut VmCtx {
+        self.ctx
+    }
+
+    /// What the call of a helper or function left pending, taken.
+    pub(crate) fn take_pending(&mut self) -> Option<Unwind> {
+        // SAFETY: the context of the running VM.
+        unsafe {
+            let c = &mut *self.ctx;
+            c.trace_len = 0;
+            native::env(self.ctx).take_pending(c)
         }
     }
 

@@ -88,7 +88,7 @@ impl<'a> Checker<'a> {
             let has: Vec<&str> = has.split('\u{3}').collect();
             let base = self.resolve_layout_name(iface)?;
             let extra = Ty::from_raw(raw.parse().ok()?);
-            let hir::TyKind::Object(extra) = extra.kind() else {
+            let hir::TyKind::Object(extra, _) = extra.kind() else {
                 return None;
             };
             let members = self.members_of(base)?;
@@ -175,7 +175,7 @@ impl<'a> Checker<'a> {
                     });
                     let has = match t.kind() {
                         _ if !readable => String::new(),
-                        hir::TyKind::Object(fs) => fs
+                        hir::TyKind::Object(fs, _) => fs
                             .into_iter()
                             .map(|f| f.0)
                             .collect::<Vec<_>>()
@@ -274,10 +274,10 @@ impl<'a> Checker<'a> {
                     || m.is_nullish()
                     || m.is_literal()
                     || m.elem().is_some_and(simple)
-                    || matches!(m.kind_ref(), hir::TyKind::Object(fs) if fs.iter().all(|(_, f)| simple(*f)))
+                    || matches!(m.kind_ref(), hir::TyKind::Object(fs, _) if fs.iter().all(|(_, f)| simple(*f)))
             })
         }
-        let hir::TyKind::Object(fields) = own.kind() else {
+        let hir::TyKind::Object(fields, _) = own.kind() else {
             return None;
         };
         let want = self.members_of(iface)?;

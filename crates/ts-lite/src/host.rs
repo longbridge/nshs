@@ -41,7 +41,7 @@ pub struct HostModule {
     pub(crate) classes: Vec<crate::class::HostClassDef>,
     /// When `Some`, this module is private and may only be imported by the
     /// listed virtual TypeScript module names.
-    pub(crate) allowed_importers: Option<Vec<String>>,
+    pub(crate) allowed_importers: Option<std::sync::Arc<[String]>>,
 }
 
 pub(crate) struct HostFnDef {
@@ -211,6 +211,20 @@ impl HostError {
         Self(RuntimeError::host(message.to_string()))
     }
 
+    /// The error object `error`, thrown as it is (its class and
+    /// properties kept): one a TypeScript function threw
+    /// ([`crate::AnyValue::call`]), or one made by TypeScript for the host.
+    /// To be returned by the host function that has it.
+    pub fn thrown(cx: &mut HostCx<'_>, error: &crate::AnyValue) -> Self {
+        Self(cx.any_throw(crate::GcRef::raw(error)))
+    }
+
+    /// Whether the code was stopped (interrupted, out of fuel or over the
+    /// heap limit), rather than failed.
+    pub fn is_interrupt(&self) -> bool {
+        self.0.is_interrupt()
+    }
+
     /// A `TypeError` with `message`.
     pub fn type_error(message: impl Into<String>) -> Self {
         Self(RuntimeError::new(
@@ -228,6 +242,13 @@ impl HostError {
     /// caught by TypeScript code).
     pub fn exit(code: i32) -> Self {
         Self(RuntimeError::exit(code))
+    }
+}
+
+/// The error's class, message and stack.
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 

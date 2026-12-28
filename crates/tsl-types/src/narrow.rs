@@ -34,12 +34,13 @@ pub(crate) enum NKey {
     Local(LocalId),
     Global(hir::GlobalId),
     Capture(u32),
-    /// `x.a.b...` (non-empty path of property names).
+    /// `x.a.b...` (non-empty path of property names; an element by the
+    /// value of a variable, `x[i]`, as `[...]`, see `element_key`).
     Field(Base, Vec<String>),
-    /// A local declared without a value that may not be assigned yet (the
+    /// A variable declared without a value that may not be assigned yet (the
     /// type is unused). Unlike facts, these survive a merge if either
     /// branch has them.
-    Unassigned(LocalId),
+    Unassigned(crate::evolve::Slot),
 }
 
 /// The object of a narrowed field path.
@@ -52,6 +53,30 @@ pub(crate) enum Base {
 }
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
+
+/// `const { kind, payload } = x` of a union `x`: a test of one variable says
+/// which member `x` was, and so what the others are, as in TypeScript.
+#[derive(Debug, Clone)]
+pub(crate) struct Parts {
+    /// What was destructured, which nothing assigns.
+    of: LocalId,
+    source: ast::Expr,
+    /// By property, the variable that has it.
+    vars: Vec<(ast::Ident, NKey)>,
+}
+
+/// What `assigned_paths` gives for the assignment of an element.
+pub(crate) const ANY_ELEMENT: &str = "[]";
+
+/// The name of the element at the value of variable `l` in a path.
+fn element_of_local(l: LocalId) -> String {
+    format!("[l{}]", l.0)
+}
+
+/// [`element_of_local`], for a module variable.
+fn element_of_global(g: hir::GlobalId) -> String {
+    format!("[g{}]", g.0)
+}
 
 /// Whether values of the type are stored as they are in a union (all
 /// references); numbers and booleans are boxed.
@@ -173,13 +198,13 @@ impl Checker<'_> {
             // declared members.)
             // (An object for a dictionary among them, its copy: the
             // dictionary.)
-            if matches!(m.kind_ref(), tsl_hir::TyKind::Object(_)) {
-                if let Some(d) = Self::dict_member(declared) {
+            if matches!(m.kind_ref(), tsl_hir::TyKind::Object(..)) {
+                if let Some(d) = self.dict_for(m, declared) {
                     out.push(d);
                     continue;
                 }
             }
-            if m.is_structural() && matches!(m.kind_ref(), tsl_hir::TyKind::Object(_)) {
+            if m.is_structural() && matches!(m.kind_ref(), tsl_hir::TyKind::Object(..)) {
                 let fits: Vec<Ty> = all
                     .iter()
                     .copied()
@@ -192,7 +217,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            if m.signature().is_none() {
+            if m.signature().is_none() && self.generic_function(m).is_none() {
                 out.push(m);
                 continue;
             }
@@ -228,6 +253,8 @@ impl Checker<'_> {
         if t.is_dynamic() {
             return;
         }
+        // (A tuple stored as an array converts as one.)
+        let t = t.tuple_array().unwrap_or(t);
         if let Some(e) = t.elem() {
             if !seen.contains(&t) {
                 seen.push(t);
@@ -250,6 +277,9 @@ impl Checker<'_> {
     /// declared without one (`let x: number;`). The extension types, which
     /// cannot hold it, get their zero.
     pub(crate) fn missing_value(&mut self, t: Ty, span: Span) -> hir::Expr {
+        if t.is_dynamic() {
+            return mk(ExprKind::Const(hir::Const::Undefined), t, span);
+        }
         if t.is_reference() || !t.holds_missing() {
             return crate::stmt::zero_value(t, span);
         }
@@ -270,6 +300,7 @@ impl Checker<'_> {
         let span = e.span;
         if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Never {
             self.register_cast_target(to);
+            self.note_checked_instance(to, span);
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
         // (Narrowed to nothing: the code is unreachable, there is nothing to
@@ -324,6 +355,7 @@ impl Checker<'_> {
         }
         if e.ty.is_reference() && self.castable(to) {
             self.register_cast_target(to);
+            self.note_checked_instance(to, span);
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
         self.narrow_expr(e, to)
@@ -355,8 +387,36 @@ impl Checker<'_> {
 
     // ----- narrowing state -----
 
-    pub(crate) fn narrowed(&self, ctx: &FnCtx, key: &NKey) -> Option<Ty> {
-        ctx.narrow.get(key).copied()
+    pub(crate) fn narrowed(&mut self, ctx: &FnCtx, key: &NKey) -> Option<Ty> {
+        let ty = *ctx.narrow.get(key)?;
+        // (`x instanceof Box` of an `unknown`: a `Box<any>`, as in
+        // TypeScript.)
+        let template = (self.class_index(ty)).filter(|&c| !self.classes[c].type_params.is_empty());
+        let Some(template) = template else {
+            return Some(ty);
+        };
+        let args = vec![Ty::Any; self.classes[template].type_params.len()];
+        let (instance, _) =
+            self.speculate(|c| c.instantiate_class(template, args, Span::default()));
+        Some(instance.map_or(ty, |c| {
+            self.open_view(c);
+            self.classes[c].ty
+        }))
+    }
+
+    /// The type of property `name` of class or object type `of`, a field's
+    /// or a getter's.
+    fn property_type(&mut self, of: Ty, name: &str) -> Option<Ty> {
+        let Some(class) = self.class_index(of) else {
+            let members = self.members_of(of)?;
+            return members.property(name).or(members.index);
+        };
+        let class = &self.classes[class];
+        if let Some((_, field)) = class.field(name) {
+            return Some(field.narrowed.unwrap_or(field.ty));
+        }
+        let getter = class.method(&getter(name))?.func;
+        self.funcs[getter.0 as usize].ret
     }
 
     pub(crate) fn apply_facts(&self, ctx: &mut FnCtx, facts: &Facts) {
@@ -388,18 +448,22 @@ impl Checker<'_> {
 
     /// Forgets facts about a local (after it is assigned).
     pub(crate) fn forget_local(&self, ctx: &mut FnCtx, l: LocalId) {
+        let element = element_of_local(l);
         ctx.narrow.retain(|k, _| match k {
             NKey::Local(x) => *x != l,
-            NKey::Field(Base::Local(x), _) => *x != l,
-            NKey::Field(..) | NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
+            NKey::Field(b, path) => *b != Base::Local(l) && !path.contains(&element),
+            NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
         });
     }
 
     /// Forgets facts about a module variable (after it is assigned).
     pub(crate) fn forget_global(&self, ctx: &mut FnCtx, g: hir::GlobalId) {
-        ctx.narrow.retain(
-            |k, _| !matches!(k, NKey::Global(x) | NKey::Field(Base::Global(x), _) if *x == g),
-        );
+        let element = element_of_global(g);
+        ctx.narrow.retain(|k, _| match k {
+            NKey::Global(x) => *x != g,
+            NKey::Field(b, path) => *b != Base::Global(g) && !path.contains(&element),
+            _ => true,
+        });
     }
 
     /// Forgets facts about fields named `name` (after one is assigned),
@@ -407,6 +471,15 @@ impl Checker<'_> {
     pub(crate) fn forget_field(&self, ctx: &mut FnCtx, name: &str) {
         ctx.narrow
             .retain(|k, _| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f == name)));
+    }
+
+    /// Forgets facts about the elements of arrays and dictionaries (after
+    /// one is assigned): all those that may be it.
+    pub(crate) fn forget_elements(&self, ctx: &mut FnCtx) {
+        let element =
+            |f: &String| f.starts_with(['[', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+        ctx.narrow
+            .retain(|k, _| !matches!(k, NKey::Field(_, path) if path.iter().any(element)));
     }
 
     /// Merges the states at the end of two branches (`None` for a branch
@@ -556,82 +629,337 @@ impl Checker<'_> {
                 property,
                 optional: false,
             } => {
-                let (base, mut path, owner_ty) = match &object.kind {
-                    ast::ExprKind::This if !ctx.is_lambda => {
-                        (Base::This, Vec::new(), self.classes[ctx.this_class?].ty)
-                    }
-                    ast::ExprKind::This if ctx.lexical_this => {
-                        let i = ctx.captures.iter().position(|c| c.name == "this")?;
-                        (Base::Capture(i as u32), Vec::new(), ctx.captures[i].ty)
-                    }
-                    _ => match self.path_of(ctx, object)? {
-                        (NKey::Local(l), ty) => (Base::Local(l), Vec::new(), ty),
-                        (NKey::Global(g), ty) => (Base::Global(g), Vec::new(), ty),
-                        (NKey::Capture(i), ty) => (Base::Capture(i), Vec::new(), ty),
-                        (NKey::Field(b, p), ty) => (b, p, ty),
-                        (NKey::Unassigned(_), _) => return None,
-                    },
-                };
-                let field_ty = if let Some(c) = self.class_index(owner_ty) {
-                    self.classes[c]
-                        .field(&property.name)
-                        .map(|(_, f)| f.ty)
-                        .or_else(|| {
-                            let g = getter(&property.name);
-                            let m = self.classes[c].method(&g)?;
-                            self.funcs[m.func.0 as usize].ret
-                        })?
-                } else if owner_ty.is_structural() {
-                    let m = self.members_of(owner_ty)?;
-                    m.fields
-                        .iter()
-                        .find(|f| f.0 == property.name)
-                        .map(|f| f.1)
-                        .or_else(|| {
-                            let g = getter(&property.name);
-                            m.methods.iter().find(|x| x.0 == g).map(|x| x.2)
-                        })?
-                } else {
-                    return None;
-                };
+                let (base, mut path, owner_ty) = self.path_base(ctx, object)?;
+                let types = (owner_ty.members().into_iter())
+                    .map(|m| self.property_type(m, &property.name))
+                    .collect::<Option<Vec<Ty>>>()?;
+                let field_ty = Ty::union(types);
                 path.push(property.name.clone());
                 let key = NKey::Field(base, path);
                 let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
                 Some((key, ty))
             }
-            // A tuple element by a constant index (`r[0]`): as a field.
+            // An element by a constant or by a variable (`r[0]`, `xs[i]`,
+            // `o[key]`): as a field.
             ast::ExprKind::Index {
                 object,
                 index,
                 optional: false,
             } => {
-                let ast::ExprKind::Number { value, .. } = &index.kind else {
-                    return None;
+                let name = self.element_key(ctx, index)?;
+                let (base, mut path, owner) = self.path_base(ctx, object)?;
+                let elem = match crate::typeops::tuple_elems(owner) {
+                    Some(elems) => *elems.get(name.parse::<usize>().ok()?)?,
+                    // (The match itself is a `string`.)
+                    None if name == "0"
+                        && matches!(owner.kind_ref(), hir::TyKind::MatchArray(_)) =>
+                    {
+                        return None;
+                    }
+                    // (Nothing is found out about a `number`.)
+                    // (A property an object type with an index signature
+                    // declares.)
+                    None if self.declares(owner, &name) => self.property_type(owner, &name)?,
+                    None => (owner
+                        .elem()
+                        .or(owner.dict_value())
+                        .or(self.index_type(owner)))
+                    .filter(|t| t.is_union() || t.is_literal() || t.is_reference())
+                    .filter(|t| *t != Ty::Str)?,
                 };
-                if value.fract() != 0.0 || *value < 0.0 {
-                    return None;
-                }
-                let (_, owner) = self.path_of(ctx, object)?;
-                crate::typeops::tuple_elems(owner)?;
-                let member = ast::Expr {
-                    kind: ast::ExprKind::Member {
-                        object: object.clone(),
-                        property: ast::Ident {
-                            name: (*value as u64).to_string(),
-                            span: index.span,
-                        },
-                        optional: false,
-                    },
-                    span: e.span,
-                };
-                self.path_of(ctx, &member)
+                path.push(name);
+                let key = NKey::Field(base, path);
+                let ty = self.narrowed(ctx, &key).unwrap_or(elem);
+                Some((key, ty))
             }
             _ => None,
         }
     }
 
+    /// The path of `object`, whose property or element is read, and its
+    /// type.
+    fn path_base(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+    ) -> Option<(Base, Vec<String>, Ty)> {
+        Some(match &object.kind {
+            ast::ExprKind::This if !ctx.is_lambda => {
+                (Base::This, Vec::new(), self.classes[ctx.this_class?].ty)
+            }
+            ast::ExprKind::This if ctx.lexical_this => {
+                let i = ctx.captures.iter().position(|c| c.name == "this")?;
+                (Base::Capture(i as u32), Vec::new(), ctx.captures[i].ty)
+            }
+            _ => match self.path_of(ctx, object)? {
+                (NKey::Local(l), ty) => (Base::Local(l), Vec::new(), ty),
+                (NKey::Global(g), ty) => (Base::Global(g), Vec::new(), ty),
+                (NKey::Capture(i), ty) => (Base::Capture(i), Vec::new(), ty),
+                (NKey::Field(b, p), ty) => (b, p, ty),
+                (NKey::Unassigned(_), _) => return None,
+            },
+        })
+    }
+
+    /// The name of the element `index` names in a path: that of a constant;
+    /// that of a variable stands for its value, until it is assigned.
+    fn element_key(&mut self, ctx: &mut FnCtx, index: &ast::Expr) -> Option<String> {
+        if let Some(name) = self.static_prop_key(ctx, index) {
+            return Some(name);
+        }
+        let ast::ExprKind::Ident(id) = &index.kind else {
+            return None;
+        };
+        match self.resolve_name(ctx, &id.name)? {
+            Binding::Local { id: l, .. } if !ctx.closure_assigned.contains(&id.name) => {
+                Some(element_of_local(l))
+            }
+            Binding::Global { id: g, .. } => Some(element_of_global(g)),
+            _ => None,
+        }
+    }
+
+    /// What holds when the optional chain of `x` (see `ast::ExprKind::Chain`)
+    /// has a value: the objects of its `?.` links are not `null` or
+    /// `undefined` (innermost first). And the chain as a plain one, `o.p`
+    /// for `o?.p`.
+    fn chain_object_facts(&mut self, ctx: &mut FnCtx, x: &ast::Expr) -> (Facts, ast::Expr) {
+        let mut plain = x.clone();
+        let mut objects = Vec::new();
+        let mut link = &mut plain;
+        while let Some((object, flag)) = chain_link_mut(link) {
+            if let Some(f) = flag {
+                if *f {
+                    *f = false;
+                    objects.push(object.clone());
+                }
+            }
+            link = object;
+        }
+        // (Objects were cloned before the inner flags were cleared: clear
+        // them in the clones too.)
+        for o in &mut objects {
+            let mut l = o;
+            while let Some((object, flag)) = chain_link_mut(l) {
+                if let Some(f) = flag {
+                    *f = false;
+                }
+                l = object;
+            }
+        }
+        let saved = ctx.narrow.clone();
+        let mut facts = Vec::new();
+        for o in objects.iter().rev() {
+            if let Some((key, ty)) = self.path_of(ctx, o) {
+                if ty.is_nullable() {
+                    let f = vec![(key, ty.non_null())];
+                    self.apply_facts(ctx, &f);
+                    facts.extend(f);
+                }
+            }
+        }
+        ctx.narrow = saved;
+        (facts, plain)
+    }
+
+    /// `facts` of `lhs op rhs` (when equal and when not), with what a
+    /// comparison of an optional chain says of its objects: `a?.b !==
+    /// undefined`, `a?.b === 1`, `typeof a?.b === "string"`: `a` is there.
+    fn chain_equality_facts(
+        &mut self,
+        ctx: &mut FnCtx,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+        op: ast::BinaryOp,
+        mut facts: (Facts, Facts),
+    ) -> (Facts, Facts) {
+        use ast::ExprKind as E;
+        // The chain in `e`, and whether it is the operand of a `typeof`.
+        fn chain(e: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+            match &e.kind {
+                E::Chain(x) => Some((x, false)),
+                E::Unary {
+                    op: ast::UnaryOp::TypeOf,
+                    expr,
+                } => match &expr.kind {
+                    E::Chain(x) => Some((x, true)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        for (e, other) in [(lhs, rhs), (rhs, lhs)] {
+            let Some((x, is_typeof)) = chain(e) else {
+                continue;
+            };
+            // Whether the chain has a value when the two are equal, or when
+            // they are not.
+            let when_equal = if let Some(lit) = nullish_literal(other) {
+                lit == Ty::Null && op.strict() == op
+            } else if let (true, E::Str(tag)) = (is_typeof, &other.kind) {
+                tag.as_str() != "undefined"
+            } else {
+                let (ty, _) = self.speculate(|c| c.check_expr(ctx, other, None).ty);
+                if is_typeof || ty == Ty::Error || ty.is_nullable() || ty.is_dynamic() {
+                    continue;
+                }
+                true
+            };
+            let (found, plain) = self.chain_object_facts(ctx, x);
+            if found.is_empty() {
+                continue;
+            }
+            let saved = ctx.narrow.clone();
+            self.apply_facts(ctx, &found);
+            let plain = if is_typeof {
+                E::Unary {
+                    op: ast::UnaryOp::TypeOf,
+                    expr: Box::new(plain),
+                }
+            } else {
+                plain.kind
+            };
+            let test = ast::Expr {
+                kind: E::Binary {
+                    op: match op.strict() == op {
+                        true => ast::BinaryOp::Eq,
+                        false => ast::BinaryOp::LooseEq,
+                    },
+                    lhs: Box::new(ast::Expr {
+                        kind: plain,
+                        span: e.span,
+                    }),
+                    rhs: Box::new(other.clone()),
+                },
+                span: e.span,
+            };
+            let (yes, no) = self.cond_facts(ctx, &test);
+            ctx.narrow = saved;
+            let (side, more) = match when_equal {
+                true => (&mut facts.0, yes),
+                false => (&mut facts.1, no),
+            };
+            side.extend(found);
+            side.extend(more);
+        }
+        facts
+    }
+
+    /// Notes that `vars` (by property) are what `source`, a variable of the
+    /// union type `ty` that nothing assigns, had in its properties.
+    pub(crate) fn note_parts(
+        &mut self,
+        ctx: &mut FnCtx,
+        source: &ast::Expr,
+        ty: Ty,
+        vars: Vec<(ast::Ident, NKey)>,
+    ) {
+        let Some((NKey::Local(of), _)) = self.path_of(ctx, source) else {
+            return;
+        };
+        if vars.len() > 1 && ty.is_union() && !ty.is_dynamic() {
+            let source = source.clone();
+            ctx.parts.push(Parts { of, source, vars });
+        }
+    }
+
+    /// `e`, a variable of [`Parts`], as the property it was.
+    pub(crate) fn part_source(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
+        if ctx.parts.is_empty() || !matches!(e.kind, ast::ExprKind::Ident(_)) {
+            return None;
+        }
+        let (key, _) = self.path_of(ctx, e)?;
+        let (parts, (property, _)) =
+            (ctx.parts.iter()).find_map(|p| Some((p, p.vars.iter().find(|v| v.1 == key)?)))?;
+        Some(ast::Expr {
+            kind: ast::ExprKind::Member {
+                object: Box::new(parts.source.clone()),
+                property: property.clone(),
+                optional: false,
+            },
+            span: e.span,
+        })
+    }
+
+    /// What `facts` about the sources of [`Parts`] say of their variables.
+    fn parts_facts(&mut self, ctx: &mut FnCtx, facts: &Facts) -> Facts {
+        let mut out = Vec::new();
+        for (key, ty) in facts {
+            let NKey::Local(of) = key else { continue };
+            let Some(parts) = ctx.parts.iter().find(|p| p.of == *of).cloned() else {
+                continue;
+            };
+            let saved = ctx.narrow.insert(key.clone(), *ty);
+            for (property, var) in parts.vars {
+                let read = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: Box::new(parts.source.clone()),
+                        property,
+                        optional: false,
+                    },
+                    span: parts.source.span,
+                };
+                let (t, found) = self.speculate(|c| c.check_expr(ctx, &read, None).ty);
+                let known = match *ty {
+                    Ty::Never => Ty::Never,
+                    _ if t == Ty::Error || !found.is_empty() => continue,
+                    _ => t,
+                };
+                out.push((var, known));
+            }
+            match saved {
+                Some(t) => ctx.narrow.insert(key.clone(), t),
+                None => ctx.narrow.remove(key),
+            };
+        }
+        out
+    }
+
+    /// The narrowing of a `switch` clause by the discriminant of `key`,
+    /// with what it says of the variables destructured from it.
+    pub(crate) fn clause_facts(&mut self, ctx: &mut FnCtx, key: NKey, ty: Ty) -> Facts {
+        self.with_parts(ctx, vec![(key, ty)])
+    }
+
     /// Facts that hold when `cond` is true and when it is false.
     pub(crate) fn cond_facts(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
+        use ast::ExprKind as E;
+        let mut facts = self.cond_facts_of(ctx, cond);
+        if ctx.parts.is_empty() {
+            return facts;
+        }
+        // (A test of a destructured variable is one of what it was.)
+        let test = match &cond.kind {
+            E::Ident(_) => self.part_source(ctx, cond),
+            E::Binary { op, lhs, rhs } if op.is_equality() => {
+                let (l, r) = (self.part_source(ctx, lhs), self.part_source(ctx, rhs));
+                (l.is_some() || r.is_some()).then(|| ast::Expr {
+                    kind: E::Binary {
+                        op: *op,
+                        lhs: l.map_or_else(|| lhs.clone(), Box::new),
+                        rhs: r.map_or_else(|| rhs.clone(), Box::new),
+                    },
+                    span: cond.span,
+                })
+            }
+            _ => None,
+        };
+        if let Some(test) = test {
+            let (t, f) = self.cond_facts_of(ctx, &test);
+            facts.0.extend(self.with_parts(ctx, t));
+            facts.1.extend(self.with_parts(ctx, f));
+        }
+        facts
+    }
+
+    /// `facts` with those of [`Checker::parts_facts`].
+    fn with_parts(&mut self, ctx: &mut FnCtx, mut facts: Facts) -> Facts {
+        let more = self.parts_facts(ctx, &facts);
+        facts.extend(more);
+        facts
+    }
+
+    fn cond_facts_of(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
         use ast::ExprKind as E;
         // `(x = e)` tests `x` once assigned (`while ((m = re.exec(s)))`):
         // what was known of `x` before does not hold (`else if ((m = ...))`).
@@ -738,6 +1066,7 @@ impl Checker<'_> {
                         (None, None) => Default::default(),
                     }
                 };
+                let facts = self.chain_equality_facts(ctx, lhs, rhs, *op, facts);
                 if eq {
                     facts
                 } else {
@@ -745,10 +1074,14 @@ impl Checker<'_> {
                 }
             }
             E::InstanceOf { expr, class } => {
+                if let Some(test) = self.builtin_instance_test(ctx, expr, class) {
+                    return self.cond_facts(ctx, &test);
+                }
                 let Some((key, ty)) = self.path_of(ctx, expr) else {
                     return (Vec::new(), Vec::new());
                 };
-                let Some(Binding::Class(c)) = self.module_get(&class.name) else {
+                let of = ctx.class_ref(&class.name).map(Binding::Class);
+                let Some(Binding::Class(c)) = of.or_else(|| self.module_get(&class.name)) else {
                     return (Vec::new(), Vec::new());
                 };
                 let class_ty = self.classes[c].ty;
@@ -861,8 +1194,18 @@ impl Checker<'_> {
                 };
                 let t = vec![(key.clone(), pred_ty)];
                 let f = if cur_ty.is_union() {
+                    // (Not the members the predicate's type includes, as in
+                    // TypeScript; none left: the branch is unreachable.)
                     let rem = cur_ty.without(pred_ty);
-                    if rem != Ty::Never && rem != cur_ty {
+                    let rest: Vec<Ty> = (rem.members().into_iter())
+                        .filter(|&m| rem == Ty::Never || !self.extends_ty(m, pred_ty))
+                        .collect();
+                    let rem = if rest.is_empty() {
+                        Ty::Never
+                    } else {
+                        Ty::union(rest)
+                    };
+                    if rem != cur_ty {
                         vec![(key, rem)]
                     } else {
                         Vec::new()
@@ -877,43 +1220,11 @@ impl Checker<'_> {
                 (t, f)
             }
             E::Chain(x) => {
-                // `if (o?.p)`: the objects of the `?.` links are not `null`
-                // / `undefined` (innermost first), and the chain is then
-                // tested as a plain one (`o.p`), as in TypeScript.
-                let mut plain = (**x).clone();
-                let mut objects = Vec::new();
-                let mut link = &mut plain;
-                while let Some((object, flag)) = chain_link_mut(link) {
-                    if let Some(f) = flag {
-                        if *f {
-                            *f = false;
-                            objects.push(object.clone());
-                        }
-                    }
-                    link = object;
-                }
-                // (Objects were cloned before the inner flags were
-                // cleared: clear them in the clones too.)
-                for o in &mut objects {
-                    let mut l = o;
-                    while let Some((object, flag)) = chain_link_mut(l) {
-                        if let Some(f) = flag {
-                            *f = false;
-                        }
-                        l = object;
-                    }
-                }
+                // `if (o?.p)`: the chain is tested as a plain one (`o.p`),
+                // as in TypeScript.
+                let (mut facts, plain) = self.chain_object_facts(ctx, x);
                 let saved = ctx.narrow.clone();
-                let mut facts = Vec::new();
-                for o in objects.iter().rev() {
-                    if let Some((key, ty)) = self.path_of(ctx, o) {
-                        if ty.is_nullable() {
-                            let f = vec![(key, ty.non_null())];
-                            self.apply_facts(ctx, &f);
-                            facts.extend(f);
-                        }
-                    }
-                }
+                self.apply_facts(ctx, &facts);
                 let (t, _) = self.cond_facts(ctx, &plain);
                 ctx.narrow = saved;
                 facts.extend(t);
@@ -1061,6 +1372,9 @@ impl Checker<'_> {
         if ty.is_dynamic() || ty.dict_value().is_some() {
             return PropPresence::Maybe;
         }
+        if ty.elem().is_some() && prop == "@@iterator" {
+            return PropPresence::Always;
+        }
         if let Some((_, extra)) = ty.ext_parts() {
             if let Some((_, t)) = extra.iter().find(|f| f.0 == prop) {
                 return if t.has_member(Ty::Undefined) {
@@ -1071,7 +1385,11 @@ impl Checker<'_> {
             }
         }
         if let Some(c) = self.class_index(ty) {
-            if self.classes[c].field(prop).is_some()
+            let field = self.classes[c].field(prop).map(|(_, f)| f);
+            if field.is_some_and(|f| self.is_declared(f)) {
+                return PropPresence::Maybe;
+            }
+            if field.is_some()
                 || self.classes[c].method(prop).is_some()
                 || self.classes[c].method(&getter(prop)).is_some()
                 || self.classes[c].method(&setter(prop)).is_some()
@@ -1086,6 +1404,10 @@ impl Checker<'_> {
         }
         if let Some(m) = self.members_of(ty) {
             let (g, s) = (getter(prop), setter(prop));
+            let optional = |t: Ty| t.has_member(Ty::Undefined);
+            if m.methods.iter().any(|f| f.0 == g && optional(f.2)) {
+                return PropPresence::Maybe;
+            }
             if m.methods
                 .iter()
                 .any(|f| f.0 == prop || f.0 == g || f.0 == s)
@@ -1094,11 +1416,15 @@ impl Checker<'_> {
                 return PropPresence::Always;
             }
             if let Some((_, fty, _)) = m.fields.iter().find(|f| f.0 == prop) {
-                // Optional fields (`x?: T`) still have a slot on struct shapes,
-                // while in narrowing they may be treated as always present on
-                // that member unless nullable.
-                let _ = fty;
-                return PropPresence::Always;
+                // (An object may be without an optional one.)
+                return if optional(*fty) {
+                    PropPresence::Maybe
+                } else {
+                    PropPresence::Always
+                };
+            }
+            if m.index.is_some() {
+                return PropPresence::Maybe;
             }
             return PropPresence::Never;
         }
@@ -1120,14 +1446,28 @@ impl Checker<'_> {
             return None;
         }
         let body = match &lam.body {
-            ast::LambdaBody::Expr(e) => &**e,
-            ast::LambdaBody::Block(b) => match &b.stmts[..] {
-                [ast::Stmt {
-                    kind: ast::StmtKind::Return(Some(e)),
-                    ..
-                }] => e,
-                _ => return None,
+            // (`(a, x)` is what `x` is; and the calls a transform puts
+            // before the value, to count that it runs, say nothing of it.)
+            ast::LambdaBody::Expr(e) => match &e.kind {
+                ast::ExprKind::Comma(es) => es.last()?,
+                _ => &**e,
             },
+            ast::LambdaBody::Block(b) => {
+                let counts = |s: &ast::Stmt| {
+                    matches!(&s.kind, ast::StmtKind::Expr(e)
+                        if matches!(e.kind, ast::ExprKind::Call { .. }) && e.span == s.span)
+                };
+                match b.stmts.split_last()? {
+                    (
+                        ast::Stmt {
+                            kind: ast::StmtKind::Return(Some(e)),
+                            ..
+                        },
+                        before,
+                    ) if before.iter().all(counts) => e,
+                    _ => return None,
+                }
+            }
         };
         for (i, p) in lam.params.iter().enumerate() {
             let Some(&pt) = params.get(i) else {
@@ -1220,8 +1560,9 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<crate::ResolvedPredicate> {
         match &callee.kind {
-            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                Binding::Func(fid) => {
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name) {
+                None => self.function_around_class(ctx, &id.name)?.predicate,
+                Some(Binding::Func(fid)) => {
                     if !self.funcs[fid.0 as usize].type_params.is_empty() {
                         let crate::FuncSource::Function(item) = self.funcs[fid.0 as usize].source
                         else {
@@ -1248,8 +1589,9 @@ impl Checker<'_> {
                     }
                     self.predicates.get(&fid).cloned()
                 }
-                Binding::Local { id, .. } => ctx.local_predicates.get(&id).cloned(),
-                Binding::Global { id, .. } => self.global_predicates.get(&id).cloned(),
+                Some(Binding::Local { id, .. }) => ctx.local_predicates.get(&id).cloned(),
+                Some(Binding::Captured(i)) => self.captured_predicate(ctx, i),
+                Some(Binding::Global { id, .. }) => self.global_predicates.get(&id).cloned(),
                 _ => None,
             },
             ast::ExprKind::Member {
@@ -1282,6 +1624,36 @@ impl Checker<'_> {
                 }
                 let (obj_ty, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
                 if let Some(c) = self.class_index(obj_ty) {
+                    // (A generic method: of the instance the call is of.)
+                    let call = ast::Expr {
+                        kind: ast::ExprKind::Call {
+                            callee: Box::new(callee.clone()),
+                            type_args: type_args.to_vec(),
+                            args: args.to_vec(),
+                            optional: false,
+                        },
+                        span,
+                    };
+                    let declares = |c: &Self, k: usize| {
+                        let methods = &c.class_decl(k).methods;
+                        let typed = |m: &ast::MethodDecl| {
+                            m.name.name == property.name
+                                && !m.type_params.is_empty()
+                                && matches!(&m.ret, Some(ast::TypeExpr::Predicate { .. }))
+                        };
+                        methods.iter().any(typed)
+                    };
+                    if declares(self, c) {
+                        let (x, _) = self.speculate(|c| c.check_expr(ctx, &call, None));
+                        let func = match x.kind {
+                            ExprKind::Call { func, .. } => Some(func),
+                            ExprKind::CallVirtual { slot, .. } => {
+                                self.classes[c].vtable.get(slot as usize).copied()
+                            }
+                            _ => None,
+                        };
+                        return func.and_then(|f| self.predicates.get(&f).cloned());
+                    }
                     if let Some(m) = self.classes[c].method(&property.name) {
                         let func = m.func;
                         return self.predicates.get(&func).cloned();
@@ -1365,7 +1737,7 @@ impl Checker<'_> {
                     .members
                     .iter()
                     .find(|m| m.0 == property.name)
-                    .map(|m| m.1.clone())
+                    .and_then(|m| m.1.clone())
             }
             _ => None,
         }
@@ -1539,6 +1911,25 @@ impl Checker<'_> {
         t.is_structural() && self.structural_mismatch(Ty::Str, t) == Some(None)
     }
 
+    /// What `typeof` gives for `e`, one of the global objects that are none
+    /// here, or no function.
+    pub(crate) fn builtin_tag(&self, ctx: &FnCtx, e: &ast::Expr) -> Option<&'static str> {
+        let id = match &e.kind {
+            ast::ExprKind::Ident(id) => id,
+            ast::ExprKind::Member {
+                object, property, ..
+            } if self.is_global_this(ctx, object) => property,
+            _ => return None,
+        };
+        let tag = match id.name.as_str() {
+            "Symbol" | "Array" | "Object" => "function",
+            "JSON" => "object",
+            _ => return None,
+        };
+        let found = self.lookup(ctx, &id.name);
+        (found.is_none() || found == self.prelude_get(&id.name)).then_some(tag)
+    }
+
     /// `typeof` tag for a non-union type (including constructor types, which
     /// are `"function"` in JavaScript).
     pub(crate) fn typeof_tag_of(&self, t: Ty) -> &'static str {
@@ -1558,6 +1949,8 @@ impl Checker<'_> {
         if self
             .class_index(t)
             .is_some_and(|c| self.classes[c].field(ast::CALL_MEMBER).is_some())
+            || self.generic_function(t).is_some()
+            || self.is_generic_function_type(t)
         {
             return "function";
         }
@@ -1689,6 +2082,7 @@ impl Checker<'_> {
         self.keep_literals = crate::expr::wants_literal(expected);
         let l = self.check_maybe_missing(ctx, lhs, None);
         self.keep_literals = false;
+        let l = self.storable(l);
         if l.ty == Ty::Error {
             return error_expr(span);
         }
@@ -1825,6 +2219,13 @@ impl Checker<'_> {
             link = chain_link(link).expect("chain link").0;
         }
         let subject = chain_link(link).expect("optional link").0;
+        if let (ast::ExprKind::Call { .. }, ast::ExprKind::Member { object, .. }) =
+            (&link.kind, &subject.kind)
+        {
+            if let Some(object) = self.receiver_of_field(ctx, subject, object) {
+                return self.optional_field_call(ctx, e, object, depth, expected);
+            }
+        }
         let obj = self.check_maybe_missing(ctx, subject, None);
         if obj.ty == Ty::Error {
             return error_expr(e.span);
@@ -1863,6 +2264,62 @@ impl Checker<'_> {
             let ty = value.ty;
             seq(stmts, value, ty, span)
         })
+    }
+
+    /// The optional chain `e` whose link at `depth` is `x.f?.(args)`, `f` a
+    /// property whose function may use `x`, `object`, as its `this`: calls
+    /// `x.f?.call(x, args)` (of `x` evaluated once).
+    fn optional_field_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        object: hir::Expr,
+        depth: usize,
+        expected: Option<Ty>,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        ctx.scopes.push(Default::default());
+        let object = self.bind_temp(ctx, object, &mut stmts);
+        let mut chain = e.clone();
+        let mut link = &mut chain;
+        for _ in 0..depth {
+            link = chain_link_mut(link).expect("chain link").0;
+        }
+        let ast::ExprKind::Call {
+            callee,
+            args,
+            optional,
+            ..
+        } = &mut link.kind
+        else {
+            unreachable!("a call");
+        };
+        *optional = false;
+        args.insert(0, object.clone());
+        let ast::ExprKind::Member { object: of, .. } = &mut callee.kind else {
+            unreachable!("a property's function");
+        };
+        **of = object;
+        let span = callee.span;
+        let function = std::mem::replace(
+            &mut **callee,
+            ast::Expr {
+                kind: ast::ExprKind::Null,
+                span,
+            },
+        );
+        callee.kind = ast::ExprKind::Member {
+            object: Box::new(function),
+            property: ast::Ident {
+                name: "call".into(),
+                span,
+            },
+            optional: true,
+        };
+        let value = self.optional_chain(ctx, &chain, expected, false);
+        ctx.scopes.pop();
+        let ty = value.ty;
+        seq(stmts, value, ty, e.span)
     }
 
     /// Optional chaining: evaluates `object`, and if it is `null` or
@@ -1961,6 +2418,9 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             ast::ExprKind::Member { property, .. } => {
                 fields.insert(property.name.clone());
             }
+            ast::ExprKind::Index { .. } => {
+                fields.insert(ANY_ELEMENT.to_string());
+            }
             _ => {}
         }
     }
@@ -2010,7 +2470,7 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                 for entry in entries {
                     match entry {
                         ast::ObjEntry::Named(_, v) | ast::ObjEntry::Spread(v) => expr(v, l, f),
-                        ast::ObjEntry::Computed(k, v) => {
+                        ast::ObjEntry::Computed(k, v, _) => {
                             expr(k, l, f);
                             expr(v, l, f);
                         }
@@ -2190,7 +2650,7 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
         TyKind::Func(..) => "function",
-        TyKind::Object(fields) if fields.iter().any(|f| f.0 == ast::CALL_MEMBER) => "function",
+        TyKind::Object(fields, _) if fields.iter().any(|f| f.0 == ast::CALL_MEMBER) => "function",
         _ => "object",
     }
 }

@@ -16,6 +16,8 @@ pub(super) fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
         hir::TypeDesc::Value(t) if t.repr() == Ty::Str => TypeDesc::Str,
         hir::TypeDesc::Value(t) => TypeDesc::Prim(prim_kind(*t)),
         hir::TypeDesc::StrIn(values) => TypeDesc::StrIn(values.clone()),
+        hir::TypeDesc::NumIn(values) => TypeDesc::NumIn(values.clone()),
+        hir::TypeDesc::BoolIs(b) => TypeDesc::BoolIs(*b),
         &hir::TypeDesc::OrNullish {
             inner,
             null,
@@ -34,9 +36,14 @@ pub(super) fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
             kind: elem_kind(value_ty),
         },
         hir::TypeDesc::Union(members) => TypeDesc::Union(members.clone()),
-        hir::TypeDesc::Object { class, fields } => TypeDesc::Object {
+        hir::TypeDesc::Object {
+            class,
+            fields,
+            others,
+        } => TypeDesc::Object {
             class: class.0,
             fields: fields.clone(),
+            others: *others,
         },
         hir::TypeDesc::Other { name, why } => TypeDesc::Other {
             name: name.clone(),
@@ -51,7 +58,7 @@ pub(super) fn cast_target_of(prog: &hir::Program, t: Ty, casts: &mut Casts) -> O
     cast_target_in(prog, t, &mut Vec::new(), casts)
 }
 
-/// [`cast_target_of`]; `seen` the array and dictionary types being
+/// [`cast_target_of`]; `seen` the array, dictionary and tuple types being
 /// converted, each with the slot of `casts` its target takes once one of
 /// its elements is of it (a recursive type, `type R = (T | R)[]`: the
 /// element's target refers to it, [`CastTarget::Rec`]).
@@ -61,6 +68,26 @@ fn cast_target_in(
     seen: &mut Vec<(Ty, Option<u32>)>,
     casts: &mut Casts,
 ) -> Option<CastTarget> {
+    /// The target `make` builds for `t`, which its elements may be of.
+    fn recursive(
+        t: Ty,
+        seen: &mut Vec<(Ty, Option<u32>)>,
+        casts: &mut Casts,
+        make: impl FnOnce(&mut Vec<(Ty, Option<u32>)>, &mut Casts) -> Option<CastTarget>,
+    ) -> Option<CastTarget> {
+        if let Some(i) = seen.iter().position(|s| s.0 == t) {
+            let slot = *seen[i].1.get_or_insert_with(|| casts.placeholder());
+            return Some(CastTarget::Rec(slot));
+        }
+        seen.push((t, None));
+        let target = make(seen, casts);
+        let (_, slot) = seen.pop().expect("pushed");
+        let target = target?;
+        if let Some(slot) = slot {
+            casts.set(slot, target.clone());
+        }
+        Some(target)
+    }
     // (An array or dictionary type: its target built with its element's,
     // `wrap` making it of that one.)
     fn nested(
@@ -71,28 +98,13 @@ fn cast_target_in(
         casts: &mut Casts,
         wrap: fn(Option<Box<CastTarget>>) -> CastTarget,
     ) -> Option<CastTarget> {
-        if elem.is_dynamic() {
+        if elem.is_dynamic() || elem == Ty::Never {
             return Some(wrap(None));
         }
-        if let Some(i) = seen.iter().position(|s| s.0 == t) {
-            let slot = match seen[i].1 {
-                Some(slot) => slot,
-                None => {
-                    let slot = casts.placeholder();
-                    seen[i].1 = Some(slot);
-                    slot
-                }
-            };
-            return Some(CastTarget::Rec(slot));
-        }
-        seen.push((t, None));
-        let inner = cast_target_in(prog, elem, seen, casts);
-        let (_, slot) = seen.pop().expect("pushed");
-        let target = wrap(Some(Box::new(inner?)));
-        if let Some(slot) = slot {
-            casts.set(slot, target.clone());
-        }
-        Some(target)
+        recursive(t, seen, casts, |seen, casts| {
+            let inner = cast_target_in(prog, elem, seen, casts)?;
+            Some(wrap(Some(Box::new(inner))))
+        })
     }
     // (`C & { p?: T }` is a `C`: its extra properties are checked when
     // read.)
@@ -125,6 +137,7 @@ fn cast_target_in(
         Ty::Str => CastTarget::Str,
         Ty::Null => CastTarget::Null,
         Ty::Undefined => CastTarget::Undefined,
+        Ty::AnyObject => CastTarget::Object,
         t if t.is_dynamic() => return None,
         t if t.is_numeric() || t == Ty::Bool => CastTarget::Prim(prim_kind(t)),
         t if !t.is_reference() => return None,
@@ -144,23 +157,24 @@ fn cast_target_in(
         }
         // A tuple stored as an object: an array converts into one.
         t if t.tuple_fields().is_some() => {
-            let class = prog.classes.iter().position(|c| {
-                c.kind == hir::ClassKind::Tuple
-                    && Ty::object(c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect()) == t
-            })? as u32;
-            let elems = t
-                .tuple_fields()
-                .expect("tuple")
-                .into_iter()
-                .map(|e| {
-                    if e.is_dynamic() {
-                        Some(None)
-                    } else {
-                        cast_target_in(prog, e, seen, casts).map(Some)
-                    }
-                })
-                .collect::<Option<Vec<_>>>()?;
-            CastTarget::Tuple { class, elems }
+            let class = prog
+                .classes
+                .iter()
+                .position(|c| c.tuple_type() == Some(t))? as u32;
+            let fields = t.tuple_fields().expect("tuple");
+            return recursive(t, seen, casts, |seen, casts| {
+                let elems = fields
+                    .into_iter()
+                    .map(|e| {
+                        if e.is_dynamic() {
+                            Some(None)
+                        } else {
+                            cast_target_in(prog, e, seen, casts).map(Some)
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(CastTarget::Tuple { class, elems })
+            });
         }
         // A function: a closure of the same calling convention.
         t if t.signature().is_some() => {

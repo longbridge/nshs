@@ -1,0 +1,13 @@
+console.log: [ { y: 0 }, { y: 1 } ]
+console.log: 8
+console.log: k:sq:4truetrue,k:ci:3falsetrue
+console.log: 4
+console.log: 1 s A { x: 1 } A A
+console.log: [ A { t: 1 }, 'A', true ] [ A { t: 's' }, 'A', true ]
+console.log: r1
+console.log: E1 x
+console.log: r r
+console.log: { a: 1, b: 2 }
+console.log: { x: 1 }
+console.log: 1
+console.log: [{"id":1},{"id":2},{"id":2},{"id":3}]

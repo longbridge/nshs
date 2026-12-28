@@ -1,0 +1,268 @@
+console.log: unshift 5 [ 10, 20, 1.5, 2.5, 3.5 ] 5
+console.log: unshift none 5 [ 10, 20, 1.5, 2.5, 3.5 ] 5
+console.log: shift 10 [ 20, 1.5, 2.5, 3.5 ] 4
+console.log: splice same [ 1.5, 2.5 ] [ 20, 20, 10, 3.5 ] 4
+console.log: splice more [ 20 ] [
+  20, 10,  20, 10,
+  20, 10, 3.5
+] 7
+console.log: splice less [ 20, 10 ] [ 20, 10, 20, 10, 10, 3.5 ] 6
+console.log: splice out [ 10, 20 ] [ 20, 10, 10, 3.5 ] 4
+console.log: splice in [] [ 20, 10, 20, 10, 3.5 ] 5
+console.log: splice end [] [ 20, 10, 20, 10, 3.5, 10 ] 6
+console.log: splice all [ 20, 10, 20, 10, 3.5, 10 ] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ 20 ] 1
+console.log: splice first [ 20 ] [ 10, 20 ] 2
+console.log: slice [ 10, 20 ] [ 10, 20 ] 2
+console.log: slice middle [] [ 10, 20 ] 2
+console.log: slice from the end [ 20 ] [ 10, 20 ] 2
+console.log: slice none [] [ 10, 20 ] 2
+console.log: concat [
+  10, 20, 10, 20,
+  10, 20, 10
+] [ 10, 20 ] 2
+console.log: unshift 5 [ false, true, true, false, true ] 5
+console.log: unshift none 5 [ false, true, true, false, true ] 5
+console.log: shift false [ true, true, false, true ] 4
+console.log: splice same [ true, false ] [ true, true, false, true ] 4
+console.log: splice more [ true ] [
+  true, false,
+  true, false,
+  true, false,
+  true
+] 7
+console.log: splice less [ true, false ] [ true, false, true, false, false, true ] 6
+console.log: splice out [ false, true ] [ true, false, false, true ] 4
+console.log: splice in [] [ true, false, true, false, true ] 5
+console.log: splice end [] [ true, false, true, false, true, false ] 6
+console.log: splice all [ true, false, true, false, true, false ] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ true ] 1
+console.log: splice first [ true ] [ false, true ] 2
+console.log: slice [ false, true ] [ false, true ] 2
+console.log: slice middle [] [ false, true ] 2
+console.log: slice from the end [ true ] [ false, true ] 2
+console.log: slice none [] [ false, true ] 2
+console.log: concat [
+  false, true,
+  false, true,
+  false, true,
+  false
+] [ false, true ] 2
+console.log: unshift 5 [ 'x', 'y', 'a', 'b', 'c' ] 5
+console.log: unshift none 5 [ 'x', 'y', 'a', 'b', 'c' ] 5
+console.log: shift x [ 'y', 'a', 'b', 'c' ] 4
+console.log: splice same [ 'a', 'b' ] [ 'y', 'y', 'x', 'c' ] 4
+console.log: splice more [ 'y' ] [
+  'y', 'x', 'y',
+  'x', 'y', 'x',
+  'c'
+] 7
+console.log: splice less [ 'y', 'x' ] [ 'y', 'x', 'y', 'x', 'x', 'c' ] 6
+console.log: splice out [ 'x', 'y' ] [ 'y', 'x', 'x', 'c' ] 4
+console.log: splice in [] [ 'y', 'x', 'y', 'x', 'c' ] 5
+console.log: splice end [] [ 'y', 'x', 'y', 'x', 'c', 'x' ] 6
+console.log: splice all [ 'y', 'x', 'y', 'x', 'c', 'x' ] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ 'y' ] 1
+console.log: splice first [ 'y' ] [ 'x', 'y' ] 2
+console.log: slice [ 'x', 'y' ] [ 'x', 'y' ] 2
+console.log: slice middle [] [ 'x', 'y' ] 2
+console.log: slice from the end [ 'y' ] [ 'x', 'y' ] 2
+console.log: slice none [] [ 'x', 'y' ] 2
+console.log: concat [
+  'x', 'y', 'x',
+  'y', 'x', 'y',
+  'x'
+] [ 'x', 'y' ] 2
+console.log: unshift 5 [ 'x', 20, 1, 'b', 3 ] 5
+console.log: unshift none 5 [ 'x', 20, 1, 'b', 3 ] 5
+console.log: shift x [ 20, 1, 'b', 3 ] 4
+console.log: splice same [ 1, 'b' ] [ 20, 20, 'x', 3 ] 4
+console.log: splice more [ 20 ] [
+  20, 'x', 20, 'x',
+  20, 'x', 3
+] 7
+console.log: splice less [ 20, 'x' ] [ 20, 'x', 20, 'x', 'x', 3 ] 6
+console.log: splice out [ 'x', 20 ] [ 20, 'x', 'x', 3 ] 4
+console.log: splice in [] [ 20, 'x', 20, 'x', 3 ] 5
+console.log: splice end [] [ 20, 'x', 20, 'x', 3, 'x' ] 6
+console.log: splice all [ 20, 'x', 20, 'x', 3, 'x' ] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ 20 ] 1
+console.log: splice first [ 20 ] [ 'x', 20 ] 2
+console.log: slice [ 'x', 20 ] [ 'x', 20 ] 2
+console.log: slice middle [] [ 'x', 20 ] 2
+console.log: slice from the end [ 20 ] [ 'x', 20 ] 2
+console.log: slice none [] [ 'x', 20 ] 2
+console.log: concat [
+  'x', 20, 'x', 20,
+  'x', 20, 'x'
+] [ 'x', 20 ] 2
+console.log: unshift 5 [ undefined, 20, 1, undefined, 3 ] 5
+console.log: unshift none 5 [ undefined, 20, 1, undefined, 3 ] 5
+console.log: shift undefined [ 20, 1, undefined, 3 ] 4
+console.log: splice same [ 1, undefined ] [ 20, 20, undefined, 3 ] 4
+console.log: splice more [ 20 ] [ 20, undefined, 20, undefined, 20, undefined, 3 ] 7
+console.log: splice less [ 20, undefined ] [ 20, undefined, 20, undefined, undefined, 3 ] 6
+console.log: splice out [ undefined, 20 ] [ 20, undefined, undefined, 3 ] 4
+console.log: splice in [] [ 20, undefined, 20, undefined, 3 ] 5
+console.log: splice end [] [ 20, undefined, 20, undefined, 3, undefined ] 6
+console.log: splice all [ 20, undefined, 20, undefined, 3, undefined ] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ 20 ] 1
+console.log: splice first [ 20 ] [ undefined, 20 ] 2
+console.log: slice [ undefined, 20 ] [ undefined, 20 ] 2
+console.log: slice middle [] [ undefined, 20 ] 2
+console.log: slice from the end [ 20 ] [ undefined, 20 ] 2
+console.log: slice none [] [ undefined, 20 ] 2
+console.log: concat [
+  undefined, 20,
+  undefined, 20,
+  undefined, 20,
+  undefined
+] [ undefined, 20 ] 2
+console.log: unshift 5 [ { x: 1 }, [ 2 ], 1, 'b', null ] 5
+console.log: unshift none 5 [ { x: 1 }, [ 2 ], 1, 'b', null ] 5
+console.log: shift { x: 1 } [ [ 2 ], 1, 'b', null ] 4
+console.log: splice same [ 1, 'b' ] [ [ 2 ], [ 2 ], { x: 1 }, null ] 4
+console.log: splice more [ [ 2 ] ] [
+  [ 2 ], { x: 1 },
+  [ 2 ], { x: 1 },
+  [ 2 ], { x: 1 },
+  null
+] 7
+console.log: splice less [ [ 2 ], { x: 1 } ] [ [ 2 ], { x: 1 }, [ 2 ], { x: 1 }, { x: 1 }, null ] 6
+console.log: splice out [ { x: 1 }, [ 2 ] ] [ [ 2 ], { x: 1 }, { x: 1 }, null ] 4
+console.log: splice in [] [ [ 2 ], { x: 1 }, [ 2 ], { x: 1 }, null ] 5
+console.log: splice end [] [ [ 2 ], { x: 1 }, [ 2 ], { x: 1 }, null, { x: 1 } ] 6
+console.log: splice all [ [ 2 ], { x: 1 }, [ 2 ], { x: 1 }, null, { x: 1 } ] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ [ 2 ] ] 1
+console.log: splice first [ [ 2 ] ] [ { x: 1 }, [ 2 ] ] 2
+console.log: slice [ { x: 1 }, [ 2 ] ] [ { x: 1 }, [ 2 ] ] 2
+console.log: slice middle [] [ { x: 1 }, [ 2 ] ] 2
+console.log: slice from the end [ [ 2 ] ] [ { x: 1 }, [ 2 ] ] 2
+console.log: slice none [] [ { x: 1 }, [ 2 ] ] 2
+console.log: concat [
+  { x: 1 }, [ 2 ],
+  { x: 1 }, [ 2 ],
+  { x: 1 }, [ 2 ],
+  { x: 1 }
+] [ { x: 1 }, [ 2 ] ] 2
+console.log: unshift 4 [
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Dog { name: 'rex', age: 3 },
+  Animal { name: 'tom' }
+] 4
+console.log: unshift none 4 [
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Dog { name: 'rex', age: 3 },
+  Animal { name: 'tom' }
+] 4
+console.log: shift Animal { name: 'x' } [
+  Dog { name: 'y', age: 1 },
+  Dog { name: 'rex', age: 3 },
+  Animal { name: 'tom' }
+] 3
+console.log: splice same [ Dog { name: 'rex', age: 3 }, Animal { name: 'tom' } ] [
+  Dog { name: 'y', age: 1 },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' }
+] 3
+console.log: splice more [ Dog { name: 'y', age: 1 } ] [
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' }
+] 6
+console.log: splice less [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] [
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Animal { name: 'x' }
+] 5
+console.log: splice out [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] [
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Animal { name: 'x' }
+] 3
+console.log: splice in [] [
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' }
+] 4
+console.log: splice end [] [
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Animal { name: 'x' }
+] 5
+console.log: splice all [
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Animal { name: 'x' }
+] [] 0
+console.log: shift empty undefined [] 0
+console.log: unshift empty 1 [ Dog { name: 'y', age: 1 } ] 1
+console.log: splice first [ Dog { name: 'y', age: 1 } ] [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] 2
+console.log: slice [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] 2
+console.log: slice middle [] [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] 2
+console.log: slice from the end [ Dog { name: 'y', age: 1 } ] [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] 2
+console.log: slice none [] [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] 2
+console.log: concat [
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' },
+  Dog { name: 'y', age: 1 },
+  Animal { name: 'x' }
+] [ Animal { name: 'x' }, Dog { name: 'y', age: 1 } ] 2
+console.log: [ Dog { name: 'b', age: 2 }, Animal { name: 'cat' } ] [
+  Dog { name: 'a', age: 1 },
+  Dog { name: 'b', age: 2 },
+  Animal { name: 'cow' }
+] 2
+console.log: 1 [ 2, 3 ] [ 2 ] [ 7, 3 ]
+console.log: 533864
+console.log: [ 1.5, 2.5 ] [ 1.5, 2.5, 3 ] [ 3, 1.5, 2.5 ] [
+  1.5, 2.5, 3, 1.5,
+  2.5,   3, 3
+] [ 2.5, 1.5 ]
+console.log: [ 'a', 'b' ] [ 'a', 'b', 'c' ] [ 'c', 'a', 'b' ] [
+  'a', 'b', 'c',
+  'a', 'b', 'c',
+  'c'
+] [ 'b', 'a' ]
+console.log: [ 'a', 1 ] [ 'a', 1, 2 ] [ 2, 'a', 1 ] [
+  'a', 1, 2, 'a',
+  1,   2, 2
+] [ 1, 'a' ]
+console.log: [ 'a', 1, null ] [ 'a', 1, null, { x: 1 } ] [ { x: 1 }, 'a', 1, null ] [
+  'a',      1,
+  null,     { x: 1 },
+  'a',      1,
+  null,     { x: 1 },
+  { x: 1 }
+] [ 1, null, 'a' ]
+console.log: [ { n: 1 }, { n: 2 } ] [ { n: 1 }, { n: 2 }, { n: 3 } ] [ { n: 3 }, { n: 1 }, { n: 2 } ] [
+  { n: 1 }, { n: 2 },
+  { n: 3 }, { n: 1 },
+  { n: 2 }, { n: 3 },
+  { n: 3 }
+] [ { n: 2 }, { n: 1 } ]
+console.log: [ 1, 2, 'x', 'y', 3, 'z' ] [ 1, 2, 3 ] [ 9, 2, 3 ] [
+  1, 2, 3,   1,
+  2, 3, 'a', 'b'
+] 4

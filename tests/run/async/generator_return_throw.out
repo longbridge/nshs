@@ -1,0 +1,18 @@
+console.log: sent x
+console.log: fin
+console.log: { value: 0, done: false } { value: 1, done: false } { value: 'r', done: true } { value: undefined, done: true }
+console.log: caught boom
+console.log: fin
+console.log: { value: 0, done: false } { value: -1, done: false } { value: 'end', done: true } { value: undefined, done: true }
+console.log: { value: 'early', done: true } { value: undefined, done: true }
+console.log: rej first
+console.log: { value: undefined, done: true }
+console.log: g2 fin
+console.log: g2 fin
+console.log: 0
+console.log: return called
+console.log: 0
+console.log: 1
+console.log: 2
+console.log: return called
+console.log: 0

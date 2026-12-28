@@ -1,0 +1,2 @@
+console.log: [{"type":"codeBlock","code":"c"}]
+console.log: [{"type":"codeBlock","code":"c","content":[{"type":"custom","name":"x","children":[{"type":"para","content":[]}]}]}]

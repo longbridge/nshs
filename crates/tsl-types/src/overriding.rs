@@ -20,10 +20,11 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 
 use crate::{
+    class::MethodInfo,
     defaults::Given,
     hir_build::mk,
-    prelude::PreludeClass,
-    synth::{return_call, Params, SynthFunc},
+    signature::{accepts_undefined, Callee, Passed},
+    synth::{Params, SynthFunc},
     CheckState, Checker,
 };
 
@@ -42,6 +43,25 @@ pub(crate) struct LateSlot {
     /// The arguments its calls pass, when not all of them.
     given: Option<Given>,
     slot: u32,
+}
+
+/// The method the calls through a vtable slot run, and the arguments they
+/// pass, when not all of them.
+#[derive(Clone)]
+pub(crate) struct SlotMethod {
+    method: MethodKey,
+    given: Option<Given>,
+}
+
+impl SlotMethod {
+    pub fn name(&self) -> &str {
+        &self.method.name
+    }
+
+    /// Of a generic method.
+    pub fn type_args(&self) -> &[Ty] {
+        self.method.type_args.as_deref().unwrap_or_default()
+    }
 }
 
 /// The method a call names, as the receiver's class has it.
@@ -70,30 +90,7 @@ pub(crate) struct MethodAdapter {
     slot: Option<u32>,
 }
 
-/// A function's parameters: how many before the rest parameter, and
-/// whether it has one.
-struct Shape {
-    fixed: usize,
-    rest: bool,
-}
-
-fn may_be_undefined(t: Ty) -> bool {
-    t.has_member(Ty::Undefined) || t.is_dynamic()
-}
-
-fn accepts_undefined(t: Ty) -> bool {
-    t.is_nullable() || t.is_dynamic()
-}
-
 impl Checker<'_> {
-    fn shape(&self, f: FuncId) -> Shape {
-        let params = self.funcs[f.0 as usize].params.len();
-        let decls = self.param_decls(f);
-        let rest = decls.len() == params && decls.last().is_some_and(|p| p.rest);
-        let fixed = params - rest as usize;
-        Shape { fixed, rest }
-    }
-
     /// Whether method `func` overriding `base` takes or returns values
     /// another way, so calls made with `base`'s signature need converting:
     /// other parameter types or another number of parameters, or a return
@@ -105,7 +102,7 @@ impl Checker<'_> {
         }
         let b = &self.funcs[base.0 as usize];
         let f = &self.funcs[func.0 as usize];
-        if b.params != f.params || self.shape(base).rest != self.shape(func).rest {
+        if b.params != f.params || self.func_shape(base).rest != self.func_shape(func).rest {
             return true;
         }
         match (b.ret, f.ret) {
@@ -206,7 +203,7 @@ impl Checker<'_> {
         func: FuncId,
         given: Given,
     ) -> Option<FuncId> {
-        let fixed = self.shape(func).fixed;
+        let fixed = self.func_shape(func).fixed;
         let params = self.funcs[func.0 as usize].params.clone();
         let needed: Vec<usize> = (0..fixed)
             .filter(|&i| !given.passes(i) && !accepts_undefined(params[i]))
@@ -220,6 +217,25 @@ impl Checker<'_> {
             from = self.overridden(class, method);
         }
         None
+    }
+
+    /// What calls method `m` of class `class` for the arguments `given`:
+    /// itself, or with its default values.
+    pub(crate) fn method_callee(
+        &mut self,
+        class: usize,
+        m: &MethodInfo,
+        given: Given,
+    ) -> Option<FuncId> {
+        if given == Given::first(self.func_shape(m.func).fixed) {
+            return Some(m.func);
+        }
+        let key = MethodKey {
+            name: m.name.clone(),
+            type_args: m.type_args.clone(),
+        };
+        let from = self.defaults_for(class, &key, m.func, given)?;
+        Some(self.filler(m.func, given, from))
     }
 
     /// Method `method` of the parent of class `class`.
@@ -250,6 +266,109 @@ impl Checker<'_> {
             type_args: Some(args.to_vec()),
         };
         self.late_slot(class, method, None)
+    }
+
+    /// Whether method `name` is called on `any` values.
+    pub(crate) fn called_on_any(&self, name: &str) -> bool {
+        self.any_called_by_key || self.any_called.contains(name)
+    }
+
+    /// Makes `id`, the instance of `any` of a generic method, throw when the
+    /// diagnostics from `n_diags` on say its body does not fit: no call was
+    /// written for it.
+    pub(crate) fn fail_any_method(&mut self, id: FuncId, n_diags: usize) {
+        let failed =
+            |d: &tsl_diagnostics::Diagnostic| d.severity == tsl_diagnostics::Severity::Error;
+        let of_body = self.diags.split_off(n_diags);
+        if !of_body.iter().any(failed) {
+            of_body.into_iter().for_each(|d| self.diags.push(d));
+            return;
+        }
+        let info = &self.funcs[id.0 as usize];
+        let (name, ret) = (info.name.clone(), info.ret.unwrap_or(Ty::Any));
+        let Some(span) = info.hir.as_ref().map(|f| f.span) else {
+            return;
+        };
+        let mut ctx = self.method_ctx(None, None, crate::RetMode::Known(ret));
+        let message = format!("`{name}` cannot be called through `any`");
+        let undefined = crate::hir_build::mk(
+            hir::ExprKind::Const(hir::Const::Undefined),
+            Ty::Undefined,
+            span,
+        );
+        let value = self.fail_as(&mut ctx, undefined, Ty::Undefined, &message, span);
+        let body = &mut self.funcs[id.0 as usize].hir.as_mut().expect("a body").body;
+        *body = vec![hir::Stmt::Expr(value)];
+    }
+
+    /// Makes the instances of `any` of the generic methods that calls on
+    /// `any` values name; whether there are new ones.
+    pub(crate) fn instantiate_any_methods(&mut self) -> bool {
+        let mut new = false;
+        if self.any_called.is_empty() && !self.any_called_by_key {
+            return new;
+        }
+        for class in 0..self.classes.len() {
+            let named: Vec<(String, usize)> = (self.classes[class].generic_methods.iter())
+                .filter(|g| !g.is_static && self.called_on_any(&g.name))
+                .map(|g| {
+                    (
+                        g.name.clone(),
+                        self.class_decl(g.owner).methods[g.mi].type_params.len(),
+                    )
+                })
+                .collect();
+            for (name, params) in named {
+                let known = self.any_methods.get(&class);
+                if known.is_some_and(|m| m.iter().any(|m| m.0 == name)) {
+                    continue;
+                }
+                let key = MethodKey {
+                    name: name.clone(),
+                    type_args: Some(vec![Ty::Any; params]),
+                };
+                let func = self.class_method(class, &key);
+                self.any_method_fns.extend(func);
+                let slot = self.late_slot(class, key, None);
+                self.any_methods
+                    .entry(class)
+                    .or_default()
+                    .push((name, slot));
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// What the calls through `slot` of class `class` run.
+    pub(crate) fn slot_method(&self, class: usize, slot: u32) -> Option<SlotMethod> {
+        std::iter::successors(Some(class), |&c| self.classes[c].parent).find_map(|c| {
+            let c = &self.classes[c];
+            if let Some(s) = c.late_slots.iter().find(|s| s.slot == slot) {
+                return Some(SlotMethod {
+                    method: s.method.clone(),
+                    given: s.given,
+                });
+            }
+            let m = c.methods.iter().find(|m| m.slot == slot)?;
+            let method = MethodKey {
+                name: m.name.clone(),
+                type_args: None,
+            };
+            Some(SlotMethod {
+                method,
+                given: None,
+            })
+        })
+    }
+
+    /// The slot of class `class` for the calls of `m`.
+    pub(crate) fn method_slot(&mut self, class: usize, m: SlotMethod) -> Option<u32> {
+        if m.given.is_none() && m.method.type_args.is_none() {
+            return Some(self.classes[class].method(m.name())?.slot);
+        }
+        self.class_method(class, &m.method)?;
+        Some(self.late_slot(class, m.method, m.given))
     }
 
     /// The slot for calls of `method` on class `class` passing `given`:
@@ -352,12 +471,11 @@ impl Checker<'_> {
         let mark = self.diags.len();
         let call = self.adapted_call(a, &params, span);
         let body = match call {
-            Some(call) if ret == Ty::Void => return_call(call, ret),
-            Some(call) => return_call(self.convert_result(call, ret), ret),
-            None => Vec::new(),
+            Some(call) => self.return_converted(call, ret),
+            None => None,
         };
         // (Without the warnings about conversions from `any`.)
-        let fits = !body.is_empty() && !self.has_errors_since(mark);
+        let fits = body.is_some() && !self.has_errors_since(mark);
         self.diags.truncate(mark);
         if !fits {
             self.incompatible_override(a, span);
@@ -365,32 +483,7 @@ impl Checker<'_> {
         let name = self.funcs[a.id.0 as usize].name.clone();
         let info = &mut self.funcs[a.id.0 as usize];
         info.ret = Some(ret);
-        info.hir = Some(params.into_function(name, ret, body, &[]));
-    }
-
-    /// `call`, of an overriding method, as the type `ret` the overridden one
-    /// returns. (Promises too, which convert nowhere else: an `async` method
-    /// returns one of whatever its body does.)
-    fn convert_result(&mut self, call: hir::Expr, ret: Ty) -> hir::Expr {
-        let span = call.span;
-        let (from, to) = match (self.promise_elem(call.ty), self.promise_elem(ret)) {
-            (Some(from), Some(to)) if !from.is_dynamic() && !to.is_dynamic() => (from, to),
-            _ => return self.coerce(call, ret),
-        };
-        let fty = Ty::func(vec![from], to);
-        let params = Params::closure(fty, span);
-        let value = if to == Ty::Undefined {
-            mk(ExprKind::Const(hir::Const::Undefined), to, span)
-        } else {
-            self.coerce(params.arg(0), to)
-        };
-        let name = "<promised value>".to_string();
-        let convert = ExprKind::Closure {
-            func: self.build_func(name, params, to, return_call(value, to), &[]),
-            captures: Vec::new(),
-        };
-        let args = vec![call, mk(convert, fty, span)];
-        self.call_prelude_static_hir(PreludeClass::Promise, "converted", &[from, to], args, span)
+        info.hir = Some(params.into_function(name, ret, body.unwrap_or_default(), &[]));
     }
 
     fn incompatible_override(&mut self, a: &MethodAdapter, span: Span) {
@@ -406,8 +499,7 @@ impl Checker<'_> {
     }
 
     /// The call of `a.func` with the arguments `params` of adapter `a`,
-    /// converted: `undefined` for the optional parameters it adds, default
-    /// values computed. `None` when they do not fit.
+    /// converted. `None` when they do not fit.
     fn adapted_call(
         &mut self,
         a: &MethodAdapter,
@@ -416,47 +508,19 @@ impl Checker<'_> {
     ) -> Option<hir::Expr> {
         let info = &self.funcs[a.func.0 as usize];
         let (types, ret) = (info.params.clone(), info.ret.unwrap_or(Ty::Error));
-        let decls = self.param_decls(a.func);
-        let (base, own) = (self.shape(a.base), self.shape(a.func));
-        if base.rest && (own.fixed > base.fixed || own.rest && own.fixed < base.fixed) {
-            return None;
-        }
-        let count = a.given.map_or(base.fixed, |g| g.count);
-        let mut given = Given::first(count.min(own.fixed));
-        let mut args = vec![params.this()];
-        for (i, &ty) in types[..given.count].iter().enumerate() {
-            let arg = params.arg(i);
-            let has_default = decls.get(i).is_some_and(|p| p.default.is_some());
-            let may_lack = a.given.is_some_and(|g| g.maybe(i)) && !accepts_undefined(ty);
-            let ty = if may_lack || has_default && may_be_undefined(arg.ty) {
-                given.set_maybe(i);
-                Ty::union([ty, Ty::Undefined])
-            } else {
-                ty
-            };
-            args.push(self.coerce(arg, ty));
-        }
-        let omitted = given.count..own.fixed;
-        let optional = omitted.clone().all(|i| {
-            accepts_undefined(types[i]) && !decls.get(i).is_some_and(|p| p.default.is_some())
-        });
-        if optional {
-            args.extend(types[omitted].iter().map(|&t| {
-                let undefined = ExprKind::Const(hir::Const::Undefined);
-                mk(undefined, t, span)
-            }));
-            given.count = own.fixed;
-        }
-        if own.rest {
-            let array = types[own.fixed];
-            args.push(if base.rest {
-                self.coerce(params.arg(count), array)
-            } else {
-                let elem = array.elem()?;
-                let items = (own.fixed..count).map(|i| self.coerce(params.arg(i), elem));
-                mk(ExprKind::ArrayLit(items.collect()), array, span)
-            });
-        }
+        let own = self.func_shape(a.func);
+        let callee = Callee {
+            params: &types,
+            rest: own.rest,
+            defaults: self.defaulted(a.func),
+            bivariant: true,
+        };
+        let passed = Passed {
+            shape: self.func_shape(a.base),
+            given: a.given,
+        };
+        let (given, mut args) = self.passed_args(params, passed, &callee)?;
+        args.insert(0, params.this());
         let callee = if given == Given::first(own.fixed) {
             a.func
         } else {

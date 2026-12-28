@@ -328,10 +328,13 @@ pub enum Inst {
         array: Var,
         elem: ElemKind,
     },
-    /// Allocates a zeroed object of class `class`.
+    /// Allocates a zeroed object of class `class`; `own` is the number of
+    /// the list of its own properties ([`Program::own_lists`], from 1), 0
+    /// when they are all fields of the class.
     NewObject {
         dst: Var,
         class: u32,
+        own: u32,
     },
     /// Reads the field at byte `offset`. Reading a reference field that is
     /// still zero (before initialization) is a `TypeError`.

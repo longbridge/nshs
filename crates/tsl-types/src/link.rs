@@ -313,6 +313,17 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `q`, bound to `b` in module `target`, is declared with
+    /// `export` (functions, variables and classes of imported files: what
+    /// else a file declares is not told apart).
+    pub(crate) fn is_exported(&self, target: &str, q: &str, b: Binding) -> bool {
+        let told = matches!(
+            b,
+            Binding::Func(_) | Binding::Class(_) | Binding::Global { .. }
+        );
+        !told || !target.starts_with("#m") || self.ns_exports.contains(q)
+    }
+
     /// Looks up export `name` from module namespace `target`.
     pub(crate) fn resolve_export(&self, target: &str, name: &str) -> Option<Binding> {
         if self.type_lookup.get() {
@@ -338,11 +349,12 @@ impl<'a> Checker<'a> {
                 .iter()
                 .find(|(ns, _)| ns == target)
                 .map(|(_, n)| n.as_str())?;
-            return if target.is_empty() {
-                self.module_scope.get(local).copied()
-            } else {
-                self.module_scope.get(&format!("{target}.{local}")).copied()
-            };
+            if target.is_empty() {
+                return self.module_scope.get(local).copied();
+            }
+            let own = self.module_scope.get(&format!("{target}.{local}"));
+            // (`export default console;`: a global.)
+            return own.copied().or_else(|| self.prelude_get(local));
         }
         let q = if target.is_empty() {
             name.to_string()
@@ -353,7 +365,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         if let Some(&b) = self.module_scope.get(&q) {
-            return Some(b);
+            return self.is_exported(target, &q, b).then_some(b);
         }
         // A member of the namespace merged with the `export =` value
         // (`namespace path { interface ParsedPath ... }`, `export = path`).
@@ -391,6 +403,7 @@ impl<'a> Checker<'a> {
         while progress {
             progress = self.link_exports_pass(false);
             progress |= self.link_imports_pass(false);
+            progress |= self.link_name_aliases(false);
         }
         self.module_scope.changed = false;
         self.module_exports.changed = false;
@@ -398,6 +411,7 @@ impl<'a> Checker<'a> {
         if last {
             self.link_exports_pass(true);
             self.link_imports_pass(true);
+            self.link_name_aliases(true);
         }
     }
 
@@ -465,6 +479,7 @@ impl<'a> Checker<'a> {
                             if !rest.contains('.')
                                 && !rest.starts_with('#')
                                 && !self.imported_locals.contains(q)
+                                && self.is_exported(&target, q, b)
                             {
                                 entries.push((rest.to_string(), b));
                             }
@@ -476,7 +491,9 @@ impl<'a> Checker<'a> {
                         } else {
                             format!("{}.{name}", d.ns)
                         };
-                        if self.module_scope.contains_key(&own_q)
+                        // (What it declares and does not export hides nothing.)
+                        let own = self.module_scope.get(&own_q).copied();
+                        if own.is_some_and(|b| self.is_exported(&d.ns, &own_q, b))
                             && !self.imported_locals.contains(&own_q)
                         {
                             continue;
@@ -653,6 +670,7 @@ impl<'a> Checker<'a> {
                         // `process`), as in a TypeScript module.
                         if let Some(old) = self.module_scope.get(&qname).copied() {
                             if self.binding_file(old).is_some_and(|f| f != local.span.file) {
+                                self.keep_global(&qname);
                                 self.module_scope.remove(&qname);
                             }
                         }
@@ -679,6 +697,67 @@ impl<'a> Checker<'a> {
         progress
     }
 
+    /// Declares the names of `import B = A.B`; `report` reports what is
+    /// missing.
+    fn link_name_aliases(&mut self, report: bool) -> bool {
+        let mut progress = false;
+        let module = self.module;
+        for d in &module.name_aliases {
+            let key = &d.name.name;
+            let (value, ty) = self.with_ns(d.ns.clone(), |c| {
+                let target = &d.target.name;
+                (c.module_get(target), c.type_get(target))
+            });
+            match value.or(ty) {
+                // (Itself, where it has the name of what it stands for.)
+                Some(b) if !self.linked_imports.contains(&(d.ns.clone(), key.clone())) => {
+                    self.linked_imports.insert((d.ns.clone(), key.clone()));
+                    self.imported_locals.insert(key.clone());
+                    self.declare_module_name(&d.name, b);
+                }
+                Some(b)
+                    if self.module_scope.get(key).is_some_and(|&old| {
+                        matches!(old, Binding::Interface(_) | Binding::Alias(_))
+                            && !matches!(b, Binding::Interface(_) | Binding::Alias(_))
+                    }) =>
+                {
+                    // What was found was a type; the value of its name has
+                    // been declared since.
+                    self.module_scope.insert(key.clone(), b);
+                }
+                Some(_) => {
+                    if let Some(ty) = ty.filter(|_| ty != value) {
+                        progress |= self.type_scope.insert(key.clone(), ty) != Some(ty);
+                    }
+                    continue;
+                }
+                None => {
+                    if report {
+                        self.error(
+                            codes::UNRESOLVED_NAME,
+                            format!("cannot find `{}`", d.target.name),
+                            d.target.span,
+                        );
+                        self.fail_import(&d.name);
+                    }
+                    continue;
+                }
+            }
+            progress = true;
+        }
+        progress
+    }
+
+    /// Keeps the global `name` of another file, about to be hidden by the
+    /// root module's, for the other files (`namespace::GLOBAL_NS`).
+    fn keep_global(&mut self, name: &str) {
+        let Some(&old) = self.module_scope.get(name) else {
+            return;
+        };
+        let key = format!("{}.{name}", namespace::GLOBAL_NS);
+        self.module_scope.entry(key).or_insert(old);
+    }
+
     pub(super) fn declare_module_name(&mut self, name: &ast::Ident, binding: Binding) {
         // Declarations may shadow global host functions, but not imports.
         let shadows_host = matches!(
@@ -690,6 +769,13 @@ impl<'a> Checker<'a> {
         }
         let new_prelude = self.in_prelude(name.span);
         let top_level = !name.name.contains('.') && !name.name.starts_with('#');
+        let of_root = top_level && self.module.is_module && name.span.file == self.module.file;
+        if of_root {
+            self.root_names.insert(name.name.clone());
+            if shadows_host {
+                self.keep_global(&name.name);
+            }
+        }
         if self.module_scope.contains_key(&name.name) && !shadows_host && top_level {
             // User declarations shadow the prelude's: user code sees the
             // user's, prelude code (and the compiler) the prelude's.
@@ -700,6 +786,9 @@ impl<'a> Checker<'a> {
                     self.module_scope.insert(key, binding);
                 } else {
                     let old = self.module_scope.insert(name.name.clone(), binding);
+                    if let Some(t) = self.type_scope.remove(&name.name) {
+                        self.type_scope.insert(key.clone(), t);
+                    }
                     self.module_scope.insert(key, old.expect("checked above"));
                     self.prelude_names.remove(&name.name);
                 }
@@ -712,7 +801,10 @@ impl<'a> Checker<'a> {
         let value_only = |b: &Binding| {
             matches!(
                 b,
-                Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+                Binding::Global { .. }
+                    | Binding::Func(_)
+                    | Binding::Host(_)
+                    | Binding::Namespace(_)
             )
         };
         if let Some(old) = self.module_scope.get(&name.name).copied() {
@@ -735,6 +827,7 @@ impl<'a> Checker<'a> {
             if !globals.contains(&name.span.file)
                 && self.binding_file(old).is_some_and(|f| globals.contains(&f))
             {
+                self.keep_global(&name.name);
                 self.module_scope.insert(name.name.clone(), binding);
                 return;
             }
@@ -745,6 +838,8 @@ impl<'a> Checker<'a> {
                         .binding_file(old)
                         .is_some_and(|f| !globals.contains(&f)))
             {
+                let key = format!("{}.{}", namespace::GLOBAL_NS, name.name);
+                self.module_scope.insert(key, binding);
                 return;
             }
         }

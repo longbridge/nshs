@@ -271,6 +271,67 @@ fn to_radix(x: f64, radix: u32) -> String {
     out
 }
 
+/// `x.toExponential(digits)` of a finite `x`; -1 digits are as many as tell
+/// it from other numbers.
+fn to_exponential(x: f64, digits: f64) -> String {
+    let (mantissa, exponent) = if digits < 0.0 {
+        let text = format!("{x:e}");
+        let (m, e) = text.split_once('e').expect("an exponent");
+        (m.to_owned(), e.parse::<i32>().expect("an exponent"))
+    } else {
+        // The exact decimal expansion, a few digits past the cut, rounded
+        // half up.
+        let digits = digits as usize;
+        let text = format!("{:.*e}", digits + 30, x.abs());
+        let (m, e) = text.split_once('e').expect("an exponent");
+        let mut ds: Vec<u8> = m.bytes().filter(|c| *c != b'.').collect();
+        let mut e: i32 = e.parse().expect("an exponent");
+        let up = ds[digits + 1] >= b'5';
+        ds.truncate(digits + 1);
+        if up {
+            match ds.iter().rposition(|d| *d != b'9') {
+                Some(i) => {
+                    ds[i] += 1;
+                    ds[i + 1..].fill(b'0');
+                }
+                None => {
+                    ds.fill(b'0');
+                    ds[0] = b'1';
+                    e += 1;
+                }
+            }
+        }
+        let mut m = String::new();
+        if x < 0.0 {
+            m.push('-');
+        }
+        m.push(ds[0] as char);
+        if digits > 0 {
+            m.push('.');
+            m.extend(ds[1..].iter().map(|d| *d as char));
+        }
+        (m, e)
+    };
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{}", exponent.abs())
+}
+
+/// `text.normalize(form)`.
+fn normalized(text: &str, form: &str) -> Result<String, RuntimeError> {
+    use icu_normalizer::{ComposingNormalizerBorrowed as C, DecomposingNormalizerBorrowed as D};
+    Ok(match form {
+        "NFC" => C::new_nfc().normalize(text).into_owned(),
+        "NFKC" => C::new_nfkc().normalize(text).into_owned(),
+        "NFD" => D::new_nfd().normalize(text).into_owned(),
+        "NFKD" => D::new_nfkd().normalize(text).into_owned(),
+        _ => {
+            return Err(RuntimeError::range(format!(
+                "The normalization form should be one of NFC, NFD, NFKC, NFKD, not {form}."
+            )))
+        }
+    })
+}
+
 /// `x.toFixed(digits)` (halves round away from zero, on the exact value).
 fn to_fixed(x: f64, digits: usize) -> String {
     if !x.is_finite() || x.abs() >= 1e21 {
@@ -585,6 +646,10 @@ impl Heap {
                         self.alloc_built(&r)
                     }
                 }
+                I::StrNormalize => {
+                    let text = normalized(&str_ref(a[0]), &str_ref(a[1]))?;
+                    self.alloc_str(&text)
+                }
                 I::StrRepeat => {
                     let n = integer(f(a[1]));
                     if n < 0.0 || n.is_infinite() {
@@ -679,6 +744,10 @@ impl Heap {
                     let text = to_fixed(f(a[0]), d as usize);
                     self.alloc_str(text)
                 }
+                I::NumToExponential => {
+                    let text = to_exponential(f(a[0]), f(a[1]));
+                    self.alloc_str(text)
+                }
                 I::ParseInt => ret_f(with_numeric_prefix(self.units(a[0]), |s| {
                     parse_int(s, f(a[1]))
                 })),
@@ -700,15 +769,21 @@ impl Heap {
                         };
                         hash_num(x)
                     }
-                    _ => mix(a[0]),
+                    _ => mix(self.identity_bits(a[0])),
                 },
                 I::JsonStringify
                 | I::JsonParse
                 | I::AnyKeys
-                | I::OwnKeys
+                | I::AnySymbols
                 | I::AnyHas
+                | I::AnyHasOwn
+                | I::FnName
+                | I::FnLength
                 | I::AnyDefine
                 | I::AnyDelete
+                | I::ClassNames
+                | I::ArrayMove
+                | I::ArrayAppend
                 | I::Inspect
                 | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(
@@ -728,6 +803,10 @@ impl Heap {
                     if cap.is_finite() && cap > 0.0 && cap <= u32::MAX as f64 {
                         self.array_reserve(a[0], cap as u32);
                     }
+                    0
+                }
+                I::ArrayVacate => {
+                    crate::array::array_vacate(a[0], f(a[1]) as u32);
                     0
                 }
                 I::SetLength => {
@@ -768,18 +847,12 @@ impl Heap {
                 I::BytesElemIndex => {
                     crate::bytes::elem_index(f(a[0]), a[1] as u32 as i32)? as u32 as Raw
                 }
-                I::DateNow => {
-                    let ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as f64)
-                        .unwrap_or(0.0);
-                    ret_f(ms)
-                }
-                I::PerfNow => {
-                    static START: std::sync::OnceLock<std::time::Instant> =
-                        std::sync::OnceLock::new();
-                    let start = *START.get_or_init(std::time::Instant::now);
-                    ret_f(start.elapsed().as_secs_f64() * 1000.0)
+                I::DateNow => ret_f(self.date_now()),
+                I::PerfNow => ret_f(self.performance_now()),
+                I::DateLocalOffset => ret_f(self.local_offset(f(a[0]))),
+                I::Intl => {
+                    let text = self.intl(&str_ref(a[0]), &str_ref(a[1]), &str_ref(a[2]))?;
+                    self.alloc_str(&text)
                 }
                 I::ConsoleLog | I::ConsoleError => {
                     let text = str_ref(a[0]);

@@ -6,7 +6,7 @@
 //! member access whose object names a namespace (`N.x`, `A.B.f(...)`) is
 //! rewritten into the qualified name before checking.
 
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{codes, names, Span};
 use tsl_hir as hir;
 use tsl_syntax::ast;
 
@@ -30,7 +30,13 @@ pub(crate) fn ns_of(name: &str) -> String {
 /// prelude's declarations first (see `declare_module_name`).
 pub(crate) const PRELUDE_NS: &str = "#prelude";
 
-use tsl_syntax::ast::PRELUDE_REF;
+/// The lookup namespace of the global files' top-level code (declaration
+/// files, scripts the embedder registered). As the prelude's, its
+/// declarations keep their plain names; one that the root module declares
+/// or imports too is at `#global.<name>`, for the other files.
+pub(crate) const GLOBAL_NS: &str = "#global";
+
+use tsl_syntax::ast::{PRELUDE_REF, ROOT_REF};
 
 /// An identifier for the prelude's top-level declaration `name`, for code
 /// the compiler synthesizes (user code may shadow `name`).
@@ -64,6 +70,18 @@ pub(crate) fn item_name_span(item: &ast::Item) -> Option<tsl_diagnostics::Span> 
         ast::Item::Stmt(s) => Some(s.span),
         ast::Item::Import(_) | ast::Item::Export(_) => None,
     }
+}
+
+/// The first name of a dotted one, and the rest. A local declaration's
+/// (`#local3.E`) is one name.
+fn split_head(name: &str) -> Option<(&str, &str)> {
+    let (head, tail) = name.split_once('.')?;
+    if !head.starts_with(names::LOCAL_NS) {
+        return Some((head, tail));
+    }
+    let end = tail.find('.')?;
+    let at = head.len() + 1 + end;
+    Some((&name[..at], &name[at + 1..]))
 }
 
 impl Checker<'_> {
@@ -121,22 +139,28 @@ impl Checker<'_> {
     /// Looks `name` up in the module scope, from the current namespace
     /// outwards.
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
+        match self.module_binding(name)? {
+            Binding::Class(c) => Some(Binding::Class(self.local_instance(c).unwrap_or(c))),
+            b => Some(b),
+        }
+    }
+
+    fn module_binding(&self, name: &str) -> Option<Binding> {
         // The compiler's own references to the prelude (`prelude_ident`).
+        if let Some(rest) = name.strip_prefix(ROOT_REF) {
+            return self.scope_get(rest).copied();
+        }
         if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
             // Only a prelude declaration (never a user one of that name).
             return self
-                .module_scope
-                .get(&format!("{PRELUDE_NS}.{rest}"))
+                .scope_get(&format!("{PRELUDE_NS}.{rest}"))
                 .or_else(|| {
                     self.prelude_names
                         .contains(rest)
-                        .then(|| self.module_scope.get(rest))
+                        .then(|| self.scope_get(rest))
                         .flatten()
                 })
                 .copied();
-        }
-        if let Some((_, b)) = self.local_types.iter().rev().find(|(n, _)| n == name) {
-            return Some(*b);
         }
         let (prelude, mut ns) = self.split_ns();
         while !ns.is_empty() {
@@ -160,7 +184,7 @@ impl Checker<'_> {
             }
             return None;
         }
-        if let Some((head, tail)) = name.split_once('.') {
+        if let Some((head, tail)) = split_head(name) {
             // `#mK.prop` from outside `#mK` (produced by `ns_rewrite`)
             // resolves against module exports first (aliases, re-exports,
             // `default`).
@@ -174,7 +198,11 @@ impl Checker<'_> {
             }
             // Resolve through namespace aliases (`M.Type`, `B.sub.Type`,
             // `new M.Vec()`, or host module namespace `fs.Stats`).
-            let head_ns = self.module_get(head).and_then(|b| match b {
+            // (Not a type that has the name of the namespace.)
+            let of_type = self.type_lookup.replace(false);
+            let head_binding = self.module_get(head);
+            self.type_lookup.set(of_type);
+            let head_ns = head_binding.and_then(|b| match b {
                 Binding::Namespace(i) => Some(Binding::Namespace(i)),
                 b => self.merged_ns(b).map(Binding::Namespace),
             });
@@ -209,6 +237,16 @@ impl Checker<'_> {
             }
             return None;
         }
+        // The root module's own names are not the other files': these see
+        // the global (or the prelude's) of that name.
+        // (What its functions declare, `#local…`, is its own.)
+        let elsewhere = self.ns.starts_with('#') && !self.ns.starts_with(names::LOCAL_NS);
+        if !prelude && elsewhere && self.root_names.contains(name) {
+            return self
+                .scope_get(&format!("{GLOBAL_NS}.{name}"))
+                .or_else(|| self.scope_get(&format!("{PRELUDE_NS}.{name}")))
+                .copied();
+        }
         let b = self.scope_get(name).copied();
         // Prelude code never sees user declarations (only its own and the
         // host's globals), so built-in names it relies on stay built in.
@@ -238,13 +276,22 @@ impl Checker<'_> {
     /// The lookup namespace of a declaration named `name` at `span`
     /// (prelude declarations are marked, see [`prelude_scoped`]).
     pub(crate) fn decl_ns(&self, name: &str, span: Option<tsl_diagnostics::Span>) -> String {
-        self.scoped_ns(ns_of(name), span)
+        let mut ns = ns_of(name);
+        // (What a function with properties refers to by its name is not
+        // itself, but the object.)
+        if ns == names::EXPANDO_NS || ns.ends_with(&format!(".{}", names::EXPANDO_NS)) {
+            ns = ns_of(&ns);
+        }
+        self.scoped_ns(ns, span)
     }
 
     /// `ns`, marked as prelude code if `span` is in the prelude.
     fn scoped_ns(&self, ns: String, span: Option<tsl_diagnostics::Span>) -> String {
         if span.is_some_and(|s| self.in_prelude(s)) {
             prelude_scoped(ns)
+        } else if ns.is_empty() && span.is_some_and(|s| self.module.global_files.contains(&s.file))
+        {
+            GLOBAL_NS.to_string()
         } else {
             ns
         }
@@ -263,6 +310,11 @@ impl Checker<'_> {
     pub(crate) fn decl_binding(&self, name: &ast::Ident) -> Option<Binding> {
         if self.in_prelude(name.span) {
             self.prelude_get(&name.name)
+        } else if self.module.global_files.contains(&name.span.file) {
+            self.module_scope
+                .get(&format!("{GLOBAL_NS}.{}", name.name))
+                .or_else(|| self.module_scope.get(&name.name))
+                .copied()
         } else {
             self.module_scope.get(&name.name).copied()
         }
@@ -306,9 +358,11 @@ impl Checker<'_> {
                 ast::Item::Function(_) => self.item_ns(i),
                 _ => String::new(),
             },
-            FuncSource::Method { class, .. } | FuncSource::Ctor { class } => self.class_ns(class),
+            FuncSource::Method { class, .. }
+            | FuncSource::AbstractMethod { class, .. }
+            | FuncSource::Ctor { class } => self.class_ns(class),
             FuncSource::Defaults { target, .. } => self.func_ns(target),
-            FuncSource::Abstract => self.ns.clone(),
+            FuncSource::Synthesized => self.ns.clone(),
         }
     }
 
@@ -383,8 +437,7 @@ impl Checker<'_> {
                 continue;
             }
             let q = format!("{prefix}{m}");
-            // Enums are not values (see `ident`).
-            if matches!(self.module_get(&q), Some(Binding::Enum(_)) | None) {
+            if self.module_get(&q).is_none() {
                 continue;
             }
             let ident = |name: String| ast::Ident { name, span };
@@ -420,6 +473,10 @@ impl Checker<'_> {
             .keys()
             .filter_map(|k| k.strip_prefix(&prefix))
             .filter(|m| !m.contains('.') && !m.starts_with('#'))
+            .filter(|m| {
+                let q = format!("{prefix}{m}");
+                (self.module_scope.get(&q)).is_none_or(|&b| self.is_exported(ns, &q, b))
+            })
             .map(str::to_string)
             .collect();
         for (t, n) in self.module_exports.keys() {
@@ -449,12 +506,17 @@ impl Checker<'_> {
                 continue;
             }
             let q = format!("{prefix}{m}");
-            // Values only (generic functions and enums are none).
-            let value = match self.module_get(&q) {
-                Some(Binding::Global { .. } | Binding::Class(_) | Binding::Host(_)) => true,
-                Some(Binding::Func(f)) => self.funcs[f.0 as usize].type_params.is_empty(),
-                _ => false,
-            };
+            // Values only.
+            let value = matches!(
+                self.module_get(&q),
+                Some(
+                    Binding::Global { .. }
+                        | Binding::Class(_)
+                        | Binding::Host(_)
+                        | Binding::Enum(_)
+                        | Binding::Func(_),
+                )
+            );
             if !value {
                 continue;
             }
@@ -485,6 +547,37 @@ impl Checker<'_> {
             span,
         };
         self.check_expr(ctx, &obj, expected)
+    }
+
+    /// The type of namespace `b`, `name`, itself (`typeof N`): that of the
+    /// object it is as a value.
+    pub(crate) fn namespace_type(&mut self, b: Binding, name: &ast::Ident) -> tsl_hir::Ty {
+        let Binding::Namespace(i) = b else {
+            return tsl_hir::Ty::Error;
+        };
+        let span = name.span;
+        // (Named by a type of its own members: not known then.)
+        let found = match self.namespace_types.get(&i) {
+            Some(&t) => t,
+            None => {
+                self.namespace_types.insert(i, None);
+                let ns = self.module.namespaces[i].clone();
+                let found = self.type_in_module(|this, ctx| {
+                    let value = match ns.starts_with('#') {
+                        true => this.module_namespace_value(ctx, &ns, None, span),
+                        false => this.namespace_value(ctx, i, None, span),
+                    };
+                    value.ty
+                });
+                self.namespace_types.insert(i, found);
+                found
+            }
+        };
+        found.unwrap_or_else(|| {
+            let what = format!("`typeof {}`, which its own members use", name.name);
+            self.error(codes::NOT_IMPLEMENTED, what, span);
+            tsl_hir::Ty::Error
+        })
     }
 
     /// Whether namespace `ns` (or a nested one) declares any value.
@@ -703,6 +796,14 @@ impl Checker<'_> {
     /// `N.x` (also as the callee of a call) with `N` a namespace: the same
     /// expression with `N.x` as a qualified name.
     pub(crate) fn ns_rewrite(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
+        if let Some(member) = self.member_of_statics(ctx, e) {
+            return Some(member);
+        }
+        if self.static_index {
+            if let Some(entry) = self.static_index_entry(ctx, e) {
+                return Some(entry);
+            }
+        }
         if self.module.namespaces.is_empty() && self.host_namespaces.is_empty() {
             return None;
         }
@@ -712,6 +813,11 @@ impl Checker<'_> {
                 property,
                 optional,
             } => match self.ns_path_merged(ctx, object).filter(|(ns, merged)| {
+                // (`Array.prototype`: of the class, not the prelude's
+                // functions of that name.)
+                if property.name == "prototype" && self.resolve_export(ns, "prototype").is_none() {
+                    return false;
+                }
                 // `f.x` on a merged function / class / enum is a namespace
                 // member only if the namespace has `x` (else e.g. a static
                 // member or an enum member); on a function, any `x` but the

@@ -1,0 +1,13 @@
+console.log: 0 40 40
+console.log: [ 42, 2 ] [ 1, 2 ] [ 43, 3 ] 1 42 43
+console.log: [ 42, 7 ] 1 42 7
+console.log: [ 'a' ] [ 'b' ] [ 'b', 'c' ]
+console.log: [ 'a', 'z' ] [ 'b' ] [ 'b', 'c', 'cc' ]
+console.log: x y y
+console.log: w v u
+console.log: { a: 5 } { a: 5 }
+console.log: 1 2 2 2 2
+console.log: 1 2 77
+console.log: 2 0
+console.log: 2 4
+console.log: 1 3

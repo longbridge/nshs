@@ -10,18 +10,6 @@ error[TSL2001]: enum member `Y` needs an initializer
 8 |   Y,
   |   ^
 
-error[TSL0900]: an enum member must be initialized with a constant expression
-  --> enums.ts:12:7
-   |
-12 |   P = n,
-   |       ^
-
-error[TSL0900]: using enum `Ok` itself as a value is not supported; use its members
-  --> enums.ts:17:11
-   |
-17 | const e = Ok;
-   |           ^^
-
 error[TSL2010]: enum `Ok` has no member `Two`
   --> enums.ts:18:14
    |

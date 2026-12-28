@@ -32,6 +32,7 @@ pub mod par;
 mod param_version;
 mod program;
 mod reach;
+pub mod table;
 mod types;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
@@ -50,11 +51,14 @@ pub use loc::*;
 pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
 pub use nullcheck::{derefs, insert_null_checks, plain_bools};
-pub use packed::{parts, FuncInfo, Packed, PackedFuncs};
+pub use packed::Packed;
 pub use param_version::{version_int_params, IntVersion};
 pub use program::*;
 pub use reach::drop_unreachable_functions;
-pub use tsl_hir::{eval_math, hash_files, ClassKind, Intrinsic, MathOp, TypeOfTag, TypedArrayKind};
+pub use tsl_hir::{
+    eval_math, hash_files, ClassKind, ClosureInfo, FnIdentity, FnKind, Intrinsic, MathOp,
+    TypeOfTag, TypedArrayKind,
+};
 pub use types::*;
 
 /// Fingerprint of the MIR definitions (with those of `tsl_hir` they use),
@@ -67,6 +71,7 @@ pub const SCHEMA_HASH: u64 = hash_files(
         include_str!("loc.rs"),
         include_str!("program.rs"),
         include_str!("packed.rs"),
+        include_str!("table.rs"),
         include_str!("codec.rs"),
     ],
     tsl_hir::SCHEMA_HASH,

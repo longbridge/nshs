@@ -383,10 +383,8 @@ impl<'a> FnBuilder<'a> {
     /// The array type of the tuples of class `class` when they are stored
     /// as arrays (see [`Ty::tuple_array`]).
     pub(super) fn tuple_class_array(&self, class: u32) -> Option<Ty> {
-        let c = &self.prog.classes[class as usize];
-        if c.kind != hir::ClassKind::Tuple {
-            return None;
-        }
-        Ty::object(c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect()).tuple_array()
+        self.prog.classes[class as usize]
+            .tuple_type()?
+            .tuple_array()
     }
 }

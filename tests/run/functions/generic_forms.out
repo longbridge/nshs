@@ -1,0 +1,18 @@
+console.log: 1 a
+console.log: [ 2 ] [ 'b' ]
+console.log: [ 1, 'a' ]
+console.log: [ 1, 'a' ]
+console.log: s 3 2
+console.log: 0
+console.log: 1 a
+console.log: 1 a
+console.log: [ 1, 1 ] [ 'a', 'a' ]
+console.log: 2 4 undefined
+console.log: 6
+console.log: 5 1 7 [ 1, 2, 3 ] [] 4 z q1 y
+console.log: [ 'a', 'b' ]
+console.log: 50 20 7 [ 1, 2, 3 ] [] 4 z q1 y
+console.log: [ 'a', 'b' ]
+console.log: 1
+console.log: q d3
+console.log: X none 5 [ 1 ] [ 1, 'b' ]

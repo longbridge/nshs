@@ -12,21 +12,37 @@
 //! [`VmCtx::pending`](tsl_runtime::native::VmCtx::pending) and every caller
 //! returns as soon as it sees one. A trampoline per function adapts the
 //! interpreter's raw-value calling convention.
+//!
+//! The thread that runs the program translates a function into Cranelift's
+//! form and puts its machine code in place; what is between, nearly all the
+//! work, happens on another thread ([`Config::background`]) while the
+//! function goes on interpreted.
 
+mod generate;
+mod later;
+mod memory;
 mod translate;
+mod worker;
+
+use std::{collections::VecDeque, sync::Arc};
 
 use cranelift_codegen::{
-    ir::{types, AbiParam, Signature},
-    isa::CallConv,
+    ir::{types, AbiParam, Function, Signature},
+    isa::{self, CallConv, TargetIsa},
     settings::{self, Configurable},
 };
+use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use generate::{generate, Body, Code, CodeInfo};
+use later::Later;
+use memory::CodeMemory;
 use tsl_diagnostics::map::{HashMap, HashSet};
-use tsl_mir::{self as mir, Inst, MTy, Packed, PackedFuncs};
+use tsl_mir::{self as mir, Inst, MTy, Packed};
 use tsl_runtime::native::{
-    Arg, Compiled, Compiler, Helper, HelperTable, NativeCode, NativeFn, StackMap,
+    Arg, Compiled, Compiler, Finished, Helper, HelperTable, NativeCode, NativeFn,
 };
+use worker::Worker;
 
 /// Errors while generating native code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,33 +70,7 @@ pub(crate) struct Helpers {
     /// Allocate objects inline (off under `gc_stress`, which collects at
     /// every allocation).
     pub inline_alloc: bool,
-    /// Size and "has reference fields" of each class's objects.
-    pub classes: Vec<(u32, bool)>,
-    /// The non-zero words of each class's new objects
-    /// ([`mir::ClassLayout::initial_words`]).
-    pub class_init: Vec<Vec<(u32, u64)>>,
-    /// Whether closure function `i` has any reference captures (needs GC scan).
-    pub closure_scan: Vec<bool>,
-    /// The program's checked cast targets that are primitives.
-    pub casts: Vec<Option<mir::PrimKind>>,
-    /// Dispatch table dimensions (compile-time constants of `prog`).
-    pub n_classes: u32,
-    pub vt_stride: u32,
-    /// Whether function `i` is a leaf function that can never fail (set
-    /// `VmCtx::pending`). (This and those below: of the callable ones.)
-    pub no_fail: Vec<bool>,
-    /// Whether function `i` (and everything it calls directly) can never
-    /// allocate or trigger garbage collection.
-    pub no_gc: Vec<bool>,
-    /// Signature code of each MIR function (matches [`sig_code`]).
-    pub func_sigs: Vec<u32>,
-    /// For interface methods with 1..=4 implementing classes: `(class, func)`.
-    pub iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>>,
-    /// By interface, how many methods its itables list (their fields come
-    /// after them, see `VmCtx::itables`).
-    pub iface_methods: Vec<u32>,
-    /// By class, the classes whose objects are instances of it.
-    pub instances: Vec<Vec<u32>>,
+    pub prog: Arc<Packed>,
 }
 
 extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
@@ -207,27 +197,36 @@ pub struct Config<'a> {
     /// Rounds of a function's loops before the interpreter goes on in
     /// native code ([`NativeCode::entry_at`]).
     pub loop_rounds: u32,
+    /// Whether functions that turn out to be used often are compiled on
+    /// another thread, interpreted until they are ready (else at once).
+    pub background: bool,
+    /// Where the program's code comes from.
+    pub places: &'a mir::Places,
 }
 
 /// Native code for the functions of `prog`, calling the runtime through
 /// `rt`.
 pub fn compile(
-    prog: &Packed,
+    prog: &Arc<Packed>,
     rt: &HelperTable,
     config: &Config<'_>,
 ) -> Result<NativeCode, JitError> {
-    let mut jit = Jit::new(prog, rt, config.select, config.limits, config.inline_alloc)?;
-    jit.with_callees = config.tier_calls == 0;
+    let setup = Setup::new(prog, rt, config);
     let n = prog.funcs.len();
-    let ready = if config.lazy {
-        Vec::new()
+    let (compiler, ready): (Box<dyn Compiler>, _) = if config.lazy {
+        native_isa()?;
+        (Box::new(Later::new(setup)), Vec::new())
     } else {
+        let mut jit = Jit::new(setup)?;
         let all: Vec<u32> = (0..n as u32).collect();
-        jit.compile_batch(&all)?
+        jit.compile_batch(&all)?;
+        jit.finish_code();
+        let ready = jit.done.drain(..).flat_map(|f| f.codes).collect();
+        (Box::new(jit), ready)
     };
     Ok(NativeCode::new(
         n,
-        Box::new(jit),
+        compiler,
         ready,
         config.lazy,
         config.tier_calls,
@@ -235,66 +234,143 @@ pub fn compile(
     ))
 }
 
+/// The code generator for this machine, to be given flags.
+fn native_isa() -> Result<isa::Builder, JitError> {
+    cranelift_native::builder().map_err(|e| JitError(format!("unsupported host: {e}")))
+}
+
+/// What a [`Jit`] is made of ([`Config`]).
+struct Setup {
+    prog: Arc<Packed>,
+    rt: HelperTable,
+    /// Where the functions are declared, for [`perf_map`] (when it is on).
+    places: Option<mir::Places>,
+    /// The functions that may be compiled (`None`: all).
+    selected: Option<Vec<bool>>,
+    limits: bool,
+    inline_alloc: bool,
+    background: bool,
+    with_callees: bool,
+}
+
+impl Setup {
+    fn new(prog: &Arc<Packed>, rt: &HelperTable, config: &Config<'_>) -> Self {
+        let selected = config.select.map(|select| {
+            (prog.funcs.unpack_all().zip(0..))
+                .map(|(f, i)| select(i, &f.name))
+                .collect()
+        });
+        Self {
+            prog: prog.clone(),
+            rt: rt.clone(),
+            places: (std::env::var_os("TSL_PERF_MAP").is_some()).then(|| config.places.clone()),
+            selected,
+            limits: config.limits,
+            inline_alloc: config.inline_alloc,
+            background: config.background,
+            with_callees: config.tier_calls == 0,
+        }
+    }
+}
+
 /// Functions are not entered at a loop when more instructions than this
 /// follow (the top-level code of a large program is all its modules in one
 /// function, whose loops are not worth compiling the rest for).
 const LARGE_REST: usize = 5000;
 
-/// A function defined in a batch: its index, trampoline, code size, stack maps
-/// and source location table.
-type Defined = (u32, FuncId, usize, Vec<StackMap>, Vec<(u32, u32)>);
+/// The native functions generated code calls directly, by MIR function: the
+/// compiled ones, those of the batch being compiled and those that will be
+/// in place before it.
+#[derive(Default)]
+pub(crate) struct Callable(HashMap<u32, Native>);
 
-/// The native functions generated code calls directly (see
-/// [`Jit::callable`]), by MIR function.
-pub(crate) struct Callable<'a> {
-    ids: &'a [Option<FuncId>],
-    callable: &'a [bool],
+/// A function of [`Callable`].
+pub(crate) struct Native {
+    pub id: FuncId,
+    /// Its signature code ([`sig_code`]).
+    pub sig: u32,
+    /// Whether it is a leaf function that can never fail (set
+    /// `VmCtx::pending`).
+    pub no_fail: bool,
+    /// Whether it (and everything it calls directly) can never allocate or
+    /// trigger garbage collection.
+    pub no_gc: bool,
 }
 
-impl Callable<'_> {
-    pub fn get(&self, func: u32) -> Option<FuncId> {
-        self.ids[func as usize].filter(|_| self.contains(func))
+impl Callable {
+    pub fn get(&self, func: u32) -> Option<&Native> {
+        self.0.get(&func)
     }
 
-    pub fn contains(&self, func: u32) -> bool {
-        self.callable[func as usize]
+    pub fn no_gc(&self, func: u32) -> bool {
+        self.get(func).is_some_and(|f| f.no_gc)
     }
+
+    pub fn set_no_gc(&mut self, func: u32, no_gc: bool) {
+        self.0.get_mut(&func).expect("declared").no_gc = no_gc;
+    }
+}
+
+/// The machine code of functions, once it is made: what is done with it.
+enum Work {
+    /// The stubs to the runtime's helpers.
+    Stubs,
+    /// Functions to call, for the request to compile `func`.
+    Functions {
+        func: u32,
+        functions: Vec<(u32, Symbols)>,
+    },
+    /// The rest of `func` from MIR block `block` on.
+    Rest {
+        func: u32,
+        block: u32,
+        symbols: Symbols,
+    },
+}
+
+/// The module's names for a function and its trampoline.
+#[derive(Clone, Copy)]
+struct Symbols {
+    direct: FuncId,
+    trampoline: FuncId,
+}
+
+/// The functions of a [`Work`]: to be generated, or already in place.
+#[derive(Default)]
+struct Parts {
+    bodies: Vec<Body>,
+    infos: Vec<(FuncId, CodeInfo)>,
 }
 
 /// The code generator of one program.
 pub struct Jit {
-    funcs: std::sync::Arc<PackedFuncs>,
-    /// The program's files, for [`perf_map`] (empty when it is off).
-    source_files: Vec<String>,
+    /// Where the functions are declared, for [`perf_map`] (when it is on).
+    places: Option<mir::Places>,
     module: Option<JITModule>,
+    isa: Arc<dyn TargetIsa>,
+    code: CodeMemory,
+    /// Generates code while the program goes on, if it is to.
+    worker: Option<Worker>,
+    /// What the worker makes code for, in its order.
+    waiting: VecDeque<Work>,
+    /// What to tell of next ([`Compiler::finished`]).
+    done: Vec<Finished>,
     call_conv: CallConv,
     helpers: Helpers,
-    /// The native functions of the MIR functions declared so far.
-    ids: Vec<Option<FuncId>>,
-    selected: Vec<bool>,
-    compiled: Vec<bool>,
-    /// The functions compiled code calls directly: the compiled ones and
-    /// those of the batch being compiled.
-    callable: Vec<bool>,
+    callable: Callable,
+    /// The functions that may be compiled (`None`: all).
+    selected: Option<Vec<bool>>,
     /// A batch also compiles the functions its roots call directly
     /// (transitively). Off with tiered compilation: callees are compiled
     /// when they become hot themselves.
     with_callees: bool,
-    /// A batch failed; nothing more is compiled.
+    /// Something failed; nothing more is compiled.
     broken: bool,
-    ctx: cranelift_codegen::Context,
-    fctx: cranelift_frontend::FunctionBuilderContext,
 }
 
 impl Jit {
-    /// Prepares code generation for `prog`; compiles nothing yet.
-    pub fn new(
-        packed: &Packed,
-        rt: &HelperTable,
-        select: Option<Select<'_>>,
-        limits: bool,
-        inline_alloc: bool,
-    ) -> Result<Self, JitError> {
+    /// Prepares code generation; compiles nothing yet.
+    fn new(setup: Setup) -> Result<Self, JitError> {
         let mut flags = settings::builder();
         let set = |b: &mut settings::Builder, k: &str, v: &str| {
             b.set(k, v)
@@ -312,20 +388,21 @@ impl Jit {
         set(&mut flags, "preserve_frame_pointers", "true")?;
         set(&mut flags, "use_colocated_libcalls", "false")?;
         set(&mut flags, "is_pic", "false")?;
-        let isa = cranelift_native::builder()
-            .map_err(|e| JitError(format!("unsupported host: {e}")))?
+        let isa = native_isa()?
             .finish(settings::Flags::new(flags))
             .map_err(|e| JitError(format!("cranelift: {e}")))?;
         let call_conv = isa.default_call_conv();
-        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        let mut builder = JITBuilder::with_isa(isa.clone(), default_libcall_names());
         builder.symbol("tsl_pow", rt_pow as *const u8);
         builder.symbol("tsl_fmod", rt_fmod as *const u8);
         builder.symbol("tsl_fmodf", rt_fmodf as *const u8);
         builder.symbol("tsl_f64_to_i32", rt_f64_to_i32 as *const u8);
         builder.symbol("tsl_f64_to_i64", rt_f64_to_i64 as *const u8);
         for &h in Helper::ALL {
-            builder.symbol(h.symbol(), rt.get(h));
+            builder.symbol(h.symbol(), setup.rt.get(h));
         }
+        let code = CodeMemory::default();
+        builder.memory_provider(code.provider());
         let mut module = JITModule::new(builder);
 
         let mut helper = |name: &str, params: &[types::Type], ret: types::Type| {
@@ -336,33 +413,6 @@ impl Jit {
                 .declare_function(name, Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {name}: {e}")))
         };
-        let prog = &packed.prog;
-        let n_classes = prog.classes.len() as u32;
-        let vt_stride = mir::table_stride(prog.classes.iter().map(|c| c.vtable.len()));
-        let mut iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::default();
-        // (Built-in types have no class id to compare: they take the
-        // runtime lookup.)
-        for t in prog
-            .itables
-            .iter()
-            .filter(|t| (t.class as usize) < prog.classes.len())
-        {
-            for (m, &fid) in t.methods.iter().enumerate() {
-                iface_targets
-                    .entry((t.iface, m as u32))
-                    .or_default()
-                    .push((t.class, fid.0));
-            }
-        }
-        // (The itables of an interface list the same methods.)
-        let mut iface_methods = vec![0; prog.n_ifaces as usize];
-        for t in &prog.itables {
-            iface_methods[t.iface as usize] = t.methods.len() as u32;
-        }
-        iface_targets.retain(|_, v| !v.is_empty() && v.len() <= 4);
-
-        let funcs = packed.funcs.clone();
-        let n = funcs.len();
         let mut helpers = Helpers {
             pow: helper("tsl_pow", &[types::F64, types::F64], types::F64)?,
             fmod: helper("tsl_fmod", &[types::F64, types::F64], types::F64)?,
@@ -370,37 +420,15 @@ impl Jit {
             f64_to_i32: helper("tsl_f64_to_i32", &[types::F64], types::I32)?,
             f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
             rt: Vec::new(),
-            limits,
-            inline_alloc,
-            classes: prog
-                .classes
-                .iter()
-                .map(|c| (c.size, !c.ptr_offsets.is_empty()))
-                .collect(),
-            class_init: prog.classes.iter().map(|c| c.initial_words()).collect(),
-            closure_scan: funcs.info().iter().map(|f| f.captures_refs).collect(),
-            casts: prog
-                .casts
-                .iter()
-                .map(|c| match c {
-                    mir::CastTarget::Prim(k) => Some(*k),
-                    _ => None,
-                })
-                .collect(),
-            n_classes,
-            vt_stride,
-            no_fail: vec![false; n],
-            no_gc: vec![false; n],
-            func_sigs: vec![0; n],
-            iface_targets,
-            iface_methods,
-            instances: mir::instances(&prog.classes),
+            limits: setup.limits,
+            inline_alloc: setup.inline_alloc,
+            prog: setup.prog,
         };
         // Generated code calls each helper through a stub that records its
         // frame pointer in `VmCtx::exit_fp`, so that the runtime can find
         // the native frames (stack traces).
-        let mut sctx = module.make_context();
-        let mut sfctx = cranelift_frontend::FunctionBuilderContext::new();
+        let mut stubs = Vec::new();
+        let mut fctx = FunctionBuilderContext::new();
         for &h in Helper::ALL {
             let mut sig = Signature::new(call_conv);
             sig.params
@@ -419,283 +447,333 @@ impl Jit {
             let stub = module
                 .declare_function(&format!("x_{}", h.symbol()), Linkage::Local, &sig)
                 .map_err(|e| JitError(format!("declaring a stub: {e}")))?;
-            sctx.func.signature = sig;
-            translate::stubs::exit_stub(&mut module, &mut sctx.func, &mut sfctx, id);
-            let defined = module
-                .define_function(stub, &mut sctx)
-                .map_err(|e| JitError(format!("compiling a stub: {e:?}")));
-            module.clear_context(&mut sctx);
-            defined?;
+            let mut func = Function::new();
+            func.signature = sig;
+            translate::stubs::exit_stub(&mut module, &mut func, &mut fctx, id);
+            stubs.push(Body {
+                id: stub,
+                func,
+                name: format!("x_{}", h.symbol()),
+            });
             helpers.rt.push(stub);
         }
 
-        let selected = match select {
-            Some(select) => (0..n as u32)
-                .map(|i| select(i, &funcs.get(i).name))
-                .collect(),
-            None => vec![true; n],
-        };
-        let ctx = module.make_context();
-        Ok(Self {
-            funcs,
-            source_files: match std::env::var_os("TSL_PERF_MAP") {
-                Some(_) => prog.source_files.clone(),
-                None => Vec::new(),
-            },
+        let mut jit = Self {
+            places: setup.places,
             module: Some(module),
+            isa,
+            code,
+            worker: setup.background.then(Worker::new),
+            waiting: VecDeque::new(),
+            done: Vec::new(),
             call_conv,
             helpers,
-            ids: vec![None; n],
-            selected,
-            compiled: vec![false; n],
-            callable: vec![false; n],
-            with_callees: true,
+            callable: Callable::default(),
+            selected: setup.selected,
+            with_callees: setup.with_callees,
             broken: false,
-            ctx,
-            fctx: cranelift_frontend::FunctionBuilderContext::new(),
-        })
+        };
+        let mut parts = Parts::default();
+        for stub in stubs {
+            jit.add(stub, &mut parts)?;
+        }
+        jit.start(Work::Stubs, parts)?;
+        Ok(jit)
+    }
+
+    fn function(&self, func: u32) -> mir::Function {
+        self.helpers.prog.funcs.unpack(func as usize)
+    }
+
+    /// Makes sure that all code can run, also after an error.
+    fn finish_code(&self) {
+        self.code.finish().expect("code can be made executable");
+    }
+
+    fn may_compile(&self, func: u32) -> bool {
+        (self.selected.as_ref()).is_none_or(|s| s[func as usize])
+    }
+
+    fn module(&mut self) -> &mut JITModule {
+        self.module.as_mut().expect("module")
+    }
+
+    /// Generates the code of `body` now, or leaves it to the worker.
+    fn add(&mut self, body: Body, parts: &mut Parts) -> Result<(), JitError> {
+        if self.worker.is_some() {
+            parts.bodies.push(body);
+            return Ok(());
+        }
+        let code = generate(&*self.isa, body)?;
+        parts.infos.push(self.define(code)?);
+        Ok(())
+    }
+
+    /// Finishes `work`, whose functions are `parts`, now or when the worker
+    /// has made their code.
+    fn start(&mut self, work: Work, parts: Parts) -> Result<(), JitError> {
+        if let Some(worker) = &self.worker {
+            worker.make(&self.isa, parts.bodies);
+            self.waiting.push_back(work);
+            return Ok(());
+        }
+        self.finish(work, parts.infos)
+    }
+
+    /// Puts `code` in place.
+    fn define(&mut self, code: Code) -> Result<(FuncId, CodeInfo), JitError> {
+        self.module()
+            .define_function_bytes(code.id, code.align, &code.bytes, &code.relocs)
+            .map_err(|e| JitError(format!("placing code: {e:?}")))?;
+        Ok((code.id, code.info))
+    }
+
+    /// Makes the code of `work` ready to run, whose functions are in place.
+    fn finish(&mut self, work: Work, infos: Vec<(FuncId, CodeInfo)>) -> Result<(), JitError> {
+        self.module()
+            .finalize_definitions()
+            .map_err(|e| JitError(format!("finalizing: {e}")))?;
+        let mut infos: HashMap<FuncId, CodeInfo> = infos.into_iter().collect();
+        let finished = match work {
+            Work::Stubs => return Ok(()),
+            Work::Functions { func, functions } => {
+                let codes = (functions.into_iter())
+                    .map(|(f, symbols)| {
+                        let sig = self.callable.get(f).expect("declared").sig;
+                        self.compiled(f, sig, symbols, &mut infos, "")
+                    })
+                    .collect();
+                Finished {
+                    func,
+                    block: None,
+                    codes,
+                }
+            }
+            Work::Rest {
+                func,
+                block,
+                symbols,
+            } => Finished {
+                func,
+                block: Some(block),
+                codes: vec![self.compiled(func, 0, symbols, &mut infos, " (loop)")],
+            },
+        };
+        self.done.push(finished);
+        Ok(())
+    }
+
+    fn compiled(
+        &mut self,
+        func: u32,
+        sig: u32,
+        symbols: Symbols,
+        infos: &mut HashMap<FuncId, CodeInfo>,
+        what: &str,
+    ) -> Compiled {
+        let info = infos.remove(&symbols.direct).expect("its code");
+        let entry = self.module().get_finalized_function(symbols.trampoline);
+        let direct = self.module().get_finalized_function(symbols.direct);
+        if let Some(places) = &self.places {
+            let name = place_name(&self.function(func), places) + what;
+            perf_map(direct, info.len, &name);
+        }
+        Compiled {
+            func,
+            // SAFETY: the trampoline was generated with the `NativeFn`
+            // signature in the platform calling convention.
+            entry: unsafe { std::mem::transmute::<*const u8, NativeFn>(entry) },
+            direct,
+            sig,
+            code_len: info.len,
+            stack_maps: info.stack_maps,
+            src_locs: info.src_locs,
+        }
     }
 
     /// Compiles `roots` and the not yet compiled functions they call
-    /// directly (transitively); returns the trampolines of the new ones.
-    pub fn compile_batch(&mut self, roots: &[u32]) -> Result<Vec<Compiled>, JitError> {
+    /// directly (transitively).
+    fn compile_batch(&mut self, roots: &[u32]) -> Result<(), JitError> {
         let mut in_batch = HashSet::default();
         let mut batch: Vec<(u32, mir::Function)> = Vec::new();
         let mut stack = roots.to_vec();
         while let Some(f) = stack.pop() {
-            let i = f as usize;
-            if self.compiled[i] || !self.selected[i] || !in_batch.insert(f) {
+            let compiled = self.callable.get(f).is_some();
+            if compiled || !self.may_compile(f) || !in_batch.insert(f) {
                 continue;
             }
-            let func = self.funcs.get(f);
+            let func = self.function(f);
             let callees = insts(&func).filter(|_| self.with_callees);
             for inst in callees {
                 match inst {
                     Inst::Call { func, .. } => stack.push(func.0),
                     Inst::CallIface { iface, method, .. } => {
-                        if let Some(targets) = self.helpers.iface_targets.get(&(*iface, *method)) {
-                            for &(_, fid) in targets {
-                                stack.push(fid);
-                            }
-                        }
+                        let targets = self.helpers.prog.iface_targets(*iface, *method);
+                        stack.extend(targets.iter().map(|[_, func]| *func));
                     }
                     _ => {}
                 }
             }
             batch.push((f, func));
         }
-        if batch.is_empty() {
-            return Ok(Vec::new());
-        }
         batch.sort_unstable_by_key(|b| b.0);
         // (The batch's functions call each other and the compiled ones
         // directly.)
-        let module = self.module.as_mut().expect("module");
         for (i, f) in &batch {
-            let id = module
-                .declare_function(
-                    &format!("f{i}"),
-                    Linkage::Local,
-                    &signature(self.call_conv, f),
-                )
+            let sig = signature(self.call_conv, f);
+            let id = self
+                .module()
+                .declare_function(&format!("f{i}"), Linkage::Local, &sig)
                 .map_err(|e| JitError(format!("declaring `{}`: {e}", f.name)))?;
-            let i = *i as usize;
-            self.ids[i] = Some(id);
-            self.callable[i] = true;
-            self.helpers.func_sigs[i] = func_sig(f);
-            self.helpers.no_fail[i] = !self.helpers.limits && translate::analysis::is_no_fail(f);
+            let native = Native {
+                id,
+                sig: func_sig(f),
+                no_fail: !self.helpers.limits && translate::analysis::is_no_fail(f),
+                no_gc: false,
+            };
+            self.callable.0.insert(*i, native);
         }
         if !self.helpers.limits {
-            let no_gc = &mut self.helpers.no_gc;
-            translate::analysis::compute_no_gc(&batch, &self.callable, no_gc);
+            translate::analysis::compute_no_gc(&batch, &mut self.callable);
         }
-        let result = self.define_batch(&batch, None);
-        if result.is_err() {
-            self.broken = true;
+        let mut parts = Parts::default();
+        let mut functions = Vec::with_capacity(batch.len());
+        for (i, f) in &batch {
+            let direct = self.callable.get(*i).expect("declared").id;
+            functions.push((*i, self.translate(*i, f, direct, &mut parts)?));
         }
-        let trampolines = result?;
-        let module = self.module.as_mut().expect("module");
-        module
-            .finalize_definitions()
-            .map_err(|e| JitError(format!("finalizing: {e}")))?;
-        let mut ready = Vec::with_capacity(trampolines.len());
-        for (f, tid, code_len, stack_maps, src_locs) in trampolines {
-            let ptr = module.get_finalized_function(tid);
-            let id = self.ids[f as usize].expect("declared");
-            perf_map(module.get_finalized_function(id), code_len, || {
-                place_name(&self.funcs.get(f), &self.source_files)
-            });
-            ready.push(Compiled {
-                func: f,
-                // SAFETY: the trampoline was generated with the `NativeFn`
-                // signature in the platform calling convention.
-                entry: unsafe { std::mem::transmute::<*const u8, NativeFn>(ptr) },
-                direct: module.get_finalized_function(id),
-                sig: self.helpers.func_sigs[f as usize],
-                code_len,
-                stack_maps,
-                src_locs,
-            });
-            self.compiled[f as usize] = true;
-        }
-        Ok(ready)
+        let func = roots.first().copied().unwrap_or(0);
+        self.start(Work::Functions { func, functions }, parts)
     }
 
-    /// Compiles `f`, the rest of function `func`.
-    fn compile_rest(&mut self, func: u32, f: mir::Function) -> Result<Compiled, JitError> {
-        let module = self.module.as_mut().expect("module");
-        let id = module
-            .declare_anonymous_function(&signature(self.call_conv, &f))
+    /// Compiles `f`, the rest of function `func` from `block` on.
+    fn compile_rest(&mut self, func: u32, block: u32, f: &mir::Function) -> Result<(), JitError> {
+        let sig = signature(self.call_conv, f);
+        let direct = self
+            .module()
+            .declare_anonymous_function(&sig)
             .map_err(|e| JitError(format!("declaring `{}`: {e}", f.name)))?;
-        let mut done = self.define_batch(&[(func, f)], Some(id))?;
-        let (func, tid, code_len, stack_maps, src_locs) = done.remove(0);
-        let module = self.module.as_mut().expect("module");
-        module
-            .finalize_definitions()
-            .map_err(|e| JitError(format!("finalizing: {e}")))?;
-        let ptr = module.get_finalized_function(tid);
-        perf_map(module.get_finalized_function(id), code_len, || {
-            let name = place_name(&self.funcs.get(func), &self.source_files);
-            format!("{name} (loop)")
-        });
-        Ok(Compiled {
+        let mut parts = Parts::default();
+        let symbols = self.translate(func, f, direct, &mut parts)?;
+        let work = Work::Rest {
             func,
-            // SAFETY: as in `compile_batch`.
-            entry: unsafe { std::mem::transmute::<*const u8, NativeFn>(ptr) },
-            direct: module.get_finalized_function(id),
-            sig: 0,
-            code_len,
-            stack_maps,
-            src_locs,
-        })
+            block,
+            symbols,
+        };
+        self.start(work, parts)
     }
 
-    /// Generates the code of `batch`; with `rest`, of the rest of a function,
-    /// declared as `rest`.
-    fn define_batch(
+    /// Translates `f` (function `index` or a part of it), declared as
+    /// `direct`, and makes its trampoline.
+    fn translate(
         &mut self,
-        batch: &[(u32, mir::Function)],
-        rest: Option<FuncId>,
-    ) -> Result<Vec<Defined>, JitError> {
-        let ids = &Callable {
-            ids: &self.ids,
-            callable: &self.callable,
-        };
-        let module = self.module.as_mut().expect("module");
-        let ctx = &mut self.ctx;
-        let fctx = &mut self.fctx;
-        let mut trampolines = Vec::with_capacity(batch.len());
-        for &(i, ref f) in batch {
-            // (The rest of a function is not one that code calls.)
-            let id = match rest {
-                Some(id) => id,
-                None => self.ids[i as usize].expect("declared"),
-            };
-            ctx.func.signature = signature(self.call_conv, f);
-            if std::env::var_os("TSL_MIR_DUMP").is_some() {
-                eprintln!(
-                    "; MIR {}
-{f:#?}",
-                    f.name
-                );
-            }
-            translate::function(module, &mut ctx.func, fctx, i, f, ids, &self.helpers);
-            if std::env::var_os("TSL_JIT_DUMP").is_some() {
-                eprintln!(
-                    "; {}
-{}",
-                    f.name,
-                    ctx.func.display()
-                );
-            }
-            let asm = std::env::var_os("TSL_JIT_ASM").is_some();
-            if asm {
-                ctx.set_disasm(true);
-            }
-            let defined = module
-                .define_function(id, ctx)
-                .map_err(|e| JitError(format!("compiling `{}`: {e:?}", f.name)));
-            if asm {
-                if let Some(cc) = ctx.compiled_code() {
-                    eprintln!(
-                        "; asm {}
-{}",
-                        f.name,
-                        cc.vcode.as_deref().unwrap_or("")
-                    );
-                }
-            }
-            let code_len = ctx
-                .compiled_code()
-                .map_or(0, |c| c.code_info().total_size as usize);
-            let stack_maps = ctx.compiled_code().map_or(Vec::new(), |c| {
-                c.buffer
-                    .user_stack_maps()
-                    .iter()
-                    .map(|(ret, span, map)| StackMap {
-                        ret: *ret,
-                        span: *span,
-                        offsets: map.entries().map(|(_, off)| off).collect(),
-                    })
-                    .collect()
-            });
-            let base_srcloc = ctx.func.params.base_srcloc();
-            let src_locs = ctx.compiled_code().map_or(Vec::new(), |c| {
-                let mut out: Vec<(u32, u32)> = Vec::new();
-                for s in c.buffer.get_srclocs_sorted() {
-                    let bits = if s.loc.is_abs() {
-                        s.loc.as_abs().bits()
-                    } else {
-                        s.loc.relocate(base_srcloc).bits()
-                    };
-                    if bits != 0 && bits != u32::MAX && out.last().is_none_or(|&(_, p)| p != bits) {
-                        out.push((s.start, bits));
-                    }
-                }
-                out
-            });
-            module.clear_context(ctx);
-            defined?;
-
-            let mut tsig = Signature::new(self.call_conv);
-            tsig.params.push(AbiParam::new(types::I64));
-            tsig.params.push(AbiParam::new(types::I64));
-            tsig.returns.push(AbiParam::new(types::I64));
-            let tid = module
-                .declare_anonymous_function(&tsig)
-                .map_err(|e| JitError(format!("declaring a trampoline: {e}")))?;
-            ctx.func.signature = tsig;
-            translate::stubs::trampoline(module, &mut ctx.func, fctx, f, id);
-            let defined = module
-                .define_function(tid, ctx)
-                .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")));
-            module.clear_context(ctx);
-            defined?;
-            trampolines.push((i, tid, code_len, stack_maps, src_locs));
+        index: u32,
+        f: &mir::Function,
+        direct: FuncId,
+        parts: &mut Parts,
+    ) -> Result<Symbols, JitError> {
+        if std::env::var_os("TSL_MIR_DUMP").is_some() {
+            eprintln!("; MIR {}\n{f:#?}", f.name);
         }
-        Ok(trampolines)
+        let module = self.module.as_mut().expect("module");
+        let fctx = &mut FunctionBuilderContext::new();
+        let mut func = Function::new();
+        func.signature = signature(self.call_conv, f);
+        let (callable, helpers) = (&self.callable, &self.helpers);
+        translate::function(module, &mut func, fctx, index, f, callable, helpers);
+
+        let mut sig = Signature::new(self.call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let trampoline = module
+            .declare_anonymous_function(&sig)
+            .map_err(|e| JitError(format!("declaring a trampoline: {e}")))?;
+        let mut enter = Function::new();
+        enter.signature = sig;
+        translate::stubs::trampoline(module, &mut enter, fctx, f, direct);
+
+        let body = |id, func, name| Body { id, func, name };
+        self.add(body(direct, func, f.name.to_string()), parts)?;
+        let name = format!("the trampoline of {}", f.name);
+        self.add(body(trampoline, enter, name), parts)?;
+        Ok(Symbols { direct, trampoline })
+    }
+
+    /// Puts what the worker has made in place.
+    fn take_made(&mut self) {
+        while let Some(made) = self.worker.as_ref().and_then(Worker::made) {
+            let work = self.waiting.pop_front().expect("work for each answer");
+            // (What was made after something failed may call it.)
+            let made = if self.broken {
+                Err(JitError("compilation has stopped".into()))
+            } else {
+                made
+            };
+            let request = work.request();
+            let result = made.and_then(|codes| {
+                let infos = codes.into_iter().map(|c| self.define(c));
+                let infos = infos.collect::<Result<_, _>>()?;
+                self.finish(work, infos)
+            });
+            if result.is_err() {
+                self.fail(request);
+            }
+        }
+    }
+
+    /// Stops compilation: what `request` asked for stays interpreted.
+    fn fail(&mut self, request: Option<(u32, Option<u32>)>) {
+        self.broken = true;
+        self.done.extend(request.map(|(func, block)| Finished {
+            func,
+            block,
+            codes: Vec::new(),
+        }));
+    }
+}
+
+impl Work {
+    /// The function and block that were asked for.
+    fn request(&self) -> Option<(u32, Option<u32>)> {
+        match self {
+            Work::Stubs => None,
+            Work::Functions { func, .. } => Some((*func, None)),
+            Work::Rest { func, block, .. } => Some((*func, Some(*block))),
+        }
     }
 }
 
 impl Compiler for Jit {
-    fn compile(&mut self, func: u32) -> Vec<Compiled> {
-        if self.broken {
-            return Vec::new();
+    fn compile(&mut self, func: u32) {
+        if self.broken || self.compile_batch(&[func]).is_err() {
+            self.fail(Some((func, None)));
         }
-        // A failed batch stays interpreted (and stops compilation).
-        self.compile_batch(&[func]).unwrap_or_default()
     }
 
-    fn compile_from(&mut self, func: u32, block: u32, live: &[u32]) -> Option<Compiled> {
-        if self.broken || !self.selected[func as usize] {
-            return None;
+    fn compile_from(&mut self, func: u32, block: u32, live: &[u32]) {
+        let stays = Finished {
+            func,
+            block: Some(block),
+            codes: Vec::new(),
+        };
+        if self.broken || !self.may_compile(func) {
+            return self.done.push(stays);
         }
         let live: Vec<mir::Var> = live.iter().map(|v| mir::Var(*v)).collect();
-        let f = mir::osr::enter_at(&self.funcs.get(func), block, &live);
+        let f = mir::osr::enter_at(&self.function(func), block, &live);
         if insts(&f).count() > LARGE_REST {
-            return None;
+            return self.done.push(stays);
         }
-        self.compile_rest(func, f).ok()
+        if self.compile_rest(func, block, &f).is_err() {
+            self.fail(Some((func, Some(block))));
+        }
+    }
+
+    fn finished(&mut self) -> Vec<Finished> {
+        self.take_made();
+        self.finish_code();
+        std::mem::take(&mut self.done)
     }
 }
 
@@ -709,15 +787,17 @@ impl Drop for Jit {
     }
 }
 /// The name of `f` and where it is declared.
-fn place_name(f: &mir::Function, files: &[String]) -> String {
-    let file = files.get(f.source.file as usize).map_or("?", |s| s);
+fn place_name(f: &mir::Function, places: &mir::Places) -> String {
+    let Some((file, line, _)) = places.find(f.source) else {
+        return f.name.clone();
+    };
     let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
-    format!("{} {file}:{}", f.name, f.source.line)
+    format!("{} {file}:{line}", f.name)
 }
 
 /// With `TSL_PERF_MAP` set, names the code at `at` for profilers (samply,
 /// `perf`): a line of `/tmp/perf-<process id>.map`.
-fn perf_map(at: *const u8, len: usize, name: impl FnOnce() -> String) {
+fn perf_map(at: *const u8, len: usize, name: &str) {
     use std::{io::Write, sync::OnceLock};
     static MAP: OnceLock<Option<std::fs::File>> = OnceLock::new();
     let map = MAP.get_or_init(|| {
@@ -727,7 +807,7 @@ fn perf_map(at: *const u8, len: usize, name: impl FnOnce() -> String) {
     });
     if let Some(mut map) = map.as_ref() {
         // (One write a line: several threads may have machines.)
-        let name = name().replace('\n', " ");
+        let name = name.replace('\n', " ");
         let _ = map.write_all(format!("{:x} {len:x} ts:{name}\n", at as usize).as_bytes());
     }
 }

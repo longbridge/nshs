@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// A resolved non-generic overload signature of a function or method.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Overload {
     pub params: Vec<Ty>,
     pub has_rest: bool,
@@ -26,6 +26,16 @@ pub(crate) struct Overload {
     /// which select the signature for literal arguments.
     pub literals: Vec<Option<Vec<hir::Const>>>,
     pub ret: Ty,
+}
+
+/// One of the signatures of an interface's overloaded method, or of a
+/// function type with several.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct MethodSig {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    /// The last parameter takes the arguments from its place on.
+    pub has_rest: bool,
 }
 
 /// Non-generic function/method whose overload signatures contain type params.
@@ -110,6 +120,19 @@ impl Checker<'_> {
         }
     }
 
+    /// Gives `func` the overloads and the type predicate of `of`.
+    pub(crate) fn same_signatures(&mut self, func: FuncId, of: FuncId) {
+        if let Some(p) = self.predicates.get(&of).cloned() {
+            self.predicates.insert(func, p);
+        }
+        if let Some(g) = self.generic_overloads.get(&of).cloned() {
+            self.generic_overloads.insert(func, g);
+        }
+        if let Some(o) = self.overloads.get(&of).cloned() {
+            self.overloads.insert(func, o);
+        }
+    }
+
     /// Resolves non-generic overload signatures in the current `type_env`.
     pub(crate) fn resolve_overloads(&mut self, sigs: &[ast::OverloadSig]) -> Vec<Overload> {
         sigs.iter()
@@ -132,6 +155,96 @@ impl Checker<'_> {
                 }
             })
             .collect()
+    }
+
+    /// The signature a function with all of `sigs` is called with: each
+    /// parameter the union of theirs (`undefined` where one has fewer), the
+    /// result the union of theirs. With a rest parameter in one, it takes
+    /// what the others have from its place on too.
+    pub(crate) fn dispatch_sig(&mut self, sigs: &[MethodSig], span: Span) -> MethodSig {
+        let has_rest = sigs.iter().any(|s| s.has_rest);
+        let rests = sigs.iter().filter(|s| s.has_rest);
+        let fixed = match has_rest {
+            true => rests.map(|s| s.params.len() - 1).min().unwrap_or(0),
+            false => sigs.iter().map(|s| s.params.len()).max().unwrap_or(0),
+        };
+        let at = |s: &MethodSig, i: usize| match s.has_rest && i + 1 >= s.params.len() {
+            true => s.params.last().and_then(|t| t.elem()).unwrap_or(Ty::Any),
+            false => s.params.get(i).copied().unwrap_or(Ty::Undefined),
+        };
+        let mut params: Vec<Ty> = (0..fixed)
+            .map(|i| Ty::union(sigs.iter().map(|s| at(s, i))))
+            .collect();
+        if has_rest {
+            let beyond = sigs
+                .iter()
+                .flat_map(|s| (fixed..s.params.len()).map(|i| at(s, i)));
+            params.push(Ty::array(Ty::union(beyond)));
+        }
+        let mut ret = Ty::union(sigs.iter().map(|s| s.ret));
+        if ret.is_union() {
+            // (Promises of different values, `Promise<Dirent[]>` and
+            // `Promise<string[]>`: a `Promise<unknown>`, retyped as each
+            // overload's promise, as a union of promises is no promise.)
+            if sigs.iter().all(|s| self.promise_elem(s.ret).is_some()) {
+                ret = self.promise_of(Ty::Unknown, span);
+            } else if sigs.iter().any(|s| s.ret == Ty::Void) {
+                // (`void` for one, a value for another: `unknown`, converted
+                // to each overload's result, as a union with `void` holds no
+                // value.)
+                ret = Ty::Unknown;
+            }
+        }
+        MethodSig {
+            params,
+            ret,
+            has_rest,
+        }
+    }
+
+    /// The function type of several call signatures: called as one of the
+    /// first its arguments match, and otherwise a function of their
+    /// dispatch signature.
+    pub(crate) fn overloaded_type(&mut self, sigs: &[ast::TypeExpr]) -> Ty {
+        let mut all: Vec<MethodSig> = Vec::new();
+        for sig in sigs {
+            let ty = self.resolve_type(sig);
+            // (A generic one, for any type arguments.)
+            let ty = self.function_type(ty).unwrap_or(ty);
+            let Some((params, ret)) = ty.signature() else {
+                return Ty::Error;
+            };
+            all.push(MethodSig {
+                params,
+                ret,
+                has_rest: ty.has_rest(),
+            });
+        }
+        if let Some((&ty, _)) = self.overloaded_types.iter().find(|(_, s)| **s == all) {
+            return ty;
+        }
+        let span = sigs.first().map_or(Span::default(), ast::TypeExpr::span);
+        let of = self.dispatch_sig(&all, span);
+        let shown: Vec<String> = sigs
+            .iter()
+            .map(|s| self.resolve_type(s).to_string())
+            .collect();
+        let body = Ty::func_rest(of.params, of.ret, of.has_rest);
+        let ty = Ty::named(&format!("({})", shown.join(" & ")), body);
+        self.overloaded_types.insert(ty, all);
+        ty
+    }
+
+    /// The signatures of `ty`, a function type of several.
+    pub(crate) fn overloads_of_type(&self, ty: Ty) -> Option<Vec<Overload>> {
+        let sigs = self.overloaded_types.get(&ty)?;
+        let overload = |s: &MethodSig| Overload {
+            params: s.params.clone(),
+            has_rest: s.has_rest,
+            literals: Vec::new(),
+            ret: s.ret,
+        };
+        Some(sigs.iter().map(overload).collect())
     }
 
     /// Checks `args` against a candidate overload's `(params, has_rest)`,
@@ -256,7 +369,14 @@ impl Checker<'_> {
             return y;
         }
         self.diags.truncate(mark);
-        self.narrow_checked(call, ov_ret)
+        if let Some(y) = self.narrow_struct(call.clone(), ov_ret) {
+            return y;
+        }
+        // (`Promise<A | B>` for an overload's `Promise<A>`.)
+        match self.cast_view(call, ov_ret) {
+            Ok(viewed) => viewed,
+            Err(call) => self.narrow_checked(call, ov_ret),
+        }
     }
 
     /// Arguments checked against the selected overload signature that do not
@@ -557,7 +677,12 @@ impl Checker<'_> {
                     keep_errors(&mut last, found);
                     continue;
                 };
-                let Some(env) = self.type_arguments(&ov.type_params, &ov_tys, name, span) else {
+                // (The constraints are resolved where the overload is
+                // declared.)
+                let env = self.with_ns(ns.to_string(), |this| {
+                    this.type_arguments(&ov.type_params, &ov_tys, name, span)
+                });
+                let Some(env) = env else {
                     let found = self.diags.split_off(mark);
                     intersect_errors(&mut common, &found);
                     keep_errors(&mut last, found);
@@ -676,6 +801,17 @@ impl Checker<'_> {
         }
         if let Some(ret_te) = impl_ret {
             self.unify_te(ret_te, ov_ret, &vars, &mut bindings);
+            // (A wider one gives the overload's result: `Signal<T>` of
+            // `signal<T>(): Signal<T | undefined>`.)
+            let mut of_ret = HashMap::default();
+            self.unify_te(ret_te, ov_ret, &vars, &mut of_ret);
+            for (n, t) in of_ret {
+                let wider =
+                    |b: &Ty| b.within(t) || b.members().into_iter().all(|m| t.has_member(m));
+                if bindings.get(&n).is_some_and(wider) {
+                    bindings.insert(n, t);
+                }
+            }
         }
         let mut env = outer.to_vec();
         let mut out = Vec::with_capacity(impl_type_params.len());
@@ -746,15 +882,18 @@ impl Checker<'_> {
         ) else {
             return error_expr(span);
         };
-        let impl_tys = self.infer_impl_type_args(
-            &decl.type_params,
-            &decl.params,
-            decl.ret.as_ref(),
-            &[],
-            &ov_env,
-            ov_ret,
-            &checked,
-        );
+        // (The implementation's types are those of its module.)
+        let impl_tys = self.with_ns(ns.clone(), |c| {
+            c.infer_impl_type_args(
+                &decl.type_params,
+                &decl.params,
+                decl.ret.as_ref(),
+                &[],
+                &ov_env,
+                ov_ret,
+                &checked,
+            )
+        });
         let Some(func) = self.instantiate_fn(template, impl_tys, span) else {
             return error_expr(span);
         };
@@ -800,15 +939,18 @@ impl Checker<'_> {
         ) else {
             return error_expr(span);
         };
-        let impl_tys = self.infer_impl_type_args(
-            &m.type_params,
-            &m.params,
-            m.ret.as_ref(),
-            &outer,
-            &ov_env,
-            ov_ret,
-            &checked,
-        );
+        // (The implementation's types are those of its module.)
+        let impl_tys = self.with_ns(ns.clone(), |c| {
+            c.infer_impl_type_args(
+                &m.type_params,
+                &m.params,
+                m.ret.as_ref(),
+                &outer,
+                &ov_env,
+                ov_ret,
+                &checked,
+            )
+        });
         if self
             .instantiate_method(g.owner, g.mi, impl_tys.clone(), span)
             .is_none()
@@ -862,15 +1004,18 @@ impl Checker<'_> {
         ) else {
             return error_expr(span);
         };
-        let impl_tys = self.infer_impl_type_args(
-            &m.type_params,
-            &m.params,
-            m.ret.as_ref(),
-            &outer,
-            &ov_env,
-            ov_ret,
-            &checked,
-        );
+        // (The implementation's types are those of its module.)
+        let impl_tys = self.with_ns(ns.clone(), |c| {
+            c.infer_impl_type_args(
+                &m.type_params,
+                &m.params,
+                m.ret.as_ref(),
+                &outer,
+                &ov_env,
+                ov_ret,
+                &checked,
+            )
+        });
         let Some(func) = self.instantiate_method(g.owner, g.mi, impl_tys, span) else {
             return error_expr(span);
         };

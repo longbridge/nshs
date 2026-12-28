@@ -1,0 +1,7 @@
+console.log: 3 1
+console.log: 3 6
+console.log: 4
+console.log: 1 [ 'a', true ] 2 a
+console.log: [ 'b', false ]
+console.log: [ 'z', true ]
+console.log: 2 []

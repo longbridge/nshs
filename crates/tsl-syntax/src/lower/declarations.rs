@@ -6,7 +6,7 @@ use oxc_ast::ast as o;
 use oxc_span::GetSpan;
 use tsl_diagnostics::{codes, Diagnostic, Span};
 
-use super::{types::collect_iface_sigs, Lowerer};
+use super::{module::throwing, types::collect_iface_sigs, Lowerer};
 use crate::ast::*;
 
 /// The name of the function a statement declares without a body (an
@@ -33,11 +33,11 @@ impl Lowerer {
         declare || self.ambient_file || self.declare_depth > 0
     }
 
-    /// A declared class and an interface of the same name (`declare class
-    /// C {}` with `interface C extends Base {}`): the interface's members,
-    /// with those of its bases declared in this file, become members of
-    /// the class (fields, and methods not provided by the host), as
-    /// TypeScript merges the declarations; the interface is hidden.
+    /// A class and an interface of the same name (`class C {}` with
+    /// `interface C extends Base {}`): the interface's members, with those
+    /// of its bases declared in this file, become members of the class
+    /// (fields without a value yet, and methods that throw), as TypeScript
+    /// merges the declarations; the interface is hidden.
     pub(super) fn merge_class_interfaces(&mut self, items: &mut [Item]) {
         let ifaces: HashMap<String, usize> = items
             .iter()
@@ -51,7 +51,20 @@ impl Lowerer {
             .iter()
             .enumerate()
             .filter_map(|(k, it)| match it {
-                Item::Class(c) => ifaces.get(&c.name.name).map(|&i| (k, i)),
+                Item::Class(c) => {
+                    let i = *ifaces.get(&c.name.name)?;
+                    // (Their type parameters are named the same.)
+                    let params = |of: &[TypeParam]| -> Vec<String> {
+                        of.iter().map(|p| p.name.name.clone()).collect()
+                    };
+                    let same = match &items[i] {
+                        Item::Interface(i) => {
+                            self.ambient_file || params(&i.type_params) == params(&c.type_params)
+                        }
+                        _ => false,
+                    };
+                    same.then_some((k, i))
+                }
                 _ => None,
             })
             .collect();
@@ -77,6 +90,7 @@ impl Lowerer {
                     } if name.name != CALL_MEMBER && !has(c, &name.name) => {
                         let span = name.span;
                         c.fields.push(FieldDecl {
+                            declared: !self.ambient_file,
                             name,
                             ty: Some(ty),
                             init: None,
@@ -111,7 +125,14 @@ impl Lowerer {
             }
             for (name, mut sigs) in methods {
                 let span = name.span;
-                let body = Some(self.ambient_body(&name.name, span));
+                let body = Some(match self.ambient_file {
+                    true => self.ambient_body(&name.name, span),
+                    false => throwing(
+                        "TypeError",
+                        format!("{} is not a function", name.name),
+                        span,
+                    ),
+                });
                 let (type_params, params, ret, overloads) = if sigs.len() == 1 {
                     let s = sigs.pop().expect("one signature");
                     (s.type_params, s.params, Some(s.ret), Vec::new())
@@ -120,6 +141,7 @@ impl Lowerer {
                     (Vec::new(), params, Some(ret), sigs)
                 };
                 c.methods.push(MethodDecl {
+                    static_this: false,
                     name,
                     type_params,
                     params,
@@ -351,7 +373,7 @@ impl Lowerer {
             );
             return None;
         };
-        let ret = self.type_expr(&ret.type_annotation)?;
+        let ret = self.ret_type(&params, &ret.type_annotation)?;
         Some(DeclaredFn {
             module: module.map(str::to_string),
             name,

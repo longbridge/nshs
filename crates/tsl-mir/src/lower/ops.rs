@@ -223,6 +223,7 @@ impl<'a> FnBuilder<'a> {
             }
             hir::InstPrim::ReflectApply
             | hir::InstPrim::ReflectCall
+            | hir::InstPrim::ReflectSpread
             | hir::InstPrim::ReflectProp
             | hir::InstPrim::ReflectSet => {
                 let vs = self.operands(&refs);
@@ -231,6 +232,9 @@ impl<'a> FnBuilder<'a> {
                 // key, value)` a setter.
                 let name = match op {
                     hir::InstPrim::ReflectCall => Some(self.tables.intern(crate::DYN_METHOD_NAME)),
+                    hir::InstPrim::ReflectSpread => {
+                        Some(self.tables.intern(crate::DYN_SPREAD_NAME))
+                    }
                     hir::InstPrim::ReflectProp => Some(self.tables.intern(crate::DYN_GET_NAME)),
                     hir::InstPrim::ReflectSet => Some(self.tables.intern(crate::DYN_SET_NAME)),
                     _ => None,

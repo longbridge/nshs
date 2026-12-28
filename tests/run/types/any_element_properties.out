@@ -1,0 +1,10 @@
+console.log: draw 1
+console.log: layout 3
+console.log: t#4[1,x,-]
+console.log: mf:Hf:2
+console.log: zh- zh[1,2]
+console.log: #4 f:H - h
+console.log: S.draw 1
+console.log: s#9-
+console.log: function
+console.log: #4 function

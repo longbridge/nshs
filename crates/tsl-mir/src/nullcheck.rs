@@ -146,16 +146,36 @@ pub(crate) fn makes_non_null(inst: &Inst, known: &dyn Fn(Var) -> bool) -> bool {
 }
 
 /// A set of variables known to be non-null.
-#[derive(Clone, PartialEq)]
 struct Known(Vec<u64>);
+
+/// One [`Known`] a block.
+struct Blocks {
+    words: usize,
+    sets: Vec<u64>,
+}
+
+impl Blocks {
+    /// Every set full: the identity of the meet.
+    fn full(blocks: usize, n: usize) -> Self {
+        let words = n.div_ceil(64);
+        Self {
+            words,
+            sets: vec![u64::MAX; blocks * words],
+        }
+    }
+
+    fn at(&self, block: usize) -> &[u64] {
+        &self.sets[block * self.words..][..self.words]
+    }
+
+    fn put(&mut self, block: usize, k: &Known) {
+        self.sets[block * self.words..][..self.words].copy_from_slice(&k.0);
+    }
+}
 
 impl Known {
     fn empty(n: usize) -> Self {
         Known(vec![0; n.div_ceil(64)])
-    }
-
-    fn full(n: usize) -> Self {
-        Known(vec![u64::MAX; n.div_ceil(64)])
     }
 
     fn has(&self, v: Var) -> bool {
@@ -171,8 +191,8 @@ impl Known {
         }
     }
 
-    fn meet(&mut self, other: &Known) {
-        for (a, b) in self.0.iter_mut().zip(&other.0) {
+    fn meet(&mut self, other: &[u64]) {
+        for (a, b) in self.0.iter_mut().zip(other) {
             *a &= *b;
         }
     }
@@ -257,50 +277,51 @@ fn null_checks(f: &mut Function, once: &[bool]) {
     };
     // Entry states, iterated to the greatest fixed point (unvisited blocks
     // start as "everything", the identity of the meet).
-    let mut entry: Vec<Known> = vec![Known::full(n); nb];
-    entry[0] = entry_known(f, n);
-    let mut exit: Vec<Known> = vec![Known::full(n); nb];
+    let at_entry = entry_known(f, n);
+    let mut entry = Blocks::full(nb, n);
+    let mut exit = Blocks::full(nb, n);
+    let mut k = Known::empty(n);
+    let mut edge = Known::empty(n);
     let mut changed = true;
     // (Without a jump back, one round in order finds it all.)
     let again = cfg::goes_back(f);
     while changed {
         changed = false;
         for bi in 0..nb {
-            let mut k = if bi == 0 {
-                entry_known(f, n)
+            if bi == 0 {
+                k.0.copy_from_slice(&at_entry.0);
             } else if handlers[bi] || preds[bi].is_empty() {
                 // (Entered from anywhere in the blocks it guards.)
-                Known::empty(n)
+                k.0.fill(0);
             } else {
-                let mut k = Known::full(n);
+                k.0.fill(u64::MAX);
                 for &p in &preds[bi] {
                     match branch_fact(&f.blocks[p], BlockId(bi as u32)) {
                         Some(vs) => {
-                            let mut e = exit[p].clone();
+                            edge.0.copy_from_slice(exit.at(p));
                             for v in vs {
-                                e.set(v, true);
+                                edge.set(v, true);
                             }
-                            k.meet(&e);
+                            k.meet(&edge.0);
                         }
-                        None => k.meet(&exit[p]),
+                        None => k.meet(exit.at(p)),
                     }
                 }
-                k
-            };
-            entry[bi] = k.clone();
+            }
+            entry.put(bi, &k);
             for inst in &f.blocks[bi].insts {
                 step(inst, &mut k, g);
             }
-            if k != exit[bi] {
-                exit[bi] = k;
+            if k.0 != exit.at(bi) {
+                exit.put(bi, &k);
                 changed = again;
             }
         }
     }
     // Rewrite each block from its entry state.
-    for (bi, k0) in entry.into_iter().enumerate() {
-        let mut k = k0;
-        let block = &mut f.blocks[bi];
+    let mut missing = Vec::new();
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        k.0.copy_from_slice(entry.at(bi));
         let old = std::mem::take(&mut block.insts);
         let old_locs = std::mem::take(&mut block.locs);
         let mut insts = Vec::with_capacity(old.len());
@@ -312,13 +333,12 @@ fn null_checks(f: &mut Function, once: &[bool]) {
                     continue;
                 }
             }
-            let mut missing = Vec::new();
             derefs(&inst, |v| {
                 if !k.has(v) && !missing.contains(&v) {
                     missing.push(v);
                 }
             });
-            for v in missing {
+            for v in missing.drain(..) {
                 insts.push(Inst::CheckNonNull {
                     src: v,
                     op: NullOp::Use,

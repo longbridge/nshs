@@ -93,6 +93,22 @@ pub(crate) fn simple_operand(e: &ast::Expr) -> bool {
     }
 }
 
+/// Whether `e` names nothing: made of literals.
+fn is_plain(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Number { .. }
+        | ast::ExprKind::Str(_)
+        | ast::ExprKind::Bool(_)
+        | ast::ExprKind::Null => true,
+        ast::ExprKind::Array(xs) | ast::ExprKind::Template { exprs: xs, .. } => {
+            xs.iter().all(is_plain)
+        }
+        ast::ExprKind::Unary { expr, .. } => is_plain(expr),
+        ast::ExprKind::Binary { lhs, rhs, .. } => is_plain(lhs) && is_plain(rhs),
+        _ => false,
+    }
+}
+
 impl Checker<'_> {
     /// The types of a parameter list: declared, or for a parameter without
     /// a type annotation, that of its default value (which may refer to
@@ -102,14 +118,10 @@ impl Checker<'_> {
         for (i, p) in params.iter().enumerate() {
             let ty = match &p.ty {
                 Some(t) => {
-                    let ty = self.param_type_of(p, t);
-                    if ty == Ty::Void {
-                        self.error(
-                            codes::TYPE_MISMATCH,
-                            "a parameter cannot have type `void`",
-                            p.span,
-                        );
-                    }
+                    let ty = match self.param_type_of(p, t) {
+                        Ty::Void => Ty::Undefined,
+                        ty => ty,
+                    };
                     if p.rest
                         && ty != Ty::Error
                         && ty.elem().is_none()
@@ -125,7 +137,7 @@ impl Checker<'_> {
                     }
                     ty
                 }
-                None => self.declared_param_type(p, &params[..i], &tys),
+                None => self.declared_param_type(p, &params[..i], &tys, None),
             };
             let ty = if has_required_after(params, i) && ty != Ty::Error {
                 Ty::union([ty, Ty::Undefined])
@@ -138,18 +150,30 @@ impl Checker<'_> {
     }
 
     /// The type of a parameter without a type annotation: that of its
-    /// default value, checked with the parameters before it in scope.
+    /// default value, checked with the parameters before it in scope (and as
+    /// in a method of `this_class`).
     pub(crate) fn declared_param_type(
         &mut self,
         p: &ast::Param,
         before: &[ast::Param],
         tys: &[Ty],
+        this_class: Option<usize>,
     ) -> Ty {
         let Some(d) = &p.default else {
             self.implicit_any(p);
             return Ty::Error;
         };
-        let mut ctx = self.method_ctx(None, None, RetMode::Known(Ty::Void));
+        // (Until the variables around a local class are known.)
+        if this_class.is_none() && self.waits_for_captures(d) {
+            return Ty::Error;
+        }
+        // (While functions are declared, what it names may not be yet:
+        // later, see `late_sigs`.)
+        if self.typeof_waits.is_some() && !is_plain(d) {
+            self.typeof_later = true;
+            return Ty::Error;
+        }
+        let mut ctx = self.method_ctx(this_class, this_class, RetMode::Known(Ty::Void));
         for (q, &t) in before.iter().zip(tys) {
             let local = ctx.add_local(&q.name.name, t);
             self.declare_local(
@@ -161,7 +185,9 @@ impl Checker<'_> {
                 },
             );
         }
+        let outer = std::mem::replace(&mut self.param_default, true);
         let (e, diags) = self.speculate(|c| c.check_expr(&mut ctx, d, None));
+        self.param_default = outer;
         if diags.has_errors() || e.ty == Ty::Error {
             self.diags.push(
                 Diagnostic::error(
@@ -185,7 +211,7 @@ impl Checker<'_> {
                 ast::Item::Function(f) => f.params.clone(),
                 _ => Vec::new(),
             },
-            FuncSource::Method { class, method } => {
+            FuncSource::Method { class, method } | FuncSource::AbstractMethod { class, method } => {
                 self.class_decl(class).methods[method].params.clone()
             }
             FuncSource::Ctor { class } => {
@@ -199,7 +225,7 @@ impl Checker<'_> {
                 }
                 Vec::new()
             }
-            FuncSource::Abstract | FuncSource::Defaults { .. } => Vec::new(),
+            FuncSource::Synthesized | FuncSource::Defaults { .. } => Vec::new(),
         }
     }
 
@@ -263,6 +289,105 @@ impl Checker<'_> {
         self.finish_call_inner(ctx, name, func, Some(first), rest, checked_rest, span)
     }
 
+    /// The last of `args` when it spreads a tuple with rest elements
+    /// (`[string, ...number[]]`, an array) over some of the `fixed`
+    /// parameters.
+    fn variadic_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        fixed: usize,
+    ) -> Option<usize> {
+        let at = args.len().checked_sub(1).filter(|&at| at < fixed)?;
+        let ast::ExprKind::Spread(value) = &args[at].kind else {
+            return None;
+        };
+        let (ty, _) = self.speculate(|c| c.check_expr(ctx, value, None).ty);
+        self.variadic_tuples.contains(&ty).then_some(at)
+    }
+
+    /// `args` with the elements that the spread at `at` gives the fixed ones
+    /// of `params`, each of the type of its parameter, then what is left.
+    fn unpacked_variadic(
+        &self,
+        args: &[ast::Expr],
+        at: usize,
+        params: &[Ty],
+        rest: bool,
+    ) -> Vec<ast::Expr> {
+        let ast::ExprKind::Spread(value) = &args[at].kind else {
+            unreachable!("a spread argument")
+        };
+        let span = args[at].span;
+        let e = |kind| ast::Expr { kind, span };
+        let fixed = params.len() - usize::from(rest);
+        let mut out = args[..at].to_vec();
+        for (i, param) in params[at..fixed].iter().enumerate() {
+            let element = e(ast::ExprKind::Index {
+                object: value.clone(),
+                index: Box::new(crate::destructure::number(i, span)),
+                optional: false,
+            });
+            out.push(e(ast::ExprKind::As {
+                expr: Box::new(element),
+                ty: ast::TypeExpr::Internal(param.to_raw(), span),
+            }));
+        }
+        if rest {
+            let ident = |name: &str| ast::Ident {
+                name: name.into(),
+                span,
+            };
+            let call = |object: ast::Expr, name: &str, arg: ast::Expr| {
+                let method = e(ast::ExprKind::Member {
+                    object: Box::new(object),
+                    property: ident(name),
+                    optional: false,
+                });
+                e(ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(method),
+                    type_args: Vec::new(),
+                    args: vec![arg],
+                })
+            };
+            let left = call(
+                (**value).clone(),
+                "slice",
+                crate::destructure::number(fixed - at, span),
+            );
+            // (Elements of the rest's own type: `(x) => x as T`.)
+            let elem = params[fixed].elem().unwrap_or(Ty::Any);
+            let param = ast::Param {
+                name: ident("#x"),
+                ty: None,
+                optional: false,
+                default: None,
+                rest: false,
+                pattern: None,
+                span,
+            };
+            let body = e(ast::ExprKind::As {
+                expr: Box::new(e(ast::ExprKind::Ident(ident("#x")))),
+                ty: ast::TypeExpr::Internal(elem.to_raw(), span),
+            });
+            let of_rest = ast::Lambda {
+                name: None,
+                inferred_name: None,
+                params: vec![param],
+                ret: None,
+                body: ast::LambdaBody::Expr(Box::new(body)),
+                is_arrow: true,
+                is_async: false,
+                is_generator: false,
+                span,
+            };
+            let left = call(left, "map", e(ast::ExprKind::Lambda(Box::new(of_rest))));
+            out.push(e(ast::ExprKind::Spread(Box::new(left))));
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_call_inner(
         &mut self,
@@ -300,12 +425,18 @@ impl Checker<'_> {
             0
         };
         let rest_fixed = fixed.saturating_sub(offset);
+        if let Some(at) = self.variadic_spread(ctx, args, rest_fixed) {
+            let args = self.unpacked_variadic(args, at, &params[offset..], rest);
+            let checked = vec![None; args.len()];
+            let first = out.pop();
+            return self.finish_call_inner(ctx, name, func, first, &args, checked, span);
+        }
         let mut given = Given::first((args.len() + offset).min(fixed));
         for (i, a) in args.iter().enumerate().take(rest_fixed) {
             if let ast::ExprKind::Spread(_) = a.kind {
                 self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "spread arguments are only implemented for rest parameters",
+                    codes::TYPE_MISMATCH,
+                    "a spread argument must have a tuple type or be passed to a rest parameter",
                     a.span,
                 );
                 out.push(error_expr(a.span));
@@ -395,7 +526,7 @@ impl Checker<'_> {
     }
 
     /// [`Self::rest_array`] with some arguments already checked.
-    fn rest_array_checked(
+    pub(crate) fn rest_array_checked(
         &mut self,
         ctx: &mut FnCtx,
         tail: &[ast::Expr],
@@ -540,6 +671,7 @@ impl Checker<'_> {
             type_args: info.type_args.clone(),
         };
         self.funcs.push(filler);
+        self.same_receiver(id, target);
         self.fillers.insert(key, id);
         id
     }
@@ -572,6 +704,7 @@ impl Checker<'_> {
         let rest = decls.last().is_some_and(|p| p.rest);
         let fixed = if rest { tys.len() - 1 } else { tys.len() };
         let mut ctx = self.method_ctx(this_class, class_scope, RetMode::Known(ret));
+        ctx.static_this = self.static_receiver(id);
         let mut params: Vec<LocalId> = if this_class.is_some() {
             vec![LocalId(0)]
         } else {
@@ -616,7 +749,9 @@ impl Checker<'_> {
             local
         });
         let mut values = params[this_class.is_some() as usize..][..given.count].to_vec();
-        let mut body = Vec::new();
+        // (A constructor's default values may use what its class captures.)
+        let of_ctor = this_class.filter(|&c| self.classes[c].ctor == target);
+        let mut body = of_ctor.map_or_else(Vec::new, |c| self.capture_stores(c));
         for (i, raw, raw_ty) in raw {
             // `p = raw === undefined ? <default> : raw`.
             let span = decls[i].span;

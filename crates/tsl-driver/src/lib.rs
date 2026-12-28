@@ -2,21 +2,27 @@
 
 mod hosts;
 mod loader;
+mod mixins;
+mod names;
 mod optimize;
 mod perf;
 mod prelude;
 mod project;
+mod statics;
 mod timings;
 
 use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, SourceMap};
 use tsl_hir::{HostSig, Ty};
+pub use tsl_types::simple_host_type;
 
 pub use self::{
     hosts::{builtin_hosts, host_declarations, math_host},
     loader::Link,
     perf::{apply_allows, perf_report},
     prelude::prelude_sources,
-    project::{FileModules, Input, Inputs, Project, Transforms},
+    project::{
+        FileModules, Input, Inputs, Linking, Project, Resolve, Resolver, Transforms, Versions,
+    },
 };
 use self::{loader::parse_with_prelude, timings::Timings};
 
@@ -55,6 +61,7 @@ pub struct Modules {
 struct Checked {
     hir: tsl_hir::Program,
     links: Vec<Link>,
+    modules: Vec<(String, u32)>,
     /// What the parser and the checker report, errors too, without what the
     /// source allows.
     diags: Diagnostics,
@@ -68,17 +75,34 @@ fn front(
     project: &Project,
     t: &mut Timings,
 ) -> Result<Checked, Diagnostics> {
-    let (module, links, mut diags) = parse_with_prelude(sources, file, project);
+    let (module, links, modules, mut diags) = parse_with_prelude(sources, file, project);
     t.lap("parse");
     t.files(sources);
     if diags.has_errors() {
         return Err(diags);
     }
-    let (hir, type_diags) = tsl_types::check(&module, hosts);
+    let link = project.link.as_ref().map(|link| tsl_types::LinkInput {
+        // (By name; a changed module has another.)
+        files: (0..sources.len() as u32)
+            .map(|i| (FileId(i), file_key(&sources.file(FileId(i)).name)))
+            .collect(),
+        shapes: link.shapes.clone(),
+    });
+    let (hir, type_diags) = tsl_types::check_linked(&module, hosts, link.as_ref());
     t.lap("check");
     diags.extend(type_diags);
     apply_allows(sources, &mut diags);
-    Ok(Checked { hir, links, diags })
+    Ok(Checked {
+        hir,
+        links,
+        modules,
+        diags,
+    })
+}
+
+/// The key of the file named `name` in a program that others can go on from.
+fn file_key(name: &str) -> u64 {
+    tsl_hir::fnv1a(name, 0xcbf2_9ce4_8422_2325)
 }
 
 /// Type-checks a file of a project as [`compile_project`] does and returns
@@ -157,7 +181,12 @@ pub fn compile_project(
     project: &Project,
 ) -> Result<Compiled, Diagnostics> {
     let mut t = Timings::new();
-    let Checked { hir, mut diags, .. } = front(sources, file, hosts, project, &mut t)?;
+    let Checked {
+        hir,
+        links,
+        modules,
+        mut diags,
+    } = front(sources, file, hosts, project, &mut t)?;
     if diags.has_errors() {
         return Err(diags);
     }
@@ -169,13 +198,39 @@ pub fn compile_project(
         .map(|e| tsl_mir::FuncId(e.func.0))
         .collect();
     optimize::optimize(&mut mir, &mut roots, &mut t);
-    let bytecode = match tsl_bytecode::generate(&mir) {
+    let mut bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {
             diags.push(Diagnostic::error("TSL9001", e.0));
             return Err(diags);
         }
     };
+    if project.link.is_some() {
+        let of = |name: &str| {
+            let runs = (hir.runs.iter())
+                .filter(|(file, _)| sources.file(*file).name == name)
+                .map(|(_, ran)| ran.0)
+                .collect();
+            let mut imports: Vec<String> = Vec::new();
+            for link in links.iter().filter(|l| l.from == name) {
+                if !imports.contains(&link.to) {
+                    imports.push(link.to.clone());
+                }
+            }
+            (imports, runs)
+        };
+        bytecode.modules = (modules.into_iter())
+            .map(|(name, number)| {
+                let (imports, runs) = of(&name);
+                tsl_bytecode::LinkedModule {
+                    name,
+                    number,
+                    imports,
+                    runs,
+                }
+            })
+            .collect();
+    }
     t.lap("bytecode");
     let exports = hir
         .exports

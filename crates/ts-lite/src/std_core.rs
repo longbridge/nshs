@@ -95,6 +95,7 @@ enum Encoding {
     Base64,
     Base64Url,
     Utf16Le,
+    Utf16Be,
 }
 
 fn parse_encoding(enc: &str) -> std::result::Result<Encoding, HostError> {
@@ -106,6 +107,7 @@ fn parse_encoding(enc: &str) -> std::result::Result<Encoding, HostError> {
         "base64" => Ok(Encoding::Base64),
         "base64url" => Ok(Encoding::Base64Url),
         "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Ok(Encoding::Utf16Le),
+        "utf16be" | "utf-16be" => Ok(Encoding::Utf16Be),
         _ => Err(HostError::type_error(format!("Unknown encoding: {enc}"))),
     }
 }
@@ -189,6 +191,25 @@ fn percent_decode_bytes(s: &str) -> std::result::Result<Vec<u8>, HostError> {
     Ok(out)
 }
 
+/// `[protocol, username, password, hostname, port, pathname, search, hash,
+/// hasAuthority("1"/"0")]` of `url`.
+fn url_parts(url: &url::Url) -> Vec<String> {
+    use url::quirks;
+
+    let has_authority = if url.has_authority() { "1" } else { "0" };
+    vec![
+        quirks::protocol(url).to_string(),
+        quirks::username(url).to_string(),
+        quirks::password(url).to_string(),
+        quirks::hostname(url).to_string(),
+        quirks::port(url).to_string(),
+        quirks::pathname(url).to_string(),
+        quirks::search(url).to_string(),
+        quirks::hash(url).to_string(),
+        has_authority.to_string(),
+    ]
+}
+
 #[ts_module(name = "native:core")]
 mod host_core {
     use super::*;
@@ -212,6 +233,7 @@ mod host_core {
                 }
                 Ok(out)
             }
+            Encoding::Utf16Be => Ok(s.encode_utf16().flat_map(u16::to_be_bytes).collect()),
             Encoding::Hex => Ok(decode_hex(s)),
             Encoding::Base64 | Encoding::Base64Url => Ok(decode_base64_permissive(s)),
         }
@@ -230,6 +252,11 @@ mod host_core {
                     .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
+                Ok(String::from_utf16_lossy(&units))
+            }
+            Encoding::Utf16Be => {
+                let (units, _) = bytes.as_chunks::<2>();
+                let units: Vec<u16> = units.iter().map(|&c| u16::from_be_bytes(c)).collect();
                 Ok(String::from_utf16_lossy(&units))
             }
             Encoding::Hex => Ok(encode_hex(bytes)),
@@ -467,9 +494,8 @@ mod host_core {
         cfg!(windows)
     }
 
-    /// WHATWG URL parser backed by the `url` crate. Returns 9 parts:
-    /// `[protocol, username, password, hostname, port, pathname, search, hash,
-    /// hasAuthority("1"/"0")]`.
+    /// WHATWG URL parser backed by the `url` crate: the parts of a URL
+    /// ([`url_parts`]).
     #[ts_fn]
     pub fn parse_url(input: &str, base: &str) -> std::result::Result<Vec<String>, HostError> {
         let parsed = if base.is_empty() {
@@ -480,27 +506,42 @@ mod host_core {
             base_url.join(input)
         }
         .map_err(|e| HostError::type_error(format!("Invalid URL '{input}': {e}")))?;
+        Ok(url_parts(&parsed))
+    }
 
-        let protocol = format!("{}:", parsed.scheme());
-        let username = parsed.username().to_string();
-        let password = parsed.password().unwrap_or("").to_string();
-        let hostname = parsed.host_str().unwrap_or("").to_string();
-        let port = parsed.port().map(|p| p.to_string()).unwrap_or_default();
-        let pathname = parsed.path().to_string();
-        let search = parsed
-            .query()
-            .filter(|q| !q.is_empty())
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default();
-        let hash = parsed
-            .fragment()
-            .filter(|f| !f.is_empty())
-            .map(|f| format!("#{f}"))
-            .unwrap_or_default();
-        let has_auth = if parsed.has_authority() { "1" } else { "0" }.to_string();
-        Ok(vec![
-            protocol, username, password, hostname, port, pathname, search, hash, has_auth,
-        ])
+    /// The parts of `href` ([`url_parts`]) with `value` set as its property
+    /// `name`, as the WHATWG setters do: what is not valid changes nothing.
+    #[ts_fn]
+    pub fn set_url(
+        href: &str,
+        name: &str,
+        value: &str,
+    ) -> std::result::Result<Vec<String>, HostError> {
+        use url::quirks;
+
+        let mut url = url::Url::parse(href)
+            .map_err(|e| HostError::type_error(format!("Invalid URL '{href}': {e}")))?;
+        let _ = match name {
+            "protocol" => quirks::set_protocol(&mut url, value),
+            "username" => quirks::set_username(&mut url, value),
+            "password" => quirks::set_password(&mut url, value),
+            "host" => quirks::set_host(&mut url, value),
+            "hostname" => quirks::set_hostname(&mut url, value),
+            "port" => quirks::set_port(&mut url, value),
+            "pathname" => {
+                quirks::set_pathname(&mut url, value);
+                Ok(())
+            }
+            "search" => {
+                quirks::set_search(&mut url, value);
+                Ok(())
+            }
+            _ => {
+                quirks::set_hash(&mut url, value);
+                Ok(())
+            }
+        };
+        Ok(url_parts(&url))
     }
 
     #[ts_fn]

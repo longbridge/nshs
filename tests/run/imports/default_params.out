@@ -1,0 +1,4 @@
+console.log: 13 18 9 7 11 10 3 INFO 9 [ 1 ]
+console.log: WARN X
+console.log: 16 16 2
+console.log: [ 9, [ 'p', 8 ] ]

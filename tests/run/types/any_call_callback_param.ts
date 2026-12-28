@@ -1,5 +1,5 @@
-// A function passed to a method of an `any` value: a closure called as
-// the parameter's function type is (the same representation), else an error.
+// A function passed to a method of an `any` value: called as the parameter's
+// function type is, its arguments checked.
 class Abort {
   fs: (() => void)[] = [];
   addEventListener(type: string, listener: () => void): void {

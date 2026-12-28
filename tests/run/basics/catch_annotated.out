@@ -1,0 +1,9 @@
+console.log: a undefined true object
+console.log: true b TypeError: b
+console.log: 7 c
+console.log: 7
+console.log: fin
+console.log: x
+console.log: true
+console.log: h
+console.log: 1 true

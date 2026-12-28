@@ -7,7 +7,10 @@
 
 use std::{
     fmt,
-    sync::{OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicPtr, Ordering},
+        OnceLock, RwLock,
+    },
 };
 
 use tsl_diagnostics::map::HashMap;
@@ -56,7 +59,7 @@ pub enum TyKind {
     /// with it is structural.
     Interface(ClassUid),
     /// An object type literal: properties sorted by name. Structural.
-    Object(Vec<(String, Ty)>),
+    Object(Vec<(String, Ty)>, bool),
     /// A function type: parameters, return type, and whether the last
     /// parameter is a rest parameter (an array of the remaining
     /// arguments).
@@ -140,7 +143,7 @@ impl fmt::Display for Lit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 15] = [
+static PRIMITIVES: [TyKind; 15] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -158,10 +161,56 @@ const PRIMITIVES: [TyKind; 15] = [
     TyKind::Any,
 ];
 
+/// The structures of the types by handle, read without a lock (the checker
+/// asks for one at every step). They are never freed, nor is their place: a
+/// block holds as many as all before it together.
+struct Kinds {
+    blocks: [OnceLock<Box<[AtomicPtr<TyKind>]>>; Self::BLOCKS],
+}
+
+static KINDS: Kinds = Kinds {
+    blocks: [const { OnceLock::new() }; Kinds::BLOCKS],
+};
+
+impl Kinds {
+    /// The size of the first block.
+    const FIRST: u32 = 1024;
+    /// Enough for every handle.
+    const BLOCKS: usize = 33 - Self::FIRST.ilog2() as usize;
+
+    /// The block of type `i`, its size, and where the type is in it.
+    fn place(i: u32) -> (usize, usize, usize) {
+        let block = (i / Self::FIRST).checked_ilog2().map_or(0, |b| b + 1);
+        let start = if block == 0 {
+            0
+        } else {
+            Self::FIRST << (block - 1)
+        };
+        (
+            block as usize,
+            start.max(Self::FIRST) as usize,
+            (i - start) as usize,
+        )
+    }
+
+    fn get(&self, i: u32) -> Option<&'static TyKind> {
+        let (block, _, at) = Self::place(i);
+        let kind = self.blocks[block].get()?[at].load(Ordering::Acquire);
+        // SAFETY: null, or of a `&'static TyKind` (`set`).
+        unsafe { kind.as_ref() }
+    }
+
+    fn set(&self, i: u32, kind: &'static TyKind) {
+        let (block, size, at) = Self::place(i);
+        let kinds =
+            self.blocks[block].get_or_init(|| (0..size).map(|_| AtomicPtr::default()).collect());
+        kinds[at].store(std::ptr::from_ref(kind).cast_mut(), Ordering::Release);
+    }
+}
+
 struct Interner {
-    /// (Never freed, as the interner itself: read without copying them, see
-    /// [`Ty::kind_ref`].)
-    kinds: Vec<&'static TyKind>,
+    /// How many types there are: their structures are in [`KINDS`].
+    len: u32,
     index: HashMap<&'static TyKind, u32>,
     class_names: Vec<String>,
     /// The names of recursive type aliases (see [`Ty::reserve_recursive`]).
@@ -171,22 +220,28 @@ struct Interner {
 fn interner() -> &'static RwLock<Interner> {
     static INTERNER: OnceLock<RwLock<Interner>> = OnceLock::new();
     INTERNER.get_or_init(|| {
-        let kinds: Vec<&'static TyKind> = PRIMITIVES
-            .iter()
-            .map(|k| &*Box::leak(Box::new(k.clone())))
-            .collect();
-        let index = kinds
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (*k, i as u32))
-            .collect();
+        let mut index = HashMap::default();
+        for (k, i) in PRIMITIVES.iter().zip(0..) {
+            KINDS.set(i, k);
+            index.insert(k, i);
+        }
         RwLock::new(Interner {
-            kinds,
+            len: PRIMITIVES.len() as u32,
             index,
             class_names: Vec::new(),
             recursive_names: HashMap::default(),
         })
     })
+}
+
+impl Interner {
+    /// Adds a type of structure `kind`.
+    fn add(&mut self, kind: &'static TyKind) -> u32 {
+        let i = self.len;
+        KINDS.set(i, kind);
+        self.len += 1;
+        i
+    }
 }
 
 #[allow(non_upper_case_globals)]
@@ -216,9 +271,8 @@ impl Ty {
         if let Some(&i) = w.index.get(&kind) {
             return Ty(i);
         }
-        let i = w.kinds.len() as u32;
         let kind: &'static TyKind = Box::leak(Box::new(kind));
-        w.kinds.push(kind);
+        let i = w.add(kind);
         w.index.insert(kind, i);
         Ty(i)
     }
@@ -230,17 +284,16 @@ impl Ty {
     /// at it ([`Ty::is_recursive`]).
     pub fn reserve_recursive(name: &str) -> Ty {
         let mut w = interner().write().expect("type interner");
-        let i = w.kinds.len() as u32;
         static RESERVED: TyKind = TyKind::Union(Vec::new());
-        w.kinds.push(&RESERVED);
+        let i = w.add(&RESERVED);
         w.recursive_names.insert(i, name.to_string());
         Ty(i)
     }
 
     /// Gives a reserved recursive alias the structure of `body`, a union
-    /// (or an array of one) whose members refer to it; returns `false` (leaving
-    /// it empty) for any other body. Later unions of the same members are this
-    /// type.
+    /// (or an array of one), function or tuple whose members refer to it;
+    /// returns `false` (leaving it empty) for any other body. Later unions of
+    /// the same members are this type.
     pub fn define_recursive(self, body: Ty) -> bool {
         let kind = body.kind_ref();
         let shape = match kind {
@@ -250,15 +303,25 @@ impl Ty {
             TyKind::Array(e) | TyKind::ReadonlyArray(e) => {
                 matches!(e.kind_ref(), TyKind::Union(_))
             }
+            // `type F = () => F | null`, `type L = [number, L | null]`.
+            TyKind::Func(..) | TyKind::Object(_, true) => true,
             _ => false,
         };
         if body == self || !shape {
             return false;
         }
         let mut w = interner().write().expect("type interner");
-        w.kinds[self.0 as usize] = kind;
+        KINDS.set(self.0, kind);
         w.index.insert(kind, self.0);
         true
+    }
+
+    /// A type of the structure of `body` that is another type, written as
+    /// `name`.
+    pub fn named(name: &str, body: Ty) -> Ty {
+        let ty = Ty::reserve_recursive(name);
+        KINDS.set(ty.0, body.kind_ref());
+        ty
     }
 
     /// Whether this is a recursive type alias.
@@ -313,7 +376,33 @@ impl Ty {
     /// An object type with the given properties (any order).
     pub fn object(mut fields: Vec<(String, Ty)>) -> Ty {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
-        Ty::intern(TyKind::Object(fields))
+        Ty::intern(TyKind::Object(fields, false))
+    }
+
+    /// The tuple type `[A, B]` of the element types `elems` (at least one).
+    pub fn tuple(elems: Vec<Ty>) -> Ty {
+        let elems = elems.into_iter().enumerate();
+        let mut fields: Vec<(String, Ty)> = elems.map(|(i, t)| (i.to_string(), t)).collect();
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        Ty::intern(TyKind::Object(fields, true))
+    }
+
+    /// An object type with `fields`, made of those of this one: a tuple type
+    /// when this is one and they are of all of its elements.
+    pub fn object_like(self, fields: Vec<(String, Ty)>) -> Ty {
+        match self.tuple_fields() {
+            Some(elems) if elems.len() == fields.len() => {
+                let of = |i: usize| {
+                    let name = i.to_string();
+                    fields.iter().find(|f| f.0 == name).map(|f| f.1)
+                };
+                match (0..elems.len()).map(of).collect() {
+                    Some(elems) => Ty::tuple(elems),
+                    None => Ty::object(fields),
+                }
+            }
+            _ => Ty::object(fields),
+        }
     }
 
     /// `base & { fields }` for class type `base` (see [`TyKind::Ext`]).
@@ -617,7 +706,7 @@ impl Ty {
     /// Whether compatibility with this type is structural (interfaces and
     /// object types).
     pub fn is_structural(self) -> bool {
-        matches!(self.kind_ref(), TyKind::Interface(_) | TyKind::Object(_))
+        matches!(self.kind_ref(), TyKind::Interface(_) | TyKind::Object(..))
     }
 
     /// The class of a class type.
@@ -635,7 +724,11 @@ impl Ty {
 
     /// The structure of this type, without copying it.
     pub fn kind_ref(self) -> &'static TyKind {
-        interner().read().expect("type interner").kinds[self.0 as usize]
+        KINDS.get(self.0).unwrap_or_else(|| {
+            // (A primitive type, before any other was made.)
+            interner();
+            KINDS.get(self.0).expect("the structure of a type")
+        })
     }
 
     /// The members of a union, or the type itself, without copying them.
@@ -656,25 +749,26 @@ impl Ty {
         }
     }
 
-    /// The element types of a tuple type `[A, B]` (an object type whose
-    /// fields are exactly `"0"` .. `"n-1"`, `n > 0`).
+    /// The element type of `T[]` and `readonly T[]`: arrays that are nothing
+    /// more.
+    pub fn array_elem(self) -> Option<Ty> {
+        match self.kind_ref() {
+            TyKind::Array(e) | TyKind::ReadonlyArray(e) => Some(*e),
+            _ => None,
+        }
+    }
+
+    /// The element types of a tuple type `[A, B]` (its fields are `"0"` ..
+    /// `"n-1"`, `n > 0`; not those of an object type `{ 0: A }`).
     pub fn tuple_fields(self) -> Option<Vec<Ty>> {
-        let TyKind::Object(fields) = self.kind_ref() else {
+        let TyKind::Object(fields, true) = self.kind_ref() else {
             return None;
         };
-        let n = fields.len();
-        if n == 0 {
-            return None;
-        }
-        let mut out = vec![Ty::Error; n];
-        for (name, t) in fields {
-            let i: usize = name.parse().ok()?;
-            if i >= n || *name != i.to_string() {
-                return None;
-            }
-            out[i] = *t;
-        }
-        Some(out)
+        let elem = |i: usize| {
+            let name = i.to_string();
+            fields.iter().find(|f| f.0 == name).map(|f| f.1)
+        };
+        (0..fields.len()).map(elem).collect()
     }
 
     /// The array type a tuple type is stored as at run time: a tuple whose
@@ -730,7 +824,7 @@ impl Ty {
                     | TyKind::Class(_)
                     | TyKind::Ext(..)
                     | TyKind::Interface(_)
-                    | TyKind::Object(_)
+                    | TyKind::Object(..)
                     | TyKind::Func(..)
                     | TyKind::Union(_)
             )
@@ -867,26 +961,17 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
-            // A tuple: fields `0` to `n - 1`.
-            TyKind::Object(fields)
-                if !fields.is_empty()
-                    && (0..fields.len())
-                        .all(|i| fields.iter().any(|(n, _)| *n == i.to_string())) =>
-            {
+            TyKind::Object(_, true) => {
                 f.write_str("[")?;
-                for i in 0..fields.len() {
+                for (i, ty) in self.tuple_fields().unwrap_or_default().iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    let (_, ty) = fields
-                        .iter()
-                        .find(|(n, _)| *n == i.to_string())
-                        .expect("tuple element");
                     write!(f, "{ty}")?;
                 }
                 f.write_str("]")
             }
-            TyKind::Object(fields) => {
+            TyKind::Object(fields, false) => {
                 f.write_str("{ ")?;
                 for (i, (name, ty)) in fields.iter().enumerate() {
                     if i > 0 {
@@ -931,6 +1016,7 @@ enum Shape {
     Class(String),
     Interface(String),
     Object(Vec<(String, u32)>),
+    Tuple(Vec<u32>),
     Ext(u32, Vec<(String, u32)>),
     Func(Vec<u32>, u32, bool),
     Dict(u32),
@@ -962,7 +1048,11 @@ impl TypeTable {
                 TyKind::MatchIndices(e) => Shape::MatchIndices(at(e)),
                 TyKind::Class(uid) => Shape::Class(named(uid)),
                 TyKind::Interface(uid) => Shape::Interface(named(uid)),
-                TyKind::Object(fields) => {
+                TyKind::Object(_, true) => {
+                    let elems = ty.tuple_fields().unwrap_or_default();
+                    Shape::Tuple(elems.iter().map(at).collect())
+                }
+                TyKind::Object(fields, false) => {
                     Shape::Object(fields.iter().map(|(n, t)| (n.clone(), at(t))).collect())
                 }
                 TyKind::Ext(base, fields) => {
@@ -1035,6 +1125,7 @@ impl TypeTable {
             Shape::Class(name) => class(name).unwrap_or_else(|| Ty::new_class(name)),
             Shape::Interface(name) => Ty::new_interface(name),
             Shape::Object(list) => Ty::object(fields(list, &mut at)?),
+            Shape::Tuple(elems) => Ty::tuple(all(elems, &mut at)?),
             Shape::Ext(base, list) => Ty::ext(at(*base)?, fields(list, &mut at)?),
             Shape::Func(params, ret, rest) => {
                 Ty::func_rest(all(params, &mut at)?, at(*ret)?, *rest)
@@ -1066,6 +1157,17 @@ fn place(t: Ty, seen: &mut HashMap<Ty, u32>, order: &mut Vec<Ty>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_type_has_its_place() {
+        assert_eq!(Kinds::place(0), (0, 1024, 0));
+        assert_eq!(Kinds::place(1023), (0, 1024, 1023));
+        assert_eq!(Kinds::place(1024), (1, 1024, 0));
+        assert_eq!(Kinds::place(2048), (2, 2048, 0));
+        assert_eq!(Kinds::place(4095), (2, 2048, 2047));
+        let (block, size, at) = Kinds::place(u32::MAX);
+        assert!(block < KINDS.blocks.len() && at == size - 1);
+    }
 
     #[test]
     fn tables_give_the_types_back() {

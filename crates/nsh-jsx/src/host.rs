@@ -4,7 +4,8 @@
 use tsl_syntax::{ast::*, jsx_text};
 
 use super::{
-    dynamic::{is_dynamic, is_function, spread_source},
+    dynamic::{is_dynamic, is_function, makes_object, spread_source},
+    scopes::Name,
     text::{
         constant, is_jsx_whitespace, is_spacing, key, number, one_or_array, quote, trimmed_span,
     },
@@ -71,7 +72,12 @@ impl Compiler<'_> {
             .collect();
         for (i, attr) in el.attrs.into_iter().enumerate() {
             match attr {
-                JsxAttr::Named { name, value, .. } => {
+                JsxAttr::Named {
+                    name,
+                    value,
+                    braces,
+                    ..
+                } => {
                     let Some(name) = self.attr_name(&name) else {
                         continue;
                     };
@@ -83,7 +89,7 @@ impl Compiler<'_> {
                         Some(Expr {
                             kind: ExprKind::JsxElement(child),
                             ..
-                        }) => {
+                        }) if !braces => {
                             let value = self.element(*child, g);
                             body.push_str(&self.prop(&v, &name, &value));
                         }
@@ -149,7 +155,7 @@ impl Compiler<'_> {
                     }
                     _ => continue,
                 },
-                JsxChild::Spread(_) => continue,
+                JsxChild::Element(_) | JsxChild::Spread(_) => continue,
             };
             let text = text.trim_matches(is_jsx_whitespace);
             let shown: String = text.chars().take(24).collect();
@@ -177,10 +183,12 @@ impl Compiler<'_> {
             ExprKind::Ident(id) => {
                 let ref_ = self.use_helper("ref");
                 let name = id.name;
-                Ok(if self.assignable(&name) {
-                    format!("{ref_}({name}, {node}) || ({name} = {node});")
-                } else {
-                    format!("{ref_}({name}, {node}, {});", quote(&name))
+                Ok(match self.declared(&name) {
+                    Name::Variable => format!("{ref_}({name}, {node}) || ({name} = {node});"),
+                    // (A function, called; nothing would read a node
+                    // assigned to it.)
+                    Name::Parameter => format!("{ref_}({name}, {node});"),
+                    Name::Constant => format!("{ref_}({name}, {node}, {});", quote(&name)),
                 })
             }
             ExprKind::Member {
@@ -233,13 +241,15 @@ impl Compiler<'_> {
         } else {
             is_dynamic(&e)
         };
+        let made = if makes_object(&e) { ", true" } else { "" };
         let mut hole = g.hole(e);
         if let Some(props) = &self.host_props {
             hole = format!("({hole} satisfies {props}[{}])", quote(name));
         }
         if dynamic {
             let bind = self.use_helper("bindProp");
-            body.push_str(&format!("{bind}({v}, {}, () => {hole});", quote(name)));
+            let name = quote(name);
+            body.push_str(&format!("{bind}({v}, {name}, () => {hole}{made});"));
         } else {
             body.push_str(&self.prop(v, name, &hole));
         }
@@ -272,7 +282,7 @@ impl Compiler<'_> {
                         }
                     }
                 }
-                JsxChild::Expr(Expr {
+                JsxChild::Element(Expr {
                     kind: ExprKind::JsxElement(el),
                     ..
                 }) => {
@@ -301,7 +311,7 @@ impl Compiler<'_> {
                         None => {}
                     }
                 }
-                JsxChild::Expr(e) => {
+                JsxChild::Expr(e) | JsxChild::Element(e) => {
                     let e = self.expression(e);
                     items.push(Item::Dynamic(self.value(e, g, Mode::Value)));
                 }
@@ -404,7 +414,7 @@ impl Compiler<'_> {
                     }
                     Some(_) => return None,
                 },
-                JsxChild::Expr(Expr {
+                JsxChild::Element(Expr {
                     kind: ExprKind::JsxElement(child),
                     ..
                 }) => {

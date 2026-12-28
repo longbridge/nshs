@@ -10,11 +10,13 @@ mod bigint;
 mod class;
 mod classval;
 mod closure;
+mod constants;
 mod defaults;
 mod destructure;
 mod enums;
 mod evolve;
 mod expr;
+mod fn_value;
 mod generator;
 mod generics;
 mod hir_build;
@@ -22,8 +24,10 @@ mod hirwalk;
 mod hostsigs;
 mod iface;
 mod init;
+mod late;
 mod layout;
 mod link;
+mod linkkeys;
 mod localclass;
 mod loops;
 mod mapped;
@@ -40,17 +44,23 @@ mod regexp;
 mod resolve;
 mod restspec;
 mod resumable;
+mod signature;
 mod stdlib;
 mod stmt;
+mod symkeys;
 mod synth;
+mod thistype;
 mod typeops;
+mod views;
 
 use class::ClassInfo;
-pub use hostsigs::host_sigs;
+pub use hostsigs::{host_sigs, simple_host_type};
 use iface::IfaceInfo;
+pub use linkkeys::LinkInput;
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
+    names::{as_written, LOCAL_NS},
     timing::{enabled as timing_on, part as prof, report as timing_report},
     Diagnostic, Diagnostics, Span,
 };
@@ -68,6 +78,41 @@ const LARGE_MODULE: usize = 2_000;
 /// Type checks a module. The program is only meaningful when the returned
 /// diagnostics contain no errors.
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
+    check_linked(module, hosts, None)
+}
+
+/// [`check`], with `link` of a program that others can go on from: its
+/// parts get keys (see `linkkeys`).
+pub fn check_linked(
+    module: &ast::Module,
+    hosts: &[HostSig],
+    link: Option<&LinkInput>,
+) -> (hir::Program, Diagnostics) {
+    if let Some(module) = enums::lift_computed(module) {
+        return check_linked(&module, hosts, link);
+    }
+    if let Some((module, unknown)) = symkeys::resolve(module) {
+        let (program, mut diags) = check_named(&module, hosts, link);
+        for (name, span) in unknown {
+            diags.push(
+                Diagnostic::error(
+                    codes::NOT_IMPLEMENTED,
+                    format!("a member named by `{name}`, which is no constant string or symbol of a module"),
+                )
+                .with_span(span),
+            );
+        }
+        return (program, diags);
+    }
+    check_named(module, hosts, link)
+}
+
+fn check_named(
+    module: &ast::Module,
+    hosts: &[HostSig],
+    link: Option<&LinkInput>,
+) -> (hir::Program, Diagnostics) {
+    let check_with = |module, hosts, hints, note| check_with(module, hosts, link, hints, note);
     let note = if module.items.len() > LARGE_MODULE {
         NoteLayouts::Failing
     } else {
@@ -189,6 +234,7 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
 fn check_with<'a>(
     module: &'a ast::Module,
     hosts: &[HostSig],
+    link: Option<&'a LinkInput>,
     hints: HashMap<Span, String>,
     note_layouts: NoteLayouts,
 ) -> (Checker<'a>, Diagnostics, Vec<(Span, String)>) {
@@ -205,12 +251,15 @@ fn check_with<'a>(
         }
     };
     let mut c = Checker::new(module, hosts);
+    c.link = link;
     c.layout_hints = hints;
     c.note_layouts = note_layouts;
     phase("new");
     c.collect();
+    c.declare_lazy_runs();
     phase("collect");
     c.check_field_initializers();
+    c.declared = true;
     phase("field initializers");
     c.check_implements();
     phase("implements");
@@ -231,10 +280,20 @@ fn check_with<'a>(
         }
         let generics = c.instantiate_iface_generics();
         let builtins = c.instantiate_builtin_impls();
-        if !generics && !builtins && !c.build_method_adapters() {
+        let named = c.instantiate_any_methods();
+        let entries = c.build_any_entries();
+        if !generics
+            && !builtins
+            && !named
+            && !entries
+            && !c.build_method_adapters()
+            && !c.build_views()
+        {
             break;
         }
     }
+    c.make_enum_values();
+    c.dispatch_views();
     phase("bodies");
     if timing {
         eprintln!(
@@ -294,7 +353,8 @@ fn check_with<'a>(
     }
     // Without promises there is nothing for the host to run.
     if !c.classes.iter().any(|k| k.name.starts_with("Promise<")) {
-        for f in c.funcs.iter_mut().filter(|f| f.name == "__runMicrotasks") {
+        const HOST: [&str; 3] = ["__runMicrotasks", "__runJobs", "__throwUnhandled"];
+        for f in (c.funcs.iter_mut()).filter(|f| HOST.contains(&f.name.as_str())) {
             f.exported = false;
         }
     }
@@ -321,11 +381,28 @@ fn check_with<'a>(
             !c.failed_imports.contains(&(span.file, name.to_string()))
         });
     }
+    for d in diags.iter_mut() {
+        without_local_names(d);
+    }
     diags.sort();
     // Instances of generics may report the same problem more than once.
     diags.dedup();
     let found = std::mem::take(&mut c.found_layouts);
     (c, diags, found)
+}
+
+/// Local declarations are called in messages as in the source.
+fn without_local_names(d: &mut Diagnostic) {
+    let texts = [&mut d.message]
+        .into_iter()
+        .chain(&mut d.label)
+        .chain(&mut d.notes)
+        .chain(&mut d.help);
+    for t in texts {
+        if t.contains(LOCAL_NS) {
+            *t = as_written(t);
+        }
+    }
 }
 
 /// The program of a check (only that of the check `check` keeps: the
@@ -403,8 +480,11 @@ enum FuncSource {
     Method { class: usize, method: usize },
     /// The constructor of a class (explicit or implicit).
     Ctor { class: usize },
-    /// An abstract method; its HIR stub is built when declared.
-    Abstract,
+    /// An abstract method (`decl.methods[method]` of class `class`); its HIR
+    /// stub is built when declared.
+    AbstractMethod { class: usize, method: usize },
+    /// Made by the compiler, with its HIR.
+    Synthesized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +558,10 @@ impl<T> std::ops::DerefMut for Tracked<T> {
     }
 }
 
+/// The type of built-in values, and the name, parameters and result of a member
+/// of an interface.
+type BuiltinEntry = (Ty, String, Vec<Ty>, Ty);
+
 struct Checker<'a> {
     /// Whether the expression being checked is inside a loop (for
     /// performance warnings).
@@ -491,6 +575,9 @@ struct Checker<'a> {
     /// branches of a conditional and the end of an optional chain keep
     /// theirs).
     pub(crate) literal_ctx: bool,
+    /// Whether the literal being checked becomes an `any`: an empty array in
+    /// it is an `unknown[]`.
+    pub(crate) literal_to_any: bool,
     module: &'a ast::Module,
     hosts: Vec<HostSig>,
     diags: Diagnostics,
@@ -508,9 +595,15 @@ struct Checker<'a> {
     /// Resolved type aliases by module item index.
     aliases: HashMap<usize, Ty>,
     resolving_aliases: Vec<usize>,
+    /// Intersections with an interface whose members are being resolved,
+    /// each an interface that gets its members when they are known: by the
+    /// interface, its parts.
+    late_intersections: HashMap<usize, Vec<Ty>>,
     /// Object type aliases that refer to themselves: the interface each
     /// stands for (see `iface::resolve_alias`).
-    recursive_aliases: HashMap<usize, usize>,
+    recursive_aliases: HashMap<(usize, Vec<Ty>), usize>,
+    /// The generic aliases whose bodies types are being matched against.
+    unifying_aliases: Vec<(usize, Ty)>,
     /// Union aliases that refer to themselves: their reserved types.
     recursive_unions: HashMap<usize, Ty>,
     /// The same for instances of generic aliases (`type S<T> = T | S<T>[]`).
@@ -578,10 +671,33 @@ struct Checker<'a> {
     /// Interface types an `as` gave to objects without all of their
     /// members (design doc 11.17; see `hir::Iface::open`).
     opened_ifaces: Vec<Ty>,
+    /// The object types with an index signature, by their properties and
+    /// the value type of it (`Checker::indexed_object`).
+    indexed_objects: HashMap<(Vec<(String, Ty)>, Ty), Ty>,
+    /// Those given to objects whose methods have wider results
+    /// (`Checker::narrow_struct`), checked where they are called.
+    narrowed_ifaces: HashSet<Ty>,
+    /// Matching a class with one of `narrowed_ifaces`.
+    narrow_results: bool,
+    /// The classes whose objects are used as an object type with optional
+    /// properties they may lack, with that type (trials among them), see
+    /// `Checker::open_partial_ifaces`.
+    partial_uses: HashSet<(usize, Ty)>,
     /// Interfaces opened by synthesized functions that are cached
     /// (`any_to_callable`): a speculation's undo of `opened_ifaces` keeps
     /// them, as the cached function stays.
     sticky_opened: HashSet<Ty>,
+    /// The types whose functions' parameters were opened
+    /// (`open_called_dynamically`).
+    called_dynamically: HashSet<Ty>,
+    /// Set when the program's parts get keys (see `linkkeys`).
+    link: Option<&'a LinkInput>,
+    /// The functions being checked, innermost last.
+    checking: Vec<FuncId>,
+    /// By lambda, the function whose code it is in.
+    lambda_parents: HashMap<FuncId, FuncId>,
+    /// See [`hir::Program::runs`].
+    runs: Vec<(tsl_diagnostics::FileId, GlobalId)>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
     /// Static types described for the runtime library
@@ -596,6 +712,16 @@ struct Checker<'a> {
     class_values: HashMap<usize, (usize, GlobalId)>,
     /// The resolved non-generic overload signatures of functions/methods.
     overloads: HashMap<FuncId, Vec<overload::Overload>>,
+    /// The call or value being checked is of a function with a `this`
+    /// parameter, given as its first (see `expr::fn_methods`).
+    passing_this: bool,
+    /// Whether the method call checked next has been given its receiver (see
+    /// `call_with_receiver`).
+    given_receiver: bool,
+    /// The types of enums themselves (see `enum_object_type`).
+    enum_types: HashSet<Ty>,
+    /// The function types of several call signatures, with them.
+    overloaded_types: HashMap<Ty, Vec<overload::MethodSig>>,
     /// Non-generic functions/methods whose overload signatures contain type
     /// parameters: `(outer_type_env, overload_sigs)`.
     generic_overloads: HashMap<FuncId, overload::GenericOverloads>,
@@ -604,6 +730,9 @@ struct Checker<'a> {
     predicates: HashMap<FuncId, ResolvedPredicate>,
     /// Type predicates on `const` module-level arrow/function values.
     global_predicates: HashMap<GlobalId, ResolvedPredicate>,
+    /// The function declarations with properties (see `tsl_syntax::expando`):
+    /// the name of the function of the object they are.
+    expando_fns: HashMap<GlobalId, String>,
     /// Functions without a return type called recursively while being
     /// checked: their calls have type `never` on the first pass, which
     /// infers the return type from the other `return`s; the body is then
@@ -623,12 +752,19 @@ struct Checker<'a> {
     /// see `late_sigs`).
     typeof_waits: Option<Vec<FuncId>>,
     /// While declaring a function's signature: whether `typeof` named a
-    /// function of the module declared after it (resolved again once all
-    /// are declared, see `late_sigs`).
+    /// function of the module declared after it, or a parameter without a
+    /// type has a default value that names something (resolved again once all
+    /// are, see `late_sigs`).
     typeof_later: bool,
+    /// Whether the default value of a parameter is checked for its type.
+    param_default: bool,
+    /// The functions that run the modules only `import()` reaches
+    /// ([`ast::Module::lazy_modules`]), by the modules' namespaces.
+    lazy_runs: HashMap<String, FuncId>,
     /// Functions whose signatures name `typeof` of a function without a
-    /// declared result: resolved during module initialization before item
-    /// `ready` (after the module variables those bodies use).
+    /// declared result, or wait for other declarations: resolved during module
+    /// initialization before item `ready` (after the module variables those
+    /// bodies use).
     late_sigs: Vec<(FuncId, usize, usize)>,
     /// Versions of functions with a rest parameter for a number of
     /// arguments, by function and number (`None`: not possible; see
@@ -641,6 +777,12 @@ struct Checker<'a> {
     rest_arity: HashMap<FuncId, usize>,
     /// See `hir::Program::rest_methods`.
     rest_methods: Vec<FuncId>,
+    /// See `hir::Program::closures`.
+    closures: Vec<(FuncId, hir::ClosureInfo)>,
+    /// See `hir::Program::any_entries`, of the functions before
+    /// `any_entries_of`.
+    any_entries: Vec<(FuncId, FuncId)>,
+    any_entries_of: usize,
     /// Imports of functions of native modules the prelude declares
     /// (`FnDecl::native`): the qualified local name and the declaration's
     /// item, bound once the functions are declared.
@@ -648,6 +790,8 @@ struct Checker<'a> {
     /// Methods added to built-in prototypes (`FnDecl::proto`), by
     /// constructor name and method name.
     proto_methods: HashMap<(String, String), FuncId>,
+    /// See [`Checker::builtin_entry`].
+    builtin_entries: HashMap<BuiltinEntry, Option<FuncId>>,
     /// Built-in types (strings, arrays) whose values were converted to an
     /// interface: the type, the interface and where that happened first
     /// (see `Checker::builtin_mismatch`).
@@ -665,8 +809,9 @@ struct Checker<'a> {
     adapters: HashMap<(u8, u32), FuncId>,
     /// Bound type parameters, innermost last.
     type_env: Vec<HashMap<String, Ty>>,
-    /// The expected type of the call being checked, by its span: type
-    /// arguments not inferred from the arguments are inferred from it.
+    /// The expected type of the call (the member read) being checked, by its
+    /// span: type arguments not inferred from the arguments are inferred
+    /// from it.
     pub(crate) call_expected: Option<(Span, Ty)>,
     /// Where instances of the prelude's generics were first needed in user
     /// code: their diagnostics are reported there.
@@ -685,6 +830,14 @@ struct Checker<'a> {
     /// The types of the local variables visible where a type annotation
     /// with `typeof x` is being resolved.
     typeof_locals: HashMap<String, Ty>,
+    /// The implicit type parameters [`ast::TYPEOF`] of the local classes and
+    /// generic functions declared in the function being checked.
+    typeof_params: HashMap<String, Ty>,
+    /// The names of methods of object literals using `this` that may be
+    /// called on another object than theirs (see [`prescan`]).
+    borrowed_methods: HashSet<String>,
+    /// The members of the object types whose members were read.
+    object_members: HashMap<Ty, std::rc::Rc<iface::Members>>,
     /// Module variables whose type is being inferred for `typeof`.
     typeof_pending: HashSet<GlobalId>,
     /// The types of module variables found before their declarations are
@@ -696,20 +849,41 @@ struct Checker<'a> {
     fillers: HashMap<(FuncId, defaults::Given, FuncId), FuncId>,
     /// Counter for the names of temporaries (see `destructure`).
     temps: u32,
-    /// Names of all accessor properties (`get x()` / `set x(v)`).
-    accessor_names: HashSet<String>,
+    /// The accessor properties (`get x()` / `set x(v)`) of all objects.
+    accessors: prescan::Accessors,
     /// Synthesized getter/setter thunks for plain fields implementing
     /// accessor-backed interface properties or abstract properties.
     field_accessor_thunks: HashMap<(usize, String, bool), FuncId>,
     /// The `length` accessors of built-in values used as interface values,
     /// by type and whether it is the setter (`proto::length_thunk`).
     length_thunks: HashMap<(Ty, bool), FuncId>,
-    /// Itable entries for class methods with fewer parameters than the
-    /// interface method, by class method and interface parameter count.
-    fewer_params_thunks: HashMap<(FuncId, Vec<Ty>, Ty), FuncId>,
+    /// The class `this` is in the versions subclasses have of static methods
+    /// using it (`Checker::inherit_statics_of_this`).
+    static_receivers: HashMap<FuncId, usize>,
+    /// Those versions, by the method and that class.
+    static_versions: HashMap<(FuncId, usize), FuncId>,
+    /// The class whose static method is being called.
+    static_callee: Option<usize>,
+    /// Itable entries for class methods with another signature than the
+    /// interface's method, by class, method and that signature.
+    method_thunks: HashMap<(usize, FuncId, signature::Signature), FuncId>,
+    /// Whether methods of one signature stand for ones of another (see
+    /// `Checker::signature_fits`).
+    signature_fits: HashMap<iface::conform::FitKey, Option<Vec<Ty>>>,
+    /// Those being found out.
+    fit_trials: Vec<iface::conform::FitKey>,
+    /// Functions of one type as ones of another, with the interfaces their
+    /// conversions open (see `signature`).
+    fn_adapters: HashMap<(Ty, Ty, signature::AdapterSite), (FuncId, Vec<Ty>)>,
+    /// Those being built.
+    fn_adapter_trials: Vec<(Ty, Ty, signature::AdapterSite)>,
     /// Overrides with another signature than the method they override
     /// (see `overriding`); their bodies are built after checking.
     method_adapters: Vec<overriding::MethodAdapter>,
+    /// The instances of generic classes used as others.
+    views: views::Views,
+    /// Depth of trial conversions (`can_coerce_to`), which use nothing.
+    probing: u32,
     /// Synthesized getter thunks for optional interface methods implemented
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
@@ -718,6 +892,11 @@ struct Checker<'a> {
     /// Whether class fields' types fit interface members' (`field_type_fits`),
     /// kept once the program is checked.
     field_fits: Option<HashMap<(Ty, Ty, iface::conform::FieldUse), bool>>,
+    /// Where the classes and interfaces are named in their declarations: a
+    /// type there is `this` (see [`thistype`]).
+    self_names: HashSet<Span>,
+    /// By enum used as a value, its object's variable and what makes it.
+    enum_values: HashMap<usize, (GlobalId, hir::Expr)>,
     /// Whether mismatches with interfaces are found without their message.
     quiet_mismatch: bool,
     /// The function types [`Checker::fn_field_converts`] is trying (a
@@ -726,16 +905,53 @@ struct Checker<'a> {
     enums: Vec<enums::EnumInfo>,
     /// The namespace of the code being checked (see `namespace`).
     ns: String,
-    /// Classes declared in the function being checked.
-    local_types: Vec<(String, Binding)>,
     /// The variables captured by local classes (see `localclass`).
     class_captures: HashMap<usize, Vec<localclass::ClassCapture>>,
+    /// The classes whose field initializers were checked (not instances).
+    fields_inferred: HashSet<usize>,
+    /// See [`Checker::settle_setters`].
+    late_setters: Vec<late::LateSetter>,
+    /// What generic methods of interfaces are called on classes (see
+    /// `iface::generic`).
+    generic_entries: HashMap<(usize, String, signature::Signature), Option<FuncId>>,
+    contextual_types: HashMap<(usize, usize), Option<Ty>>,
+    /// The classes and generic methods `generic_mismatch` is comparing.
+    generic_fits_assumed: Vec<(usize, (usize, usize))>,
+    /// Object types with generic methods, by where they are written and the
+    /// type parameters in scope there.
+    #[allow(clippy::type_complexity)]
+    generic_objects: HashMap<(Span, String, Vec<(String, Ty)>), Vec<(Vec<ast::MemberSig>, Ty)>>,
+    /// The classes of generic functions used as values for all type
+    /// arguments, and the functions.
+    named_functions: HashMap<usize, FuncId>,
+    /// Some class has a static index signature (see `ast::STATIC_INDEX`).
+    static_index: bool,
+    /// See [`Checker::settle_defaults`].
+    late_defaults: Vec<late::LateDefaults>,
+    /// The captured variables of the class whose methods' parameter types are
+    /// being found (see [`Checker::waits_for_captures`]).
+    captures_waited: Option<Vec<String>>,
+    /// Whether the types of what the module declares are known.
+    declared: bool,
+    /// The variables local classes with type parameters capture, bound in
+    /// each of their instances: by the class and the arguments of its
+    /// implicit type parameters.
+    template_captures: HashMap<(usize, Vec<Ty>), Vec<localclass::OuterVar>>,
     /// Literal values of properties declared with literal types, by
     /// object type and property (see `typeops`).
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
     /// Compile-time constant values of `const` globals (for computed property
     /// keys).
     const_globals: HashMap<GlobalId, hir::Const>,
+    /// The types of generic functions used as values without a function type
+    /// to be an instance for: of `any` (`{ f }` with `function f<T>(x: T)`).
+    any_instances: HashSet<Ty>,
+    /// See [`stdlib::global_aliases`].
+    global_aliases: Vec<String>,
+    /// The array types that tuple types with rest elements are.
+    variadic_tuples: HashSet<Ty>,
+    /// The types of namespaces as values (`None`: not known, or being found).
+    namespace_types: HashMap<usize, Option<Ty>>,
     /// The keys being mapped over in mapped types: parameter, key.
     mapped_keys: Vec<(String, String)>,
     /// Imports and export lists / re-exports of TS files, linked once the
@@ -752,6 +968,8 @@ struct Checker<'a> {
     /// Qualified names in `module_scope` that came from `import` statements
     /// (not re-exported by `export *` unless explicitly exported).
     imported_locals: HashSet<String>,
+    /// [`ast::Module::ns_exports`], to look names up in.
+    ns_exports: HashSet<String>,
     /// Names whose import failed (reported once, as TypeScript, which
     /// types them `any`): by file, bound to an error value and type so
     /// that their uses report nothing more.
@@ -760,6 +978,16 @@ struct Checker<'a> {
     /// parameters are unknown): lambdas' parameters typed as errors.
     error_args: u32,
     bound_methods: accessor::BoundMethods,
+    /// The names of the methods called on `any` values.
+    any_called: HashSet<String>,
+    /// Whether a method was called by a name known only at run time
+    /// (`a[name]()` of an `any` value): one of any name.
+    any_called_by_key: bool,
+    /// By class, its generic methods of these names: the slots of their
+    /// instances of `any` ([`hir::Class::any_methods`]).
+    any_methods: HashMap<usize, Vec<(String, u32)>>,
+    /// The functions of those: one whose body does not fit `any` throws.
+    any_method_fns: HashSet<FuncId>,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
     method_instances: HashMap<(usize, usize, Vec<Ty>), FuncId>,
@@ -769,6 +997,8 @@ struct Checker<'a> {
     globals: Vec<GlobalInfo>,
     /// Maps a top-level `StmtKind::Let` module item index to its `GlobalId`.
     let_globals: HashMap<usize, GlobalId>,
+    /// The items of `const`s that name a generic function again.
+    renamed_generics: HashSet<usize>,
     /// Module variables declared with `var` (readable before their
     /// declaration runs, as `undefined`, when their type is written).
     var_globals: HashSet<GlobalId>,
@@ -776,6 +1006,9 @@ struct Checker<'a> {
     /// Top-level names bound in `module_scope` by prelude declarations
     /// (user declarations may shadow them; see `declare_module_name`).
     pub(crate) prelude_names: HashSet<String>,
+    /// The top-level names the root module declares or imports, when it is
+    /// a module: other files do not see them.
+    root_names: HashSet<String>,
     /// Interfaces declared by the prelude (see `namespace::PRELUDE_NS`).
     pub(crate) prelude_ifaces: HashSet<usize>,
     /// Interfaces declared in global declaration files (see
@@ -831,6 +1064,8 @@ struct FnCtx {
     /// The class of `this` (local 0), if any.
     this_class: Option<usize>,
     /// The class whose body is being checked (for access checks).
+    /// In static members: the class they are called on (`this`).
+    static_this: Option<usize>,
     class_scope: Option<usize>,
     /// Checking a constructor body.
     in_ctor: bool,
@@ -871,8 +1106,9 @@ struct FnCtx {
     var_scope: usize,
     /// Locals declared with `var` (a second declaration assigns).
     var_locals: HashSet<LocalId>,
-    /// In a generator: the type of the values it yields.
-    yield_ty: Option<Ty>,
+    /// In the first pass over a generator without a return type: the types
+    /// found so far.
+    inferred_yields: Option<generator::Inferred>,
     /// In a generator or async function: its hidden variables.
     resumable: Option<generator::Resumable>,
     /// In the first pass over the statements after an evolving array's
@@ -910,6 +1146,8 @@ struct FnCtx {
     /// && ...`): the condition, whose facts testing the local gives (as
     /// TypeScript's aliased conditions; see `cond_facts`).
     cond_aliases: HashMap<LocalId, ast::Expr>,
+    /// The variables destructured from unions (see [`narrow::Parts`]).
+    parts: Vec<narrow::Parts>,
     /// The names the function's body assigns (`None`: not known), for
     /// aliased conditions on parameters (see `cond_facts`).
     assigned_names: Option<HashSet<String>>,
@@ -923,6 +1161,15 @@ struct FnCtx {
 }
 
 impl FnCtx {
+    /// The class one of the names for those of the enclosing members is.
+    fn class_ref(&self, name: &str) -> Option<usize> {
+        match name {
+            ast::STATIC_THIS => self.static_this,
+            ast::ENCLOSING_CLASS => self.class_scope,
+            _ => None,
+        }
+    }
+
     fn new(ret: RetMode, is_init: bool, n_globals: usize) -> Self {
         Self {
             locals: Vec::new(),
@@ -935,6 +1182,7 @@ impl FnCtx {
             declared_globals: vec![false; n_globals],
             this_class: None,
             class_scope: None,
+            static_this: None,
             in_ctor: false,
             ctor_body_depth: 0,
             pending_setup: None,
@@ -951,7 +1199,7 @@ impl FnCtx {
             fresh: HashMap::default(),
             var_scope: 0,
             var_locals: HashSet::default(),
-            yield_ty: None,
+            inferred_yields: None,
             resumable: None,
             probing: false,
             evolving: Vec::new(),
@@ -964,6 +1212,7 @@ impl FnCtx {
             local_overloads: HashMap::default(),
             const_locals: HashMap::default(),
             cond_aliases: HashMap::default(),
+            parts: Vec::new(),
             assigned_names: None,
             void_from_context: false,
             literal_locals: HashMap::default(),
@@ -988,6 +1237,7 @@ impl<'a> Checker<'a> {
             keep_literals: false,
             alias_depth: 0,
             literal_ctx: false,
+            literal_to_any: false,
             module,
             hosts: hosts.to_vec(),
             diags: Diagnostics::new(),
@@ -999,7 +1249,9 @@ impl<'a> Checker<'a> {
             ifaces: Vec::new(),
             aliases: HashMap::default(),
             resolving_aliases: Vec::new(),
+            late_intersections: HashMap::default(),
             recursive_aliases: HashMap::default(),
+            unifying_aliases: Vec::new(),
             recursive_unions: HashMap::default(),
             anon_iface_ns: HashMap::default(),
             type_scope: Tracked::default(),
@@ -1023,7 +1275,16 @@ impl<'a> Checker<'a> {
             used_ifaces: Vec::new(),
             used_iface_ids: HashMap::default(),
             opened_ifaces: Vec::new(),
+            indexed_objects: HashMap::default(),
+            narrowed_ifaces: HashSet::default(),
+            narrow_results: false,
+            partial_uses: HashSet::default(),
             sticky_opened: HashSet::default(),
+            called_dynamically: HashSet::default(),
+            link: None,
+            checking: Vec::new(),
+            lambda_parents: HashMap::default(),
+            runs: Vec::new(),
             shape_classes: HashMap::default(),
             types: Vec::new(),
             type_descs: HashMap::default(),
@@ -1032,21 +1293,32 @@ impl<'a> Checker<'a> {
             class_values: HashMap::default(),
             overloads: HashMap::default(),
             generic_overloads: HashMap::default(),
+            overloaded_types: HashMap::default(),
+            passing_this: false,
+            given_receiver: false,
+            enum_types: HashSet::default(),
             predicates: HashMap::default(),
             global_predicates: HashMap::default(),
+            expando_fns: HashMap::default(),
             rec_guess: HashSet::default(),
             spec_depth: 0,
             contextual_void: HashSet::default(),
             body_diags: Vec::new(),
             typeof_waits: None,
             typeof_later: false,
+            param_default: false,
             late_sigs: Vec::new(),
+            lazy_runs: HashMap::default(),
             rest_specs: HashMap::default(),
             any_casts: HashMap::default(),
             rest_arity: HashMap::default(),
             rest_methods: Vec::new(),
+            closures: Vec::new(),
+            any_entries: Vec::new(),
+            any_entries_of: 0,
             native_imports: Vec::new(),
             proto_methods: HashMap::default(),
+            builtin_entries: HashMap::default(),
             builtin_impls: Vec::new(),
             array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),
@@ -1061,27 +1333,56 @@ impl<'a> Checker<'a> {
             class_inst_depth: HashMap::default(),
             resolving_generic_aliases: Vec::new(),
             typeof_locals: HashMap::default(),
+            typeof_params: HashMap::default(),
+            object_members: HashMap::default(),
+            borrowed_methods: HashSet::default(),
             typeof_pending: HashSet::default(),
             on_demand_types: HashMap::default(),
             fn_instances: HashMap::default(),
             fillers: HashMap::default(),
             temps: 0,
-            accessor_names: HashSet::default(),
+            accessors: Default::default(),
             field_accessor_thunks: HashMap::default(),
             length_thunks: HashMap::default(),
-            fewer_params_thunks: HashMap::default(),
+            static_receivers: HashMap::default(),
+            static_versions: HashMap::default(),
+            static_callee: None,
+            method_thunks: HashMap::default(),
+            signature_fits: HashMap::default(),
+            fit_trials: Vec::new(),
+            fn_adapters: HashMap::default(),
+            fn_adapter_trials: Vec::new(),
             method_adapters: Vec::new(),
+            views: Default::default(),
+            probing: 0,
             opt_method_thunks: HashMap::default(),
             class_member_names: HashMap::default(),
             field_fits: None,
+            self_names: HashSet::default(),
+            enum_values: HashMap::default(),
             quiet_mismatch: false,
             fn_field_trials: Vec::new(),
             enums: Vec::new(),
             ns: String::new(),
-            local_types: Vec::new(),
             class_captures: HashMap::default(),
+            fields_inferred: HashSet::default(),
+            late_setters: Vec::new(),
+            generic_entries: HashMap::default(),
+            contextual_types: HashMap::default(),
+            generic_fits_assumed: Vec::new(),
+            generic_objects: HashMap::default(),
+            named_functions: HashMap::default(),
+            static_index: false,
+            late_defaults: Vec::new(),
+            captures_waited: None,
+            declared: false,
+            template_captures: HashMap::default(),
             discriminants: HashMap::default(),
             const_globals: HashMap::default(),
+            any_instances: HashSet::default(),
+            global_aliases: stdlib::global_aliases(module),
+            variadic_tuples: HashSet::default(),
+            namespace_types: HashMap::default(),
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
             ts_exports: Vec::new(),
@@ -1089,17 +1390,24 @@ impl<'a> Checker<'a> {
             host_namespaces: Vec::new(),
             module_exports: Tracked::default(),
             imported_locals: HashSet::default(),
+            ns_exports: module.ns_exports.iter().cloned().collect(),
             failed_imports: HashSet::default(),
             error_args: 0,
             bound_methods: HashMap::default(),
+            any_called: HashSet::default(),
+            any_called_by_key: false,
+            any_methods: HashMap::default(),
+            any_method_fns: HashSet::default(),
             method_instances: HashMap::default(),
             class_instances: HashMap::default(),
             iface_instances: HashMap::default(),
             alias_instances: HashMap::default(),
             globals: Vec::new(),
             let_globals: HashMap::default(),
+            renamed_generics: HashSet::default(),
             var_globals: HashSet::default(),
             module_scope: Tracked::default(),
+            root_names: HashSet::default(),
             prelude_names: HashSet::default(),
             prelude_ifaces: HashSet::default(),
             global_file_ifaces: HashSet::default(),
@@ -1125,6 +1433,15 @@ impl<'a> Checker<'a> {
     fn new_label(&mut self) -> LabelId {
         self.next_label += 1;
         LabelId(self.next_label - 1)
+    }
+
+    /// Resolves the signature of function `id` if it waited for others'
+    /// (see `late_sigs`): before its parameters' types are used.
+    pub(crate) fn settle_sig(&mut self, id: FuncId) {
+        if let Some(i) = self.late_sigs.iter().position(|e| e.0 == id) {
+            let (_, item, _) = self.late_sigs.remove(i);
+            self.resolve_late_sig(id, item);
+        }
     }
 
     /// Checks a function body on demand. `call_span` is the call that
@@ -1157,12 +1474,13 @@ impl<'a> Checker<'a> {
             }
             CheckState::Pending => {}
         }
+        // (For a declaration's `typeof f`: what the fields it reads are.)
+        if !self.declared {
+            self.check_field_initializers();
+        }
         // (Its signature first, when it waited for others' results: the
         // body is checked with its parameters' types.)
-        if let Some(i) = self.late_sigs.iter().position(|e| e.0 == id) {
-            let (_, item, _) = self.late_sigs.remove(i);
-            self.resolve_late_sig(id, item);
-        }
+        self.settle_sig(id);
         self.funcs[id.0 as usize].state = CheckState::InProgress;
         let n_diags = self.diags.len();
         let site = self.inst_sites.get(&id).copied();
@@ -1182,13 +1500,19 @@ impl<'a> Checker<'a> {
         let ret_before = self.funcs[id.0 as usize].ret;
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
-        let locals = std::mem::take(&mut self.local_types);
+        self.checking.push(id);
         self.with_ns(ns, |this| {
-            this.with_type_env(&env, |this| this.check_function_body(id))
+            // (A function around it may be checked for other type arguments.)
+            let typeof_params = this.typeof_params.clone();
+            this.with_type_env(&env, |this| this.check_function_body(id));
+            this.typeof_params = typeof_params;
         });
-        self.local_types = locals;
+        self.checking.pop();
         self.inst_depth = outer_depth;
         self.site = outer_site;
+        if self.any_method_fns.contains(&id) {
+            self.fail_any_method(id, n_diags);
+        }
         if let Some(site) = site {
             let name = self.funcs[id.0 as usize].name.clone();
             let prelude = &self.module.prelude_files;
@@ -1269,7 +1593,9 @@ impl<'a> Checker<'a> {
                 info.hir = Some(f);
                 return;
             }
-            FuncSource::Abstract => unreachable!("abstract stubs are built when declared"),
+            FuncSource::AbstractMethod { .. } | FuncSource::Synthesized => {
+                unreachable!("built when declared")
+            }
             FuncSource::Defaults {
                 target,
                 given,
@@ -1295,6 +1621,7 @@ impl<'a> Checker<'a> {
         let before = self.diags.len();
         let (ctx, params, body, ret) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
+            ctx.static_this = self.static_receiver(id);
             ctx.boxed_names = closure::boxed_names(&fbody.stmts);
             ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
             ctx.assigned_names = Some(narrow::assigned_paths(&fbody.stmts).0);
@@ -1444,6 +1771,9 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup(&self, ctx: &FnCtx, name: &str) -> Option<Binding> {
+        if let Some(c) = ctx.class_ref(name) {
+            return Some(Binding::Class(c));
+        }
         for scope in ctx.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {
                 return Some(*b);
@@ -1461,11 +1791,16 @@ impl<'a> Checker<'a> {
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
         let mut exported_names: HashSet<String> = HashSet::default();
+        let prelude = &self.module.prelude_files;
         for (i, info) in self.funcs.iter_mut().enumerate() {
-            // (The exports of the entry module, and the library's: another
-            // module's, `#m1.name`, are for the modules importing it, not
-            // for the host.)
+            // (The exports of the entry module: another module's,
+            // `#m1.name`, are for the modules importing it. The host calls
+            // functions of the prelude's, `__runJobs`, but none of its
+            // namespaces.)
             let of_entry = info.name == "#default" || !info.name.starts_with('#');
+            let of_prelude = |f: &hir::Function| prelude.contains(&f.span.file);
+            let of_entry =
+                of_entry && !(info.name.contains('.') && info.hir.as_ref().is_some_and(of_prelude));
             if info.exported && of_entry {
                 let name = if info.name == "#default" {
                     "default".to_string()
@@ -1511,20 +1846,34 @@ impl<'a> Checker<'a> {
                 });
             }
         }
+        let mut init_func = self.init.take().expect("init checked");
+        self.split_constants(&mut init_func, &mut funcs);
         let init = FuncId(funcs.len() as u32);
-        funcs.push(self.init.take().expect("init checked"));
+        funcs.push(init_func);
+        let keys = self.program_keys(&mut funcs);
+        let mut classes = self.finish_classes();
+        for (c, &key) in classes.iter_mut().zip(&keys.classes) {
+            c.key = key;
+        }
         hir::Program {
+            closure_keys: keys.funcs,
+            type_keys: keys.types,
+            runs: std::mem::take(&mut self.runs),
             rest_methods: std::mem::take(&mut self.rest_methods),
+            closures: std::mem::take(&mut self.closures),
+            any_entries: std::mem::take(&mut self.any_entries),
             funcs,
-            classes: self.finish_classes(),
+            classes,
             ifaces,
             itables,
             globals: self
                 .globals
                 .iter()
-                .map(|g| hir::Global {
+                .enumerate()
+                .map(|(i, g)| hir::Global {
                     name: g.name.clone(),
                     ty: g.ty.unwrap_or(Ty::Error),
+                    key: keys.globals.get(i).copied().unwrap_or(0),
                 })
                 .collect(),
             init,

@@ -1,0 +1,7 @@
+console.log: { '0': 'a', '1': 'b', mode: 1 } {"0":"a","1":"b","mode":1} [ '0', '1', 'mode' ]
+console.log: { '0': 'q', '1': 1, z: true } q 1
+console.log: { '0': 5, '1': 6, mode: 2 } {"0":5,"1":6,"mode":2} [ '0', '1', 'mode' ]
+console.log: { m: 1 }
+console.log: 5 1
+console.log: { z: 1 }
+console.log: { '0': 'x', '1': 'y', first: 0, last: 9 } {"0":"x","1":"y","first":0,"last":9} y

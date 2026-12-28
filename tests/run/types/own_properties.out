@@ -1,0 +1,10 @@
+console.log: c,a a,c {"c":3,"a":1} true false
+console.log: c,a,b a,b,c {"c":3,"a":1,"b":"B"} true true { c: 3, a: 1, b: 'B' }
+console.log: a,b,c a,b,c {"a":1,"b":"B","c":5} true true { a: 1, b: 'B', c: 5 }
+console.log:   {} false false b b {} false true {}
+console.log: { a: 3, b: 2 } { c: 5, a: 1, b: 'B' }
+console.log: { '0': 'zero', '1': 'one', '2': 'two', z: 1, k: 0 } [ '0', '1', '2', 'z', 'k' ] {"0":"zero","1":"one","2":"two","z":1,"k":0}
+console.log: c,a a,c {"c":1,"a":2} true false { c: 1, a: 2 }
+console.log: P { n: 1 } undefined [ 'n' ]
+console.log: true { k: 1 } false
+console.log: 5 { k: 1, name: 'again' }

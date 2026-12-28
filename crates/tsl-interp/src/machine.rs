@@ -2,6 +2,7 @@
 
 use native::Env;
 use tsl_bytecode::Program;
+use tsl_mem::Zeroed;
 use tsl_runtime::{
     aux_of,
     native::{NativeCode, VmCtx},
@@ -16,7 +17,10 @@ use super::{
     native,
     run::run,
 };
-use crate::enter::{call_entry, collect, Loaded};
+use crate::{
+    enter::{call_entry, collect, in_env, Loaded},
+    HostCx,
+};
 
 /// Live object count and byte footprint for one human-readable heap type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +63,11 @@ pub struct Options {
     /// Tiered compilation (with `jit_lazy`): a function is
     /// interpreted for its first `jit_tier_calls` calls from interpreted
     /// code or the host before it is compiled (0: compile on the first
-    /// call). Calls from native code compile at once.
+    /// call). Calls from native code compile at the first.
     pub jit_tier_calls: u32,
+    /// Compile functions on another thread, while they go on interpreted
+    /// (with tiered compilation, where there are threads).
+    pub jit_background: bool,
     /// How many times interpreted code goes round the loops of a function
     /// before it goes on in native code (and the function's next call is
     /// native).
@@ -89,24 +96,20 @@ impl Options {
 
 /// One program loaded into an interpreter.
 pub struct Machine {
-    vm: Loaded,
-    heap: Heap,
-    globals: Vec<Raw>,
+    pub(crate) vm: Loaded,
+    /// The heap's number of types before those of the program.
+    pub(crate) first_type: u32,
+    pub(crate) heap: Heap,
+    pub(crate) globals: Vec<Raw>,
     regs: Vec<Raw>,
-    /// Flat `u32` GC type id per function (0 if not a closure), pointed to by
-    /// `VmCtx::closure_types` for inline closure allocation.
-    _closure_type_ids: Box<[u32]>,
-    /// Method tables for native code ([`VmCtx::vtables`],
-    /// [`VmCtx::itables`]).
-    _dispatch: (Box<[u32]>, Box<[u32]>),
-    ctx: VmCtx,
+    pub(crate) ctx: VmCtx,
     /// Packed `(func, loc)` entries of native frames of the last native error.
     trace: Box<[u64; TRACE_CAP]>,
     /// Packed `(func, loc)` entries of native frames that may call the
     /// interpreter.
-    fstack: Box<[u64]>,
+    fstack: Zeroed<u64>,
     /// Suspended native segments (see `VmCtx::segs`).
-    segs: Box<[usize]>,
+    segs: Zeroed<usize>,
     data: HostData,
     limits: Limits,
 }
@@ -131,99 +134,30 @@ impl Machine {
         let prog: std::sync::Arc<Program> = prog.into();
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
         let mut heap = Heap::new(options.gc);
-        heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
-        let strings = prog
-            .strings
-            .iter()
-            .map(|s| heap.alloc_str(s.as_str()))
-            .collect();
+        let first_type = heap.n_types();
+        heap.own_lists = own_lists(&prog);
+        let types = Types::register(&mut heap, &prog);
         let globals = vec![0; prog.globals.len()];
-        let ptr_globals = prog
-            .globals
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.is_ref())
-            .map(|(i, _)| i as u32)
-            .collect();
-        let class_types: Vec<_> = prog
-            .classes
-            .iter()
-            .map(|c| heap.register_class(&c.ptr_offsets))
-            .collect();
-        let first_class = class_types.first().map(|t| t.0).unwrap_or(0);
-        let closure_types: Vec<Option<tsl_runtime::GcTypeId>> = prog
-            .funcs
-            .iter()
-            .map(|f| {
-                f.captures.as_ref().map(|caps| {
-                    let offsets: Vec<u32> = caps
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| **r)
-                        .map(|(i, _)| 8 + 8 * i as u32)
-                        .collect();
-                    heap.register_closure(&offsets)
-                })
-            })
-            .collect();
-        debug_assert!(class_types
-            .iter()
-            .enumerate()
-            .all(|(i, t)| t.0 == first_class + i as u32));
-        heap.register_array_types(prog.array_types.len() as u32);
-        let closure_type_ids: Box<[u32]> = closure_types
-            .iter()
-            .map(|t| t.map_or(0, |id| id.0))
-            .collect();
-        let dispatch = dispatch_tables(&prog);
-        let ctx = VmCtx {
-            entries: native
-                .as_ref()
-                .map_or(std::ptr::null(), |n| n.entries_ptr()),
-            vtables: dispatch.0.as_ptr(),
-            itables: dispatch.1.as_ptr(),
-            first_class,
-            n_classes: prog.classes.len() as u32,
-            vt_stride: dispatch.2,
-            n_ifaces: prog.n_ifaces,
-            array_types: heap.array_types_base(),
-            direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
-            alloc_runs: heap.runs_ptr(),
-            ics: heap.ics_ptr(),
-            dyn_ty: heap.dyn_type_id(),
-            prim_box: heap.prim_box_base(),
-            unit_strings: heap.unit_strings_ptr(),
-            closure_types: closure_type_ids.as_ptr(),
-            ..VmCtx::default()
-        };
-        let closure_ids = || closure_types.iter().flatten().map(|t| t.0);
-        let closure_range = (
-            closure_ids().min().unwrap_or(0),
-            closure_ids().max().map_or(0, |last| last + 1),
+        let pins = SharedPins::default();
+        let linked = link(
+            &mut heap,
+            prog,
+            hosts,
+            pins,
+            types,
+            native,
+            options.gc_stress,
         );
         Self {
-            vm: Loaded {
-                prog,
-                ptr_globals,
-                strings,
-                hosts,
-                pins: SharedPins::default(),
-                class_types,
-                first_class,
-                closure_types,
-                closure_range,
-                native,
-                gc_stress: options.gc_stress,
-            },
+            vm: linked.vm,
+            first_type,
             heap,
             globals,
             regs: Vec::new(),
-            _closure_type_ids: closure_type_ids,
-            _dispatch: (dispatch.0, dispatch.1),
-            ctx,
+            ctx: linked.ctx,
             trace: Box::new([0; TRACE_CAP]),
-            fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
-            segs: vec![0; SEGS_CAP].into_boxed_slice(),
+            fstack: Zeroed::new(FSTACK_CAP),
+            segs: Zeroed::new(SEGS_CAP),
             data: HostData::new(),
             limits: Limits {
                 enabled: options.limits(),
@@ -248,21 +182,20 @@ impl Machine {
                 .as_ref()
                 .is_some_and(|n| n.is_compiled(i as u32))
         };
-        let (n, i): (Vec<_>, Vec<_>) = self
-            .vm
-            .prog
-            .funcs
-            .iter()
-            .enumerate()
-            .partition(|(i, _)| native(*i));
-        let n = n.into_iter().map(|(_, f)| f.name.as_str()).collect();
-        let i = i.into_iter().map(|(_, f)| f.name.as_str()).collect();
-        (n, i)
+        let infos = &self.vm.prog.infos;
+        let (n, i): (Vec<_>, Vec<_>) = (0..infos.len()).partition(|i| native(*i));
+        let names = |of: Vec<usize>| of.into_iter().map(|i| infos[i].name.as_str()).collect();
+        (names(n), names(i))
     }
 
     /// Uses `flag` to stop execution (shared with interrupt handles).
     pub fn set_interrupt_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.limits.interrupt = flag;
+    }
+
+    /// Has `watch` asked now and then while code runs (when interruptible).
+    pub fn set_watch(&mut self, watch: crate::limits::Watch) {
+        self.limits.watch = Some(watch);
     }
 
     /// The flag that stops execution when set (if interruptible).
@@ -318,37 +251,27 @@ impl Machine {
     /// Returns a per-type breakdown of all currently live heap objects, sorted
     /// by bytes descending (design doc 4.10).
     pub fn heap_dump(&self) -> Vec<HeapTypeStats> {
-        let mut closure_names: std::collections::HashMap<u32, String> =
-            std::collections::HashMap::new();
-        for (fi, tid) in self.vm.closure_types.iter().enumerate() {
-            if let Some(tid) = tid {
-                closure_names.insert(tid.0, format!("Closure({})", self.vm.prog.funcs[fi].name));
-            }
-        }
-        let n_classes = self.vm.prog.classes.len() as u32;
-        self.heap
-            .dump_by_type()
-            .into_iter()
-            .map(|u| {
-                let name = if let Some(s) = self.heap.builtin_type_name(u.type_id) {
-                    s.to_string()
-                } else if u.type_id.0 >= self.vm.first_class
-                    && u.type_id.0 - self.vm.first_class < n_classes
-                {
-                    let idx = (u.type_id.0 - self.vm.first_class) as usize;
-                    self.vm.prog.classes[idx].name.clone()
-                } else if let Some(c) = closure_names.get(&u.type_id.0) {
-                    c.clone()
-                } else {
-                    format!("Type#{}", u.type_id.0)
-                };
-                HeapTypeStats {
-                    name,
-                    count: u.count,
-                    bytes: u.bytes,
-                }
+        (self.heap.dump_by_type().into_iter())
+            .map(|u| HeapTypeStats {
+                name: self.type_name(u.type_id),
+                count: u.count,
+                bytes: u.bytes,
             })
             .collect()
+    }
+
+    /// What objects of type `t` are.
+    pub(crate) fn type_name(&self, t: tsl_runtime::GcTypeId) -> String {
+        if let Some(name) = self.heap.builtin_type_name(t) {
+            return name.to_string();
+        }
+        if let Some(class) = self.vm.prog.class_of_type(t.0, self.vm.first_class) {
+            return class.name.clone();
+        }
+        match self.vm.closure_types.iter().position(|c| *c == t.0) {
+            Some(f) => format!("Closure({})", self.vm.prog.infos[f].name),
+            None => format!("Type#{}", t.0),
+        }
     }
 
     /// Runs a full stop-the-world major garbage collection immediately.
@@ -365,6 +288,20 @@ impl Machine {
         );
     }
 
+    /// Gives the memory that is free back to the system: for a program that
+    /// is idle, after a collection.
+    pub fn trim(&mut self) {
+        // (Not of a program that other machines run.)
+        if let Some(prog) = std::sync::Arc::get_mut(&mut self.vm.prog) {
+            prog.forget_decoded();
+        }
+        if let Some(native) = &self.vm.native {
+            native.take_finished();
+        }
+        self.heap.trim();
+        tsl_mem::trim_allocator();
+    }
+
     pub fn program(&self) -> &Program {
         &self.vm.prog
     }
@@ -379,13 +316,9 @@ impl Machine {
         self.call(init, &[]).map(|_| ())
     }
 
-    /// Calls function `func` with raw arguments.
-    pub fn call(&mut self, func: u32, args: &[Raw]) -> Result<Option<Raw>, RuntimeError> {
-        let f = &self.vm.prog.funcs[func as usize];
-        assert_eq!(f.n_params as usize, args.len(), "argument count");
-        let has_ret = f.ret.is_some();
-        // The host cannot be called back from TypeScript, so no native or
-        // interpreted frames are live here.
+    /// Readies the context for a run from outside: no native or interpreted
+    /// frames are live.
+    fn reset_ctx(&mut self) {
         let c = &mut self.ctx;
         c.strings = self.vm.strings.as_ptr();
         c.trace = self.trace.as_mut_ptr();
@@ -399,6 +332,31 @@ impl Machine {
         c.exit_fp = 0;
         c.reentries = 0;
         c.env = std::ptr::null_mut();
+    }
+
+    /// Runs `f` with what host functions get, outside any call: `f` can
+    /// make values and call TypeScript functions as a host function does.
+    pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCx<'_>) -> R) -> R {
+        self.reset_ctx();
+        let ctx: *mut VmCtx = &mut self.ctx;
+        let mut env = Env::new(
+            &self.vm,
+            &mut self.heap,
+            &mut self.data,
+            &mut self.limits,
+            Outer::default(),
+        );
+        in_env(ctx, &mut env, &mut self.globals, || {
+            f(&mut HostCx::new(ctx))
+        })
+    }
+
+    /// Calls function `func` with raw arguments.
+    pub fn call(&mut self, func: u32, args: &[Raw]) -> Result<Option<Raw>, RuntimeError> {
+        let f = &self.vm.prog.funcs[func as usize];
+        assert_eq!(f.n_params as usize, args.len(), "argument count");
+        let has_ret = f.ret.is_some();
+        self.reset_ctx();
         let (vm, heap, globals) = (&self.vm, &mut self.heap, &mut self.globals);
         let (data, limits) = (&mut self.data, &mut self.limits);
         let ctx: *mut VmCtx = &mut self.ctx;
@@ -432,64 +390,118 @@ impl Machine {
     }
 }
 
-/// Method tables for native code: `(vtables, itables, vt_stride)` (see
-/// [`VmCtx::vtables`] and [`VmCtx::itables`]). Never empty, so that clamped
-/// lookups stay in bounds. Only the rows of classes: native code dispatches
-/// on strings and arrays through the runtime.
-pub(crate) fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32) {
-    let vt_stride = tsl_mir::table_stride(prog.classes.iter().map(|c| c.vtable.len())) as usize;
-    let mut vt = vec![u32::MAX; prog.classes.len().max(1) * vt_stride];
-    for (c, class) in prog.classes.iter().enumerate() {
-        vt[c * vt_stride..c * vt_stride + class.vtable.len()].copy_from_slice(&class.vtable);
+/// The heap's own-property lists of `prog`.
+pub(crate) fn own_lists(prog: &Program) -> tsl_runtime::OwnLists {
+    struct OfProgram(tsl_mir::table::Lists);
+    impl tsl_runtime::ProgramLists for OfProgram {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn get(&self, i: usize) -> &[u32] {
+            &self.0[i]
+        }
     }
-    // By class, where its row of `itable_index` starts; then the slots, each
-    // of two words (its class, and where the entries of its itable are);
-    // then the entries, itable after itable: its methods, then its fields
-    // (`tsl_runtime::native::field_code`); and `u32::MAX`s for the free
-    // slots, as many as the longest itable has entries.
-    // (Native code clamps the class index to a class, 0 when there is none.)
-    let index = &prog.itable_index;
-    let n_classes = prog.classes.len();
-    let heads = n_classes.max(1);
-    let len = |t: &tsl_bytecode::ITable| t.methods.len() + t.fields.len();
-    let longest = prog.itables.iter().map(len).max().unwrap_or(0).max(1);
-    let entries: usize = prog.itables.iter().map(len).sum();
-    let slots = index.slots();
-    let mut it = Vec::with_capacity(heads + slots.len() * 2 + entries + longest);
-    it.extend(
-        index.bases()[..n_classes]
-            .iter()
-            .map(|b| heads as u32 + b * 2),
-    );
-    it.resize(heads, heads as u32);
-    let first_entry = heads + slots.len() * 2;
-    let mut places = Vec::with_capacity(prog.itables.len());
-    let mut at = first_entry;
-    for t in &prog.itables {
-        places.push(at as u32);
-        at += len(t);
-    }
-    for &(class, itable) in slots {
-        it.push(class);
-        it.push(match class {
-            tsl_bytecode::ItableIndex::FREE => at as u32,
-            _ => places[itable as usize],
+    tsl_runtime::OwnLists::new(Box::new(OfProgram(prog.own_lists.clone())))
+}
+
+/// The heap's types of a program's classes and closures.
+pub(crate) struct Types {
+    /// That of class 0 (the others follow).
+    pub first_class: u32,
+    /// By function: the type of its closures (0: it is of none).
+    pub closures: Zeroed<u32>,
+    /// The types of the closures.
+    pub closure_range: (u32, u32),
+}
+
+impl Types {
+    /// Registers the types of `prog`: of its classes, one after another, its
+    /// closures and its arrays.
+    pub(crate) fn register(heap: &mut Heap, prog: &Program) -> Self {
+        let n_classes = prog.classes.len() as u32;
+        let first_class = heap.register_program(tsl_runtime::ProgramTypes {
+            layouts: prog.layouts.iter(),
+            types: &prog.type_layouts,
+            n_classes,
+            closures: (prog.closures.iter())
+                .map(|entry| tsl_mir::FnIdentity::from_number(entry[1]))
+                .collect(),
         });
+        let first_closure = first_class + n_classes;
+        let mut closures = Zeroed::new(prog.funcs.len());
+        for (entry, t) in prog.closures.iter().zip(first_closure..) {
+            closures[entry[0] as usize] = t;
+        }
+        let closure_range = (first_closure, first_closure + prog.closures.len() as u32);
+        Self {
+            first_class,
+            closures,
+            closure_range,
+        }
     }
-    for t in &prog.itables {
-        it.extend_from_slice(&t.methods);
-        it.extend(
-            t.fields
-                .iter()
-                .map(|&(off, size, is_ref)| tsl_runtime::native::field_code(off, size, is_ref)),
-        );
+}
+
+/// What a machine has of a program ([`link`]).
+pub(crate) struct Linked {
+    pub vm: Loaded,
+    pub ctx: VmCtx,
+}
+
+/// Makes what a machine needs to run `prog`, whose `types` are registered.
+pub(crate) fn link(
+    heap: &mut Heap,
+    prog: std::sync::Arc<Program>,
+    hosts: Vec<HostFn>,
+    pins: SharedPins,
+    types: Types,
+    native: Option<NativeCode>,
+    gc_stress: bool,
+) -> Linked {
+    heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
+    let strings = prog.strings.iter().map(|s| heap.alloc_str(s)).collect();
+    let ptr_globals = prog
+        .globals
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.is_ref())
+        .map(|(i, _)| i as u32)
+        .collect();
+    let dispatch = &prog.dispatch;
+    let ctx = VmCtx {
+        entries: native
+            .as_ref()
+            .map_or(std::ptr::null(), |n| n.entries_ptr()),
+        vtables: dispatch.vtables.as_ptr(),
+        itables: dispatch.itables.as_ptr(),
+        first_class: types.first_class,
+        n_classes: prog.classes.len() as u32,
+        vt_stride: dispatch.vt_stride,
+        n_ifaces: prog.n_ifaces,
+        array_types: heap.array_types_base(),
+        direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
+        alloc_runs: heap.runs_ptr(),
+        ics: heap.ics_ptr(),
+        dyn_ty: heap.dyn_type_id(),
+        prim_box: heap.prim_box_base(),
+        unit_strings: heap.unit_strings_ptr(),
+        closure_types: types.closures.as_ptr(),
+        ..VmCtx::default()
+    };
+    Linked {
+        vm: Loaded {
+            prog,
+            ptr_globals,
+            strings,
+            hosts,
+            pins,
+            first_class: types.first_class,
+            closure_types: types.closures,
+            closure_range: types.closure_range,
+            native,
+            gc_stress,
+        },
+        ctx,
     }
-    it.resize(at + longest, u32::MAX);
-    (
-        vt.into_boxed_slice(),
-        it.into_boxed_slice(),
-        vt_stride as u32,
-    )
 }
 
 /// Gives the fields of new object `obj` their initial values (`init`: the
@@ -515,6 +527,7 @@ impl Default for Options {
             jit: true,
             jit_lazy: true,
             jit_tier_calls: 100,
+            jit_background: true,
             jit_loop_rounds: 2000,
             jit_select: None,
             fuel: None,

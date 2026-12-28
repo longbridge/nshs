@@ -1,0 +1,3 @@
+# The programs of the tests write local time: the same everywhere.
+[env]
+TZ = "UTC"

@@ -1,0 +1,14 @@
+console.log: none
+console.log: cannot convert a number to `Promise<number>`
+console.log: true
+console.log: 5
+console.log: a1
+console.log: never as string z
+console.log: cannot convert a string to `number`
+console.log: rejected cannot convert a string to `number`
+console.log: rejected q cannot convert a string to `number`
+console.log: rejected w cannot convert a string to `number`
+console.log: b1
+console.log: c1
+console.log: E d
+console.log: E e

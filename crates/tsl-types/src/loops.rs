@@ -127,20 +127,23 @@ impl<'a> Checker<'a> {
         labels: Vec<String>,
         out: &mut Vec<hir::Stmt>,
     ) {
-        ctx.scopes.push(HashMap::default());
-        let mut stmts = Vec::new();
-        match init.as_deref() {
+        let inits = match init.as_deref() {
             // Several declarations (`let i = 0, j = 1`).
             Some(ast::Stmt {
                 kind: ast::StmtKind::Block(b),
                 ..
-            }) => {
-                for s in &b.stmts {
-                    self.check_stmt(ctx, s, &mut stmts);
-                }
-            }
-            Some(init) => self.check_stmt(ctx, init, &mut stmts),
-            None => {}
+            }) => &b.stmts[..],
+            Some(init) => std::slice::from_ref(init),
+            None => &[],
+        };
+        // (`for (let m; (m = next()) !== null; )`.)
+        for s in inits {
+            self.probe_evolving(ctx, s, std::slice::from_ref(stmt));
+        }
+        ctx.scopes.push(HashMap::default());
+        let mut stmts = Vec::new();
+        for s in inits {
+            self.check_stmt(ctx, s, &mut stmts);
         }
         self.forget_assigned(ctx, std::slice::from_ref(stmt));
         let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
@@ -216,6 +219,42 @@ impl<'a> Checker<'a> {
         out.push(hir::Stmt::Block(stmts));
     }
 
+    /// The properties objects of object type `t` may be without: optional
+    /// ones, and methods, which may be those of a class.
+    fn optional_fields(&mut self, t: Ty) -> Vec<String> {
+        if let Some(c) = self.class_index(t) {
+            let fields = self.classes[c].fields.iter();
+            let declared = fields.filter(|f| self.is_declared(f));
+            return declared.map(|f| f.name.clone()).collect();
+        }
+        if t.dict_value().is_some() {
+            return Vec::new();
+        }
+        let fields = self.fields_of(t).unwrap_or_default();
+        (fields.into_iter())
+            .filter(|(_, t)| t.has_member(Ty::Undefined))
+            .map(|(n, _)| n)
+            .chain(self.interface_methods(t))
+            .collect()
+    }
+
+    /// Whether objects of object type `t` may be without some property.
+    pub(super) fn has_optional(&mut self, t: Ty) -> bool {
+        !self.optional_fields(t).is_empty()
+    }
+
+    /// The own enumerable keys of `object`, found at run time.
+    fn keys_by_name(&mut self, ctx: &mut FnCtx, object: &ast::Expr) -> hir::Expr {
+        let value = self.check_expr(ctx, object, None);
+        let args = vec![self.coerce(value, Ty::Any)];
+        let op = hir::Intrinsic::AnyKeys;
+        mk(
+            ExprKind::Intrinsic { op, args },
+            Ty::array(Ty::Str),
+            object.span,
+        )
+    }
+
     /// Checks `for (kind name in object) body`: unrolled over the known
     /// fields, or desugared to a `for...of` over the keys.
     #[allow(clippy::too_many_arguments)]
@@ -235,7 +274,31 @@ impl<'a> Checker<'a> {
         let (t, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
         let span = object.span;
         let e = |kind| ast::Expr { kind, span };
-        let keys: Option<Vec<String>> = if t.dict_value().is_some() || t == Ty::Error {
+        // (An enum's object has the names of its numbers too, which its type
+        // does not say.)
+        let is_enum = matches!(&object.kind, ast::ExprKind::Ident(id)
+            if matches!(self.lookup(ctx, &id.name), Some(Binding::Enum(_))));
+        if is_enum {
+            let ident = |name: &str| ast::Ident {
+                name: name.into(),
+                span,
+            };
+            let callee = e(ast::ExprKind::Member {
+                object: Box::new(e(ast::ExprKind::Ident(ident("Object")))),
+                property: ident("keys"),
+                optional: false,
+            });
+            let keys = e(ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(callee),
+                type_args: Vec::new(),
+                args: vec![object.clone()],
+            });
+            self.check_for_of(ctx, stmt, kind, name, &keys, body, false, labels, out);
+            return;
+        }
+        let by_name = t.dict_value().is_some() || self.index_type(t).is_some();
+        let keys: Option<Vec<String>> = if by_name || t == Ty::Error {
             None
         } else if let Some(c) = self.class_index(t) {
             // (With an object literal's properties with getters, its
@@ -258,10 +321,20 @@ impl<'a> Checker<'a> {
                     .collect(),
             )
         } else {
-            // In source order for object literals (`fields_of`).
-            self.fields_of(t)
-                .map(|fs| fs.into_iter().map(|f| f.0).collect())
+            // In source order for object literals.
+            let methods = self.interface_methods(t);
+            self.static_fields(t).map(|mut keys| {
+                keys.extend(methods);
+                self.in_source_order(t, &mut keys, |n| n);
+                keys
+            })
         };
+        let keys = keys.map(|mut keys| {
+            keys.retain(|k| !tsl_diagnostics::names::is_symbol(k));
+            keys
+        });
+        // An object may be without an optional property.
+        let optional = self.optional_fields(t);
         // `for (const k in o)` over an object variable with known
         // fields: the body once per field, with `k` a literal key,
         // so `o[k]` is a field access (as `O[Extract<keyof O,
@@ -282,15 +355,32 @@ impl<'a> Checker<'a> {
                         },
                         span: name.span,
                     };
-                    self.check_stmt(ctx, &bind, &mut stmts);
-                    self.check_stmt(ctx, body, &mut stmts);
+                    let mut then = Vec::new();
+                    self.check_stmt(ctx, &bind, &mut then);
+                    self.check_stmt(ctx, body, &mut then);
                     ctx.scopes.pop();
+                    if optional.contains(k) {
+                        let value = self.check_expr(ctx, object, None);
+                        let args = vec![self.coerce(value, Ty::Unknown), Self::str_const(k, span)];
+                        let has = hir::Intrinsic::AnyHasOwn;
+                        stmts.push(hir::Stmt::If {
+                            cond: self.intrinsic(has, args, Ty::Bool, span),
+                            then,
+                            else_: Vec::new(),
+                        });
+                    } else {
+                        stmts.append(&mut then);
+                    }
                 }
                 out.push(hir::Stmt::Block(stmts));
                 return;
             }
         }
         let iterable = match keys {
+            Some(_) if !optional.is_empty() => {
+                let keys = self.keys_by_name(ctx, object);
+                self.bind_temp(ctx, keys, out)
+            }
             Some(keys) => e(ast::ExprKind::Comma(vec![
                 object.clone(),
                 e(ast::ExprKind::Array(
@@ -321,16 +411,8 @@ impl<'a> Checker<'a> {
             // Over an `any` value: its own enumerable keys at run time
             // (`reflect.fieldNames`), as tsc / node do for any object.
             None if matches!(t, Ty::Any) => {
-                let obj_hir = self.check_expr(ctx, object, None);
-                let keys_hir = mk(
-                    ExprKind::Intrinsic {
-                        op: hir::Intrinsic::AnyKeys,
-                        args: vec![obj_hir],
-                    },
-                    Ty::array(Ty::Str),
-                    span,
-                );
-                self.bind_temp(ctx, keys_hir, out)
+                let keys = self.keys_by_name(ctx, object);
+                self.bind_temp(ctx, keys, out)
             }
             None => {
                 // Over a union of object types: over the member it is
@@ -368,14 +450,19 @@ impl<'a> Checker<'a> {
                         return;
                     }
                 }
-                if t != Ty::Error {
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        format!("`for...in` over `{t}` is not implemented yet"),
-                        span,
-                    );
+                // (Over others, a dictionary or an array among them: as `any`.)
+                if t == Ty::Error || !t.members().iter().all(|m| m.is_reference()) {
+                    if t != Ty::Error {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            format!("`for...in` over `{t}` is not implemented yet"),
+                            span,
+                        );
+                    }
+                    return;
                 }
-                return;
+                let keys = self.keys_by_name(ctx, object);
+                self.bind_temp(ctx, keys, out)
             }
         };
         let dict_local = match (&object.kind, t.dict_value()) {
@@ -437,6 +524,9 @@ impl<'a> Checker<'a> {
         let it = self.template_strings_as_array(it);
         let it = self.tuple_as_array(ctx, it);
         let it = self.union_arrays_as_array(it);
+        let it = match self.union_values(ctx, it, false, stmt.span) {
+            Ok(values) | Err(values) => values,
+        };
         // A class or interface with `[Symbol.iterator]()`: iterate
         // over what it returns.
         {
@@ -464,9 +554,9 @@ impl<'a> Checker<'a> {
                 };
                 let iter = self.check_expr(ctx, &call, None);
                 let gen = self.generator_elem(iter.ty).is_some();
+                let closes = self.closing(iter.ty);
                 let iter = self.bind_temp(ctx, iter, out);
-                let lowered = self.iterate(iter, gen, *kind, name, body, span);
-                ctx.pending_labels = labels;
+                let lowered = self.iterate(iter, gen, closes, *kind, name, body, labels, span);
                 self.check_stmt(ctx, &lowered, out);
                 return;
             }
@@ -480,9 +570,9 @@ impl<'a> Checker<'a> {
                 .is_some_and(|c| self.classes[c].method("next").is_some())
         {
             let span = stmt.span;
+            let closes = self.closing(it.ty);
             let iter = self.bind_temp(ctx, it, out);
-            let lowered = self.iterate(iter, false, *kind, name, body, span);
-            ctx.pending_labels = labels;
+            let lowered = self.iterate(iter, false, closes, *kind, name, body, labels, span);
             self.check_stmt(ctx, &lowered, out);
             return;
         }
@@ -570,6 +660,9 @@ impl<'a> Checker<'a> {
         if it.ty == Ty::Error {
             return;
         }
+        let it = match self.union_values(ctx, it, true, span) {
+            Ok(values) | Err(values) => values,
+        };
         // A class or interface with `[Symbol.asyncIterator]()`
         // (other than `AsyncGenerator`, which is already an async
         // iterator).
@@ -598,9 +691,10 @@ impl<'a> Checker<'a> {
                     span,
                 };
                 let iter = self.check_expr(ctx, &call, None);
+                let closes = self.closing(iter.ty);
                 let iter = self.bind_temp(ctx, iter, out);
-                let lowered = self.iterate_next(iter, true, *kind, name, body, span);
-                ctx.pending_labels = labels;
+                let lowered =
+                    self.iterate_next(iter, true, closes, *kind, name, body, labels, span);
                 self.check_stmt(ctx, &lowered, out);
                 return;
             }
@@ -608,9 +702,9 @@ impl<'a> Checker<'a> {
         // `AsyncGenerator` or an async iterator with `next():
         // Promise<IteratorResult<...>>`.
         if self.async_iterator_elem(it.ty, iterable.span).is_some() {
+            let closes = self.closing(it.ty);
             let iter = self.bind_temp(ctx, it, out);
-            let lowered = self.iterate_next(iter, true, *kind, name, body, span);
-            ctx.pending_labels = labels;
+            let lowered = self.iterate_next(iter, true, closes, *kind, name, body, labels, span);
             self.check_stmt(ctx, &lowered, out);
             return;
         }
@@ -724,7 +818,7 @@ impl<'a> Checker<'a> {
             },
             span,
         };
-        let mut loop_stmt = ast::Stmt {
+        let loop_stmt = ast::Stmt {
             kind: ast::StmtKind::While {
                 cond: call("advance"),
                 body: Box::new(ast::Stmt {
@@ -737,15 +831,7 @@ impl<'a> Checker<'a> {
             },
             span,
         };
-        for label in labels.into_iter().rev() {
-            loop_stmt = ast::Stmt {
-                kind: ast::StmtKind::Labeled {
-                    label: ast::Ident { name: label, span },
-                    body: Box::new(loop_stmt),
-                },
-                span,
-            };
-        }
+        let loop_stmt = generator::labeled(loop_stmt, labels);
         let lowered = ast::Stmt {
             kind: ast::StmtKind::Try {
                 body: ast::Block {

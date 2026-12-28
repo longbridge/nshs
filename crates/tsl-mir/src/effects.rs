@@ -190,7 +190,9 @@ impl Inst {
 pub fn intrinsic_effects(op: Intrinsic) -> Effects {
     use Intrinsic as I;
     match op {
-        I::HashStr | I::HashRef | I::ParseInt | I::ArrayExtra | I::ArraySetExtra => NONE,
+        I::HashStr | I::HashRef | I::FnLength | I::ParseInt | I::ArrayExtra | I::ArraySetExtra => {
+            NONE
+        }
         // Byte memory: a range outside the bytes is a `RangeError`.
         I::BytesGetI8
         | I::BytesGetU8
@@ -213,10 +215,12 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         I::JsonStringify
         | I::Inspect
         | I::AnyKeys
-        | I::OwnKeys
+        | I::AnySymbols
         | I::AnyHas
+        | I::AnyHasOwn
         | I::AnyDefine
         | I::AnyDelete
+        | I::ClassNames
         | I::ReflectDeepEqual => CALL,
         _ => RUNTIME,
     }

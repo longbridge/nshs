@@ -10,14 +10,18 @@
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
+    names::{written_name, LOCAL_NS},
     Diagnostic, Span,
 };
 use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty};
 use tsl_syntax::ast;
 
 use crate::{
+    classval::short_class_name,
     destructure::name_expr,
+    fn_value::UNUSED,
     hir_build::{error_expr, mk},
+    signature::may_be_undefined,
     synth::{return_call, Params, SynthFunc},
     Binding, Checker, FnCtx, RetMode,
 };
@@ -97,10 +101,24 @@ pub(crate) fn names_used(body: &[ast::Stmt]) -> HashSet<String> {
 
 /// Whether a function inside `e` refers to `name` (a variable used in its
 /// own initializer, e.g. `const t = setInterval(() => clearInterval(t))`).
+/// One of a module or namespace is referred to by its [`own_name`].
 pub(crate) fn refers_in_closure(name: &str, e: &ast::Expr) -> bool {
     let mut w = Walker::default();
     w.expr(e);
-    w.nested.contains(name)
+    w.nested.contains(own_name(name))
+}
+
+/// `x` of `N.x`: what a variable of module or namespace `N` is called in it.
+pub(crate) fn own_name(name: &str) -> &str {
+    tsl_diagnostics::names::own_part(name)
+}
+
+/// The variable `name` declares, by its [`own_name`].
+pub(crate) fn own_ident(name: &ast::Ident) -> ast::Ident {
+    ast::Ident {
+        name: own_name(&name.name).to_string(),
+        span: name.span,
+    }
 }
 
 /// The order in which to check a statement list so that function
@@ -111,12 +129,71 @@ pub(crate) fn refers_in_closure(name: &str, e: &ast::Expr) -> bool {
 /// statement referring to it when what it refers to of the block is
 /// declared before that, and otherwise stays in place. Hoisted functions
 /// are ordered so that one referring to another comes after it.
+///
+/// A class using variables moves to before the first statement a function in
+/// which uses it: declaring it does nothing by itself (see
+/// [`classes_before_uses`]).
 pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
+    let functions = functions_first(stmts);
+    let is_class = |s: &ast::Stmt| matches!(s.kind, ast::StmtKind::LocalClass { .. });
+    if !stmts.iter().any(is_class) {
+        return functions;
+    }
+    let mut order = functions.unwrap_or_else(|| (0..stmts.len()).collect());
+    classes_before_uses(stmts, &mut order);
+    (!order.is_sorted()).then_some(order)
+}
+
+fn classes_before_uses(stmts: &[ast::Stmt], order: &mut [usize]) {
+    let refs = |s: &ast::Stmt| {
+        let mut w = Walker::default();
+        w.stmt(s);
+        w.nested
+    };
+    let used: Vec<HashSet<String>> = stmts.iter().map(refs).collect();
+    let mut at = 0;
+    while at < order.len() {
+        let i = order[at];
+        at += 1;
+        let ast::StmtKind::LocalClass {
+            name,
+            qualified,
+            extends,
+            ..
+        } = &stmts[i].kind
+        else {
+            continue;
+        };
+        let declares_base = |&i: &usize| {
+            let name = match &stmts[i].kind {
+                ast::StmtKind::LocalClass { qualified, .. } => qualified,
+                ast::StmtKind::Let { name, .. } => &name.name,
+                _ => return false,
+            };
+            extends.as_ref() == Some(name)
+        };
+        let from = order[..at - 1].iter().rposition(declares_base);
+        let from = from.map_or(0, |p| p + 1);
+        // (The class of its static members moves with a class.)
+        let class = |name: &'_ str| {
+            name.strip_suffix(ast::STATICS_CLASS)
+                .unwrap_or(name)
+                .to_owned()
+        };
+        let names = [class(&name.name), class(qualified)];
+        let uses = |&i: &usize| names.iter().any(|n| used[i].contains(n));
+        if let Some(first) = order[from..at - 1].iter().position(uses) {
+            order[from + first..at].rotate_right(1);
+        }
+    }
+}
+
+fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     let funcs: Vec<usize> = (0..stmts.len())
         .filter(|&i| matches!(stmts[i].kind, ast::StmtKind::Function(_)))
         .collect();
     // Nothing to do when the functions are already first.
-    if funcs.iter().enumerate().all(|(k, &i)| k == i) {
+    if funcs.len() < 2 && funcs.iter().all(|&i| i == 0) {
         return None;
     }
     // Where each variable, class and function of the block is declared.
@@ -149,6 +226,10 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
             ..Walker::default()
         };
         w.stmts(&f.body.stmts);
+        // (Variables its types name, `x: typeof image`, as well.)
+        for t in f.params.iter().filter_map(|p| p.ty.as_ref()).chain(&f.ret) {
+            crate::typeops::typeof_names(t, &mut w.nested);
+        }
         decl_of.entry(f.name.name.clone()).or_insert(i);
         all.push((i, f.name.name.clone(), w.nested));
     }
@@ -190,6 +271,12 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     }
     let rest: Vec<usize> = (0..stmts.len()).filter(|i| !order.contains(i)).collect();
     order.extend(rest);
+    // (What the functions read captured variables from.)
+    let this = |s: &ast::Stmt| matches!(&s.kind, ast::StmtKind::Let { name, .. } if name.name == ast::CLASS_THIS);
+    if stmts.first().is_some_and(this) {
+        order.retain(|&i| i != 0);
+        order.insert(0, 0);
+    }
     // The others: before the first statement referring to them, when what
     // they refer to of the block is declared before it (`effect(() =>
     // refresh()); function refresh() { … }`).
@@ -249,9 +336,14 @@ pub(crate) struct ForwardRefs {
 
 impl ForwardRefs {
     /// The declarations to declare before statement `i`: those first
-    /// referred to there, and (for their types) the later declarations
-    /// they refer to, in the order written.
-    pub fn before(&self, i: usize) -> Vec<usize> {
+    /// referred to there, and (for their types) the declarations from it on
+    /// they refer to, in the order written: `stmts[i]` itself only when it
+    /// is a function of a written type.
+    pub fn before(&self, stmts: &[ast::Stmt], i: usize) -> Vec<usize> {
+        let typed = matches!(
+            &stmts[i].kind,
+            ast::StmtKind::Function(f) if f.ret.is_some() && f.params.iter().all(|p| p.ty.is_some())
+        );
         let mut set: Vec<usize> = self
             .first
             .iter()
@@ -262,7 +354,7 @@ impl ForwardRefs {
         while k < set.len() {
             for name in &self.refs[set[k]] {
                 if let Some(&d) = self.decls.get(name) {
-                    if d > i && !set.contains(&d) {
+                    if (d > i || (d == i && typed)) && !set.contains(&d) {
                         set.push(d);
                     }
                 }
@@ -287,9 +379,14 @@ pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs {
                 init: Some(_),
                 ..
             } => Some(&name.name),
-            ast::StmtKind::Function(f) if !f.is_async && !f.generator && f.overloads.is_empty() => {
-                Some(&f.name.name)
-            }
+            // (Of the static members of a class, assigned after that.)
+            ast::StmtKind::Let {
+                name,
+                ty: Some(_),
+                init: None,
+                ..
+            } if name.name.starts_with('#') => Some(&name.name),
+            ast::StmtKind::Function(f) => Some(&f.name.name),
             _ => None,
         };
         if let Some(name) = name {
@@ -394,6 +491,15 @@ impl Walker {
         f(self);
         self.scopes.pop();
         self.depth -= 1;
+    }
+
+    /// `new N.C()`: `N` is used, or the local class `#local1.C`.
+    fn class_ref(&mut self, name: &str) {
+        let used = match name.starts_with(LOCAL_NS) {
+            true => name,
+            false => name.split('.').next().unwrap_or(name),
+        };
+        self.nested.insert(used.to_string());
     }
 
     fn stmts(&mut self, stmts: &[ast::Stmt]) {
@@ -647,7 +753,7 @@ impl Walker {
                 for entry in entries {
                     match entry {
                         ast::ObjEntry::Named(_, v) | ast::ObjEntry::Spread(v) => self.expr(v),
-                        ast::ObjEntry::Computed(k, v) => {
+                        ast::ObjEntry::Computed(k, v, _) => {
                             self.expr(k);
                             self.expr(v);
                         }
@@ -660,8 +766,7 @@ impl Walker {
             }
             E::New { class, args, .. } => {
                 if self.depth > 0 {
-                    let head = class.name.split('.').next().unwrap_or(&class.name);
-                    self.nested.insert(head.to_string());
+                    self.class_ref(&class.name);
                 }
                 args.iter().for_each(|x| self.expr(x));
             }
@@ -672,8 +777,7 @@ impl Walker {
             E::InstanceOf { expr, class } => {
                 self.expr(expr);
                 if self.depth > 0 {
-                    let head = class.name.split('.').next().unwrap_or(&class.name);
-                    self.nested.insert(head.to_string());
+                    self.class_ref(&class.name);
                 }
             }
             E::InstanceOfExpr { expr, rhs } => {
@@ -697,8 +801,8 @@ impl Walker {
                     self.function(&[], |w| w.target(t));
                 }
             }
-            E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
-            E::Await(x) => self.expr(x),
+            E::Comma(items) | E::Later(items) => items.iter().for_each(|x| self.expr(x)),
+            E::Await(x) | E::IfDefined(x) => self.expr(x),
             E::BigInt(_) => {}
             E::Yield { arg, .. } => {
                 if let Some(a) = arg {
@@ -713,8 +817,30 @@ impl Walker {
                 self.nested.extend(uses.iter().cloned());
                 self.assigned.extend(assigns.iter().cloned());
             }
-            E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
+            E::Number { .. }
+            | E::Bool(_)
+            | E::Str(_)
+            | E::This
+            | E::Super
+            | E::Null
+            | E::ImportMeta(_) => {}
         }
+    }
+}
+
+/// What a lambda is expected as: a function of these parameters, the last a
+/// rest parameter with `rest`, that gives a `ret` (`None`: not known yet).
+#[derive(Clone, PartialEq)]
+pub(crate) struct Context {
+    pub params: Vec<Ty>,
+    pub rest: bool,
+    pub ret: Option<Ty>,
+}
+
+impl Context {
+    /// The function type, once all of it is known.
+    pub fn function(self) -> Option<Ty> {
+        Some(Ty::func_rest(self.params, self.ret?, self.rest))
     }
 }
 
@@ -722,6 +848,9 @@ impl Checker<'_> {
     /// Resolves a name, capturing it from enclosing functions when the
     /// current function is a closure.
     pub(crate) fn resolve_name(&mut self, ctx: &mut FnCtx, name: &str) -> Option<Binding> {
+        if let Some(c) = ctx.class_ref(name) {
+            return Some(Binding::Class(c));
+        }
         for scope in ctx.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {
                 return Some(*b);
@@ -767,6 +896,38 @@ impl Checker<'_> {
             ctx.narrow.extend(facts);
         }
         Some(index)
+    }
+
+    /// Captured variable `i`: the function it is a local of, and that local.
+    fn captured_local<'c>(&'c self, ctx: &FnCtx, i: u32) -> Option<(&'c FnCtx, LocalId)> {
+        let mut source = ctx.captures[i as usize].source;
+        for outer in self.outer.iter().rev() {
+            match source {
+                CaptureSource::Local(id) => return Some((outer, id)),
+                CaptureSource::Capture(i) => source = outer.captures[i as usize].source,
+            }
+        }
+        None
+    }
+
+    /// The overloads of captured variable `i`, a function.
+    pub(crate) fn captured_overloads(
+        &self,
+        ctx: &FnCtx,
+        i: u32,
+    ) -> Option<Vec<crate::overload::Overload>> {
+        let (outer, id) = self.captured_local(ctx, i)?;
+        outer.local_overloads.get(&id).cloned()
+    }
+
+    /// The type predicate of captured variable `i`, a function.
+    pub(crate) fn captured_predicate(
+        &self,
+        ctx: &FnCtx,
+        i: u32,
+    ) -> Option<crate::ResolvedPredicate> {
+        let (outer, id) = self.captured_local(ctx, i)?;
+        outer.local_predicates.get(&id).cloned()
     }
 
     fn capture_from(
@@ -931,6 +1092,11 @@ impl Checker<'_> {
             .iter()
             .filter(|p| !p.optional && p.default.is_none() && !p.rest)
             .count();
+        // (An interface with a call signature types it as that.)
+        let expected = expected.map(|t| match t.members()[..] {
+            [t] => self.function_type(t).unwrap_or(t),
+            _ => Ty::union((t.members().into_iter()).map(|m| self.function_type(m).unwrap_or(m))),
+        });
         let sig = expected.and_then(|t| {
             t.non_null().signature().or_else(|| {
                 let members: Vec<Ty> = t
@@ -962,7 +1128,37 @@ impl Checker<'_> {
                 .filter(|m| m.signature().is_some())
                 .any(Ty::has_rest)
         });
-        if let (Some((ps, r)), true) = (&sig, rest_expected) {
+        match sig {
+            Some((params, ret)) => {
+                let context = Context {
+                    params,
+                    rest: rest_expected,
+                    ret: Some(ret),
+                };
+                self.check_lambda_in(ctx, lam, Some(context))
+            }
+            None => self.check_lambda_in(ctx, lam, None),
+        }
+    }
+
+    /// Checks a lambda expected as a function of the type `context` says.
+    pub(crate) fn check_lambda_in(
+        &mut self,
+        ctx: &mut FnCtx,
+        lam: &ast::Lambda,
+        context: Option<Context>,
+    ) -> hir::Expr {
+        if let Some(lam) = self.unpacked_rest(ctx, lam, context.as_ref()) {
+            return self.check_lambda_in(ctx, &lam, context);
+        }
+        let Some(Context { params, rest, ret }) = context else {
+            return self.check_lambda_with(ctx, lam, None, None);
+        };
+        if rest {
+            let ps = &params;
+            if let Some(gathered) = gather_rest(lam, ps) {
+                return self.check_lambda_with(ctx, &gathered, Some(params), ret);
+            }
             if !ps.is_empty() && lam.params.len() < ps.len() && !lam.params.iter().any(|p| p.rest) {
                 // The fixed parameters, then the rest's elements for the
                 // lambda's other parameters, then the rest itself.
@@ -979,13 +1175,109 @@ impl Checker<'_> {
                 }
                 padded.params.push(unused_param(tys.len(), lam.span, true));
                 tys.push(rest_ty);
-                return self.check_lambda_with(ctx, &padded, Some(tys), Some(*r));
+                return self.check_lambda_with(ctx, &padded, Some(tys), ret);
             }
         }
-        match sig {
-            Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), Some(r)),
-            None => self.check_lambda_with(ctx, lam, None, None),
+        self.check_lambda_with(ctx, lam, Some(params), ret)
+    }
+
+    /// `lam` when its rest parameter is a tuple, `(...args: [A, B]) => ...` or
+    /// `(...args) => ...` for a function of a number of parameters: a
+    /// function of its elements, that makes the tuple of them. (A function
+    /// type has the parameters one by one, see `spread_rest_tuple`.)
+    fn unpacked_rest(
+        &mut self,
+        ctx: &FnCtx,
+        lam: &ast::Lambda,
+        context: Option<&Context>,
+    ) -> Option<ast::Lambda> {
+        let (rest, fixed) = lam.params.split_last().filter(|(p, _)| p.rest)?;
+        let at = fixed.len();
+        let ty = match (&rest.ty, context) {
+            (Some(te), _) => {
+                let (ty, d) = self.speculate(|c| c.resolve_type_in(ctx, te));
+                let of_param = matches!(te, ast::TypeExpr::Named(_));
+                if d.has_errors() || (ty == Ty::array(Ty::Never) && !of_param) {
+                    return None;
+                }
+                ty
+            }
+            (None, Some(c)) if !c.rest => {
+                crate::typeops::tuple_type(c.params.get(at..).unwrap_or(&[]).to_vec())
+            }
+            // (Of a function with other parameters before its rest: an array
+            // of them all.)
+            (None, Some(c)) if at + 1 < c.params.len() => {
+                let (last, before) = c.params[at..].split_last()?;
+                let all = before
+                    .iter()
+                    .copied()
+                    .chain(last.elem())
+                    .collect::<Vec<_>>();
+                match all.contains(&Ty::Any) {
+                    true => Ty::array(Ty::Any),
+                    false => Ty::array(Ty::union(all)),
+                }
+            }
+            _ => return None,
+        };
+        let more = match context {
+            Some(c) if c.rest && rest.ty.is_none() => c.params.len() - 1 - at,
+            _ => 0,
+        };
+        let elems = match crate::typeops::tuple_elems(ty) {
+            Some(elems) => elems,
+            None if more > 0 => context?.params[at..at + more].to_vec(),
+            None if ty == Ty::array(Ty::Never) => Vec::new(),
+            None => return None,
+        };
+        let span = rest.span;
+        let mut out = lam.clone();
+        out.params.pop();
+        let mut args = Vec::new();
+        for (i, t) in elems.iter().enumerate() {
+            let mut p = unused_param(at + i, span, false);
+            p.ty = Some(ast::TypeExpr::Internal(t.to_raw(), span));
+            args.push(name_expr(&p.name.name, span));
+            out.params.push(p);
         }
+        if more > 0 {
+            let mut p = unused_param(at + more, span, true);
+            p.ty = Some(ast::TypeExpr::Internal(
+                context?.params.last()?.to_raw(),
+                span,
+            ));
+            args.push(ast::Expr {
+                kind: ast::ExprKind::Spread(Box::new(name_expr(&p.name.name, span))),
+                span,
+            });
+            out.params.push(p);
+        }
+        let args = ast::Expr {
+            kind: ast::ExprKind::Array(args),
+            span,
+        };
+        let ty = Some(ast::TypeExpr::Internal(ty.to_raw(), span));
+        let packed = ast::Stmt {
+            kind: match &rest.pattern {
+                None => ast::StmtKind::Let {
+                    kind: ast::LetKind::Let,
+                    name: rest.name.clone(),
+                    ty,
+                    init: Some(args),
+                },
+                Some(pattern) => ast::StmtKind::LetPattern {
+                    kind: ast::LetKind::Let,
+                    pattern: pattern.clone(),
+                    ty,
+                    init: args,
+                },
+            },
+            span,
+        };
+        let to_void = context.is_some_and(|c| c.ret == Some(Ty::Void));
+        out.body = with_prologue(&lam.body, vec![packed], to_void && lam.ret.is_none());
+        Some(out)
     }
 
     /// Checks a lambda with expected parameter types and, optionally, an
@@ -1034,9 +1326,10 @@ impl Checker<'_> {
             return self.check_resumable_lambda(ctx, lam, expected_params, expected_ret);
         }
         let span = lam.span;
-        let (params, defaults) = self.closure_param_types(&lam.params, expected_params.as_deref());
+        let (params, defaults) =
+            self.closure_params_in(ctx, &lam.params, expected_params.as_deref());
         let ret = match &lam.ret {
-            Some(t) => Some(self.resolve_type(t)),
+            Some(t) => Some(self.resolve_type_in(ctx, t)),
             None => expected_ret.filter(|_| {
                 expected_params
                     .as_ref()
@@ -1069,6 +1362,7 @@ impl Checker<'_> {
                     .as_ref()
                     .map(|n| n.name.clone())
                     .unwrap_or("<lambda>".into()),
+                value_name: value_name(lam),
                 params: &lam.params,
                 param_tys: params,
                 defaults,
@@ -1079,6 +1373,7 @@ impl Checker<'_> {
                 self_name,
                 lexical_this: lam.is_arrow,
                 resumable: None,
+                is_expression: true,
                 span,
             },
         )
@@ -1137,28 +1432,7 @@ impl Checker<'_> {
         if lets.is_empty() {
             return None;
         }
-        out.body = match &lam.body {
-            ast::LambdaBody::Block(b) => {
-                lets.extend(b.stmts.iter().cloned());
-                ast::LambdaBody::Block(ast::Block {
-                    stmts: lets.into(),
-                    span: b.span,
-                })
-            }
-            ast::LambdaBody::Expr(e) => {
-                let span = e.span;
-                let kind = if expected_ret == Some(Ty::Void) {
-                    ast::StmtKind::Expr((**e).clone())
-                } else {
-                    ast::StmtKind::Return(Some((**e).clone()))
-                };
-                lets.push(ast::Stmt { kind, span });
-                ast::LambdaBody::Block(ast::Block {
-                    stmts: lets.into(),
-                    span,
-                })
-            }
-        };
+        out.body = with_prologue(&lam.body, lets, expected_ret == Some(Ty::Void));
         Some(out)
     }
 
@@ -1173,6 +1447,7 @@ impl Checker<'_> {
             // As a named async / generator function expression.
             let lam = ast::Lambda {
                 name: Some(f.name.clone()),
+                inferred_name: None,
                 params: f.params.clone(),
                 ret: f.ret.clone(),
                 body: ast::LambdaBody::Block(f.body.clone()),
@@ -1203,15 +1478,16 @@ impl Checker<'_> {
         } else {
             None
         };
-        let (tys, defaults) = self.closure_param_types(&f.params, None);
+        let (tys, defaults) = self.closure_params_in(ctx, &f.params, None);
         params.extend(tys);
         let rest = f.params.last().is_some_and(|p| p.rest);
-        let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
+        let ret = f.ret.as_ref().map(|t| self.resolve_type_in(ctx, t));
         let boxed = boxed_names(&f.body.stmts);
         let closure = self.check_closure_body(
             ctx,
             ClosureSpec {
                 name: f.name.name.clone(),
+                value_name: written_name(&f.name.name),
                 params: &f.params,
                 param_tys: params.clone(),
                 defaults,
@@ -1225,12 +1501,16 @@ impl Checker<'_> {
                 )),
                 lexical_this: false,
                 resumable: None,
+                is_expression: false,
                 span: f.span,
             },
         );
         let local = ctx.add_local(&f.name.name, closure.ty);
         if let Some(sigs) = overloads {
             ctx.local_overloads.insert(local, sigs);
+        }
+        if let Some(pred) = self.resolve_predicate(&f.params, f.ret.as_ref()) {
+            ctx.local_predicates.insert(local, pred);
         }
         self.declare_local(
             ctx,
@@ -1265,8 +1545,12 @@ impl Checker<'_> {
             ));
             guessing = true;
         }
+        let mut resumable = spec.resumable;
         let (child, params, body, ret) = loop {
             let mut child = FnCtx::new(ret_mode, false, self.globals.len());
+            // (A generator without a return type: a first pass infers it.)
+            let first_pass = resumable.is_some_and(|r| r.infers_generator());
+            child.inferred_yields = first_pass.then(Default::default);
             child.boxed_names = spec.boxed.clone();
             child.closure_assigned = match spec.expr {
                 Some(e) => closure_assigned_expr(e),
@@ -1281,6 +1565,7 @@ impl Checker<'_> {
             child.void_from_context = self.contextual_void.contains(&spec.span);
             child.lexical_this = spec.lexical_this;
             child.class_scope = ctx.class_scope;
+            child.static_this = ctx.static_this;
             child.this_class = if spec.lexical_this {
                 ctx.this_class
             } else {
@@ -1329,7 +1614,7 @@ impl Checker<'_> {
             let parent = std::mem::replace(ctx, child);
             self.outer.push(parent);
             let mut body = Vec::new();
-            if let Some(r) = spec.resumable {
+            if let Some(r) = resumable {
                 self.begin_resumable(
                     ctx,
                     r.mode,
@@ -1341,7 +1626,17 @@ impl Checker<'_> {
             self.param_defaults(ctx, spec.params, &spec.defaults, &mut body);
             self.param_patterns(ctx, spec.params, &mut body);
             if let Some(e) = spec.expr {
-                // `x => expr` returns the expression.
+                // `x => expr` returns the expression, `x => (a, expr)` too.
+                let e = match &e.kind {
+                    ast::ExprKind::Comma(items) => {
+                        let (last, before) = items.split_last().expect("a comma expression");
+                        for x in before {
+                            body.push(hir::Stmt::Expr(self.check_expr(ctx, x, None)));
+                        }
+                        last
+                    }
+                    _ => e,
+                };
                 let v = match spec.ret {
                     Some(Ty::Void) => {
                         let v = self.check_expr(ctx, e, None);
@@ -1389,7 +1684,11 @@ impl Checker<'_> {
                         }
                     }
                 };
-                if let Some(v) = &v {
+                // (A declared type stays that of an expression with errors.)
+                if let Some(v) = v
+                    .as_ref()
+                    .filter(|v| v.ty != Ty::Error || spec.ret.is_none())
+                {
                     ctx.ret = RetMode::Known(v.ty);
                 }
                 body.push(hir::Stmt::Return(v));
@@ -1397,20 +1696,19 @@ impl Checker<'_> {
                 self.check_stmts(ctx, spec.stmts, &mut body);
             }
             let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
-            match self.finish_ret(&child, &mut body, &spec.name, spec.span) {
-                Ok(_)
-                    if guessing
-                        && child.self_used
-                        && spec
-                            .resumable
-                            .is_some_and(|r| r.mode == crate::generator::Mode::Async) =>
-                {
+            let throws = spec.is_expression
+                && matches!(child.ret, RetMode::Infer(None))
+                && crate::stmt::only_throws(&body);
+            let settled = self.finish_ret(&child, &mut body, &spec.name, spec.span);
+            match settled.map(|ret| if throws { Ty::Never } else { ret }) {
+                Ok(_) if guessing && child.self_used && resumable.is_some() => {
                     // As in TypeScript (TS7023).
                     self.drop_diags(before, Some(spec.span));
                     self.error(
                         codes::NEEDS_RETURN_TYPE,
                         format!(
-                            "async function `{}` needs an explicit return type: it calls itself",
+                            "{} `{}` needs an explicit return type: it calls itself",
+                            resumable.map_or("function", |r| r.mode.noun()),
                             spec.name
                         ),
                         spec.span,
@@ -1437,6 +1735,15 @@ impl Checker<'_> {
                     let n = self_name.as_ref().map(|s| s.0.clone()).unwrap_or_default();
                     self_name = Some((n, Some(Ty::func_rest(spec.param_tys.clone(), ret, rest))));
                 }
+                Ok(ret) if first_pass => {
+                    self.drop_diags(before, Some(spec.span));
+                    if let Some(r) = &mut resumable {
+                        let (ty, yield_ty, next_ty) =
+                            self.inferred_generator(&child, r.mode, ret, spec.span);
+                        (r.declared, r.yield_ty, r.next_ty) = (Some(ty), yield_ty, next_ty);
+                    }
+                    ret_mode = RetMode::Known(ret);
+                }
                 Ok(ret) => break (child, params, body, ret),
                 Err(ret) => {
                     // Check again with the widened type.
@@ -1453,7 +1760,7 @@ impl Checker<'_> {
                 boxed: c.boxed,
             })
             .collect();
-        let (child, ret, function) = if let Some(r) = spec.resumable {
+        let (child, ret, function) = if let Some(r) = resumable {
             // The state machine (see `generator`), built in the closure's
             // context.
             let (ret_ty, outer_ret) = match r.mode {
@@ -1522,6 +1829,11 @@ impl Checker<'_> {
             this_class: None,
             class_scope: ctx.class_scope,
         });
+        if let Some(&parent) = self.checking.last() {
+            self.lambda_parents.insert(func, parent);
+        }
+        let kind = resumable.map_or(hir::FnKind::Function, |r| r.mode.fn_kind());
+        self.note_closure(func, spec.value_name, spec.params, kind);
         // Values to store in the closure, evaluated in the enclosing code.
         let mut values = Vec::new();
         for c in &child.captures {
@@ -1560,7 +1872,10 @@ impl Checker<'_> {
     /// of a small adapter that forwards its arguments.
     pub(crate) fn function_value(&mut self, target: Binding, span: Span) -> hir::Expr {
         let key = match target {
-            Binding::Func(f) => (0u8, f.0),
+            Binding::Func(f) => {
+                self.settle_sig(f);
+                (0u8, f.0)
+            }
             Binding::Host(h) if self.hosts[h.0 as usize].kind == hir::HostKind::AsyncFunction => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -1572,30 +1887,22 @@ impl Checker<'_> {
             Binding::Host(h) => (1u8, h.0),
             _ => return error_expr(span),
         };
-        let (params, ret) = match target {
+        // (A function with a rest parameter keeps it, its last parameter is
+        // the array of the rest arguments.)
+        let (params, ret, rest, callee) = match target {
             Binding::Func(f) => {
-                if self.funcs[f.0 as usize].ret.is_none() {
-                    self.ensure_checked(f, Some(span));
-                }
-                let info = &self.funcs[f.0 as usize];
-                (info.params.clone(), info.ret.unwrap_or(Ty::Error))
+                let ret = self.method_ret(f, span);
+                let (params, given) = self.value_params(f);
+                let callee = self.given_callee(f, given);
+                (params, ret, self.func_shape(f).rest, Binding::Func(callee))
             }
             Binding::Host(h) => {
                 let sig = &self.hosts[h.0 as usize];
-                (sig.params.clone(), sig.ret)
+                (sig.params.clone(), sig.ret, false, target)
             }
             _ => unreachable!(),
         };
-        // A function with a rest parameter keeps it (its last parameter is
-        // the array of the rest arguments).
-        let rest = match target {
-            Binding::Func(f) => {
-                let decls = self.param_decls(f);
-                decls.len() == params.len() && decls.last().is_some_and(|p| p.rest)
-            }
-            _ => false,
-        };
-        let fty = Ty::func_rest(params, ret, rest);
+        let (fty, tuple) = Self::value_type(params, ret, rest);
         if let Some(&w) = self.adapters.get(&key) {
             return mk(
                 ExprKind::Closure {
@@ -1607,8 +1914,8 @@ impl Checker<'_> {
             );
         }
         let params = Params::closure(fty, span);
-        let args = params.args();
-        let call = match target {
+        let args = self.with_tuple(params.args(), tuple, span);
+        let call = match callee {
             Binding::Func(func) => mk(ExprKind::Call { func, args }, ret, span),
             Binding::Host(host) => mk(ExprKind::CallHost { host, args }, ret, span),
             _ => unreachable!(),
@@ -1623,6 +1930,21 @@ impl Checker<'_> {
             }
         );
         let w = self.build_func(name, params, ret, body, &[]);
+        match target {
+            Binding::Func(f) => {
+                let name = short_class_name(&self.funcs[f.0 as usize].name);
+                let name = name
+                    .strip_suffix(tsl_syntax::ast::THIS_VALUE)
+                    .unwrap_or(name);
+                let name = name.to_string();
+                self.note_function_value(w, f, &name);
+            }
+            Binding::Host(h) => {
+                let name = self.hosts[h.0 as usize].name.clone();
+                self.note_closure(w, &name, &[], hir::FnKind::Function);
+            }
+            _ => unreachable!(),
+        }
         self.adapters.insert(key, w);
         mk(
             ExprKind::Closure {
@@ -1652,11 +1974,13 @@ impl Checker<'_> {
             (false, false) => unreachable!("resumable lambda"),
         };
         let (param_tys, defaults) =
-            self.closure_param_types(&lam.params, expected_params.as_deref());
+            self.closure_params_in(ctx, &lam.params, expected_params.as_deref());
+        // (Of a generator without a return type, see `inferred_generator`.)
+        let inferred = (Ty::Error, Ty::Error, Ty::Undefined);
         let (declared, body_ret, yield_ty, next_ty) = match mode {
             Mode::Async => {
                 let declared = match &lam.ret {
-                    Some(t) => Some(self.resolve_type(t)),
+                    Some(t) => Some(self.resolve_type_in(ctx, t)),
                     // (Of an expected `Promise<T> | U`, the promise.)
                     None => expected_ret.and_then(|t| {
                         t.members()
@@ -1691,72 +2015,49 @@ impl Checker<'_> {
             }
             Mode::Gen => {
                 let declared = match &lam.ret {
-                    Some(t) => Some(self.resolve_type(t)),
+                    Some(t) => Some(self.resolve_type_in(ctx, t)),
                     None => expected_ret.filter(|t| self.generator_args(*t).is_some()),
                 };
-                let Some(t) = declared else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::IMPLICIT_ANY,
-                            "a generator function needs a return type annotation",
-                        )
-                        .with_span(span)
-                        .with_help(
-                            "write the type of the values it yields, e.g. `: Generator<number>`",
-                        ),
-                    );
-                    return error_expr(span);
-                };
-                if t == Ty::Error {
+                if declared == Some(Ty::Error) {
                     return error_expr(span);
                 }
-                let Some((y, r, n)) = self.generator_args(t) else {
+                let args = declared.map(|t| self.generator_args(t));
+                let Some((y, r, n)) = args.unwrap_or(Some(inferred)) else {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(
                             "the return type of a generator function must be `Generator<T>`, not \
-                             `{t}`"
+                             `{}`",
+                            declared.unwrap_or(Ty::Error)
                         ),
                         span,
                     );
                     return error_expr(span);
                 };
-                (Some(t), Some(r), y, n)
+                (declared, declared.map(|_| r), y, n)
             }
             Mode::AsyncGen => {
                 let declared = match &lam.ret {
-                    Some(t) => Some(self.resolve_type(t)),
+                    Some(t) => Some(self.resolve_type_in(ctx, t)),
                     None => expected_ret.filter(|t| self.async_generator_args(*t).is_some()),
                 };
-                let Some(t) = declared else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::IMPLICIT_ANY,
-                            "an `async` generator function needs a return type annotation",
-                        )
-                        .with_span(span)
-                        .with_help(
-                            "write the type of the values it yields, e.g. `: \
-                             AsyncGenerator<number>`",
-                        ),
-                    );
-                    return error_expr(span);
-                };
-                if t == Ty::Error {
+                if declared == Some(Ty::Error) {
                     return error_expr(span);
                 }
-                let Some((y, r, n)) = self.async_generator_args(t) else {
+                let args = declared.map(|t| self.async_generator_args(t));
+                let Some((y, r, n)) = args.unwrap_or(Some(inferred)) else {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(
                             "the return type of an `async` generator function must be \
-                             `AsyncGenerator<T>`, not `{t}`"
+                             `AsyncGenerator<T>`, not `{}`",
+                            declared.unwrap_or(Ty::Error)
                         ),
                         span,
                     );
                     return error_expr(span);
                 };
-                (Some(t), Some(r), y, n)
+                (declared, declared.map(|_| r), y, n)
             }
         };
         let body: ast::Stmts = match &lam.body {
@@ -1782,6 +2083,7 @@ impl Checker<'_> {
             ctx,
             ClosureSpec {
                 name,
+                value_name: value_name(lam),
                 params: &lam.params,
                 param_tys: param_tys.clone(),
                 defaults,
@@ -1802,9 +2104,29 @@ impl Checker<'_> {
                     next_ty,
                     declared,
                 }),
+                is_expression: false,
                 span,
             },
         )
+    }
+
+    /// [`Self::closure_param_types`] of a closure in the function `ctx`,
+    /// whose variables their types may name (`typeof x`).
+    fn closure_params_in(
+        &mut self,
+        ctx: &FnCtx,
+        params: &[ast::Param],
+        expected: Option<&[Ty]>,
+    ) -> (Vec<Ty>, Vec<Option<Ty>>) {
+        let typeof_ = |p: &ast::Param| p.ty.as_ref().is_some_and(crate::typeops::has_typeof);
+        if !params.iter().any(typeof_) {
+            return self.closure_param_types(params, expected);
+        }
+        let locals = self.typeof_locals_of(ctx);
+        let saved = std::mem::replace(&mut self.typeof_locals, locals);
+        let types = self.closure_param_types(params, expected);
+        self.typeof_locals = saved;
+        types
     }
 
     /// The parameter types of a closure as seen by callers, and for
@@ -1842,17 +2164,21 @@ impl Checker<'_> {
                 None => match exp {
                     Some(t) if p.default.is_some() => t.without(Ty::Undefined),
                     Some(t) => t,
-                    None if p.default.is_some() => self.declared_param_type(p, &params[..i], &tys),
+                    None if p.default.is_some() => {
+                        self.declared_param_type(p, &params[..i], &tys, None)
+                    }
                     None => {
                         self.implicit_any(p);
                         Ty::Error
                     }
                 },
             };
-            if p.default.is_some() && ty != Ty::Error {
+            if p.default.is_some() && ty != Ty::Error && (exp != Some(ty) || may_be_undefined(ty)) {
                 defaults.push(Some(ty));
                 tys.push(Ty::union([ty, Ty::Undefined]));
             } else {
+                // (A default value never used, when the function is one that
+                // always gets the argument.)
                 defaults.push(None);
                 tys.push(ty);
             }
@@ -1898,8 +2224,50 @@ impl Checker<'_> {
         }
     }
 
-    /// The function of a function with properties (its `#call` member, see
+    /// The function type of a function with properties (its `#call` member, see
     /// [`ast::CALL_MEMBER`]).
+    pub(crate) fn function_type(&mut self, t: Ty) -> Option<Ty> {
+        if self.generic_function(t).is_some() {
+            let undefined = ExprKind::Const(hir::Const::Undefined);
+            let value = mk(undefined, t, Span::default());
+            return Some(self.function_of(value, None)?.ty);
+        }
+        if self.is_generic_function_type(t) {
+            return self.generic_context(t);
+        }
+        let members = self.members_of(t)?;
+        let call = members.fields.iter().find(|f| f.0 == ast::CALL_MEMBER)?;
+        Some(call.1)
+    }
+
+    /// The generic function that values of type `t` are, if they are one (see
+    /// `tsl_syntax`'s `Lowerer::local_generic_fn`): the class and its method.
+    pub(crate) fn generic_function(&self, t: Ty) -> Option<(usize, &crate::class::GenericMethod)> {
+        let class = self.class_index(t)?;
+        let mut methods = self.classes[class].generic_methods.iter();
+        Some((class, methods.find(|g| g.name == ast::CALL_METHOD)?))
+    }
+
+    /// The function of `obj`, a function with properties or a generic one:
+    /// of that, its instance for the function type `target`.
+    pub(crate) fn function_of(&mut self, obj: hir::Expr, target: Option<Ty>) -> Option<hir::Expr> {
+        let span = obj.span;
+        let target = target.filter(|t| t.non_null().signature().is_some());
+        if self.is_generic_function_type(obj.ty) {
+            return Some(self.generic_iface_value(obj, ast::CALL_METHOD, Err(target), span));
+        }
+        let named = (self.class_index(obj.ty)).and_then(|c| self.named_functions.get(&c).copied());
+        if let Some(template) = named {
+            return Some(self.generic_value(template, &[], target, span));
+        }
+        let generic = self.generic_function(obj.ty);
+        let Some((class, g)) = generic.map(|(c, g)| (c, g.clone())) else {
+            return self.call_member(obj);
+        };
+        Some(self.generic_method_of(obj, (class, &g), Err(target), span))
+    }
+
+    /// That function of the value `obj`.
     pub(crate) fn call_member(&mut self, obj: hir::Expr) -> Option<hir::Expr> {
         let span = obj.span;
         if let Some(class) = self.class_index(obj.ty.non_null()) {
@@ -1934,6 +2302,12 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let Some(sigs) = self.overloads_of_type(callee.ty) {
+            let mut callee = callee;
+            let (params, ret) = callee.ty.signature().expect("a function type");
+            callee.ty = Ty::func_rest(params, ret, callee.ty.has_rest());
+            return self.overload_call_value(ctx, callee, sigs, "the function", args, span);
+        }
         if callee.ty == Ty::Any {
             // A call of an `any` value: the function's parameters checked
             // at run time (P2002).
@@ -1943,16 +2317,32 @@ impl Checker<'_> {
                 span,
                 "give the value a type",
             );
-            let mut all = vec![callee];
-            all.extend(self.any_args(ctx, args));
-            return self.any_prim(hir::InstPrim::ReflectApply, all, span);
+            return self.any_call(ctx, callee, None, args, span);
         }
         if callee.ty.is_dynamic() {
             return self.report_uncallable(ctx, callee, args, span);
         }
         let Some((params, ret)) = callee.ty.signature() else {
+            let generic = self.generic_function(callee.ty);
+            if let Some((class, g)) = generic.map(|(c, g)| (c, g.clone())) {
+                return self.generic_method_call(ctx, callee, class, g, &[], args, span);
+            }
+            if self.is_generic_function_type(callee.ty) {
+                return self.generic_iface_call(ctx, callee, ast::CALL_METHOD, &[], args, span);
+            }
             if let Some(f) = self.call_member(callee.clone()) {
                 return self.call_value(ctx, f, args, span);
+            }
+            // (One of several generic functions: as the first is.)
+            let member = callee.ty.members().into_iter();
+            let mut generic = member.filter(|&m| self.generic_function(m).is_some());
+            let first = generic.next().filter(|_| callee.ty.is_union());
+            if let Some(f) = first.and_then(|m| self.function_type(m)) {
+                let f = self.coerce(callee, f);
+                return self.call_value(ctx, f, args, span);
+            }
+            if let Some(params) = self.union_params(callee.ty) {
+                return self.call_union(ctx, callee, &params, args, span);
             }
             if callee.ty != Ty::Error {
                 self.diags.push(
@@ -1991,6 +2381,106 @@ impl Checker<'_> {
             ret,
             span,
         )
+    }
+
+    /// The parameters a value of `ty`, a union of function types, is called
+    /// with, as in TypeScript: each one's type goes to every member that
+    /// takes it (`(() => A) | ((x: T) => B)` is called with a `T`). In an
+    /// instance of a generic function also parameters of different types,
+    /// which the calls it is for do not mix (`emit(k: K, v: Events[K])`).
+    fn union_params(&mut self, ty: Ty) -> Option<Vec<Ty>> {
+        if !ty.is_union() || ty.is_nullable() {
+            return None;
+        }
+        let mut out: Vec<Ty> = Vec::new();
+        for m in ty.flat().members() {
+            let (params, _) = m.signature()?;
+            if m.has_rest() || m.is_structural() {
+                return None;
+            }
+            for (i, p) in params.into_iter().enumerate() {
+                match out.get(i).copied() {
+                    None => out.push(p),
+                    Some(q) if q == p || self.can_coerce_to(q, p) => {}
+                    Some(q) if self.can_coerce_to(p, q) => out[i] = p,
+                    Some(_) if self.type_env.is_empty() => return None,
+                    Some(_) => out[i] = Ty::Any,
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Calls `callee`, one of several function types, with `args` for
+    /// `params` ([`Self::union_params`]): as the member it is at run time.
+    fn call_union(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: hir::Expr,
+        params: &[Ty],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let members = callee.ty.flat().members();
+        let rets = members.iter().filter_map(|m| m.signature().map(|s| s.1));
+        let ret = if members
+            .iter()
+            .any(|m| m.signature().is_some_and(|s| s.1 == Ty::Void))
+        {
+            Ty::Void
+        } else {
+            Ty::union(rets)
+        };
+        let mut stmts = Vec::new();
+        let f = self.bind_temp(ctx, callee, &mut stmts);
+        let args = self.check_args(ctx, "the function", params, args, span);
+        let args: Vec<ast::Expr> = args
+            .into_iter()
+            .map(|a| self.bind_temp(ctx, a, &mut stmts))
+            .collect();
+        let mut out: Option<hir::Expr> = None;
+        for &m in members.iter().rev() {
+            let (takes, r) = m.signature().expect("a function");
+            let load = self.check_expr(ctx, &f, None);
+            let test = mk(
+                ExprKind::TypeTest {
+                    expr: Box::new(load.clone()),
+                    test: hir::TypeTest::FnType(m),
+                },
+                Ty::Bool,
+                span,
+            );
+            let call = mk(
+                ExprKind::CallClosure {
+                    callee: Box::new(self.narrow_expr(load, m)),
+                    args: takes
+                        .iter()
+                        .zip(&args)
+                        .map(|(&t, a)| self.check_expr_coerce(ctx, a, t))
+                        .collect(),
+                },
+                r,
+                span,
+            );
+            let call = if ret == Ty::Void {
+                call
+            } else {
+                self.coerce(call, ret)
+            };
+            out = Some(match out {
+                None => call,
+                Some(rest) => mk(
+                    ExprKind::Cond {
+                        cond: Box::new(test),
+                        then: Box::new(call),
+                        else_: Box::new(rest),
+                    },
+                    ret,
+                    span,
+                ),
+            });
+        }
+        crate::hir_build::seq(stmts, out.expect("a member"), ret, span)
     }
 
     /// The source text of a called function value, as JavaScript's "is not
@@ -2053,9 +2543,18 @@ struct ClosureResumable {
     declared: Option<Ty>,
 }
 
+impl ClosureResumable {
+    /// Whether it is a generator whose return type is to be inferred.
+    fn infers_generator(self) -> bool {
+        self.declared.is_none() && self.mode != crate::generator::Mode::Async
+    }
+}
+
 struct ClosureSpec<'a> {
     name: String,
     params: &'a [ast::Param],
+    /// Its `name` property.
+    value_name: &'a str,
     /// The parameter types seen by callers.
     param_tys: Vec<Ty>,
     /// For parameters with a default value: the type inside the function
@@ -2069,14 +2568,89 @@ struct ClosureSpec<'a> {
     lexical_this: bool,
     /// An async, generator, or async generator closure.
     resumable: Option<ClosureResumable>,
+    /// A function expression or an arrow function, not a declaration: one
+    /// that only throws is a function of result `never`.
+    is_expression: bool,
     span: Span,
+}
+
+/// The `name` property of `lam`.
+fn value_name(lam: &ast::Lambda) -> &str {
+    let own = lam.name.as_ref().map(|n| n.name.as_str());
+    written_name(own.or(lam.inferred_name.as_deref()).unwrap_or(""))
+}
+
+/// `body` after `stmts`; `to_void`: its value is not returned.
+fn with_prologue(
+    body: &ast::LambdaBody,
+    mut stmts: Vec<ast::Stmt>,
+    to_void: bool,
+) -> ast::LambdaBody {
+    let span = match body {
+        ast::LambdaBody::Block(b) => {
+            stmts.extend(b.stmts.iter().cloned());
+            b.span
+        }
+        ast::LambdaBody::Expr(e) => {
+            let span = e.span;
+            let kind = if to_void {
+                ast::StmtKind::Expr((**e).clone())
+            } else {
+                ast::StmtKind::Return(Some((**e).clone()))
+            };
+            stmts.push(ast::Stmt { kind, span });
+            span
+        }
+    };
+    ast::LambdaBody::Block(ast::Block {
+        stmts: stmts.into(),
+        span,
+    })
+}
+
+/// `lam`, expected as a function of parameters `ps` the last of which is a
+/// rest parameter, with its parameters from there on as the elements of one:
+/// `(k, a, b) => ...` as `(k, ...[a, b]) => ...`. `None` when it has none, or
+/// declares their types.
+fn gather_rest(lam: &ast::Lambda, ps: &[Ty]) -> Option<ast::Lambda> {
+    let fixed = ps.len().checked_sub(1)?;
+    let taken = lam.params.get(fixed..).filter(|taken| !taken.is_empty())?;
+    if taken[0].rest || taken.iter().any(|p| p.ty.is_some() || p.optional) {
+        return None;
+    }
+    let span = lam.span;
+    let pattern = |p: &ast::Param| {
+        p.pattern.clone().unwrap_or_else(|| {
+            let name = ast::ExprKind::Ident(p.name.clone());
+            ast::Pattern::Target(ast::Expr { kind: name, span })
+        })
+    };
+    let (rest, elems): (Vec<_>, Vec<_>) = taken.iter().partition(|p| p.rest);
+    let elems = (elems.into_iter())
+        .map(|p| {
+            Some(ast::PatElem {
+                pattern: pattern(p),
+                default: p.default.clone(),
+            })
+        })
+        .collect();
+    let mut all = unused_param(fixed, span, true);
+    all.pattern = Some(ast::Pattern::Array {
+        elems,
+        rest: rest.first().map(|p| Box::new(pattern(p))),
+        span,
+    });
+    let mut lam = lam.clone();
+    lam.params.truncate(fixed);
+    lam.params.push(all);
+    Some(lam)
 }
 
 /// A parameter added to a lambda that declares fewer than its type has.
 fn unused_param(i: usize, span: Span, rest: bool) -> ast::Param {
     ast::Param {
         name: ast::Ident {
-            name: format!("#unused{i}"),
+            name: format!("{UNUSED}{i}"),
             span,
         },
         ty: None,
@@ -2105,7 +2679,8 @@ fn inherited_fields(
         .narrow
         .iter()
         .filter_map(|(k, &t)| match k {
-            NKey::Field(b, path) if *b == base => {
+            // (Not of elements at variables of the parent.)
+            NKey::Field(b, path) if *b == base && !path.iter().any(|f| f.starts_with('[')) => {
                 Some((NKey::Field(Base::Capture(index), path.clone()), t))
             }
             _ => None,

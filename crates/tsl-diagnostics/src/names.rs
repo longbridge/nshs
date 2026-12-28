@@ -13,10 +13,66 @@
 /// an object that can be called.
 pub const CALL_MEMBER: &str = "#call";
 
+/// The method of a class used as a value that makes an instance: `new C(...)`
+/// where `C` is a value.
+pub const NEW_MEMBER: &str = "#new";
+
+/// After the name of a generic class, the class of what makes its instances
+/// (see `Module::generic_ctors`).
+pub const MAKER: &str = "#ctor";
+
+/// How the namespaces of the declarations inside functions and blocks start,
+/// one for each (`#local3.Name`): they are items of the module.
+pub const LOCAL_NS: &str = "#local";
+
+/// The namespace of the functions of function declarations with properties
+/// (see `tsl_syntax::expando`), whose names are those of objects.
+pub const EXPANDO_NS: &str = "#local0";
+
+/// What follows the name of a variable that hides one captured by a local
+/// class (`n#shadow1`, see `tsl_syntax`'s `shadows`).
+pub const SHADOW: &str = "#shadow";
+
+/// `name`, of a variable, as it is written in the source.
+pub fn written_name(name: &str) -> &str {
+    name.split_once(SHADOW).map_or(name, |(name, _)| name)
+}
+
+/// `text` with the names of variables and local declarations as they are
+/// written in the source (`#local3.Name` as `Name`).
+pub fn as_written(text: &str) -> String {
+    let mut parts = text.split(SHADOW);
+    let mut out = without_local_ns(parts.next().unwrap_or(text));
+    for part in parts {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        out.push_str(&without_local_ns(rest));
+    }
+    out
+}
+
+fn without_local_ns(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(LOCAL_NS) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + LOCAL_NS.len()..];
+        rest = match after.find(|c: char| !c.is_ascii_digit()) {
+            Some(n) if n > 0 && after[n..].starts_with('.') => &after[n + 1..],
+            _ => {
+                out.push_str(LOCAL_NS);
+                after
+            }
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 const GETTER: &str = "get#";
 const SETTER: &str = "set#";
 const METHOD: &str = "#fn";
 const CAPTURED: &str = "#cap";
+const CAPTURED_SETTER: &str = "#capset";
 
 /// The getter of property `name`.
 pub fn getter(name: &str) -> String {
@@ -26,6 +82,17 @@ pub fn getter(name: &str) -> String {
 /// The setter of property `name`.
 pub fn setter(name: &str) -> String {
     format!("{SETTER}{name}")
+}
+
+/// The property name that number `n` is.
+pub fn number_text(n: f64) -> String {
+    // (`-0` is `0`.)
+    format!("{}", n + 0.0)
+}
+
+/// The static field with a subclass's own value of the inherited one `name`.
+pub fn own_version(name: &str) -> String {
+    format!("#own {name}")
 }
 
 /// The field with the function of method (or accessor) `name` of an object
@@ -39,6 +106,11 @@ pub fn captured_field(name: &str) -> String {
     format!("{name}{CAPTURED}")
 }
 
+/// The field with the function that sets captured variable `name`.
+pub fn captured_setter(name: &str) -> String {
+    format!("{name}{CAPTURED_SETTER}")
+}
+
 /// What a member's name says.
 pub trait MemberName {
     /// The property this is the getter of.
@@ -48,7 +120,7 @@ pub trait MemberName {
     /// The method (or accessor) of an object literal this field has the
     /// function of.
     fn method_of(&self) -> Option<&str>;
-    /// Whether this field has a captured variable.
+    /// Whether this field has a captured variable, or sets one.
     fn is_captured(&self) -> bool;
 
     /// The property this is an accessor of.
@@ -86,7 +158,7 @@ impl MemberName for str {
     }
 
     fn is_captured(&self) -> bool {
-        self.ends_with(CAPTURED)
+        self.ends_with(CAPTURED) || self.ends_with(CAPTURED_SETTER)
     }
 }
 
@@ -95,4 +167,75 @@ impl MemberName for str {
 /// the compiler adds.
 pub fn is_hidden_field(name: &str) -> bool {
     name.starts_with('#') || name.is_compiler_field()
+}
+
+/// How the names of properties whose key is a symbol start (`@@iterator`,
+/// `@@for:app.token`, `@@sym:key:description`).
+const SYMBOL: &str = "@@";
+
+/// The name of the property whose key is symbol `id`, unique to it, with
+/// this description.
+pub fn symbol_name(id: &str, description: &str) -> String {
+    format!("{SYMBOL}sym:{id}:{description}")
+}
+
+/// The name of the property whose key is `Symbol.for(key)`.
+pub fn registered_symbol_name(key: &str) -> String {
+    format!("{SYMBOL}for:{key}")
+}
+
+/// The symbol that is the key of the property named `name`, as shown:
+/// `Symbol(description)`. `None` when the key is a string.
+pub fn symbol_of(name: &str) -> Option<String> {
+    let symbol = name.strip_prefix(SYMBOL)?;
+    if let Some(key) = symbol.strip_prefix("for:") {
+        return Some(format!("Symbol({key})"));
+    }
+    if let Some(unique) = symbol.strip_prefix("sym:") {
+        let (_, description) = unique.split_once(':')?;
+        return Some(format!("Symbol({description})"));
+    }
+    let known = [
+        "iterator",
+        "asyncIterator",
+        "dispose",
+        "asyncDispose",
+        "toStringTag",
+        "toPrimitive",
+        "hasInstance",
+    ];
+    (known.contains(&symbol)).then(|| format!("Symbol(Symbol.{symbol})"))
+}
+
+/// The member's own name in `name`, that of a function (`Class.method`).
+pub fn own_part(name: &str) -> &str {
+    // (The description of a symbol may have dots.)
+    let before = name.find(SYMBOL).unwrap_or(name.len());
+    name[..before]
+        .rfind('.')
+        .map_or(name, |dot| &name[dot + 1..])
+}
+
+/// Whether the key of the property named `name` is a symbol: not listed by
+/// `Object.keys`, `for...in` and `JSON.stringify`.
+pub fn is_symbol(name: &str) -> bool {
+    name.starts_with(SYMBOL) && symbol_of(name).is_some()
+}
+
+/// The number property name `name` is when it is an array index (`"0"`,
+/// `"12"`).
+pub fn array_index(name: &str) -> Option<u32> {
+    let digits = name.as_bytes();
+    let canonical = matches!(digits, [b'0'] | [b'1'..=b'9', ..]) && digits.len() <= 10;
+    let index = canonical.then(|| name.parse::<u32>().ok())??;
+    (index != u32::MAX).then_some(index)
+}
+
+/// Puts `props` into the order of an object's properties, given that in
+/// which they were added: first those whose names are array indices, by
+/// number.
+pub fn sort_index_names<T>(props: &mut [T], name: impl Fn(&T) -> Option<u32>) {
+    if props.iter().any(|p| name(p).is_some()) {
+        props.sort_by_key(|p| name(p).map_or((true, 0), |i| (false, i)));
+    }
 }

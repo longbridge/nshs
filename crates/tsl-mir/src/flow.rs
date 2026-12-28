@@ -53,7 +53,7 @@ use tsl_diagnostics::map::{HashMap, HashSet};
 use self::{
     members::{member_names, Families},
     narrow::{tests, Narrow},
-    resolve::{same_code, New},
+    resolve::{same_called, same_code, New},
     sets::{Set, Sets},
     solve::{boxes, gets, reads_ahead},
     types::{arrays_of, tuple_classes, Types},
@@ -179,6 +179,9 @@ struct Flow<'p> {
     fields: Vec<Vec<(Cell, u32)>>,
     /// By function, the first one with the same code ([`same_code`]).
     same_code: Vec<u32>,
+    /// Those that also take the same arguments and give the same result
+    /// when called through `any` ([`same_called`]).
+    same_called: Vec<u32>,
     /// By function, the field it gives ([`gets`]).
     gets: Vec<Option<(u32, ElemKind)>>,
     /// Property names, by index.
@@ -215,6 +218,8 @@ struct Flow<'p> {
     /// By the array type of the site, what is written to elements of unknown
     /// arrays.
     elem_strays: HashMap<u32, Set>,
+    /// What is written to elements of unknown arrays through an `any`.
+    any_strays: Set,
     /// By array type, whether a cast of an unknown value may give it to
     /// arrays of another type.
     cast_arrays: Vec<bool>,
@@ -286,6 +291,7 @@ impl<'p> Flow<'p> {
             places: Vec::new(),
             fields: vec![Vec::new(); prog.classes.len()],
             same_code: (0..prog.funcs.len() as u32).collect(),
+            same_called: (0..prog.funcs.len() as u32).collect(),
             gets: gets(prog),
             tests: tests(prog),
             names: HashMap::default(),
@@ -304,6 +310,7 @@ impl<'p> Flow<'p> {
             strays: HashMap::default(),
             ctor_strays: HashSet::default(),
             elem_strays: HashMap::default(),
+            any_strays: Sets::EMPTY,
             cast_arrays: vec![false; prog.array_types.len()],
             casts_run: HashSet::default(),
             arrays_of: arrays_of(prog),
@@ -349,11 +356,8 @@ impl<'p> Flow<'p> {
         }
         let mut made: Vec<u32> = Vec::new();
         for (c, layout) in prog.classes.iter().enumerate() {
-            let plain = matches!(
-                layout.kind,
-                ClassKind::Plain | ClassKind::ObjectLiteral | ClassKind::Map | ClassKind::Set
-            );
-            if !plain {
+            let kind = layout.kind;
+            if !kind.is_plain() && !matches!(kind, ClassKind::Map | ClassKind::Set) {
                 made.push(c as u32);
             }
         }
@@ -387,6 +391,7 @@ pub fn resolve_flows(prog: &mut Program, roots: &[FuncId]) -> usize {
     let mut flow = Flow::new(prog, roots);
     flow.run();
     flow.same_code = same_code(prog, &mut flow);
+    flow.same_called = same_called(prog, &flow.same_code);
     let mut changes: Vec<(u32, u32, u32, New)> = Vec::new();
     // Where blocks end.
     let mut cuts: HashMap<(u32, u32), u32> = HashMap::default();

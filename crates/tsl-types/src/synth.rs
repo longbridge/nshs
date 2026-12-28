@@ -168,22 +168,13 @@ pub(crate) fn return_call(call: hir::Expr, ret: Ty) -> Vec<hir::Stmt> {
     }
 }
 
-/// [`return_call`] with a call whose result, of another type, is one of
-/// type `ret` with the same representation.
-pub(crate) fn return_call_as(mut call: hir::Expr, ret: Ty) -> Vec<hir::Stmt> {
-    if ret != Ty::Void {
-        call.ty = ret;
-    }
-    return_call(call, ret)
-}
-
 impl Checker<'_> {
     /// Adds a function the checker built.
     pub(crate) fn push_synth_func(&mut self, f: SynthFunc) -> FuncId {
         let id = FuncId(self.funcs.len() as u32);
         self.funcs.push(FuncInfo {
             name: f.name,
-            source: FuncSource::Abstract,
+            source: FuncSource::Synthesized,
             params: f.params,
             ret: f.ret,
             state: CheckState::Done,

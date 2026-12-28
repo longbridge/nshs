@@ -54,6 +54,17 @@ pub(crate) enum Mode {
     AsyncGen,
 }
 
+impl Mode {
+    /// What a message calls such a function.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Mode::Gen => "generator function",
+            Mode::Async => "async function",
+            Mode::AsyncGen => "async generator function",
+        }
+    }
+}
+
 /// Generator resume checks for `gen.return(v)`, `gen.__close()`, and
 /// `gen.throw(e)`.
 #[derive(Clone)]

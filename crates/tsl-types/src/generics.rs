@@ -14,6 +14,7 @@ use tsl_syntax::ast;
 
 use crate::{
     class::{ClassInfo, ResolveState},
+    closure::Context,
     hir_build::error_expr,
     iface::IfaceInfo,
     Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
@@ -71,6 +72,15 @@ pub(crate) fn shown_name(name: String) -> String {
     out
 }
 
+/// The members of a function: its call signature.
+fn function_members(ty: Ty) -> Option<crate::iface::Members> {
+    ty.signature()?;
+    Some(crate::iface::Members {
+        fields: vec![(ast::CALL_MEMBER.to_string(), ty, true)],
+        ..Default::default()
+    })
+}
+
 impl Checker<'_> {
     /// Looks up a type parameter binding.
     pub(crate) fn type_param(&self, name: &str) -> Option<Ty> {
@@ -78,6 +88,7 @@ impl Checker<'_> {
             .iter()
             .rev()
             .find_map(|env| env.get(name).copied())
+            .or_else(|| self.typeof_params.get(name).copied())
     }
 
     /// Runs `f` with type parameters bound.
@@ -166,6 +177,12 @@ impl Checker<'_> {
 
     /// Whether a type argument satisfies a constraint.
     fn satisfies(&mut self, t: Ty, bound: Ty) -> bool {
+        // (A class named in a type alias: its base and members.)
+        if let Some(class) = self.class_index(t) {
+            if self.classes[class].state == crate::class::ResolveState::Pending {
+                self.resolve_class(class);
+            }
+        }
         // `T extends object`: objects, arrays and functions.
         if bound == Ty::AnyObject {
             return t == Ty::AnyObject || self.is_non_primitive(t);
@@ -175,10 +192,20 @@ impl Checker<'_> {
         if bound.is_union() && !t.is_union() {
             return bound.members().into_iter().any(|b| self.satisfies(t, b));
         }
-        if bound.elem().is_some_and(|e| e == Ty::Unknown)
+        if bound.elem().is_some_and(Ty::is_dynamic)
             && (t.elem().is_some() || crate::typeops::tuple_elems(t).is_some())
         {
             return true;
+        }
+        // An object for a dictionary: each of its properties (`{ a: [string] }`
+        // for `Record<string, unknown[]>`).
+        if let (Some(value), None) = (bound.dict_value(), t.dict_value()) {
+            if t.is_structural() {
+                if let Some(fields) = self.fields_of(t) {
+                    return (fields.into_iter())
+                        .all(|(_, f)| f == value || self.satisfies(f, value));
+                }
+            }
         }
         // A tuple for an array of a supertype of its elements (`["a", "c"]
         // as const` for `readonly (keyof T)[]`).
@@ -193,11 +220,13 @@ impl Checker<'_> {
             }
         }
         t == bound
+            || t == Ty::Any
             || t.within(bound)
             || bound == Ty::Error
             || t.widens_to(bound)
             || self.upcasts_to(t, bound)
             || self.structural_mismatch(t, bound) == Some(None)
+            || self.function_extends(t, bound)
     }
 
     /// Maximum generic monomorphization chain/nesting depth before reporting
@@ -314,6 +343,79 @@ impl Checker<'_> {
         self.infer_call_inner(ctx, sig, None, type_args, args, span)
     }
 
+    /// Infers from a generic function given with its own arguments
+    /// (`component(Segmented, props)` for `<P, R>(c: (props: P) => R, props:
+    /// P)`): the types of its parameters as in the call `Segmented(props)`.
+    /// (TypeScript infers so for the JSX element the call stands for.)
+    fn infer_applied(
+        &mut self,
+        ctx: &mut FnCtx,
+        sig: &GenericSig<'_>,
+        args: &[ast::Expr],
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+        span: Span,
+    ) {
+        fn variable<'t>(te: &'t ast::TypeExpr, vars: &HashSet<String>) -> Option<&'t String> {
+            match te {
+                ast::TypeExpr::Named(id) if vars.contains(&id.name) => Some(&id.name),
+                _ => None,
+            }
+        }
+        for (i, a) in args.iter().enumerate() {
+            let (Some(ast::TypeExpr::Func { params, .. }), ast::ExprKind::Ident(id)) =
+                (self.arg_type_expr(sig.params, i), &a.kind)
+            else {
+                continue;
+            };
+            let given: Option<Vec<(&String, ast::Expr)>> = params
+                .iter()
+                .map(|p| {
+                    let name = variable(p, vars).filter(|n| !bindings.contains_key(*n))?;
+                    let of = |j: &usize| {
+                        let te = self.arg_type_expr(sig.params, *j);
+                        te.and_then(|te| variable(te, vars)) == Some(name)
+                    };
+                    let j = (0..args.len()).find(of)?;
+                    Some((name, args[j].clone()))
+                })
+                .collect();
+            let Some(given) = given.filter(|g| !g.is_empty()) else {
+                continue;
+            };
+            let Some(Binding::Func(func)) = self.resolve_name(ctx, &id.name) else {
+                continue;
+            };
+            let FuncSource::Function(item) = self.funcs[func.0 as usize].source else {
+                continue;
+            };
+            let module = self.module;
+            let ast::Item::Function(decl) = &module.items[item] else {
+                continue;
+            };
+            if decl.type_params.is_empty() || !decl.overloads.is_empty() {
+                continue;
+            }
+            let applied = GenericSig {
+                type_params: &decl.type_params,
+                params: &decl.params,
+                ret: decl.ret.as_ref(),
+                outer: Vec::new(),
+                ns: self.item_ns(item),
+            };
+            let (names, own): (Vec<&String>, Vec<ast::Expr>) = given.into_iter().unzip();
+            let (instance, _) = self.speculate(|c| {
+                let (tys, _) = c.infer_call(ctx, &applied, &[], &own, span)?;
+                c.instantiate_fn(func, tys, span)
+            });
+            let Some(instance) = instance else { continue };
+            let types = &self.funcs[instance.0 as usize].params;
+            for (name, &ty) in names.into_iter().zip(types) {
+                bindings.entry(name.clone()).or_insert(ty);
+            }
+        }
+    }
+
     /// Like [`Self::infer_call`], when parameter 0 has already been checked
     /// to `first_ty` and `rest` corresponds to parameters `1..`.
     pub(crate) fn infer_call_with_first(
@@ -337,6 +439,21 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        // (`xs.every(Number.isFinite)`: a function of a namespace by its
+        // name, as one of the module is.)
+        let mut named: Vec<ast::Expr> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if !matches!(a.kind, ast::ExprKind::Member { .. }) {
+                continue;
+            }
+            if let Some(name) = self.ns_rewrite(ctx, a) {
+                if named.is_empty() {
+                    named = args.to_vec();
+                }
+                named[i] = name;
+            }
+        }
+        let args = if named.is_empty() { args } else { &named };
         let mut expected_full = None;
         let expected = match self.call_expected {
             Some((s, t)) if s == span => {
@@ -400,8 +517,16 @@ impl Checker<'_> {
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        let mut bindings = HashMap::default();
-        let vars: HashSet<String> = param_names.iter().cloned().collect();
+        // (Those of the code around a local function are known.)
+        let implicit = sig.type_params.iter().filter(|p| p.implicit);
+        let mut bindings: HashMap<String, Ty> = implicit
+            .filter_map(|p| Some((p.name.name.clone(), self.type_param(&p.name.name)?)))
+            .collect();
+        let vars: HashSet<String> = param_names
+            .iter()
+            .filter(|n| !bindings.contains_key(*n))
+            .cloned()
+            .collect();
         let offset = if let Some(ft) = first_ty {
             if let Some(p0) = self.arg_type_expr(sig.params, 0) {
                 self.with_ns(sig.ns.clone(), |this| {
@@ -527,6 +652,9 @@ impl Checker<'_> {
                 }
             }
         }
+        if first_ty.is_none() {
+            self.infer_applied(ctx, sig, args, &vars, &mut bindings, span);
+        }
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
         let mut fn_retry: Vec<usize> = Vec::new();
         // A rest parameter whose type is a type parameter (`...args: T`
@@ -561,6 +689,20 @@ impl Checker<'_> {
                 }
             }
         }
+        // One whose type the others decide (`...args: Events[K]`): checked
+        // once it is known.
+        let decided = |t: &ast::TypeExpr| match t {
+            ast::TypeExpr::Index { .. } => true,
+            ast::TypeExpr::Generic { name, .. } => {
+                matches!(name.name.as_str(), "Parameters" | "ConstructorParameters")
+            }
+            _ => false,
+        };
+        if let Some(p) = sig.params.last().filter(|p| p.rest) {
+            if p.ty.as_ref().is_some_and(decided) {
+                rest_tuple_from = (sig.params.len() - 1).saturating_sub(offset);
+            }
+        }
         // Lambdas and generic functions passed as values are checked after
         // the other arguments, with the parameter types inferred so far.
         // So are object literals for parameters whose types use them, to be
@@ -576,12 +718,14 @@ impl Checker<'_> {
                 .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default())),
             // (An empty array: typed by the type parameters the others or
             // the expected type give, `Promise.resolve([])` for
-            // `Promise<number[]>`; only with an expected type.)
-            ast::ExprKind::Array(items) if items.is_empty() && expected.is_some() => this
+            // `Promise<number[]>`.)
+            ast::ExprKind::Array(items) if items.is_empty() => this
                 .arg_type_expr(sig.params, i + offset)
                 .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default())),
             _ => false,
         };
+        // Generic functions that are objects: as those `deferred`.
+        let mut generic_values: HashMap<usize, hir::Expr> = HashMap::default();
         for (i, a) in args.iter().enumerate() {
             if i >= rest_tuple_from || deferred(self, ctx, a, i) {
                 continue;
@@ -668,6 +812,10 @@ impl Checker<'_> {
                     && deep_tuple(te)
                     && matches!(a.kind, ast::ExprKind::Call { .. } | ast::ExprKind::Array(_))
             }) {
+                let ns = Some(sig.ns.clone());
+                if self.unify_tuples(ctx, te, a, ns, &vars, &mut bindings) {
+                    continue;
+                }
                 // (A callback's array literal is the tuple: `[g.id, g.label]`
                 // is `[string, string]`, not `string[]`.)
                 self.tuple_ret_hint = tuple_len(te);
@@ -688,6 +836,8 @@ impl Checker<'_> {
                         this.with_type_env(&sig.outer, |this| this.resolve_type(te))
                     });
                     let t = match sig.params.get(i + offset) {
+                        // (`x?: T` also takes `undefined`.)
+                        Some(p) if p.optional && t != Ty::Error => Ty::union([t, Ty::Undefined]),
                         Some(p) if !p.rest => self.maybe_undefined(ctx, p, t, a, None).unwrap_or(t),
                         _ => t,
                     };
@@ -724,10 +874,14 @@ impl Checker<'_> {
                             .iter()
                             .find(|p| p.name.name == id.name)
                             .and_then(|p| p.constraint.as_ref())
-                            .filter(|c| !mentions_unbound(c, &vars, &HashMap::default()))
+                            .filter(|c| !mentions_unbound(c, &vars, &bindings))
                             .map(|c| {
+                                // (`K extends keyof T`, `T` known from the
+                                // arguments before.)
+                                let mut env = sig.outer.clone();
+                                env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
                                 self.with_ns(sig.ns.clone(), |this| {
-                                    this.with_type_env(&sig.outer, |this| this.resolve_type(c))
+                                    this.with_type_env(&env, |this| this.resolve_type(c))
                                 })
                             })
                             .filter(|t| t.members().iter().all(|m| m.is_literal())),
@@ -793,7 +947,23 @@ impl Checker<'_> {
                             }),
                         _ => false,
                     } || keyof_unbound;
-                    if literal_array {
+                    // (A literal for a union that has literals, `((item: T)
+                    // => K) | "index"`: of its own type. So is one for a
+                    // `K extends keyof T` whose keys are any `string`, a
+                    // class's, or that is given before the `T`.)
+                    let literal_member = match (param_te, &a.kind) {
+                        (Some(ast::TypeExpr::Union(members, _)), ast::ExprKind::Str(_)) => members
+                            .iter()
+                            .any(|m| matches!(m, ast::TypeExpr::Literal(..))),
+                        (Some(ast::TypeExpr::Named(id)), ast::ExprKind::Str(_)) => {
+                            literal_bound.is_none()
+                                && (sig.type_params.iter())
+                                    .filter(|p| p.name.name == id.name)
+                                    .any(|p| matches!(p.constraint, Some(ast::TypeExpr::KeyOf(..))))
+                        }
+                        _ => false,
+                    };
+                    if literal_array || literal_member {
                         self.infer_literals = true;
                         let e = self.check_expr(ctx, a, None);
                         self.infer_literals = false;
@@ -817,26 +987,26 @@ impl Checker<'_> {
                     }
                 }
             };
-            let mut e = e;
+            let mut e = self.storable(e);
+            let is_function = matches!(param_te, Some(ast::TypeExpr::Func { .. }));
+            let generic =
+                self.is_generic_function_type(e.ty) || self.generic_function(e.ty).is_some();
+            if is_function && generic {
+                generic_values.insert(i, e);
+                continue;
+            }
             if let Some(p) = param_te {
                 self.with_ns(sig.ns.clone(), |this| {
                     this.unify_te(p, e.ty, &vars, &mut bindings)
                 });
                 // A function with fewer parameters than the callback type
                 // (`xs.map(show)`): adapted once the types are known.
-                // (also a namespace member `N.f`, as its qualified name).
-                let named = match &a.kind {
-                    ast::ExprKind::Member { .. } => self.ns_rewrite(ctx, a),
-                    _ => None,
-                };
-                if let ast::ExprKind::Ident(id) = &named.as_ref().unwrap_or(a).kind {
-                    let fewer = |t: Ty, n: usize| t.signature().is_some_and(|(ps, _)| ps.len() < n);
-                    if let Some((ps, Some(r))) = self.with_ns(sig.ns.clone(), |this| {
+                if e.ty.signature().is_some() && !matches!(a.kind, ast::ExprKind::Lambda(_)) {
+                    let context = self.with_ns(sig.ns.clone(), |this| {
                         this.partial_signature(p, &vars, &bindings, &sig.outer)
-                    }) {
-                        if fewer(e.ty, ps.len()) {
-                            e = self.fewer_params(ctx, id, e, Some(Ty::func(ps, r)));
-                        }
+                    });
+                    if let Some(t) = context.and_then(|c| c.function()) {
+                        e = self.as_callback(e, Some(t));
                     }
                 }
             }
@@ -876,7 +1046,8 @@ impl Checker<'_> {
         // (The type parameters the lambdas' results give, below.)
         let bound_before: HashSet<String> = bindings.keys().cloned().collect();
         for (i, a) in args.iter().enumerate() {
-            if i >= rest_tuple_from || !deferred(self, ctx, a, i) {
+            let generic_value = generic_values.remove(&i);
+            if i >= rest_tuple_from || generic_value.is_none() && !deferred(self, ctx, a, i) {
                 continue;
             }
             if let (ast::ExprKind::Array(items), Some(te)) =
@@ -1005,9 +1176,9 @@ impl Checker<'_> {
             // A lambda checked with the contextual types when they fit it
             // (otherwise the mismatch is reported where the result is
             // used, as without them).
-            if let (ast::ExprKind::Lambda(lam), Some((ps, r))) = (&a.kind, in_context.clone()) {
+            if let (ast::ExprKind::Lambda(lam), Some(context)) = (&a.kind, in_context.clone()) {
                 if in_context != plain {
-                    let (e, diags) = self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r));
+                    let (e, diags) = self.speculate(|c| c.check_lambda_in(ctx, lam, Some(context)));
                     count_outcome("lambda in context", &diags);
                     // (Warnings do not make it unfit: they are the kept
                     // lambda's.)
@@ -1027,23 +1198,23 @@ impl Checker<'_> {
             let e = match (&a.kind, plain) {
                 // Parameter types not all known yet: checked for inference
                 // only, and again once the type arguments are known.
-                (ast::ExprKind::Lambda(lam), Some((ps, r))) if unbound => {
+                (ast::ExprKind::Lambda(lam), Some(context)) if unbound => {
                     retry.push(i);
-                    let (e, d) = self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r));
+                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, Some(context)));
                     count_outcome("lambda trial", &d);
                     if !d.has_errors() {
                         tried.insert(i, (e.clone(), d));
                     }
                     e
                 }
-                (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
-                    self.check_lambda_with(ctx, lam, Some(ps), r)
+                (ast::ExprKind::Lambda(lam), Some(context)) => {
+                    self.check_lambda_in(ctx, lam, Some(context))
                 }
                 // No context yet: checked for inference only, and again
                 // once the type arguments are known.
                 (ast::ExprKind::Lambda(lam), None) => {
                     retry.push(i);
-                    let (e, d) = self.speculate(|c| c.check_lambda_with(ctx, lam, None, None));
+                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, None));
                     count_outcome("lambda trial without context", &d);
                     if !d.has_errors() {
                         tried.insert(i, (e.clone(), d));
@@ -1053,8 +1224,12 @@ impl Checker<'_> {
                 // A generic function: instantiated for the known parameter
                 // types (an unknown return type does not constrain it).
                 (_, expected) => {
-                    let t = expected.map(|(ps, r)| Ty::func(ps, r.unwrap_or(Ty::Error)));
-                    self.check_expr(ctx, a, t)
+                    let t = expected
+                        .map(|c| Ty::func_rest(c.params, c.ret.unwrap_or(Ty::Error), c.rest));
+                    match generic_value {
+                        Some(e) => self.function_of(e.clone(), t).unwrap_or(e),
+                        None => self.check_expr(ctx, a, t),
+                    }
                 }
             };
             if let Some(p) = self.arg_type_expr(sig.params, i + offset) {
@@ -1175,7 +1350,7 @@ impl Checker<'_> {
             }
         }
         for i in fn_retry {
-            let (ast::ExprKind::Ident(id), Some(e)) = (&args[i].kind, checked[i].clone()) else {
+            let (ast::ExprKind::Ident(_), Some(e)) = (&args[i].kind, checked[i].clone()) else {
                 continue;
             };
             if e.ty.signature().is_none() {
@@ -1188,7 +1363,7 @@ impl Checker<'_> {
                     this.with_type_env(&env, |this| this.resolve_type(t))
                 })
             });
-            checked[i] = Some(self.fewer_params(ctx, id, e, want));
+            checked[i] = Some(self.as_callback(e, want));
         }
         for i in retry {
             let ast::ExprKind::Lambda(lam) = &args[i].kind else {
@@ -1203,16 +1378,24 @@ impl Checker<'_> {
                         this.with_type_env(&env, |this| this.resolve_type(t))
                     })
                 })
-                .and_then(|t| t.non_null().signature())
-                .map(|(ps, r)| (ps, Some(r)));
+                .and_then(|t| {
+                    let sig = crate::signature::Signature::of(t.non_null())?;
+                    Some(Context {
+                        params: sig.params,
+                        rest: sig.rest,
+                        ret: Some(sig.ret),
+                    })
+                });
             // The trial for inference when it had the signature now known,
             // and no error to report: checking again would give the same
             // function (an instance of the lambda each time, and of the
             // lambdas in it, the nested ones as many times as they nest).
-            if let (Some((e, warnings)), Some((ps, Some(r)))) = (tried.remove(&i), &sig_now) {
+            let context = sig_now.as_ref();
+            let sig = context.and_then(|c| Some((&c.params, c.ret?)));
+            if let (Some((e, warnings)), Some((ps, r))) = (tried.remove(&i), sig) {
                 let same =
                     e.ty.signature()
-                        .is_some_and(|(eps, er)| eps == *ps && er == *r);
+                        .is_some_and(|(eps, er)| eps == *ps && er == r);
                 tsl_diagnostics::timing::add(
                     if same {
                         "lambda retry: reused"
@@ -1223,17 +1406,14 @@ impl Checker<'_> {
                 );
                 if same {
                     self.diags.extend(warnings);
-                    if lam.ret.is_none() && *r == Ty::Void {
+                    if lam.ret.is_none() && r == Ty::Void {
                         self.contextual_void.insert(lam.span);
                     }
                     checked[i] = Some(e);
                     continue;
                 }
             }
-            checked[i] = Some(match sig_now {
-                Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
-                None => self.check_lambda_with(ctx, lam, None, None),
-            });
+            checked[i] = Some(self.check_lambda_in(ctx, lam, sig_now));
         }
         Some((tys, checked))
     }
@@ -1271,12 +1451,12 @@ impl Checker<'_> {
         let mut out: Vec<hir::Expr> = checked
             .into_iter()
             .enumerate()
-            .map(|(i, e)| {
-                let e = e.expect("checked argument");
-                match params.get(i) {
-                    Some(&t) => self.coerce(e, t),
-                    None => e,
-                }
+            .map(|(i, e)| match (e, params.get(i)) {
+                (Some(e), Some(&t)) => self.coerce(e, t),
+                (Some(e), None) => e,
+                // (Left for when the type parameters are known.)
+                (None, Some(&t)) => self.check_expr_coerce(ctx, &args[i], t),
+                (None, None) => self.check_expr(ctx, &args[i], None),
             })
             .collect();
         if optional_tail {
@@ -1369,6 +1549,39 @@ impl Checker<'_> {
         }
     }
 
+    /// The declaration of function `template`.
+    pub(crate) fn function_generic(&self, template: FuncId) -> Option<&ast::FnDecl> {
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            return None;
+        };
+        match &self.module.items[item] {
+            ast::Item::Function(decl) => Some(decl),
+            _ => None,
+        }
+    }
+
+    /// The namespace function `f` is declared in.
+    pub(crate) fn function_ns(&self, f: FuncId) -> String {
+        match self.funcs[f.0 as usize].source {
+            FuncSource::Function(item) => self.item_ns(item),
+            _ => String::new(),
+        }
+    }
+
+    /// The type parameters in scope and what they are.
+    pub(crate) fn type_params_in_scope(&self) -> Vec<(String, Ty)> {
+        let mut out: Vec<(String, Ty)> = Vec::new();
+        for env in self.type_env.iter().rev() {
+            for (name, ty) in env {
+                if !out.iter().any(|p| p.0 == *name) {
+                    out.push((name.clone(), *ty));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// Generic function `template` used as a value: an instance for the
     /// explicit type arguments, or for those inferred from the expected
     /// function type (or the defaults).
@@ -1379,6 +1592,9 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        if expected.is_some_and(|t| self.is_generic_function_type(t.non_null())) {
+            return self.named_function_value(template, span);
+        }
         let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
             unreachable!()
         };
@@ -1410,24 +1626,25 @@ impl Checker<'_> {
                 match bindings.get(&p.name.name) {
                     Some(&t) => tys.push(t),
                     None if p.default.is_some() => break,
-                    None => {
-                        self.diags.push(
-                            Diagnostic::error(
-                                codes::CANNOT_INFER,
-                                format!(
-                                    "cannot infer the type argument `{}` of `{}`",
-                                    p.name.name, decl.name.name
-                                ),
-                            )
-                            .with_span(span)
-                            .with_help(format!(
-                                "write the type arguments explicitly: `{}<...>`, or give the \
-                                 value a function type",
-                                decl.name.name
-                            )),
-                        );
-                        return error_expr(span);
+                    // (As an `any`: whatever its constraint allows.)
+                    None if matches!(expected, Some(Ty::Any | Ty::Unknown)) => {
+                        let env: Vec<(String, Ty)> = (decl.type_params.iter())
+                            .zip(&tys)
+                            .map(|(p, &t)| (p.name.name.clone(), t))
+                            .collect();
+                        let ns = self.item_ns(item);
+                        let t = self.with_ns(ns, |this| this.uninferred(&env, p));
+                        tys.push(t);
                     }
+                    // (As `typeof f`.)
+                    None => match self.typeof_generic_instance(template, span) {
+                        Some(f) => {
+                            let value = self.function_value(Binding::Func(f), span);
+                            self.any_instances.insert(value.ty);
+                            return value;
+                        }
+                        None => return error_expr(span),
+                    },
                 }
             }
             tys
@@ -1441,6 +1658,108 @@ impl Checker<'_> {
         self.function_value(Binding::Func(func), span)
     }
 
+    /// Generic class `template` used as a value without type arguments
+    /// (`const C = Box`): its instance for its type parameters' constraints
+    /// (or `any`).
+    pub(crate) fn typeof_class_instance(&mut self, template: usize, span: Span) -> Option<usize> {
+        let mut env: Vec<(String, Ty)> = Vec::new();
+        for p in &self.class_decl(template).type_params {
+            let e = env.clone();
+            let t = self.with_ns(self.class_ns(template), |this| {
+                this.with_type_env(&e, |this| match (&p.default, &p.constraint) {
+                    (Some(t), _) | (None, Some(t)) => this.resolve_type(t),
+                    (None, None) => Ty::Any,
+                })
+            });
+            env.push((p.name.name.clone(), t));
+        }
+        let args = env.into_iter().map(|(_, t)| t).collect();
+        self.instantiate_class(template, args, span)
+    }
+
+    /// The type arguments of a generic function or method used as a value
+    /// where `expected` is: those a function type gives, else as when they
+    /// cannot be inferred.
+    pub(crate) fn value_type_args(&mut self, sig: &GenericSig, expected: Option<Ty>) -> Vec<Ty> {
+        let vars = (sig.type_params.iter())
+            .map(|p| p.name.name.clone())
+            .collect();
+        let mut bindings = HashMap::default();
+        let mut env = sig.outer.clone();
+        self.with_ns(sig.ns.clone(), |this| {
+            if let Some((params, ret)) = expected.and_then(|t| t.non_null().signature()) {
+                this.with_type_env(&sig.outer, |this| {
+                    let given = (sig.params.iter().map(|p| p.ty.as_ref())).zip(params);
+                    for (te, t) in given.chain([(sig.ret, ret)]) {
+                        if let Some(te) = te {
+                            this.unify_te(te, t, &vars, &mut bindings);
+                        }
+                    }
+                });
+            }
+            let mut tys = Vec::new();
+            for p in sig.type_params {
+                let t = match (bindings.get(&p.name.name), &p.default) {
+                    (Some(&t), _) => t,
+                    (None, Some(d)) => this.with_type_env(&env, |this| this.resolve_type(d)),
+                    (None, None) => this.uninferred(&env, p),
+                };
+                env.push((p.name.name.clone(), t));
+                tys.push(t);
+            }
+            tys
+        })
+    }
+
+    /// The parameters (type, whether it may be left out) of `sig`, a method of
+    /// built-in values with the parameter `this`, for `recv` and as the
+    /// function type expected has them (else of the constraints of its type
+    /// parameters).
+    pub(crate) fn proto_value_signature(
+        &mut self,
+        sig: &GenericSig,
+        recv: Ty,
+        expected: Option<Ty>,
+    ) -> Option<Vec<(Ty, bool)>> {
+        let (this, params) = sig.params.split_first()?;
+        let vars = (sig.type_params.iter())
+            .map(|p| p.name.name.clone())
+            .collect();
+        let mut bindings = HashMap::default();
+        self.with_ns(sig.ns.clone(), |c| {
+            c.unify_te(this.ty.as_ref()?, recv, &vars, &mut bindings);
+            if let Some((given, ret)) = expected.and_then(|t| t.non_null().signature()) {
+                let given = params.iter().map(|p| p.ty.as_ref()).zip(given);
+                for (te, t) in given.chain([(sig.ret, ret)]) {
+                    if let Some(te) = te {
+                        c.unify_te(te, t, &vars, &mut bindings);
+                    }
+                }
+            }
+            let mut env = Vec::new();
+            for p in sig.type_params {
+                let t = match (bindings.get(&p.name.name), &p.default) {
+                    (Some(&t), _) => t,
+                    (None, Some(d)) => c.with_type_env(&env, |c| c.resolve_type(d)),
+                    // (As what a call without types infers.)
+                    (None, None) if p.constraint.is_none() => Ty::Any,
+                    (None, None) => c.uninferred(&env, p),
+                };
+                env.push((p.name.name.clone(), t));
+            }
+            c.with_type_env(&env, |c| {
+                let mut tys = Vec::new();
+                for p in params {
+                    tys.push((
+                        c.resolve_type(p.ty.as_ref()?),
+                        p.optional || p.default.is_some(),
+                    ));
+                }
+                Some(tys)
+            })
+        })
+    }
+
     /// The parameter types (and return type, if known) of a function type
     /// annotation whose parameters are all bound.
     fn partial_signature(
@@ -1449,9 +1768,40 @@ impl Checker<'_> {
         vars: &HashSet<String>,
         bindings: &HashMap<String, Ty>,
         outer: &[(String, Ty)],
-    ) -> Option<(Vec<Ty>, Option<Ty>)> {
-        let ast::TypeExpr::Func { params, ret, .. } = te else {
-            return None;
+    ) -> Option<Context> {
+        let (params, ret, rest) = match te {
+            ast::TypeExpr::Func {
+                params, ret, rest, ..
+            } => (params, ret, *rest),
+            // (`((item: T) => K) | "index"`: a function is of its only
+            // function type.)
+            ast::TypeExpr::Union(members, _) => {
+                let mut funcs = members.iter().filter_map(|m| match m {
+                    ast::TypeExpr::Func {
+                        params, ret, rest, ..
+                    } => Some((params, ret, *rest)),
+                    _ => None,
+                });
+                let only = funcs.next()?;
+                if funcs.next().is_some() {
+                    return None;
+                }
+                only
+            }
+            // (Of generic functions: for any type arguments.)
+            ast::TypeExpr::Object(..) if !mentions_unbound(te, vars, bindings) => {
+                let mut env: Vec<(String, Ty)> = outer.to_vec();
+                env.extend(bindings.iter().map(|(k, v)| (k.clone(), *v)));
+                let ty = self.with_type_env(&env, |this| this.resolve_type(te));
+                let context = self.generic_context(ty)?;
+                let (params, ret) = context.signature()?;
+                return Some(Context {
+                    params,
+                    rest: context.has_rest(),
+                    ret: Some(ret),
+                });
+            }
+            _ => return None,
         };
         let mut env: Vec<(String, Ty)> = outer.to_vec();
         env.extend(bindings.iter().map(|(k, v)| (k.clone(), *v)));
@@ -1462,12 +1812,17 @@ impl Checker<'_> {
             }
             ps.push(self.with_type_env(&env, |this| this.resolve_type(p)));
         }
+        let rest = rest && !self.spread_rest_tuple(params, &mut ps, &env);
         let r = if mentions_unbound(ret, vars, bindings) {
             None
         } else {
             Some(self.with_type_env(&env, |this| this.resolve_type(ret)))
         };
-        Some((ps, r))
+        Some(Context {
+            params: ps,
+            rest,
+            ret: r,
+        })
     }
 
     /// What the expected type of a call, `expected`, says of its return type
@@ -1519,6 +1874,20 @@ impl Checker<'_> {
                 return;
             }
         }
+        // (What may be missing, an `Options<T> | undefined` passed on as an
+        // `options?: Options<T>`, tells nothing more about an object type.)
+        let object = match te {
+            ast::TypeExpr::Generic { name, .. } => {
+                !matches!(self.type_get(&name.name), Some(Binding::Alias(_)))
+            }
+            ast::TypeExpr::Named(_) | ast::TypeExpr::Union(..) => false,
+            _ => ty.is_union(),
+        };
+        let ty = if object && ty.is_nullable() && !ty.is_nullish() {
+            ty.non_null()
+        } else {
+            ty
+        };
         match te {
             ast::TypeExpr::Named(id) if vars.contains(&id.name) => {
                 // `null` / `undefined` candidates join the others (as in
@@ -1649,8 +2018,25 @@ impl Checker<'_> {
                             None => rest.push(m),
                         }
                     }
-                    if let ([bare], false) = (&bare[..], rest.is_empty()) {
-                        self.unify_te(bare, Ty::union(rest), vars, bindings);
+                    match &bare[..] {
+                        [bare] if !rest.is_empty() => {
+                            self.unify_te(bare, Ty::union(rest), vars, bindings);
+                        }
+                        // (Without a bare one, `readonly T[] | Rows<T>`: an
+                        // object goes to the parts it may be of.)
+                        [] => {
+                            for m in rest {
+                                for p in &var_parts {
+                                    if matches!(
+                                        p,
+                                        ast::TypeExpr::Generic { .. } | ast::TypeExpr::Object(..)
+                                    ) {
+                                        self.unify_te(p, m, vars, bindings);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1718,7 +2104,7 @@ impl Checker<'_> {
             {
                 if let Some(val) = ty.dict_value() {
                     self.unify_te(&args[1], val, vars, bindings);
-                } else if let TyKind::Object(fields) = ty.kind() {
+                } else if let TyKind::Object(fields, _) = ty.kind() {
                     // An object type: its keys (as literals, as in
                     // TypeScript: `tokens({ a: 1 })` for `Record<K, V>`
                     // has `K` = `"a"`) and its values.
@@ -1734,18 +2120,26 @@ impl Checker<'_> {
                     }
                 }
             }
-            ast::TypeExpr::Func { params, ret, .. } => {
+            ast::TypeExpr::Func {
+                params, ret, rest, ..
+            } => {
                 // (A function with properties, `Signal<T>`: its function.)
-                let sig = ty.signature().or_else(|| {
+                let sig = crate::signature::Signature::of(ty).or_else(|| {
                     let m = self.members_of(ty)?;
                     let f = m.fields.iter().find(|f| f.0 == ast::CALL_MEMBER)?;
-                    f.1.signature()
+                    crate::signature::Signature::of(f.1)
                 });
-                if let Some((ps, r)) = sig {
-                    for (p, t) in params.iter().zip(ps) {
+                if let Some(sig) = sig {
+                    let fixed = params.len() - *rest as usize;
+                    for (p, &t) in params[..fixed].iter().zip(&sig.params) {
                         self.unify_te(p, t, vars, bindings);
                     }
-                    self.unify_te(ret, r, vars, bindings);
+                    if let (true, Some(p)) = (*rest, params.last()) {
+                        if let Some(t) = rest_type(&sig, fixed) {
+                            self.unify_te(p, t, vars, bindings);
+                        }
+                    }
+                    self.unify_te(ret, sig.ret, vars, bindings);
                 }
             }
             ast::TypeExpr::Ctor { params, ret, .. } => {
@@ -1773,9 +2167,9 @@ impl Checker<'_> {
                     for (a, t) in args.iter().zip(inst_args) {
                         self.unify_te(a, t, vars, bindings);
                     }
-                } else if let Some(Binding::Interface(i)) = self.module_get(&name.name) {
+                } else if let Some(Binding::Interface(i)) = self.type_get(&name.name) {
                     self.unify_iface_props(i, args, ty, vars, bindings);
-                } else if let Some(Binding::Alias(item)) = self.module_get(&name.name) {
+                } else if let Some(Binding::Alias(item)) = self.type_get(&name.name) {
                     // A generic alias (`Live<T>` = `T | (() => T)`): its
                     // body unified with its own parameters, whose types
                     // are then unified with the arguments.
@@ -1786,11 +2180,15 @@ impl Checker<'_> {
                         ..
                     } = &module.items[item]
                     {
-                        if type_params.len() == args.len() && !type_params.is_empty() {
+                        // (Not the type inside itself again.)
+                        let seen = self.unifying_aliases.contains(&(item, ty));
+                        if !seen && type_params.len() == args.len() && !type_params.is_empty() {
+                            self.unifying_aliases.push((item, ty));
                             let inner_vars: HashSet<String> =
                                 type_params.iter().map(|p| p.name.name.clone()).collect();
                             let mut inner = HashMap::default();
                             self.unify_te(body, ty, &inner_vars, &mut inner);
+                            self.unifying_aliases.pop();
                             for (p, a) in type_params.iter().zip(args) {
                                 if let Some(&t) = inner.get(&p.name.name) {
                                     self.unify_te(a, t, vars, bindings);
@@ -1810,7 +2208,7 @@ impl Checker<'_> {
                         match sig {
                             ast::MemberSig::Property { name, ty: pt, .. } => {
                                 // (A property read through a getter too, see
-                                // `accessor_names`.)
+                                // `crate::prescan`.)
                                 if let Some(t) = prop_read_type(&m, &name.name) {
                                     self.unify_te(pt, t, vars, bindings);
                                 }
@@ -1825,7 +2223,12 @@ impl Checker<'_> {
                                     self.unify_te(ret, c.ret, vars, bindings);
                                 }
                             }
-                            _ => {}
+                            ast::MemberSig::Method { .. } => {
+                                self.unify_method_sig(sig, &m, vars, bindings);
+                            }
+                            ast::MemberSig::Index(vt) => {
+                                self.unify_index_sig(vt, members, &m, vars, bindings);
+                            }
                         }
                     }
                 }
@@ -1844,6 +2247,72 @@ impl Checker<'_> {
             }
             None => Ty::Unknown,
         }
+    }
+
+    /// Unifies index signature `[key: string]: vt` of an interface or object
+    /// type of `sigs` with the properties of `m` it covers.
+    fn unify_index_sig(
+        &mut self,
+        vt: &ast::TypeExpr,
+        sigs: &[ast::MemberSig],
+        m: &crate::iface::Members,
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+    ) {
+        let declared = |n: &str| {
+            sigs.iter().any(|s| match s {
+                ast::MemberSig::Property { name, .. } | ast::MemberSig::Method { name, .. } => {
+                    name.name == n
+                }
+                _ => false,
+            })
+        };
+        let others = (m.fields.iter())
+            .filter(|f| !declared(&f.0))
+            .map(|f| f.1)
+            .chain(m.index);
+        for t in others.collect::<Vec<_>>() {
+            self.unify_te(vt, t, vars, bindings);
+        }
+    }
+
+    /// Unifies method `sig` of an interface or object type (nothing for its
+    /// other members, or a generic method) with the method of its name among
+    /// `m`: `at(index: number): T` with a class's `at(i: number): string`.
+    fn unify_method_sig(
+        &mut self,
+        sig: &ast::MemberSig,
+        m: &crate::iface::Members,
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+    ) {
+        let ast::MemberSig::Method {
+            name,
+            type_params,
+            params,
+            ret,
+        } = sig
+        else {
+            return;
+        };
+        if !type_params.is_empty() {
+            return;
+        }
+        let have = m
+            .methods
+            .iter()
+            .find(|x| x.0 == name.name)
+            .map(|x| (x.1.clone(), x.2))
+            .or_else(|| prop_read_type(m, &name.name)?.signature());
+        let Some((ps, r)) = have else {
+            return;
+        };
+        for (p, t) in params.iter().zip(ps) {
+            if let Some(pt) = &p.ty {
+                self.unify_te(pt, t, vars, bindings);
+            }
+        }
+        self.unify_te(ret, r, vars, bindings);
     }
 
     /// Unifies the generic interface `Template<args>` against `ty`, which
@@ -1865,6 +2334,7 @@ impl Checker<'_> {
         let Some(m) = self
             .members_of(ty)
             .or_else(|| self.class_members(ty).map(std::rc::Rc::new))
+            .or_else(|| function_members(ty).map(std::rc::Rc::new))
         else {
             return;
         };
@@ -1903,6 +2373,10 @@ impl Checker<'_> {
                             this.unify_te(pt, t, &params, &mut inner);
                         }
                     }
+                } else if let ast::MemberSig::Index(vt) = sig {
+                    this.unify_index_sig(vt, &sigs, &m, &params, &mut inner);
+                } else {
+                    this.unify_method_sig(sig, &m, &params, &mut inner);
                 }
             }
         });
@@ -1916,7 +2390,7 @@ impl Checker<'_> {
     /// If `ty` is an instance of the generic class or interface `name`,
     /// its type arguments.
     fn instance_args_of(&self, name: &str, ty: Ty) -> Option<Vec<Ty>> {
-        let template = match self.module_get(name)? {
+        let template = match self.type_get(name)? {
             Binding::Class(c) => c,
             Binding::Interface(i) => {
                 let info = &self.ifaces[self.iface_index(ty)?];
@@ -1924,6 +2398,13 @@ impl Checker<'_> {
                     return None;
                 }
                 return Some(info.type_args.iter().map(|(_, t)| *t).collect());
+            }
+            // (An object type that refers to itself, see `recursive_object`.)
+            Binding::Alias(item) => {
+                let idx = self.iface_index(ty)?;
+                let mut keys = self.recursive_aliases.iter();
+                let of = keys.find(|((i, _), k)| *i == item && **k == idx)?;
+                return Some(of.0 .1.clone());
             }
             _ => return None,
         };
@@ -1976,13 +2457,22 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             late_slots: Vec::new(),
             operators: Vec::new(),
+            index: None,
         });
         self.class_instances.insert((template, args), idx);
         let next_depth = self.inst_depth + 1;
         self.class_inst_depth.insert(idx, next_depth);
         self.at_inst_depth(next_depth, |this| {
             this.resolve_class(idx);
-            this.check_class_initializers(idx);
+            if this.has_captured_fields(idx) {
+                this.bind_instance_captures(idx, template);
+            } else {
+                this.check_class_initializers(idx);
+                if this.declared {
+                    this.settle_setters(Some(idx));
+                    this.settle_defaults(Some(idx));
+                }
+            }
             this.check_class_implements(idx);
         });
         Some(idx)
@@ -1999,65 +2489,17 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<Vec<Ty>> {
         let decl = self.class_decl(template);
-        let Some(ctor) = &decl.ctor else {
-            self.diags.push(
-                Diagnostic::error(
-                    codes::CANNOT_INFER,
-                    format!("cannot infer the type arguments of `{}`", decl.name.name),
-                )
-                .with_span(span)
-                .with_help(format!(
-                    "write them explicitly: `new {}<...>(...)`",
-                    decl.name.name
-                )),
-            );
-            return None;
-        };
         let vars: HashSet<String> = decl
             .type_params
             .iter()
+            .filter(|p| !p.implicit)
             .map(|p| p.name.name.clone())
             .collect();
         let mut bindings = HashMap::default();
-        // When the constructor has overloads, prefer inferring from the first
-        // overload matching the argument count before falling back to the
-        // implementation parameters.
-        let infer_params: Vec<Option<ast::TypeExpr>> = if !ctor.overloads.is_empty() {
-            ctor.overloads
-                .iter()
-                .find(|o| {
-                    let has_rest = o.params.last().is_some_and(|p| p.rest);
-                    let fixed = if has_rest {
-                        o.params.len().saturating_sub(1)
-                    } else {
-                        o.params.len()
-                    };
-                    let req = o
-                        .params
-                        .iter()
-                        .take(fixed)
-                        .filter(|p| !p.optional && p.default.is_none())
-                        .count();
-                    args.len() >= req && (has_rest || args.len() <= fixed)
-                })
-                .map(|o| o.params.iter().map(|p| p.ty.clone()).collect())
-                .unwrap_or_else(|| ctor.params.iter().map(|p| p.param.ty.clone()).collect())
-        } else {
-            ctor.params.iter().map(|p| p.param.ty.clone()).collect()
-        };
-        for (a, p_ty) in args.iter().zip(&infer_params) {
-            if matches!(a.kind, ast::ExprKind::Lambda(_)) {
-                continue;
-            }
-            // Checked again later with the instance's parameter types.
-            // (A callback's array literal for a parameter with a tuple in
-            // it is the tuple: `new Map(xs.map((x) => [x.id, x]))`.)
-            self.tuple_ret_hint = p_ty.as_ref().filter(|t| deep_tuple(t)).and_then(tuple_len);
-            let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
-            self.tuple_ret_hint = None;
-            if let Some(t) = p_ty {
-                self.unify_te(t, e.ty, &vars, &mut bindings);
-            }
+        match &decl.ctor {
+            Some(ctor) => self.infer_from_ctor(ctx, ctor, args, &vars, &mut bindings),
+            // The constructor of its base: what it is an instance of.
+            None => self.infer_from_base(ctx, decl, args, &vars, &mut bindings, span),
         }
         // The others from an expected instance of the class (`const m:
         // Map<string, number> = new Map()`), as in TypeScript.
@@ -2098,6 +2540,133 @@ impl Checker<'_> {
             }
         }
         Some(tys)
+    }
+
+    /// Infers type parameters `vars` of a class from the arguments of its
+    /// constructor.
+    fn infer_from_ctor(
+        &mut self,
+        ctx: &mut FnCtx,
+        ctor: &ast::CtorDecl,
+        args: &[ast::Expr],
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+    ) {
+        // When the constructor has overloads, prefer inferring from the first
+        // overload matching the argument count before falling back to the
+        // implementation parameters.
+        let infer_params: Vec<Option<ast::TypeExpr>> = if !ctor.overloads.is_empty() {
+            ctor.overloads
+                .iter()
+                .find(|o| {
+                    let has_rest = o.params.last().is_some_and(|p| p.rest);
+                    let fixed = if has_rest {
+                        o.params.len().saturating_sub(1)
+                    } else {
+                        o.params.len()
+                    };
+                    let req = o
+                        .params
+                        .iter()
+                        .take(fixed)
+                        .filter(|p| !p.optional && p.default.is_none())
+                        .count();
+                    args.len() >= req && (has_rest || args.len() <= fixed)
+                })
+                .map(|o| o.params.iter().map(|p| p.ty.clone()).collect())
+                .unwrap_or_else(|| ctor.params.iter().map(|p| p.param.ty.clone()).collect())
+        } else {
+            ctor.params.iter().map(|p| p.param.ty.clone()).collect()
+        };
+        for (a, p_ty) in args.iter().zip(&infer_params) {
+            if matches!(a.kind, ast::ExprKind::Lambda(_)) {
+                continue;
+            }
+            if let Some(t) = p_ty {
+                if self.unify_tuples(ctx, t, a, None, vars, bindings) {
+                    continue;
+                }
+            }
+            // Checked again later with the instance's parameter types.
+            // (A callback's array literal for a parameter with a tuple in
+            // it is the tuple: `new Map(xs.map((x) => [x.id, x]))`.)
+            self.tuple_ret_hint = p_ty.as_ref().filter(|t| deep_tuple(t)).and_then(tuple_len);
+            let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
+            self.tuple_ret_hint = None;
+            if let Some(t) = p_ty {
+                self.unify_te(t, e.ty, vars, bindings);
+            }
+        }
+    }
+
+    /// [`Checker::infer_from_ctor`] of class `decl` without a constructor:
+    /// from the type arguments of its base class.
+    fn infer_from_base(
+        &mut self,
+        ctx: &mut FnCtx,
+        decl: &ast::ClassDecl,
+        args: &[ast::Expr],
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+        span: Span,
+    ) {
+        let Some((base, base_args)) = &decl.extends else {
+            return;
+        };
+        let Some(Binding::Class(base)) = self.module_get(&base.name) else {
+            return;
+        };
+        if base_args.is_empty() {
+            return;
+        }
+        let found = self.infer_class_args(ctx, base, args, None, span);
+        for (te, ty) in base_args.iter().zip(found.unwrap_or_default()) {
+            self.unify_te(te, ty, vars, bindings);
+        }
+    }
+
+    /// Infers from `a`, a literal of array literals for a parameter whose
+    /// type is an array of tuples (`[["a", 1], ["b", 2]]` for `[K, V][]`):
+    /// from the items in each place of the tuples. Whether it is one.
+    fn unify_tuples(
+        &mut self,
+        ctx: &mut FnCtx,
+        te: &ast::TypeExpr,
+        a: &ast::Expr,
+        ns: Option<String>,
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+    ) -> bool {
+        let (Some(elems), ast::ExprKind::Array(rows)) = (row_tuple(te), &a.kind) else {
+            return false;
+        };
+        let plain = |items: &[ast::Expr]| {
+            (items.iter()).all(|x| !matches!(x.kind, ast::ExprKind::Spread(_)))
+        };
+        let row = |r: &ast::Expr| match &r.kind {
+            ast::ExprKind::Array(items) if items.len() == elems.len() && plain(items) => {
+                Some(items.clone())
+            }
+            _ => None,
+        };
+        let rows: Option<Vec<Vec<ast::Expr>>> = rows.iter().map(row).collect();
+        let Some(mut rows) = rows.filter(|r| !r.is_empty()) else {
+            return false;
+        };
+        for el in elems.iter().rev() {
+            let column = rows.iter_mut().filter_map(Vec::pop).collect();
+            let column = ast::Expr {
+                kind: ast::ExprKind::Array(column),
+                span: a.span,
+            };
+            let (e, _) = self.speculate(|c| c.check_expr(ctx, &column, None));
+            let Some(ty) = e.ty.elem() else { continue };
+            match &ns {
+                Some(ns) => self.with_ns(ns.clone(), |c| c.unify_te(el.ty(), ty, vars, bindings)),
+                None => self.unify_te(el.ty(), ty, vars, bindings),
+            }
+        }
+        true
     }
 
     /// Runs `f` for its result alone: the diagnostics it adds are returned
@@ -2149,8 +2718,6 @@ impl Checker<'_> {
             template: Some(template),
             generic_instances: Vec::new(),
             class_base: None,
-            index: None,
-            index_ty: None,
         });
         self.iface_instances.insert((template, args), ty);
         self.at_inst_depth(self.inst_depth + 1, |this| this.resolve_interface(idx));
@@ -2203,6 +2770,12 @@ impl Checker<'_> {
             );
         }
         if self.resolving_generic_aliases.contains(&key) {
+            let named = type_params.iter().map(|p| p.name.name.clone());
+            let shown = format!("{}<{}>", name.name, type_list(&args));
+            let env = named.zip(args.iter().copied()).collect();
+            if let Some(t) = self.recursive_object(item, &shown, env) {
+                return Some(t);
+            }
             self.error(
                 codes::GENERIC_RECURSION,
                 format!("type alias `{}` circularly references itself", name.name),
@@ -2221,6 +2794,12 @@ impl Checker<'_> {
             })
         });
         self.resolving_generic_aliases.pop();
+        if let Some(&idx) = self.recursive_aliases.get(&(item, args.clone())) {
+            let t = self.ifaces[idx].ty;
+            self.alias_instances.insert((item, args), t);
+            self.resolve_interface(idx);
+            return Some(t);
+        }
         let t = match self.recursive_generic_unions.get(&(item, args.clone())) {
             Some(_) if t == Ty::Error => t,
             Some(&r) if r.define_recursive(t) => r,
@@ -2269,6 +2848,20 @@ impl Checker<'_> {
                 self.not_generic(name, span);
                 None
             }
+            // (`` `${A}-${B}` ``: a string, that is one of so many.)
+            None if self.is_builtin_type(name, "Record")
+                && matches!(tys.as_slice(), [Ty::Str, _])
+                && matches!(
+                    args[0],
+                    ast::TypeExpr::TemplateLiteral { .. } | ast::TypeExpr::Named(_)
+                )
+                && self.key_names(&args[0]).is_some() =>
+            {
+                let keys = self.key_names(&args[0]).unwrap_or_default();
+                Some(Ty::object(
+                    keys.into_iter().map(|k| (k, tys[1])).collect::<Vec<_>>(),
+                ))
+            }
             None if self.is_builtin_type(name, "Record") => match tys.as_slice() {
                 // Literal keys: an object type with those properties.
                 [k, v] if k.members().iter().all(|m| m.is_literal()) => {
@@ -2286,10 +2879,8 @@ impl Checker<'_> {
                     Some(Ty::object(fields))
                 }
                 [k, v]
-                    if *k == Ty::Str
-                        || k.is_numeric()
-                        || (k.is_union()
-                            && k.members().iter().all(|m| *m == Ty::Str || m.is_numeric())) =>
+                    if (k.members().iter())
+                        .all(|m| *m == Ty::Str || m.is_numeric() || self.is_symbol(*m)) =>
                 {
                     Some(Ty::dict(*v))
                 }
@@ -2297,7 +2888,7 @@ impl Checker<'_> {
                 [_, _] => {
                     self.error(
                         codes::NOT_IMPLEMENTED,
-                        "dictionary keys other than `string` or `number` are not implemented yet",
+                        "dictionary keys other than `string`, `number` or `symbol` are not implemented yet",
                         span,
                     );
                     None
@@ -2365,6 +2956,12 @@ impl Checker<'_> {
     }
 }
 
+/// Whether a type expression mentions one of the type parameters `of`.
+pub(crate) fn mentions(te: &ast::TypeExpr, of: &[ast::TypeParam]) -> bool {
+    let vars = of.iter().map(|p| p.name.name.clone()).collect();
+    mentions_unbound(te, &vars, &HashMap::default())
+}
+
 /// Whether a type expression mentions a type variable that is not bound.
 fn mentions_unbound(
     te: &ast::TypeExpr,
@@ -2382,7 +2979,9 @@ fn mentions_unbound(
             args.iter().any(|a| mentions_unbound(a, vars, bindings))
         }
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
-            ast::MemberSig::Property { ty, .. } => mentions_unbound(ty, vars, bindings),
+            ast::MemberSig::Property { ty, .. } | ast::MemberSig::Index(ty) => {
+                mentions_unbound(ty, vars, bindings)
+            }
             ast::MemberSig::Method { params, ret, .. }
             | ast::MemberSig::Ctor { params, ret, .. } => {
                 mentions_unbound(ret, vars, bindings)
@@ -2450,6 +3049,25 @@ fn deep_tuple(te: &ast::TypeExpr) -> bool {
     }
 }
 
+/// The elements of the tuples `te` is an array of (also one of several
+/// types).
+fn row_tuple(te: &ast::TypeExpr) -> Option<&[ast::TupleElem]> {
+    let row = match te {
+        ast::TypeExpr::Union(members, _) => return members.iter().find_map(row_tuple),
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => &**e,
+        ast::TypeExpr::Generic { args, .. } if args.len() == 1 => &args[0],
+        _ => return None,
+    };
+    match row {
+        ast::TypeExpr::Tuple(elems, _)
+            if !(elems.iter()).any(|e| matches!(e, ast::TupleElem::Rest(_))) =>
+        {
+            Some(elems)
+        }
+        _ => None,
+    }
+}
+
 /// The length of the first tuple type in `te` (see `deep_tuple`), when it
 /// has no rest or optional elements.
 fn tuple_len(te: &ast::TypeExpr) -> Option<usize> {
@@ -2481,8 +3099,10 @@ fn has_tuple(te: &ast::TypeExpr) -> bool {
 /// values, and the only value of `void` is `undefined`).
 fn void_as_undefined(mut args: Vec<Ty>) -> Vec<Ty> {
     for a in &mut args {
-        if *a == Ty::Void {
-            *a = Ty::Undefined;
+        // (Also in an inferred union, `Awaited<R> | Awaited<E>`.)
+        if a.has_member(Ty::Void) {
+            let members = a.members().into_iter();
+            *a = Ty::union(members.map(|m| if m == Ty::Void { Ty::Undefined } else { m }));
         }
     }
     args
@@ -2496,13 +3116,14 @@ fn recursive_shape(ty: &ast::TypeExpr) -> bool {
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {
             matches!(**e, ast::TypeExpr::Union(..))
         }
+        ast::TypeExpr::Func { .. } | ast::TypeExpr::Tuple(..) => true,
         _ => false,
     }
 }
 
 /// The type property `name` of a type with members `m` is read as: a
 /// field, or the result of its getter (a getter method, see
-/// `accessor_names`, or an object literal's `get name() { ... }`).
+/// `crate::prescan`, or an object literal's `get name() { ... }`).
 fn prop_read_type(m: &crate::iface::Members, name: &str) -> Option<Ty> {
     let g = getter(name);
     let lit_getter = method_field(&getter(name));
@@ -2544,5 +3165,17 @@ fn count_outcome(what: &'static str, d: &tsl_diagnostics::Diagnostics) {
         let key: &'static str =
             Box::leak(format!("{what}: first diagnostic {}", first.code).into_boxed_str());
         tsl_diagnostics::timing::add(key, std::time::Duration::ZERO);
+    }
+}
+
+/// The type of a rest parameter that takes the parameters of `sig` from the
+/// one at `from` on: a tuple, or the array of its own rest parameter. `None`
+/// for some of both, which no type here is.
+fn rest_type(sig: &crate::signature::Signature, from: usize) -> Option<Ty> {
+    let tail = sig.params.get(from..).unwrap_or(&[]);
+    match (sig.rest, tail) {
+        (true, [all]) => Some(*all),
+        (true, [_, ..]) => None,
+        _ => Some(crate::typeops::tuple_type(tail.to_vec())),
     }
 }

@@ -1,0 +1,3 @@
+console.log: cannot convert an object to `Dog`
+console.log: BARK 2
+console.log: cannot convert an object to `Dog`

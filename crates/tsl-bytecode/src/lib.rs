@@ -4,12 +4,13 @@
 //! interpreter never inspects value tags. Every MIR variable becomes one
 //! register of the frame; registers hold raw 64-bit values.
 
-mod itable_index;
-pub use itable_index::ItableIndex;
 mod codegen;
+mod dispatch;
 mod regalloc;
 
 pub use codegen::{generate, CodegenError};
+pub use dispatch::{Dispatch, Entries, ITable};
+use tsl_mir::table::{Lists, Table, Texts, Words};
 pub use tsl_mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, SourceLoc, TypeTest};
 
 /// A register index inside the current frame.
@@ -475,6 +476,11 @@ pub enum Op {
     New {
         d: Reg,
         class: u32,
+    },
+    /// Gives new object `o` the list `own` of its own properties.
+    SetOwn {
+        o: Reg,
+        own: u32,
     },
     /// Field loads by size; `FGetRef` fails if the field is still zero.
     FGet8 {
@@ -969,44 +975,43 @@ pub enum ExtOp {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
-    pub name: String,
     pub n_regs: u32,
     pub n_params: u32,
-    /// The parameters' machine types (what a closure passed through `any`
-    /// is checked against, see `CastTarget::Func`).
-    #[serde(default)]
-    pub param_tys: Vec<MTy>,
     pub ret: Option<MTy>,
-    pub code: Vec<Op>,
+    pub code: Box<[Op]>,
     /// Extended multi-field opcodes referenced by [`Op::Ext`].
-    pub ext: Vec<ExtOp>,
+    pub ext: Box<[ExtOp]>,
     /// Argument registers of calls, host calls and concatenations.
-    pub arg_pool: Vec<Reg>,
+    pub arg_pool: Box<[Reg]>,
     /// Registers that hold heap references: the GC roots of a frame.
-    pub ptr_regs: Vec<Reg>,
-    /// For closures: whether each captured slot holds a reference.
-    pub captures: Option<Vec<bool>>,
-    /// The signature for calls through `any`.
-    pub dyn_sig: tsl_mir::DynSig,
+    pub ptr_regs: Box<[Reg]>,
     /// Exception handlers: an error raised by an instruction in
     /// `start..end` continues at `target` with the error in `reg`.
-    pub handlers: Vec<Handler>,
-    /// Declaration source location (fallback when no instruction-level entry
-    /// exists).
-    #[serde(default)]
-    pub source: SourceLoc,
-    /// Run-length encoded `(pc, SourceLoc)` table sorted by `pc`.
-    #[serde(default)]
-    pub line_table: Vec<(u32, SourceLoc)>,
-    /// Null checks fused into the array or field instruction that follows
-    /// them, sorted by `pc`: `(pc, what, aux)` as the operands of the
-    /// [`Op::CheckNonNull`] it stands for (see [`Op::checks_null`]).
-    #[serde(default)]
-    pub null_sites: Vec<(u32, u8, u32)>,
+    pub handlers: Box<[Handler]>,
     /// Where loops jump back to, sorted by `pc`: there native code can take
     /// over ([`tsl_mir::osr`]).
     #[serde(default)]
     pub loops: Box<[LoopEntry]>,
+}
+
+/// What is told of a [`Function`], not needed to run it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FunctionInfo {
+    pub name: String,
+    /// The parameters' machine types (what a closure passed through `any`
+    /// is checked against, see `CastTarget::Func`).
+    pub param_tys: Vec<MTy>,
+    /// For closures: whether each captured slot holds a reference.
+    pub captures: Option<Vec<bool>>,
+    /// Declaration source location (fallback when no instruction-level entry
+    /// exists).
+    pub source: SourceLoc,
+    /// Run-length encoded `(pc, SourceLoc)` table sorted by `pc`.
+    pub line_table: Vec<(u32, SourceLoc)>,
+    /// Null checks fused into the array or field instruction that follows
+    /// them, sorted by `pc`: `(pc, what, aux)` as the operands of the
+    /// [`Op::CheckNonNull`] it stands for (see [`Op::checks_null`]).
+    pub null_sites: Vec<(u32, u8, u32)>,
 }
 
 /// The start of a block that a loop jumps back to.
@@ -1077,7 +1082,7 @@ impl Op {
     }
 }
 
-impl Function {
+impl FunctionInfo {
     /// Source location of bytecode instruction `pc`, falling back to
     /// `self.source`.
     pub fn loc_at(&self, pc: u32) -> SourceLoc {
@@ -1100,24 +1105,12 @@ pub struct Handler {
     pub reg: Reg,
 }
 
-/// How a class implements an interface.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ITable {
-    /// Offset, size in bytes, and whether it is a reference (for the
-    /// write barrier), of each field (size 0: a property the class does
-    /// not have, read and written by name).
-    pub fields: Vec<(u16, u8, bool)>,
-    pub methods: Vec<u32>,
-}
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Class {
     pub name: String,
     pub kind: tsl_mir::ClassKind,
     pub parent: Option<u32>,
     pub size: u32,
-    pub ptr_offsets: Vec<u32>,
-    pub vtable: Vec<u32>,
     /// Name, offset, representation and `any` conversion of each field
     /// (for dynamic access).
     pub fields: Vec<(String, u32, tsl_mir::ElemKind, tsl_mir::DynParam)>,
@@ -1126,6 +1119,41 @@ pub struct Class {
     /// The non-zero words of a new object
     /// ([`tsl_mir::ClassLayout::initial_words`]).
     pub init: Vec<(u32, u64)>,
+    /// What listing the own properties of its objects needs, made when it
+    /// first is.
+    #[serde(skip)]
+    pub own: OwnCache,
+    /// See [`tsl_mir::ClassLayout::key`].
+    pub key: u64,
+}
+
+/// [`Class::own`]: made from the class, so no part of what it is.
+#[derive(Debug, Clone, Default)]
+pub struct OwnCache(pub std::sync::OnceLock<OwnFields>);
+
+impl PartialEq for OwnCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// How the fields of a class are gone through for those that an object has
+/// (a literal of a type with a hundred optional properties has few).
+#[derive(Debug, Clone)]
+pub struct OwnFields {
+    /// The offset of the first 8-byte word with fields, and the words from
+    /// it on in a new object.
+    pub start: u32,
+    pub new: Vec<u64>,
+    /// By word, where its fields which start `undefined` begin in `fields`
+    /// (and, last, where they end): a word that still is as in a new object
+    /// has none of them.
+    pub at: Vec<u32>,
+    pub fields: Vec<u32>,
+    /// The other fields.
+    pub others: Vec<u32>,
+    /// Whether the name of one is an array index (which go first).
+    pub indexed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1135,66 +1163,110 @@ pub struct HostSig {
     pub ret: Option<MTy>,
 }
 
+/// A module of a program that others can go on from (`tsl_driver::Linking`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkedModule {
+    pub name: String,
+    /// Its number in the names of its declarations (`#mN.f`).
+    pub number: u32,
+    /// The modules it imports, by name.
+    pub imports: Vec<String>,
+    /// The variables telling that parts of its code ran.
+    pub runs: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Program {
-    #[serde(with = "tsl_mir::parts")]
-    pub funcs: Vec<Function>,
-    pub classes: Vec<Class>,
+    pub funcs: Table<Function>,
+    /// By function.
+    pub infos: Table<FunctionInfo>,
+    /// By function: the signature for calls through `any`.
+    pub dyn_sigs: Table<tsl_mir::DynSig>,
+    pub classes: Table<Class>,
+    /// The layouts objects have: where the references are.
+    pub layouts: Lists,
+    /// By type the number of its layout: of the classes, then the
+    /// `closures`, then the `array_types`.
+    pub type_layouts: Words,
+    /// The functions closures are made of: each its number, how they are
+    /// compared (`FnIdentity as u32`) and its key (`ClosureInfo::key`, two
+    /// words).
+    pub closures: Lists,
+    /// The methods of the classes and how they implement interfaces.
+    pub dispatch: Dispatch,
     /// The built-in error classes, used for runtime errors.
     pub errors: Option<ErrorInfo>,
     pub n_ifaces: u32,
-    pub itables: Vec<ITable>,
-    /// By class (then built-in type) and interface: index into `itables`,
-    /// of those the class implements.
-    pub itable_index: ItableIndex,
     /// By interface: its members by name (see `tsl_mir::IfaceMeta`).
-    #[serde(default)]
-    pub ifaces: Vec<tsl_mir::IfaceMeta>,
+    pub ifaces: Table<tsl_mir::IfaceMeta>,
     /// The names of the array types, each with a type id of its own (see
     /// `tsl_mir::Program::array_types`).
-    #[serde(default)]
-    pub array_types: Vec<String>,
+    pub array_types: Texts,
     /// By array type: the checks of values written to its arrays through
     /// sites of other types (see `tsl_mir::ArrayType::check`), and of its
     /// elements by index (tuples).
-    #[serde(default)]
-    pub array_checks: Vec<(Option<u32>, Vec<Option<u32>>)>,
+    pub array_checks: Table<(Option<u32>, Vec<Option<u32>>)>,
     /// 64-bit constants as raw bits.
     pub consts: Vec<u64>,
-    pub strings: Vec<String>,
+    pub strings: Texts,
     pub globals: Vec<MTy>,
+    /// In a program that others can go on from: the keys of its globals and
+    /// array types (see [`tsl_mir::ClassLayout::key`]).
+    pub global_keys: Vec<u64>,
+    pub array_keys: Vec<u64>,
+    /// And its modules (set by the driver).
+    pub modules: Vec<LinkedModule>,
     pub init: u32,
-    pub hosts: Vec<HostSig>,
+    pub hosts: Table<HostSig>,
     /// Targets of `CheckedCast`.
-    pub casts: Vec<tsl_mir::CastTarget>,
+    pub casts: Table<tsl_mir::CastTarget>,
     /// Static types described for the runtime library.
-    pub types: Vec<tsl_mir::TypeDesc>,
+    pub types: Table<tsl_mir::TypeDesc>,
     /// Property names of dynamic object literals (string indices).
-    pub key_lists: Vec<Vec<u32>>,
+    pub key_lists: Lists,
+    /// See [`tsl_mir::Program::own_lists`].
+    pub own_lists: Lists,
     /// Number of inline cache sites.
     pub n_ics: u32,
-    /// Source file names indexed by [`SourceLoc::file`].
-    #[serde(default)]
-    pub source_files: Vec<String>,
-    /// The origins of inlined locations ([`SourceLoc::inlined`]).
-    #[serde(default)]
-    pub inline_locs: Vec<tsl_mir::InlineLoc>,
+    /// The places in the sources of the code.
+    pub places: tsl_mir::Places,
 }
 
 impl Program {
+    /// Drops what was decoded of the tables, to be decoded again where it is
+    /// used again: most functions run once, when the program starts, and
+    /// those that run often are native code.
+    pub fn forget_decoded(&mut self) {
+        self.funcs.forget();
+        self.infos.forget();
+        self.dyn_sigs.forget();
+        self.classes.forget();
+        self.ifaces.forget();
+        self.array_checks.forget();
+        self.casts.forget();
+        self.hosts.forget();
+        self.types.forget();
+    }
+
     /// The class of objects of GC type `type_id`, when the types of the
     /// classes start at `first_class`.
     pub fn class_of_type(&self, type_id: u32, first_class: u32) -> Option<&Class> {
         self.classes.get(type_id.checked_sub(first_class)? as usize)
     }
 
+    /// The function of the method named `name` of the objects of GC type
+    /// `type_id` ([`Program::class_of_type`]).
+    pub fn method_of_type(&self, type_id: u32, first_class: u32, name: &str) -> Option<u32> {
+        let class = self.class_of_type(type_id, first_class)?;
+        let (_, slot) = class.methods.iter().find(|m| m.0 == name)?;
+        Some(self.dispatch.vtable(type_id - first_class, *slot))
+    }
+
     /// Appends the frames of function `func` at `loc`, innermost first: one
     /// per function inlined there, then `func` itself (see
     /// [`Self::format_frame`]).
     pub fn push_frames(&self, func: u32, loc: SourceLoc, out: &mut Vec<String>) {
-        tsl_mir::expand_frames(&self.inline_locs, func, loc, &mut |f, l| {
-            out.push(self.format_frame(f, l))
-        });
+        (self.places).expand_frames(func, loc, &mut |f, l| out.push(self.format_frame(f, l)));
     }
 
     /// The frames of function `func` at `loc` ([`Self::push_frames`]).
@@ -1204,19 +1276,15 @@ impl Program {
         out
     }
 
-    /// Formats a stack frame as `func (file:line)` when source info is known,
-    /// or `func` otherwise (one frame: `loc` is not inlined).
+    /// Formats a stack frame as `func (file:line:column)` when source info is
+    /// known, or `func` otherwise (one frame: `loc` is not inlined).
     pub fn format_frame(&self, func: u32, loc: SourceLoc) -> String {
-        let f = &self.funcs[func as usize];
+        let f = &self.infos[func as usize];
         let loc = if loc.is_valid() { loc } else { f.source };
-        if loc.is_valid() {
-            if let Some(file) = self.source_files.get(loc.file as usize) {
-                if !file.is_empty() {
-                    return format!("{} ({}:{})", f.name, file, loc.line);
-                }
-            }
+        match self.places.find(loc) {
+            Some((file, line, column)) => format!("{} ({file}:{line}:{column})", f.name),
+            None => f.name.clone(),
         }
-        f.name.clone()
     }
 }
 
@@ -1224,6 +1292,6 @@ impl Program {
 /// binaries so that one built by another version is rejected rather than
 /// misread: changes whenever this crate's files with them or `tsl_mir`'s do.
 pub const SCHEMA_HASH: u64 = tsl_mir::hash_files(
-    &[include_str!("lib.rs"), include_str!("itable_index.rs")],
+    &[include_str!("lib.rs"), include_str!("dispatch.rs")],
     tsl_mir::SCHEMA_HASH,
 );

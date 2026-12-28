@@ -2,12 +2,13 @@
 
 use std::fmt;
 
-use crate::{Diagnostic, Diagnostics, RuntimeError, Severity, SourceMap};
+use crate::{Diagnostics, RuntimeError, Severity, SourceMap};
 
 /// Errors returned by the embedding API.
 #[derive(Debug)]
 pub enum Error {
-    /// The source did not compile; `rendered` is the human-readable report.
+    /// The source did not compile; `rendered` is the human-readable report
+    /// of the errors (`diagnostics` has the warnings too).
     Compile {
         diagnostics: Diagnostics,
         rendered: String,
@@ -48,25 +49,27 @@ impl From<RuntimeError> for Error {
 }
 
 impl Error {
+    /// Whether the code was stopped (interrupted, out of fuel or over the
+    /// heap limit), rather than failed.
+    pub fn is_interrupt(&self) -> bool {
+        matches!(self, Error::Runtime(e) if e.is_interrupt())
+    }
+
     /// `diagnostics`, some of them errors, of `sources`.
     pub(crate) fn compile(sources: &SourceMap, diagnostics: Diagnostics) -> Self {
         Error::Compile {
-            rendered: render_errors_first(sources, &diagnostics),
+            rendered: render_errors(sources, &diagnostics),
             diagnostics,
         }
     }
 }
 
-/// `diagnostics` rendered, the errors before the warnings (each in their
-/// order): what failed comes first, ahead of the notes on the code's cost
-/// (an embedder shows the start of it, as nsh's error overlay does).
-fn render_errors_first(sources: &SourceMap, diagnostics: &Diagnostics) -> String {
-    let (errors, rest): (Vec<&Diagnostic>, Vec<&Diagnostic>) = diagnostics
+/// The errors of `diagnostics` rendered: what failed. (The warnings, most of
+/// them on the code's cost, stay in the diagnostics.)
+fn render_errors(sources: &SourceMap, diagnostics: &Diagnostics) -> String {
+    diagnostics
         .iter()
-        .partition(|d| d.severity == Severity::Error);
-    errors
-        .into_iter()
-        .chain(rest)
+        .filter(|d| d.severity == Severity::Error)
         .map(|d| sources.render(d))
         .collect::<Vec<_>>()
         .join("\n")

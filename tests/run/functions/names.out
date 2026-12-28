@@ -1,0 +1,11 @@
+console.log: g true 0
+console.log: a b c dd
+console.log: named 2
+console.log: g
+console.log: K m s f
+console.log: later
+console.log: x
+console.log: q
+console.log: g named
+console.log: 1
+console.log: [Function: g] [Function: named] [class K] [Function: b]

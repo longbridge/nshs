@@ -30,6 +30,31 @@ pub(crate) fn is_array_mutator(name: &str) -> bool {
     )
 }
 
+/// The types of the built-in values that have the methods looked for on an
+/// `any` value, and how one of each is told: for those whose call checks, a
+/// method of theirs (the prelude's or built in, `push`).
+pub(super) fn any_receivers(method: &str) -> Vec<(Ty, hir::TypeTest)> {
+    use hir::TypeTest as Test;
+    let any_array = Ty::array(Ty::Any);
+    // (A method changing an array works on the array itself, so on one
+    // stored as its type is: one of numbers as an `any[]` would be
+    // converted into a copy. Others read a copy as well.)
+    if is_array_mutator(method) {
+        vec![
+            (any_array, Test::RefArray),
+            (Ty::array(Ty::F64), Test::PrimArray(Ty::F64)),
+            (Ty::array(Ty::Bool), Test::PrimArray(Ty::Bool)),
+        ]
+    } else {
+        vec![
+            (Ty::Str, Test::Str),
+            (any_array, Test::Array),
+            (Ty::F64, Test::Number),
+            (Ty::Bool, Test::Prim(Ty::Bool)),
+        ]
+    }
+}
+
 impl Checker<'_> {
     /// Checks the arguments of a call that has an error, for theirs.
     pub(crate) fn check_args_only(&mut self, ctx: &mut FnCtx, args: &[ast::Expr]) {
@@ -48,6 +73,61 @@ impl Checker<'_> {
     ) -> hir::Expr {
         self.check_args_only(ctx, args);
         error_expr(span)
+    }
+
+    /// What a call of a built-in class without `new` does: `Error("m")`,
+    /// `Array(3)`, `RegExp("a")` create an object as with it, `Date()` is
+    /// the current time as a string. (Other classes cannot be called.)
+    pub(crate) fn called_class(
+        &mut self,
+        ctx: &FnCtx,
+        callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+    ) -> Option<ast::Expr> {
+        let ast::ExprKind::Ident(name) = &callee.kind else {
+            return None;
+        };
+        let e = |kind| ast::Expr {
+            kind,
+            span: callee.span,
+        };
+        let new = |args: &[ast::Expr]| {
+            e(ast::ExprKind::New {
+                class: name.clone(),
+                type_args: type_args.to_vec(),
+                args: args.to_vec(),
+            })
+        };
+        let binding = self.lookup(ctx, &name.name);
+        if name.name == "Array" && matches!(binding, None | Some(Binding::Namespace(_))) {
+            return Some(new(args));
+        }
+        let Some(Binding::Class(class)) = binding else {
+            return None;
+        };
+        let builtin = |name| self.prelude_get(name) == binding;
+        let error = self
+            .error_class()
+            .is_some_and(|c| self.is_subclass(class, c));
+        if builtin(&name.name) && error || builtin("RegExp") {
+            return Some(new(args));
+        }
+        builtin("Date").then(|| {
+            e(ast::ExprKind::Call {
+                callee: Box::new(e(ast::ExprKind::Member {
+                    object: Box::new(new(&[])),
+                    property: ast::Ident {
+                        name: "toString".into(),
+                        span: callee.span,
+                    },
+                    optional: false,
+                })),
+                type_args: Vec::new(),
+                args: Vec::new(),
+                optional: false,
+            })
+        })
     }
 
     /// Checks `new C<T>(args)`.
@@ -69,25 +149,93 @@ impl Checker<'_> {
         {
             return self.new_array(ctx, type_args, args, expected, span);
         }
+        let spread = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Spread(_));
+        if args.iter().any(spread) {
+            let mut stmts = Vec::new();
+            let args = self.unpacked_args(ctx, args, &mut stmts);
+            let new = self.new_object(ctx, class, type_args, &args, expected, span);
+            let new = self.stage_captures(ctx, new);
+            let ty = new.ty;
+            return seq(stmts, new, ty, span);
+        }
         let new = self.new_object(ctx, class, type_args, args, expected, span);
         self.stage_captures(ctx, new)
     }
 
-    /// The arguments of a call through `any`, each as it is (spread
-    /// arguments are not supported).
-    pub(crate) fn any_args(&mut self, ctx: &mut FnCtx, args: &[ast::Expr]) -> Vec<hir::Expr> {
-        args.iter()
-            .map(|a| {
-                if let ast::ExprKind::Spread(_) = &a.kind {
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        "spread arguments in a call through `any` are not supported",
-                        a.span,
-                    );
-                }
-                self.check_expr(ctx, a, None)
-            })
-            .collect()
+    /// The call of `callee`, an `any` value, or of its method `method` (a
+    /// name, or one found when it runs), at run time: each argument as it is,
+    /// or an array of all of them when some are spread.
+    pub(crate) fn any_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: hir::Expr,
+        method: Option<Result<(&str, Span), hir::Expr>>,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let name = method.map(|name| match name {
+            Ok((name, at)) => {
+                self.any_called.insert(name.to_string());
+                Self::str_const(name, at)
+            }
+            Err(key) => key,
+        });
+        let mut all = vec![callee];
+        if (args.iter()).any(|a| matches!(a.kind, ast::ExprKind::Spread(_))) {
+            let list = ast::Expr {
+                kind: ast::ExprKind::Array(args.to_vec()),
+                span,
+            };
+            let list = self.check_expr(ctx, &list, Some(Ty::array(Ty::Any)));
+            all.push(
+                name.unwrap_or_else(|| mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
+            );
+            all.push(list);
+            return self.any_prim(hir::InstPrim::ReflectSpread, all, span);
+        }
+        let op = match name {
+            Some(_) => hir::InstPrim::ReflectCall,
+            None => hir::InstPrim::ReflectApply,
+        };
+        all.extend(name);
+        for a in args {
+            let literal = matches!(a.kind, ast::ExprKind::Array(_) | ast::ExprKind::Object(_));
+            let outer = std::mem::replace(&mut self.literal_to_any, literal);
+            all.push(self.check_expr(ctx, a, None));
+            self.literal_to_any = outer;
+        }
+        self.any_prim(op, all, span)
+    }
+
+    /// `object[index](args)` of an `any` value whose key is a string or a
+    /// symbol: its method of that name.
+    fn keyed_any_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        index: &ast::Expr,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        if self.object_ty(ctx, object) != Some(Ty::Any) {
+            return None;
+        }
+        if let Some(name) = self.static_prop_key(ctx, index) {
+            let method = ast::Ident {
+                name,
+                span: index.span,
+            };
+            return Some(self.method_call(ctx, object, &method, &[], args, span));
+        }
+        let (key, _) = self.speculate(|c| c.check_expr(ctx, index, None).ty);
+        if key.is_numeric() || key == Ty::Error || self.module.receivers {
+            return None;
+        }
+        let object = self.check_expr(ctx, object, None);
+        let key = self.check_dict_key(ctx, index);
+        self.any_called_by_key = true;
+        self.any_call(ctx, object, Some(Err(key)), args, span)
+            .into()
     }
 
     /// Reports a call of a value that is not a function (a dynamic value;
@@ -122,6 +270,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let given_receiver = std::mem::take(&mut self.given_receiver);
         if matches!(object.kind, ast::ExprKind::Super) {
             return self.super_method_call(ctx, method, type_args, args, span);
         }
@@ -130,7 +279,36 @@ impl Checker<'_> {
                 return self.static_call(ctx, c, method, type_args, args, span);
             }
         }
+        if let Some(e) = self.prototype_method_call(ctx, object, method, args, span) {
+            return e;
+        }
+        if let Some(e) = self.is_prototype_of(ctx, object, method, args, span) {
+            return e;
+        }
+        if let Some(e) = self.function_method_call(ctx, object, method, args, span) {
+            return e;
+        }
+        if args.len() == 2 {
+            let mut before = Vec::new();
+            ctx.scopes.push(Default::default());
+            let bound = self.bound_callback(ctx, object, method, args, &mut before);
+            let call = bound.map(|args| {
+                let call = self.method_call(ctx, object, method, type_args, &args, span);
+                let ty = call.ty;
+                seq(before, call, ty, span)
+            });
+            ctx.scopes.pop();
+            if let Some(call) = call {
+                return call;
+            }
+        }
         let obj = self.check_expr(ctx, object, None);
+        let takes = self.module.receivers || self.borrowed_methods.contains(&method.name);
+        let given_receiver = given_receiver
+            || matches!(&object.kind, ast::ExprKind::Ident(id) if id.name == super::adapter::BOUND_OBJECT);
+        if takes && !given_receiver && self.function_field(obj.ty, &method.name) {
+            return self.field_call(ctx, obj, method, args, span);
+        }
         self.method_call_on(ctx, obj, method, type_args, args, span)
     }
 
@@ -190,6 +368,114 @@ impl Checker<'_> {
         let value = self.method_call_on(ctx, array, method, type_args, args, span);
         let ty = value.ty;
         seq(stmts, value, ty, span)
+    }
+
+    /// The arguments of `then`, `catch` or `finally` of a promise where some
+    /// may be missing (`undefined` or `null`): with functions that do what
+    /// is done without one. `None` when none may.
+    fn settled_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        (promise, method): (Ty, &str),
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<Vec<ast::Expr>> {
+        let mut missing = |i: usize| {
+            let Some(arg) = args.get(i) else {
+                return Some(Ty::Undefined);
+            };
+            if matches!(
+                arg.kind,
+                ast::ExprKind::Lambda(_) | ast::ExprKind::Spread(_)
+            ) {
+                return None;
+            }
+            let (ty, _) = self.speculate(|c| c.check_expr(ctx, arg, None).ty);
+            (ty.is_nullish() || (!ty.is_dynamic() && ty.non_null() != ty)).then_some(ty)
+        };
+        let first = missing(0);
+        let e = |kind| ast::Expr { kind, span };
+        let or = |arg: &ast::Expr, other: ast::Expr| {
+            e(ast::ExprKind::Logical {
+                op: ast::LogicalOp::Coalesce,
+                lhs: Box::new(arg.clone()),
+                rhs: Box::new(other),
+            })
+        };
+        if method != "then" {
+            // (One that may be missing: not given then.)
+            return match first {
+                Some(t) if t.is_nullish() => Some(Vec::new()),
+                _ => None,
+            };
+        }
+        let second = missing(1).filter(|_| args.len() > 1);
+        if first.is_none() && second.is_none() {
+            return None;
+        }
+        let name = |name: &str| crate::destructure::name_expr(name, span);
+        let lambda = |param: &str, ty: Option<Ty>, value: ast::Expr| {
+            e(ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                name: None,
+                inferred_name: None,
+                params: vec![ast::Param {
+                    name: ast::Ident {
+                        name: param.into(),
+                        span,
+                    },
+                    ty: ty.map(|t| ast::TypeExpr::Internal(t.to_raw(), span)),
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                }],
+                ret: None,
+                body: ast::LambdaBody::Expr(Box::new(value)),
+                is_arrow: true,
+                is_async: false,
+                is_generator: false,
+                span,
+            })))
+        };
+        let call = |callee: ast::Expr, arg: ast::Expr| {
+            e(ast::ExprKind::Call {
+                callee: Box::new(callee),
+                type_args: Vec::new(),
+                args: vec![arg],
+                optional: false,
+            })
+        };
+        let on_value = match first {
+            Some(t) if t.is_nullish() => lambda("#v", None, name("#v")),
+            // `((f) => (v) => f ? f(v) : v)(given)`.
+            Some(t) => {
+                let of = self.promise_elem(promise);
+                let given = e(ast::ExprKind::Cond {
+                    cond: Box::new(name("#f")),
+                    then: Box::new(call(name("#f"), name("#v"))),
+                    else_: Box::new(name("#v")),
+                });
+                let made = lambda("#f", Some(t), lambda("#v", of, given));
+                call(made, args[0].clone())
+            }
+            None => args[0].clone(),
+        };
+        let mut out = vec![on_value];
+        match (args.get(1), second) {
+            (None, _) => {}
+            (Some(_), Some(t)) if t.is_nullish() => {}
+            (Some(arg), Some(_)) => {
+                out.push(or(arg, crate::destructure::name_expr("undefined", span)))
+            }
+            (Some(arg), None) => out.push(arg.clone()),
+        }
+        // (Both missing: the same promise.)
+        let none = |t: Option<Ty>, i: usize| args.len() <= i || t.is_some_and(Ty::is_nullish);
+        if none(first, 0) && none(second, 1) {
+            return Some(Vec::new());
+        }
+        Some(out)
     }
 
     /// `array.pop()`: the last element, or `undefined` when the array is
@@ -273,11 +559,11 @@ impl Checker<'_> {
         })
     }
 
-    /// `x.m(args)` on an `any` value where strings or arrays (of `any`)
-    /// have a method `m` (the call checks on them): a test of what the
-    /// value is at run time, calling
-    /// the method of the one it is (checked as a call on that type), and
-    /// the method looked up by name otherwise.
+    /// `x.m(args)` on an `any` value where strings, arrays (of `any`),
+    /// numbers, booleans or all objects have a method `m` (the call checks
+    /// on them): a test of what the value is at run time, calling the method
+    /// of the one it is (checked as a call on that type), and the method
+    /// looked up by name otherwise.
     fn any_builtin_method_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -287,26 +573,43 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
-        // (Those whose call checks: a method of theirs, the prelude's or
-        // built in, `push`.)
-        let candidates = [
-            (Ty::Str, hir::TypeTest::Str),
-            (Ty::array(Ty::Any), hir::TypeTest::Array),
-        ];
+        use hir::TypeTest as Test;
+        let is_spread = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Spread(_));
+        if args.iter().any(is_spread) {
+            return self.any_builtin_spread_call(ctx, obj, method, args, span);
+        }
+        let candidates = any_receivers(&method.name);
         self.temps += 1;
         let local = ctx.add_local(&format!("#tmp{}", self.temps), Ty::Any);
         let load = mk(ExprKind::Load(Place::Local(local)), Ty::Any, span);
+        let type_test = |test| {
+            let expr = Box::new(load.clone());
+            mk(ExprKind::TypeTest { expr, test }, Ty::Bool, span)
+        };
+        // (Arguments of other types than the elements of an array of
+        // primitives: checked when the call is made.)
+        let as_any = |a: &ast::Expr| ast::Expr {
+            kind: ast::ExprKind::As {
+                expr: Box::new(a.clone()),
+                ty: ast::TypeExpr::Named(ast::Ident {
+                    name: "any".into(),
+                    span: a.span,
+                }),
+            },
+            span: a.span,
+        };
+        let dynamic_args: Vec<ast::Expr> = args.iter().map(as_any).collect();
         let mut branches = Vec::new();
-        for (t, mut test) in candidates {
-            // (A method changing an array works on the array itself, so on
-            // one of references only, as `any[]` is: one of numbers would
-            // be converted into a copy. Others read a copy as well.)
-            if t.elem().is_some() && is_array_mutator(&method.name) {
-                test = hir::TypeTest::RefArray;
-            }
+        for (t, test) in candidates {
             let recv = self.narrow_checked(load.clone(), t);
-            let (call, d) =
-                self.speculate(|c| c.method_call_on(ctx, recv, method, type_args, args, span));
+            let mut attempt = |args: &[ast::Expr]| {
+                let recv = recv.clone();
+                self.speculate(|c| c.method_call_on(ctx, recv, method, type_args, args, span))
+            };
+            let (mut call, mut d) = attempt(args);
+            if d.has_errors() && matches!(test, Test::PrimArray(_)) {
+                (call, d) = attempt(&dynamic_args);
+            }
             if d.has_errors() {
                 continue;
             }
@@ -322,7 +625,42 @@ impl Checker<'_> {
                 call
             };
             let value = self.coerce(value, Ty::Any);
-            branches.push((test, value));
+            branches.push((type_test(test), value));
+        }
+        // (A method all objects have, unless it has one of its own.)
+        if self.has_object_method(&method.name) {
+            let recv = self.coerce(load.clone(), Ty::Unknown);
+            let key = Self::str_const(&method.name, method.span);
+            let own = self.intrinsic(
+                hir::Intrinsic::AnyHas,
+                vec![recv.clone(), key],
+                Ty::Bool,
+                span,
+            );
+            let by_name = mk(
+                ExprKind::Logical {
+                    and: false,
+                    lhs: Box::new(type_test(Test::Nullish)),
+                    rhs: Box::new(own),
+                },
+                Ty::Bool,
+                span,
+            );
+            let test = mk(
+                ExprKind::Unary {
+                    op: hir::UnOp::Not,
+                    expr: Box::new(by_name),
+                },
+                Ty::Bool,
+                span,
+            );
+            let (call, d) = self
+                .speculate(|c| c.proto_call_of(ctx, "Object", recv, method, type_args, args, span));
+            if let (Ok(call), false) = (call, d.has_errors()) {
+                self.diags.extend(d);
+                let value = self.coerce(call, Ty::Any);
+                branches.push((test, value));
+            }
         }
         if branches.is_empty() {
             return Err(obj);
@@ -336,21 +674,15 @@ impl Checker<'_> {
             span,
             "give the value a type",
         );
-        let mut all = vec![load.clone(), Self::str_const(&method.name, method.span)];
-        all.extend(self.any_args(ctx, args));
-        let mut result = self.any_prim(hir::InstPrim::ReflectCall, all, span);
+        // (Parameters without a type, `v.map((x) => ...)`: those of the
+        // calls above; `any` in this one.)
+        let args: Vec<ast::Expr> = args.iter().map(with_any_params).collect();
+        let named = Some(Ok((method.name.as_str(), method.span)));
+        let mut result = self.any_call(ctx, load.clone(), named, &args, span);
         for (test, value) in branches.into_iter().rev() {
-            let cond = mk(
-                ExprKind::TypeTest {
-                    expr: Box::new(load.clone()),
-                    test,
-                },
-                Ty::Bool,
-                span,
-            );
             result = mk(
                 ExprKind::Cond {
-                    cond: Box::new(cond),
+                    cond: Box::new(test),
                     then: Box::new(value),
                     else_: Box::new(result),
                 },
@@ -367,6 +699,15 @@ impl Checker<'_> {
     }
 
     /// `obj.method(args)` for a checked receiver.
+    /// Whether `valueOf` of a value of type `ty` is `Object`'s or gives the
+    /// same.
+    fn values_of_itself(&mut self, ty: Ty) -> bool {
+        let known = !matches!(ty, Ty::Any | Ty::Unknown | Ty::Error) && !ty.is_union();
+        known
+            && crate::proto::proto_class(ty).is_none()
+            && self.type_has_prop(ty, "valueOf") == crate::narrow::PropPresence::Never
+    }
+
     pub(crate) fn method_call_on(
         &mut self,
         ctx: &mut FnCtx,
@@ -391,10 +732,36 @@ impl Checker<'_> {
                 return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
             }
         }
+        if matches!(method.name.as_str(), "then" | "catch" | "finally")
+            && self.promise_elem(obj.ty).is_some()
+        {
+            match self.settled_args(ctx, (obj.ty, &method.name), args, span) {
+                Some(args) if args.is_empty() => return obj,
+                Some(args) => {
+                    return self.method_call_on(ctx, obj, method, type_args, &args, span);
+                }
+                None => {}
+            }
+        }
         let obj = match self.generic_class_method_call(ctx, obj, method, type_args, args, span) {
             Ok(e) => return e,
             Err(obj) => obj,
         };
+        let own = self.class_index(obj.ty).is_none_or(|c| {
+            self.classes[c].method(&method.name).is_some()
+                || self.classes[c].field(&method.name).is_some()
+        });
+        let obj = match own {
+            true => obj,
+            false => match self.class_proto_call(ctx, obj, method, type_args, args, span) {
+                Ok(e) => return e,
+                Err(obj) => obj,
+            },
+        };
+        // The value itself, of what is given no other primitive value.
+        if method.name == "valueOf" && args.is_empty() && self.values_of_itself(obj.ty) {
+            return obj;
+        }
         // (A generic method of the standard library's: see `proto_call`.)
         let proto_generic = crate::proto::proto_class(obj.ty).is_some_and(|c| {
             self.proto_methods
@@ -421,6 +788,9 @@ impl Checker<'_> {
                 Ok(e) => return e,
                 Err(obj) => obj,
             };
+            if matches!(method.name.as_str(), "call" | "apply" | "bind") {
+                return self.any_function_method(ctx, obj, method, args, span);
+            }
             // `x.m(args)` on an `any` value: the method found at run time
             // (P2002).
             self.perf(
@@ -432,9 +802,8 @@ impl Checker<'_> {
                 span,
                 "give the value a type",
             );
-            let mut all = vec![obj, Self::str_const(&method.name, method.span)];
-            all.extend(self.any_args(ctx, args));
-            return self.any_prim(hir::InstPrim::ReflectCall, all, span);
+            let named = Some(Ok((method.name.as_str(), method.span)));
+            return self.any_call(ctx, obj, named, args, span);
         }
         if obj.ty.is_dynamic() {
             return self.report_uncallable(ctx, obj, args, span);
@@ -465,16 +834,18 @@ impl Checker<'_> {
                     return e;
                 }
             }
-            return self.instance_call(ctx, obj, class, method, args, span);
+            let e = self.instance_call(ctx, obj, class, method, args, span);
+            return self.as_receiver(class, class, &method.name, e);
         }
         if let Some(class) = self.host_class_of(obj.ty) {
             return self.host_method_call(ctx, obj, class, method, args, span);
         }
         if obj.ty.is_structural() {
-            if let Some(e) = self.iface_call(ctx, obj, method, type_args, args, span) {
-                return e;
-            }
-            return error_expr(span);
+            let ty = obj.ty;
+            return match self.iface_call(ctx, obj, method, type_args, args, span) {
+                Some(e) => self.as_interface(ty, &method.name, e),
+                None => error_expr(span),
+            };
         }
         // A union of arrays (or tuples stored as arrays) whose elements
         // have one representation (`["a", "b"] | ["c", "d"]`): read as an
@@ -543,6 +914,23 @@ impl Checker<'_> {
             Ok(e) => return e,
             Err(obj) => obj,
         };
+        // An entry of a dictionary: `table["name"](args)`.
+        if let Some(v) = obj.ty.dict_value() {
+            // (`hasOwnProperty` is not one.)
+            let of_objects = ("Object".to_string(), method.name.clone());
+            let obj = match self.proto_methods.contains_key(&of_objects) {
+                true => {
+                    match self.proto_call_of(ctx, "Object", obj, method, type_args, args, span) {
+                        Ok(e) => return e,
+                        Err(obj) => obj,
+                    }
+                }
+                false => obj,
+            };
+            let key = Self::str_const(&method.name, method.span);
+            let entry = self.dict_read(obj, key, v, false, method.span);
+            return self.call_value(ctx, entry, args, span);
+        }
         // A method of every class in a union: called on the object's
         // class. Arguments are evaluated once, before the dispatch (lambdas,
         // literals and names are checked again in each branch, for their
@@ -568,7 +956,8 @@ impl Checker<'_> {
                 .find(|g| g.name == method.name && !g.is_static)
                 .cloned()
             {
-                return Ok(self.generic_method_call(ctx, obj, class, g, type_args, args, span));
+                let e = self.generic_method_call(ctx, obj, class, g, type_args, args, span);
+                return Ok(self.as_receiver(class, class, &method.name, e));
             }
             if let Some(m) = self.classes[class].method(&method.name).cloned() {
                 if self.generic_overloads.contains_key(&m.func) {
@@ -617,12 +1006,13 @@ impl Checker<'_> {
         mk(ExprKind::CallHost { host: m, args: all }, sig.ret, span)
     }
 
-    /// Calls `method` on a union of classes, dispatching on the object's
-    /// class (or reports that there is no such method).
+    /// Calls `method` on a union, dispatching on what the object is
+    /// ([`Checker::union_class_dispatch`]), or reports that there is no such
+    /// method.
     fn union_method_call(
         &mut self,
         ctx: &mut FnCtx,
-        obj: hir::Expr,
+        mut obj: hir::Expr,
         method: &ast::Ident,
         type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
@@ -633,7 +1023,7 @@ impl Checker<'_> {
                 .ty
                 .members()
                 .iter()
-                .all(|m| self.class_index(*m).is_some())
+                .all(|m| self.class_index(*m).is_some() || m.elem().is_some() || m.is_structural())
         {
             let mut stmts = Vec::new();
             let (shared, diags) = self.speculate(|c| -> Vec<ast::Expr> {
@@ -661,7 +1051,7 @@ impl Checker<'_> {
                         let ty = value.ty;
                         return seq(stmts, value, ty, span);
                     }
-                    Err(o) => return self.no_method(ctx, o, method, args, span),
+                    Err(o) => obj = o,
                 }
             }
         }
@@ -673,6 +1063,9 @@ impl Checker<'_> {
             if !diags.has_errors() && read.ty.signature().is_some() {
                 return self.call_value(ctx, read, args, span);
             }
+        }
+        if method.name == "toString" && args.is_empty() && obj.ty.signature().is_some() {
+            return self.function_text(obj);
         }
         self.no_method(ctx, obj, method, args, span)
     }
@@ -686,6 +1079,10 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let obj = match self.object_proto_call(ctx, obj, method, args, span) {
+            Ok(e) => return e,
+            Err(obj) => obj,
+        };
         let mut d = Diagnostic::error(
             codes::NO_PROPERTY,
             format!("type `{}` has no method `{}`", obj.ty, method.name),
@@ -698,11 +1095,12 @@ impl Checker<'_> {
         self.failed_call(ctx, args, span)
     }
 
-    /// `obj.x` / `obj.m(...)` on a union of classes that all have the
-    /// member: a test of the object's class for each member (`instanceof`),
-    /// each branch reading the member of that class (`access`); the result
-    /// is the union of the branches' types. `Err(obj)` when `obj` is not
-    /// such a union or a member does not have it.
+    /// `obj.x` / `obj.m(...)` on a union of classes, at most one array type,
+    /// strings and interfaces or object types that all have the member: a test
+    /// of the object for each (`instanceof`, `Array.isArray`, whether it is of
+    /// the interface), each branch reading the member of that type (`access`);
+    /// the result is the union of the branches' types. `Err(obj)` when `obj` is
+    /// not such a union or a member does not have it.
     pub(crate) fn union_class_dispatch(
         &mut self,
         ctx: &mut FnCtx,
@@ -710,29 +1108,42 @@ impl Checker<'_> {
         span: Span,
         mut access: impl FnMut(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
     ) -> Result<hir::Expr, hir::Expr> {
+        enum Test {
+            Class(usize),
+            Array,
+            Str,
+            Iface(hir::IfaceId),
+        }
         let mut members = obj.ty.members();
         if members.len() < 2 {
             return Err(obj);
         }
-        // (One member may be an interface or object type: the last branch,
-        // taken when the object is none of the classes; an instance of one
-        // of them is read as such, which gives the same property.)
-        let plain: Vec<Ty> = members
-            .iter()
-            .copied()
-            .filter(|m| self.class_index(*m).is_none())
-            .collect();
-        match plain[..] {
-            [] => {}
-            [p] if p.is_structural() => {
-                members.retain(|m| *m != p);
-                members.push(p);
+        // (The interfaces and object types are the last branches, the last
+        // one taken when the object is none of the others; an instance of
+        // one of the classes is read as such, which gives the same
+        // property.)
+        let mut arrays = 0;
+        for m in &members {
+            if m.elem().is_some() {
+                arrays += 1;
+            } else if self.class_index(*m).is_none() && !m.is_structural() && *m != Ty::Str {
+                return Err(obj);
             }
-            _ => return Err(obj),
         }
-        let classes: Vec<usize> = members
-            .iter()
-            .map(|m| self.class_index(*m).unwrap_or(usize::MAX))
+        if arrays > 1 {
+            return Err(obj);
+        }
+        let last =
+            |c: &Self, m: Ty| m.elem().is_none() && c.class_index(m).is_none() && m != Ty::Str;
+        members.sort_by_key(|m| last(self, *m));
+        // What tells each member.
+        let tests: Vec<Test> = (members.iter())
+            .map(|m| match self.class_index(*m) {
+                Some(k) => Test::Class(k),
+                None if m.elem().is_some() => Test::Array,
+                None if *m == Ty::Str => Test::Str,
+                None => Test::Iface(self.iface_id(*m)),
+            })
             .collect();
         let mut stmts = Vec::new();
         let ((u, branches), branch_diags) = self.speculate(|c| {
@@ -753,20 +1164,88 @@ impl Checker<'_> {
         let void = branches.iter().all(|b| b.ty == Ty::Void);
         let ty = if void {
             Ty::Void
+        } else if branches.iter().all(|b| b.ty.is_numeric()) {
+            // (An array's `length` is an `i32`, an interface's a `number`.)
+            branches
+                .iter()
+                .map(|b| b.ty)
+                .reduce(crate::typeops::common_type)
+                .expect("two members")
         } else {
             Ty::union(branches.iter().map(|b| b.ty))
         };
-        let test = |k: usize| {
-            mk(
-                ExprKind::InstanceOf {
-                    expr: Box::new(u.clone()),
+        // (An object used as one of several instances of a generic class,
+        // `Promise<A> | Promise<B>`, is of the one it was made as.)
+        let classes: Vec<usize> = members
+            .iter()
+            .filter_map(|&m| self.class_index(m))
+            .collect();
+        let templates: Vec<_> = classes.iter().map(|&k| self.classes[k].template).collect();
+        let others = |k: usize| {
+            let at = classes.iter().position(|&c| c == k);
+            let template = at.and_then(|at| templates[at]);
+            let same = classes
+                .iter()
+                .zip(&templates)
+                .filter(move |(c, t)| **c != k && template.is_some() && **t == template);
+            same.map(|(&c, _)| c).collect::<Vec<usize>>()
+        };
+        let made_as_other = |k: usize| {
+            let mut tests = others(k).into_iter().map(|c| {
+                let expr = Box::new(u.clone());
+                let test = hir::TypeTest::Instance(hir::ClassId(c as u32));
+                mk(ExprKind::TypeTest { expr, test }, Ty::Bool, span)
+            });
+            let first = tests.next()?;
+            Some(tests.fold(first, |lhs, rhs| {
+                let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+                let and = false;
+                mk(ExprKind::Logical { and, lhs, rhs }, Ty::Bool, span)
+            }))
+        };
+        let test = |test: Test| {
+            let other = match test {
+                Test::Class(k) => made_as_other(k),
+                _ => None,
+            };
+            let expr = Box::new(u.clone());
+            let kind = match test {
+                Test::Class(k) => ExprKind::InstanceOf {
+                    expr,
                     class: hir::ClassId(k as u32),
                 },
-                Ty::Bool,
-                span,
-            )
+                Test::Array => ExprKind::TypeTest {
+                    expr,
+                    test: hir::TypeTest::Array,
+                },
+                Test::Str => ExprKind::TypeTest {
+                    expr,
+                    test: hir::TypeTest::Str,
+                },
+                Test::Iface(i) => ExprKind::TypeTest {
+                    expr,
+                    test: hir::TypeTest::Iface(i),
+                },
+            };
+            let of = mk(kind, Ty::Bool, span);
+            let Some(other) = other else {
+                return of;
+            };
+            let kind = ExprKind::Logical {
+                and: true,
+                lhs: Box::new(of),
+                rhs: Box::new(mk(
+                    ExprKind::Unary {
+                        op: hir::UnOp::Not,
+                        expr: Box::new(other),
+                    },
+                    Ty::Bool,
+                    span,
+                )),
+            };
+            mk(kind, Ty::Bool, span)
         };
-        let mut items: Vec<(usize, hir::Expr)> = classes.into_iter().zip(branches).collect();
+        let mut items: Vec<(Test, hir::Expr)> = tests.into_iter().zip(branches).collect();
         let (_, last) = items.pop().expect("two members");
         if void {
             let mut acc = vec![hir::Stmt::Expr(last)];
@@ -832,6 +1311,23 @@ impl Checker<'_> {
             }
         }
         let mut stmts = Vec::new();
+        let new_args = self.unpacked_args(ctx, args, &mut stmts);
+        let value = self.call(ctx, callee, type_args, &new_args, span);
+        if value.ty == Ty::Error {
+            return value;
+        }
+        let ty = value.ty;
+        seq(stmts, value, ty, span)
+    }
+
+    /// `args` with the elements of the tuples spread among them one by one;
+    /// what is spread is evaluated in `stmts`.
+    fn unpacked_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        stmts: &mut Vec<hir::Stmt>,
+    ) -> Vec<ast::Expr> {
         let mut new_args = Vec::new();
         for a in args {
             let ast::ExprKind::Spread(inner) = &a.kind else {
@@ -871,15 +1367,31 @@ impl Checker<'_> {
                 }),
             }
         }
-        let value = self.call(ctx, callee, type_args, &new_args, span);
-        if value.ty == Ty::Error {
-            return value;
-        }
-        let ty = value.ty;
-        seq(stmts, value, ty, span)
+        new_args
     }
 
-    fn call(
+    /// `Number()`, `String()` and `Boolean()` without a value.
+    fn empty_conversion(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        if !args.is_empty() {
+            return None;
+        }
+        let (value, ty) = match name.name.as_str() {
+            "Number" => (Const::F64(0.0), Ty::F64),
+            "String" => (Const::Str("".into()), Ty::Str),
+            "Boolean" => (Const::Bool(false), Ty::Bool),
+            _ => return None,
+        };
+        let found = self.lookup(ctx, &name.name);
+        (found == self.prelude_get(&name.name)).then(|| mk(ExprKind::Const(value), ty, span))
+    }
+
+    pub(super) fn call(
         &mut self,
         ctx: &mut FnCtx,
         callee: &ast::Expr,
@@ -887,11 +1399,61 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let passing_this = std::mem::take(&mut self.passing_this);
+        // (`x.f!(args)`: the object is the receiver as in `x.f(args)`.)
+        if let ast::ExprKind::NonNull(function) = &callee.kind {
+            if let ast::ExprKind::Member { object, .. } = &function.kind {
+                if let Some(object) = self.receiver_of_field(ctx, function, object) {
+                    return self.non_null_field_call(ctx, object, callee, args, span);
+                }
+            }
+        }
+        // (A value that is a generic function: `o.f<string>(x)`. The name of a
+        // function stands for that.)
+        let is_function = match &callee.kind {
+            ast::ExprKind::Ident(id) => {
+                matches!(self.resolve_name(ctx, &id.name), Some(Binding::Func(_)))
+            }
+            _ => false,
+        };
+        if !type_args.is_empty() && !is_function {
+            let (ty, _) = self.speculate(|c| c.check_expr(ctx, callee, None).ty);
+            let generic = self.generic_function(ty);
+            if let Some((class, g)) = generic.map(|(c, g)| (c, g.clone())) {
+                let callee = self.check_expr(ctx, callee, None);
+                return self.generic_method_call(ctx, callee, class, g, type_args, args, span);
+            }
+            if self.is_generic_function_type(ty) {
+                let callee = self.check_expr(ctx, callee, None);
+                let method = ast::CALL_METHOD;
+                return self.generic_iface_call(ctx, callee, method, type_args, args, span);
+            }
+            if self.any_instances.contains(&ty) {
+                return self.call(ctx, callee, &[], args, span);
+            }
+        }
         if let ast::ExprKind::Ident(name) = &callee.kind {
+            // (A function with a `this` parameter: called without one.)
+            if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
+                if !passing_this && self.takes_this(id) {
+                    let undefined = crate::destructure::name_expr("undefined", span);
+                    let args = [&[undefined], args].concat();
+                    self.passing_this = true;
+                    return self.call(ctx, callee, type_args, &args, span);
+                }
+            }
             if let Some(e) = self.symbol_for_call(ctx, name, args, span) {
                 return e;
             }
-            if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
+            if let Some(e) = self.empty_conversion(ctx, name, args, span) {
+                return e;
+            }
+            if let [arg] = args {
+                if let Some(arg) = self.enum_as_dict(ctx, name, arg) {
+                    return self.call(ctx, callee, type_args, &[arg], span);
+                }
+            }
+            if let Some(Binding::Func(id)) = self.called_binding(ctx, &name.name) {
                 if self.generic_overloads.contains_key(&id) {
                     return self.concrete_generic_overload_call(
                         ctx,
@@ -906,6 +1468,16 @@ impl Checker<'_> {
                 if !self.funcs[id.0 as usize].type_params.is_empty() {
                     return self.generic_call(ctx, id, type_args, args, span);
                 }
+            }
+        }
+        if let ast::ExprKind::Index {
+            object,
+            index,
+            optional: false,
+        } = &callee.kind
+        {
+            if let Some(call) = self.keyed_any_call(ctx, object, index, args, span) {
+                return call;
             }
         }
         if let ast::ExprKind::Member {
@@ -949,9 +1521,14 @@ impl Checker<'_> {
             let value = self.check_expr(ctx, callee, None);
             return self.call_value(ctx, value, args, span);
         };
-        match self.resolve_name(ctx, &name.name) {
+        match self.called_binding(ctx, &name.name) {
             Some(Binding::Local { id, .. }) if ctx.local_overloads.contains_key(&id) => {
                 let sigs = ctx.local_overloads[&id].clone();
+                let value = self.ident(ctx, name);
+                self.overload_call_value(ctx, value, sigs, &name.name, args, span)
+            }
+            Some(Binding::Captured(i)) if self.captured_overloads(ctx, i).is_some() => {
+                let sigs = self.captured_overloads(ctx, i).unwrap_or_default();
                 let value = self.ident(ctx, name);
                 self.overload_call_value(ctx, value, sigs, &name.name, args, span)
             }
@@ -973,6 +1550,7 @@ impl Checker<'_> {
                 span,
             ),
             Some(Binding::Func(id)) => {
+                self.settle_sig(id);
                 if self.funcs[id.0 as usize].ret.is_none() {
                     self.ensure_checked(id, Some(span));
                 }
@@ -1014,10 +1592,27 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
+            // (A variable around a local class.)
+            None if self.captured_by_class(ctx, &name.name, span).is_some() => {
+                let function = self.function_around_class(ctx, &name.name);
+                let value = self.ident(ctx, name);
+                match function.and_then(|f| f.overloads) {
+                    Some(sigs) => {
+                        self.overload_call_value(ctx, value, sigs, &name.name, args, span)
+                    }
+                    None => self.call_value(ctx, value, args, span),
+                }
+            }
             None if intrinsic_fn.is_some() => {
                 self.dispatch_intrinsic_fn(ctx, intrinsic_fn.unwrap(), type_args, args, span)
             }
-            None => self.builtin_call(ctx, name, args, span),
+            None => match self.global_var_named(name, false) {
+                Some(f) => {
+                    let f = self.check_expr(ctx, &f, None);
+                    self.call_value(ctx, f, args, span)
+                }
+                None => self.builtin_call(ctx, name, args, span),
+            },
         }
     }
 
@@ -1131,12 +1726,16 @@ impl Checker<'_> {
                     mk(ExprKind::Convert(Box::new(x)), to, span)
                 }
             }
-            // `Number(x)` of an `any` / `unknown` or a union: converted at
-            // run time by its kind (prelude `__toNumber`).
+            // `Number(x)` of an object, an `any` / `unknown` or a union:
+            // converted at run time by its kind (prelude `__toNumber`).
             (from, to)
-                if (from.is_dynamic() || from.is_union() || from.is_nullish())
+                if (from.is_dynamic()
+                    || from.is_union()
+                    || from.is_nullish()
+                    || from.is_reference() && !self.is_bigint(from))
                     && to.is_numeric() =>
             {
+                let x = self.coerce(x, Ty::Unknown);
                 let n = self.call_prelude_fn_hir(
                     crate::prelude::PreludeFn::ToNumber,
                     &[],
@@ -1210,7 +1809,8 @@ impl Checker<'_> {
             let callee = Self::dotted_to_expr(class);
             return self.new_from_value(ctx, &callee, type_args, args, span);
         }
-        let Some(mut c) = self.class_by_name(class) else {
+        let this = ctx.static_this.filter(|_| class.name == ast::STATIC_THIS);
+        let Some(mut c) = this.or_else(|| self.class_by_name(class)) else {
             return self.failed_call(ctx, args, span);
         };
         // `new Set(iterable)` and `new Map(iterable)`: materialize non-array
@@ -1227,7 +1827,7 @@ impl Checker<'_> {
                 && probed_ty.non_null().elem().is_none()
                 && (probed_ty == Ty::Str
                     || crate::typeops::tuple_elems(probed_ty).is_some()
-                    || self.iter_elem(probed_ty, args[0].span).is_some());
+                    || self.spread_elem(probed_ty, args[0].span).is_some());
             if is_non_array_iterable {
                 let s = args[0].span;
                 spread_args = vec![ast::Expr {
@@ -1325,6 +1925,10 @@ impl Checker<'_> {
                 let value = self.field_read(ctx, obj, class, method, span);
                 return self.call_value(ctx, value, args, span);
             }
+            let obj = match self.object_proto_call(ctx, obj, method, args, span) {
+                Ok(e) => return e,
+                Err(obj) => obj,
+            };
             let what = format!("type `{}` has no method `{}`", obj.ty, method.name);
             self.error(codes::NO_PROPERTY, what, method.span);
             return self.failed_call(ctx, args, span);
@@ -1352,6 +1956,139 @@ impl Checker<'_> {
         mk(kind, ret, span)
     }
 
+    /// What `super` names in a method, or a function in one: the base class,
+    /// and `this` as its instance.
+    pub(crate) fn super_object(
+        &mut self,
+        ctx: &mut FnCtx,
+        span: Span,
+    ) -> Option<(usize, hir::Expr)> {
+        let this = ast::Expr {
+            kind: ast::ExprKind::This,
+            span,
+        };
+        let (mut this, _) = self.speculate(|c| c.check_expr(ctx, &this, None));
+        let parent = self
+            .class_index(this.ty)
+            .and_then(|c| self.classes[c].parent);
+        let Some(parent) = parent else {
+            self.error(
+                codes::SUPER,
+                "`super` can only be used in methods of a derived class",
+                span,
+            );
+            return None;
+        };
+        this.ty = self.classes[parent].ty;
+        Some((parent, this))
+    }
+
+    /// The class `this` is in a static member, one of the object of a local
+    /// class as well.
+    /// What `name` is where it is called: of a function declaration with
+    /// properties, the function.
+    fn called_binding(&mut self, ctx: &mut FnCtx, name: &str) -> Option<Binding> {
+        match self.resolve_name(ctx, name) {
+            Some(Binding::Global { id, .. }) if self.expando_fns.contains_key(&id) => {
+                self.module_get(&self.expando_fns[&id])
+            }
+            binding => binding,
+        }
+    }
+
+    fn static_receiver_in(&self, ctx: &FnCtx) -> Option<usize> {
+        match ctx.this_class {
+            None => ctx.static_this,
+            Some(c) => ctx.static_this.or_else(|| self.class_of_statics(c)),
+        }
+    }
+
+    /// The base class `super` is in a static member.
+    fn static_super(&mut self, ctx: &FnCtx, span: Span) -> Option<usize> {
+        let scope = ctx.class_scope;
+        let scope = scope.map(|c| self.class_of_statics(c).unwrap_or(c));
+        let parent = scope.and_then(|c| self.classes[c].parent);
+        if parent.is_none() {
+            self.error(
+                codes::SUPER,
+                "`super` can only be used in methods of a derived class",
+                span,
+            );
+        }
+        parent
+    }
+
+    /// `super.property` in a static member called on class `this`.
+    fn static_super_property(
+        &mut self,
+        ctx: &mut FnCtx,
+        this: usize,
+        property: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        let Some(parent) = self.static_super(ctx, span) else {
+            return error_expr(span);
+        };
+        let getter = ast::Ident {
+            name: tsl_diagnostics::names::getter(&property.name),
+            span: property.span,
+        };
+        if self.classes[parent].statics.contains_key(&getter.name) {
+            return self.static_call_on(ctx, parent, this, &getter, &[], &[], span);
+        }
+        // (As a member of the base class, by name.)
+        let outer = ctx.static_this.replace(parent);
+        let e = |kind| ast::Expr { kind, span };
+        let member = e(ast::ExprKind::Member {
+            object: Box::new(e(ast::ExprKind::Ident(ast::Ident {
+                name: ast::STATIC_THIS.into(),
+                span,
+            }))),
+            property: property.clone(),
+            optional: false,
+        });
+        let value = self.check_expr(ctx, &member, None);
+        ctx.static_this = outer;
+        value
+    }
+
+    /// `super.property`: the base class's getter called, or its method as a
+    /// function.
+    pub(crate) fn super_property(
+        &mut self,
+        ctx: &mut FnCtx,
+        property: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        if let Some(this) = self.static_receiver_in(ctx) {
+            return self.static_super_property(ctx, this, property, span);
+        }
+        let Some((parent, this)) = self.super_object(ctx, span) else {
+            return error_expr(span);
+        };
+        if self.has_accessor(parent, &property.name) {
+            let getter = ast::Ident {
+                name: tsl_diagnostics::names::getter(&property.name),
+                span: property.span,
+            };
+            return self.super_method_call(ctx, &getter, &[], &[], span);
+        }
+        let method = self.classes[parent].method(&property.name).cloned();
+        let Some(m) = method.filter(|m| !m.is_abstract) else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!(
+                    "the base class has no method or accessor `{}`",
+                    property.name
+                ),
+                property.span,
+            );
+            return error_expr(span);
+        };
+        self.check_access(ctx, m.access, m.owner, &property.name, property.span);
+        self.super_method_value(this, &m, span)
+    }
+
     fn super_method_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -1360,15 +2097,37 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let parent = ctx.this_class.and_then(|c| self.classes[c].parent);
-        let Some(parent) = parent else {
-            self.error(
-                codes::SUPER,
-                "`super.method(...)` can only be used in methods of a derived class",
-                span,
-            );
+        if let Some(this) = self.static_receiver_in(ctx) {
+            return match self.static_super(ctx, span) {
+                Some(parent) => {
+                    self.static_call_on(ctx, parent, this, method, type_args, args, span)
+                }
+                None => error_expr(span),
+            };
+        }
+        let Some((parent, this)) = self.super_object(ctx, span) else {
             return error_expr(span);
         };
+        let e = self.direct_method_call(ctx, parent, this, method, type_args, args, span);
+        match ctx.this_class.or(ctx.class_scope) {
+            Some(class) => self.as_receiver(class, parent, &method.name, e),
+            None => e,
+        }
+    }
+
+    /// Method `method` of class `parent` itself called on `this`, whatever
+    /// the class of `this` overrides it with (`super.m()`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn direct_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        parent: usize,
+        this: hir::Expr,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         if let Some(g) = self.classes[parent]
             .generic_methods
             .iter()
@@ -1376,11 +2135,6 @@ impl Checker<'_> {
             .cloned()
         {
             // `super.m<T>()` calls the base implementation directly.
-            let this = mk(
-                ExprKind::Load(Place::Local(hir::LocalId(0))),
-                self.classes[parent].ty,
-                span,
-            );
             return self.generic_direct_call(ctx, Some(this), g, type_args, args, span);
         }
         let Some(m) = self.classes[parent].method(&method.name).cloned() else {
@@ -1400,11 +2154,6 @@ impl Checker<'_> {
             return error_expr(span);
         }
         self.check_access(ctx, m.access, m.owner, &method.name, method.span);
-        let this = mk(
-            ExprKind::Load(Place::Local(hir::LocalId(0))),
-            self.classes[parent].ty,
-            span,
-        );
         if self.generic_overloads.contains_key(&m.func) {
             return self.concrete_generic_overload_call(
                 ctx,
@@ -1443,13 +2192,52 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        self.static_call_on(ctx, class, class, method, type_args, args, span)
+    }
+
+    /// Static method `method` of `class` called with `receiver` as its
+    /// `this` (another class for `super.m()`).
+    #[allow(clippy::too_many_arguments)]
+    fn static_call_on(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: usize,
+        receiver: usize,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let outer = self.static_callee.replace(receiver);
+        let call = self.static_method_call(ctx, class, receiver, method, type_args, args, span);
+        self.static_callee = outer;
+        call
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn static_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: usize,
+        receiver: usize,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         if let Some(g) = self.classes[class]
             .generic_methods
             .iter()
             .find(|g| g.name == method.name && g.is_static)
             .cloned()
         {
-            return self.generic_direct_call(ctx, None, g, type_args, args, span);
+            let uses_this = self.class_decl(g.owner).methods[g.mi].static_this;
+            let statics = self.class_decl(receiver).statics.as_ref();
+            let object = statics.filter(|_| uses_this).map(|statics| {
+                let object = crate::destructure::name_expr(&statics.object, span);
+                self.check_expr(ctx, &object, None)
+            });
+            return self.generic_direct_call(ctx, object, g, type_args, args, span);
         }
         if let Some(StaticMember::Method {
             func,
@@ -1457,11 +2245,12 @@ impl Checker<'_> {
             owner,
         }) = self.classes[class].statics.get(&method.name).copied()
         {
+            let (func, object) = self.version_called(ctx, func, receiver, span);
             if self.generic_overloads.contains_key(&func) {
                 self.check_access(ctx, access, owner, &method.name, method.span);
                 return self.concrete_generic_overload_call(
                     ctx,
-                    crate::overload::OverloadTarget::Direct,
+                    static_target(object),
                     func,
                     &method.name,
                     type_args,
@@ -1479,6 +2268,9 @@ impl Checker<'_> {
             owner,
         }) = self.classes[class].statics.get(&method.name).copied()
         else {
+            if let Some(e) = self.is_base_class(ctx, class, method, args, span) {
+                return e;
+            }
             self.error(
                 codes::NO_PROPERTY,
                 format!(
@@ -1489,11 +2281,12 @@ impl Checker<'_> {
             );
             return self.failed_call(ctx, args, span);
         };
+        let (func, object) = self.version_called(ctx, func, receiver, span);
         self.check_access(ctx, access, owner, &method.name, method.span);
         if self.overloads.contains_key(&func) {
             return self.overload_call_with(
                 ctx,
-                crate::overload::OverloadTarget::Direct,
+                static_target(object),
                 func,
                 &method.name,
                 args,
@@ -1501,8 +2294,28 @@ impl Checker<'_> {
             );
         }
         let ret = self.method_ret(func, span);
-        let (func, args) = self.finish_call(ctx, &method.name, func, args, Vec::new(), span);
+        let (func, rest) = self.finish_call(ctx, &method.name, func, args, Vec::new(), span);
+        let args = object.into_iter().chain(rest).collect();
         mk(ExprKind::Call { func, args }, ret, span)
+    }
+
+    /// The version of static method `func` called on class `receiver`, and
+    /// the object it is called with: that of the static members of a local
+    /// class.
+    fn version_called(
+        &mut self,
+        ctx: &mut FnCtx,
+        func: hir::FuncId,
+        receiver: usize,
+        span: Span,
+    ) -> (hir::FuncId, Option<hir::Expr>) {
+        let statics = self.class_decl(receiver).statics.as_ref();
+        let Some(statics) = statics.filter(|_| self.uses_static_this(func)) else {
+            return (self.static_version(func, receiver), None);
+        };
+        let object = crate::destructure::name_expr(&statics.object, span);
+        let object = self.check_expr(ctx, &object, None);
+        (self.static_version(func, receiver), Some(object))
     }
 
     /// The type arguments and checked arguments of a call of generic
@@ -1532,7 +2345,7 @@ impl Checker<'_> {
     /// virtual call through the instance's vtable slot when a subclass
     /// overrides the method.
     #[allow(clippy::too_many_arguments)]
-    fn generic_method_call(
+    pub(crate) fn generic_method_call(
         &mut self,
         ctx: &mut FnCtx,
         obj: hir::Expr,
@@ -1601,7 +2414,7 @@ impl Checker<'_> {
         };
         if matches!(
             self.funcs[func.0 as usize].source,
-            crate::FuncSource::Abstract
+            crate::FuncSource::AbstractMethod { .. }
         ) {
             self.error(
                 codes::ABSTRACT,
@@ -1615,5 +2428,31 @@ impl Checker<'_> {
         let mut all: Vec<hir::Expr> = this.into_iter().collect();
         all.extend(rest);
         mk(ExprKind::Call { func, args: all }, ret, span)
+    }
+}
+
+/// `arg` with its parameters that have no type of type `any`, when it is a
+/// function expression.
+fn with_any_params(arg: &ast::Expr) -> ast::Expr {
+    let mut arg = arg.clone();
+    if let ast::ExprKind::Lambda(lambda) = &mut arg.kind {
+        for p in &mut lambda.params {
+            if p.ty.is_none() && p.default.is_none() && !p.rest {
+                p.ty = Some(ast::TypeExpr::Named(ast::Ident {
+                    name: "any".into(),
+                    span: p.span,
+                }));
+            }
+        }
+    }
+    arg
+}
+
+/// How the static method called with `object` is (see
+/// `Checker::version_called`).
+fn static_target(object: Option<hir::Expr>) -> crate::overload::OverloadTarget<'static> {
+    match object {
+        Some(this) => crate::overload::OverloadTarget::Super { this },
+        None => crate::overload::OverloadTarget::Direct,
     }
 }

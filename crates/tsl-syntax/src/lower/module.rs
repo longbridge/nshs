@@ -1,17 +1,38 @@
 //! Modules, namespaces, imports and exports.
 
+use oxc_allocator::Allocator;
 use oxc_ast::ast as o;
 use oxc_span::GetSpan;
 use tsl_diagnostics::{codes, Span};
 
 use super::{
-    class::local_class_captures,
+    class::class_binding,
     declarations::bodiless_fn_name,
+    locals::Locals,
     names::{export_name, is_module_ns},
     proto::{proto_alias, proto_assignment},
+    vars::Vars,
     Lowerer,
 };
 use crate::ast::*;
+
+/// A body that throws an error of class `error`.
+pub(super) fn throwing(error: &str, message: String, span: Span) -> Block {
+    let expr = |kind| Expr { kind, span };
+    let error = ExprKind::New {
+        class: Ident {
+            name: error.into(),
+            span,
+        },
+        type_args: Vec::new(),
+        args: vec![expr(ExprKind::Str(message))],
+    };
+    let kind = StmtKind::Throw(expr(error));
+    Block {
+        stmts: vec![Stmt { kind, span }].into(),
+        span,
+    }
+}
 
 impl Lowerer {
     /// The local name of the hidden namespace import of `source` for an
@@ -36,6 +57,21 @@ impl Lowerer {
         alias
     }
 
+    /// The alias of the hidden namespace import of `source` for a value,
+    /// which has the module run: at the start, or when an `import()` of it
+    /// does (`dynamic`).
+    pub(super) fn import_value(
+        &mut self,
+        source: &str,
+        span: oxc_span::Span,
+        dynamic: bool,
+    ) -> String {
+        let alias = self.import_alias(source, span);
+        let only_dynamic = self.import_values.entry(alias.clone()).or_insert(dynamic);
+        *only_dynamic &= dynamic;
+        alias
+    }
+
     /// `import("m").A.B` as the dotted name of `A.B` through the hidden
     /// import of `m`.
     pub(super) fn import_type_name(&mut self, i: &o::TSImportType<'_>) -> Option<Ident> {
@@ -51,39 +87,30 @@ impl Lowerer {
             self.not_implemented("module names with lone surrogates", i.source.span);
             return None;
         };
-        let Some(q) = &i.qualifier else {
-            self.not_implemented("import types of a whole module", i.span);
-            return None;
-        };
         let alias = self.import_alias(source, i.span);
-        Some(self.ident(&format!("{alias}.{}", qualified(q)), i.span))
+        // (`typeof import("m")`: of the whole module.)
+        let name = match &i.qualifier {
+            Some(q) => format!("{alias}.{}", qualified(q)),
+            None => alias,
+        };
+        Some(self.ident(&name, i.span))
     }
 
     /// The body of an ambient function: it throws, as the host does not
     /// provide it.
     pub(super) fn ambient_body(&self, name: &str, span: Span) -> Block {
-        let msg = format!("`{name}` is declared but not provided by the host");
-        let expr = |kind| Expr { kind, span };
-        let error = ExprKind::New {
-            class: Ident {
-                name: "Error".into(),
-                span,
-            },
-            type_args: Vec::new(),
-            args: vec![expr(ExprKind::Str(msg))],
-        };
-        Block {
-            stmts: vec![Stmt {
-                kind: StmtKind::Throw(expr(error)),
-                span,
-            }]
-            .into(),
-            span,
-        }
+        let message = format!("`{name}` is declared but not provided by the host");
+        throwing("Error", message, span)
     }
 
-    pub(crate) fn module(&mut self, program: &o::Program<'_>) -> Module {
-        self.class_captures = local_class_captures(program);
+    pub(crate) fn module<'a>(
+        &mut self,
+        allocator: &'a Allocator,
+        program: &mut o::Program<'a>,
+    ) -> Module {
+        self.locals = Locals::of(allocator, program);
+        let program = &*program;
+        self.vars = Vars::of(program);
         self.module_file = program.body.iter().any(|s| {
             matches!(
                 s,
@@ -102,6 +129,8 @@ impl Lowerer {
         // go just before the statement, so their statics are initialized
         // when it runs.
         let mut front = Vec::new();
+        let early = self.early_vars(None, &program.body);
+        items.extend(early.into_iter().map(Item::Stmt));
         for stmt in &program.body {
             let start = items.len();
             self.top_level(stmt, &mut items);
@@ -139,6 +168,7 @@ impl Lowerer {
         items.splice(0..0, front);
         self.flush_ambient_fns(None, &mut items);
         for (ns, source, alias, span) in std::mem::take(&mut self.import_types) {
+            let value = self.import_values.get(&alias).copied();
             items.push(Item::Import(ImportDecl {
                 source,
                 source_span: span,
@@ -147,14 +177,22 @@ impl Lowerer {
                 namespace: Some(Ident { name: alias, span }),
                 ns,
                 module_ns: None,
+                type_only: value.is_none(),
+                dynamic: value == Some(true),
                 span,
             }));
         }
         self.unimplemented_overloads();
-        if self.ambient_file {
-            self.merge_class_interfaces(&mut items);
-        }
+        self.merge_class_interfaces(&mut items);
         self.link_proto_aliases(&mut items);
+        for i in 0..items.len() {
+            if let Item::Function(f) = &items[i] {
+                if let Some(value) = super::function::value_of_this_function(f) {
+                    self.receivers = true;
+                    items.push(Item::Function(value));
+                }
+            }
+        }
         let names = std::mem::take(&mut self.export_names);
         for item in &mut items {
             match item {
@@ -173,10 +211,21 @@ impl Lowerer {
             default_exports: std::mem::take(&mut self.default_exports),
             prelude_files: Vec::new(),
             global_files: Vec::new(),
+            is_module: self.module_file,
             virtual_modules: Vec::new(),
             ambient_modules: std::mem::take(&mut self.ambient_modules),
             augmentations: std::mem::take(&mut self.augmentations),
             narrowing_fns: Vec::new(),
+            types_only: Vec::new(),
+            run_order: Vec::new(),
+            lazy_modules: Vec::new(),
+            global: std::mem::take(&mut self.global),
+            mixed_bases: std::mem::take(&mut self.mixed_bases),
+            generic_ctors: self.generic_ctors,
+            unknown_bases: Vec::new(),
+            receivers: self.receivers,
+            calls_values: self.calls_values,
+            name_aliases: std::mem::take(&mut self.name_aliases),
         }
     }
 
@@ -215,6 +264,8 @@ impl Lowerer {
                 namespace: None,
                 ns: String::new(),
                 module_ns: None,
+                type_only: true,
+                dynamic: false,
                 span,
             }));
         } else {
@@ -229,6 +280,71 @@ impl Lowerer {
         self.flush_ambient_fns(None, items);
         self.declare_depth -= 1;
         self.ns = saved;
+    }
+
+    /// `declare global { ... }`: its variables and functions are properties
+    /// of `globalThis`, its types those of every module.
+    fn declare_global(&mut self, d: &o::TSGlobalDeclaration<'_>, items: &mut Vec<Item>) {
+        let ns = self.ns.clone();
+        for s in &d.body.body {
+            let s = match s {
+                o::Statement::VariableDeclaration(d) => {
+                    self.global_vars(d, &ns);
+                    continue;
+                }
+                o::Statement::FunctionDeclaration(f) => {
+                    if let (Some(id), Some(params)) = (&f.id, self.params(&f.params)) {
+                        let ret = match &f.return_type {
+                            Some(t) => self.ret_type(&params, &t.type_annotation),
+                            None => Some(TypeExpr::Named(self.ident("void", f.span))),
+                        };
+                        if let Some(ret) = ret {
+                            let any = || TypeExpr::Named(self.ident("any", f.span));
+                            let ty = TypeExpr::Func {
+                                rest: params.last().is_some_and(|p| p.rest),
+                                params: (params.iter())
+                                    .map(|p| p.ty.clone().unwrap_or_else(any))
+                                    .collect(),
+                                ret: Box::new(ret),
+                                span: self.span(f.span),
+                            };
+                            self.global.vars.push((id.name.to_string(), ty, ns.clone()));
+                        }
+                    }
+                    continue;
+                }
+                s => s,
+            };
+            let saved = std::mem::take(&mut self.ns);
+            let before = items.len();
+            self.top_level(s, items);
+            self.ns = saved;
+            for item in &items[before..] {
+                match item {
+                    Item::Interface(d) => self.global.types.push(d.name.span),
+                    Item::TypeAlias { name, .. } => self.global.types.push(name.span),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn global_vars(&mut self, d: &o::VariableDeclaration<'_>, ns: &str) {
+        for v in &d.declarations {
+            let o::BindingPattern::BindingIdentifier(id) = &v.id else {
+                self.not_implemented("a pattern in `declare global`", v.span);
+                continue;
+            };
+            let ty = match &v.type_annotation {
+                Some(t) => self.type_expr(&t.type_annotation),
+                None => Some(TypeExpr::Named(self.ident("any", v.span))),
+            };
+            if let Some(ty) = ty {
+                self.global
+                    .vars
+                    .push((id.name.to_string(), ty, ns.to_owned()));
+            }
+        }
     }
 
     fn top_level(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
@@ -283,11 +399,20 @@ impl Lowerer {
                 Item::TypeAlias { name, .. } => q(name),
                 Item::Enum(d) => q(&mut d.name),
                 Item::Stmt(s) => {
-                    if let StmtKind::Let { name, .. } = &mut s.kind {
-                        q(name);
-                        if exported {
-                            self.ns_exports.push(name.name.clone());
+                    match &mut s.kind {
+                        StmtKind::Let { name, .. } => {
+                            q(name);
+                            if exported {
+                                self.ns_exports.push(name.name.clone());
+                            }
                         }
+                        // (Its names are qualified where they are declared.)
+                        StmtKind::LetPattern { pattern, .. } if exported => {
+                            pattern.each_name(&mut |name| {
+                                self.ns_exports.push(format!("{ns}.{}", name.name));
+                            });
+                        }
+                        _ => {}
                     }
                     self.stmt_ns.push((k, ns.clone()));
                 }
@@ -352,6 +477,7 @@ impl Lowerer {
     fn top_level_inner(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
         match stmt {
             o::Statement::TSNamespaceDeclaration(d) => self.namespace(d, items),
+            o::Statement::TSGlobalDeclaration(d) => self.declare_global(d, items),
             o::Statement::TSExternalModuleDeclaration(m)
                 if m.id
                     .value
@@ -361,8 +487,9 @@ impl Lowerer {
                 self.native_module(m, items)
             }
             o::Statement::TSExternalModuleDeclaration(m) => self.ambient_module(m, items),
-            o::Statement::VariableDeclaration(d) if self.class_binding(d).is_some() => {
-                let (name, c) = self.class_binding(d).expect("class binding");
+            o::Statement::VariableDeclaration(d) if class_binding(d).is_some() => {
+                let (id, c) = class_binding(d).expect("class binding");
+                let name = self.ident(id.name.as_str(), id.span);
                 if let Some(c) = self.class_named(c, false, Some(name)) {
                     items.push(Item::Class(c));
                 }
@@ -412,6 +539,7 @@ impl Lowerer {
                         all: None,
                         ns: String::new(),
                         module_ns: None,
+                        type_only: e.export_kind.is_type(),
                         span: self.span(e.span),
                     }));
                 }
@@ -439,6 +567,7 @@ impl Lowerer {
                     all: None,
                     ns: String::new(),
                     module_ns: None,
+                    type_only: e.export_kind.is_type(),
                     span: self.span(e.span),
                 }));
             }
@@ -465,6 +594,7 @@ impl Lowerer {
                     all: Some(alias),
                     ns: String::new(),
                     module_ns: None,
+                    type_only: e.export_kind.is_type(),
                     span: self.span(e.span),
                 }));
             }
@@ -565,8 +695,10 @@ impl Lowerer {
                     self.var_decl(d, &mut out);
                     items.extend(out.into_iter().map(Item::Stmt));
                 }
+                o::Declaration::TSImportEqualsDeclaration(d) => self.name_alias(d, true, items),
                 other => self.not_implemented("exporting this declaration", other.span()),
             },
+            o::Statement::TSImportEqualsDeclaration(d) => self.name_alias(d, false, items),
             o::Statement::ImportDeclaration(i) => {
                 if let Some(d) = self.import(i) {
                     items.push(Item::Import(d));
@@ -634,7 +766,7 @@ impl Lowerer {
             let Some(ret) = f
                 .return_type
                 .as_ref()
-                .and_then(|t| self.type_expr(&t.type_annotation))
+                .and_then(|t| self.ret_type(&params, &t.type_annotation))
             else {
                 self.unsupported(
                     codes::IMPLICIT_ANY,
@@ -669,13 +801,77 @@ impl Lowerer {
         }
     }
 
+    /// `import B = A.B` (`import B = require("m")` is not of ES modules).
+    fn name_alias(
+        &mut self,
+        d: &o::TSImportEqualsDeclaration<'_>,
+        exported: bool,
+        items: &mut Vec<Item>,
+    ) {
+        fn written(name: &o::TSTypeName<'_>) -> Option<String> {
+            match name {
+                o::TSTypeName::IdentifierReference(i) => Some(i.name.to_string()),
+                o::TSTypeName::QualifiedName(q) => {
+                    Some(format!("{}.{}", written(&q.left)?, q.right.name))
+                }
+                o::TSTypeName::ThisExpression(_) => None,
+            }
+        }
+        let target = match &d.module_reference {
+            o::TSModuleReference::IdentifierReference(i) => Some(i.name.to_string()),
+            o::TSModuleReference::QualifiedName(q) => {
+                written(&q.left).map(|left| format!("{left}.{}", q.right.name))
+            }
+            // `import m = require("./m")`: `import * as m from "./m"`.
+            o::TSModuleReference::ExternalModuleReference(r) => {
+                let source = &r.expression;
+                items.push(Item::Import(ImportDecl {
+                    source: source.value.as_str().unwrap_or_default().to_string(),
+                    source_span: self.span(source.span),
+                    names: Vec::new(),
+                    default: None,
+                    namespace: Some(self.ident(&d.id.name, d.id.span)),
+                    ns: String::new(),
+                    module_ns: None,
+                    type_only: d.import_kind.is_type(),
+                    dynamic: false,
+                    span: self.span(d.span),
+                }));
+                return;
+            }
+        };
+        let Some(target) = target else { return };
+        let ns = self.ns.clone();
+        let name = if ns.is_empty() {
+            d.id.name.to_string()
+        } else {
+            format!("{ns}.{}", d.id.name)
+        };
+        if !ns.is_empty() && (exported || self.declare_depth > 0) {
+            self.ns_exports.push(name.clone());
+        }
+        self.name_aliases.push(NameAlias {
+            name: self.ident(&name, d.id.span),
+            ns,
+            target: self.ident(&target, d.module_reference.span()),
+        });
+    }
+
     fn import(&mut self, i: &o::ImportDeclaration<'_>) -> Option<ImportDecl> {
-        if i.phase.is_some() || i.with_clause.is_some() {
-            self.not_implemented("import phases and attributes", i.span);
+        // (`with { type: "json" }` says what the file is, as its name does.)
+        if i.phase.is_some() {
+            self.not_implemented("import phases", i.span);
             return None;
         }
-        // `import "./x"` only runs the module.
+        // `import "./x"` only runs the module; `import type` and an import
+        // of names each marked `type` do not run it.
         let specifiers = i.specifiers.iter().flatten();
+        let type_only = i.import_kind.is_type()
+            || specifiers.clone().next().is_some()
+                && specifiers.clone().all(|s| match s {
+                    o::ImportDeclarationSpecifier::ImportSpecifier(s) => s.import_kind.is_type(),
+                    _ => false,
+                });
         let mut names = Vec::new();
         let mut default = None;
         let mut namespace = None;
@@ -707,6 +903,8 @@ impl Lowerer {
             namespace,
             ns: String::new(),
             module_ns: None,
+            type_only,
+            dynamic: false,
             span: self.span(i.span),
         })
     }

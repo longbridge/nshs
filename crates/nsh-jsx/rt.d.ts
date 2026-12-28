@@ -9,7 +9,8 @@ export declare function text(value: string): ViewRef;
 export declare function append(parent: ViewRef, child: ViewRef): void;
 export declare function insert(parent: ViewRef, value: Element, marker?: ViewRef): void;
 export declare function prop(node: ViewRef, name: string, value: unknown): void;
-export declare function bindProp(node: ViewRef, name: string, value: () => unknown): void;
+/** `made`: `value` makes an object of its own each time. */
+export declare function bindProp(node: ViewRef, name: string, value: () => unknown, made?: boolean): void;
 export declare function spread(node: ViewRef, source: unknown, skip?: Record<string, number>): void;
 export declare function component<R>(render: () => R): R;
 export declare function bare<R>(c: (props: {}) => R): R;

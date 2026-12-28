@@ -1,0 +1,13 @@
+type EX<S> = S extends Iterable<unknown> ? S : never;
+const a: EX<any> = 5; console.log(a);
+type E2<S> = Extract<S, Iterable<unknown>>;
+const b: E2<any> = 5; console.log(b);
+type E3 = Exclude<any, string>; const c: E3 = 5; console.log(c);
+type E4 = any extends string ? 1 : 2; const d: E4 = 2; console.log(d);
+type EY<S> = S extends Iterable<unknown> ? S : never;
+const a2: EY<number[] | Set<number>> = new Set([1]);
+const b2: E2<Set<number>> = new Set([1]);
+const c2: E2<number[] | Set<number>> = new Set([1]);
+console.log(a2.size, b2.size, c2.size);
+const y = new Set([1]) as any;
+console.log(Array.from(y), Array.from<any>(y), Array.from([1] as any));

@@ -1,0 +1,10 @@
+console.log: 1
+console.log: 2
+console.log: 1
+console.log: c undefined
+console.log: 3
+console.log: 80.0 1
+console.log: true [ 'home', 'me' ]
+console.log: /
+console.log: 2
+console.log: 3

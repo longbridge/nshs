@@ -133,11 +133,11 @@ pub(crate) fn timer_start(
     cx: &mut HostCx<'_>,
     args: &[Raw],
 ) -> std::result::Result<Raw, RuntimeError> {
-    let ms = f64::from_bits(args[0]).max(0.0);
+    let ms = f64::from_bits(args[0]);
     let id = f64::from_bits(args[1]);
     let pins = cx.pins();
     let f = pins.lock().expect("pins").pin(args[2]);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(ms / 1000.0);
+    let deadline = tokio::time::Instant::from_std(cx.heap().timer_deadline(ms));
     let future = Box::pin(async move {
         tokio::time::sleep_until(deadline).await;
         Box::new(|_: &mut Heap| Ok(0 as Raw)) as Finish
@@ -267,6 +267,15 @@ impl Vm {
     /// Settles the promises of finished host futures and calls the due
     /// timers, each followed by its microtasks.
     fn settle(&mut self, finished: Vec<Finished>) -> Result<()> {
+        self.settle_with(finished, Vm::run_microtasks)
+    }
+
+    /// [`Vm::settle`] with `after` in place of [`Vm::run_microtasks`].
+    fn settle_with(
+        &mut self,
+        finished: Vec<Finished>,
+        after: impl Fn(&mut Vm) -> Result<()>,
+    ) -> Result<()> {
         let mut result = Ok(());
         for Finished { out, waiting: p } in finished {
             let skip = result.is_err()
@@ -298,7 +307,7 @@ impl Vm {
                 }
             }
             if result.is_ok() && !skip {
-                result = self.run_microtasks();
+                result = after(self);
             }
         }
         if let Some(queue) = self.data::<AsyncQueue>() {
@@ -328,29 +337,36 @@ impl Vm {
     /// microtasks, without polling their futures: an embedder's event loop
     /// in place of [`Vm::poll_pending`] (a timer's future sleeps only once
     /// polled, so it needs no `tokio` runtime then). Timers they start are
-    /// left for a later call.
+    /// left for a later call, and when one throws, so are those after it.
+    /// Unhandled rejections are the caller's to ask for
+    /// ([`Vm::unhandled_rejection`], or [`Vm::run_microtasks`]).
     pub fn run_timers(&mut self, now: std::time::Instant) -> Result<()> {
         self.machine_mut()?;
         let Some(queue) = self.data::<AsyncQueue>() else {
             return Ok(());
         };
         let now = tokio::time::Instant::from_std(now);
-        let mut due = Vec::new();
-        queue.pending.retain(|p| match p.waiting.timer {
-            Some(t) if t.deadline <= now => {
-                due.push(Finished {
-                    out: Box::new(|_: &mut Heap| Ok(0 as Raw)),
-                    waiting: p.waiting.clone(),
-                });
-                false
-            }
-            _ => true,
-        });
-        if due.is_empty() {
-            return Ok(());
+        let mut due: Vec<_> = (queue.pending.iter())
+            .filter(|p| p.waiting.timer.is_some_and(|t| t.deadline <= now))
+            .map(|p| p.waiting.order())
+            .collect();
+        due.sort();
+        for order in due {
+            let Some(queue) = self.data::<AsyncQueue>() else {
+                break;
+            };
+            // (Not there: one before it cleared it.)
+            let at = (queue.pending.iter()).position(|p| p.waiting.order() == order);
+            let Some(at) = at else {
+                continue;
+            };
+            let timer = Finished {
+                out: Box::new(|_: &mut Heap| Ok(0 as Raw)),
+                waiting: queue.pending.remove(at).waiting,
+            };
+            self.settle_with(vec![timer], Vm::run_jobs)?;
         }
-        due.sort_by_key(|f| f.waiting.order());
-        self.settle(due)
+        Ok(())
     }
 
     fn has_pending_host(&mut self) -> bool {

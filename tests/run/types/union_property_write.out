@@ -1,0 +1,2 @@
+console.log: 7 { kind: 'b', x: 7, t: 't' }
+console.log: B { v: 9, n: 'z' }

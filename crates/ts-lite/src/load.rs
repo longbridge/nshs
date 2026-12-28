@@ -4,10 +4,17 @@ use std::sync::Arc;
 
 use tsl_hir::HostKind;
 use tsl_interp::Machine;
+use tsl_mir::table::Bytes;
 
 use crate::{
     asyncs, binary, CompiledModule, Diagnostics, Error, LoadTimings, Result, Severity, Vm,
 };
+
+/// The number of a program a VM runs.
+fn next_module_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Vm {
     /// Compiles `source` into a reusable [`CompiledModule`] (bytecode, MIR, and
@@ -19,13 +26,14 @@ impl Vm {
     /// [`Vm::load_bytes`], skipping the parser, type checker, prelude
     /// compilation, and MIR optimization passes.
     pub fn compile(&mut self, name: &str, source: &str) -> Result<CompiledModule> {
-        if self.machine.is_some() {
+        // (One to go on with is compiled while the other runs.)
+        if self.machine.is_some() && self.project.link.is_none() {
             return Err(Error::State(
                 "compile must be called before loading a module".into(),
             ));
         }
         self.validate_extension_requires()?;
-        let file = self.sources.add(name, source);
+        let file = self.sources.add(name, source.to_owned());
         // P1 notes are only shown by `tsl check --perf-verbose`.
         let without_notes = |mut diags: Diagnostics| {
             diags.retain(|d| !(d.is_perf() && d.severity == Severity::Info));
@@ -40,7 +48,7 @@ impl Vm {
                 .map_err(|diags| Error::compile(&self.sources, without_notes(diags)))?;
         Ok(CompiledModule {
             bytecode: compiled.bytecode.into(),
-            mir: Some(tsl_mir::Packed::new(compiled.mir).into()),
+            mir: Some(tsl_mir::Packed::new(&compiled.mir).into()),
             exports: compiled.exports,
             warnings: without_notes(compiled.warnings),
             host_sig_hash: binary::host_sig_hash(&self.host_sigs),
@@ -52,7 +60,18 @@ impl Vm {
     /// without running the frontend compiler. The module's code is shared
     /// (reference-counted), not copied.
     pub fn load_compiled(&mut self, module: &CompiledModule) -> Result<()> {
-        self.load_compiled_inner(module.clone(), LoadTimings::default())
+        self.load_compiled_inner(module.clone(), LoadTimings::default(), &[])
+    }
+
+    /// [`Vm::load_compiled`] of a module others can go on from
+    /// ([`Linking`](crate::Linking)) in which the modules named `without` do
+    /// not run: old versions, which only a program that had them needs.
+    pub fn load_compiled_without(
+        &mut self,
+        module: &CompiledModule,
+        without: &[String],
+    ) -> Result<()> {
+        self.load_compiled_inner(module.clone(), LoadTimings::default(), without)
     }
 
     /// Loads a shared `Arc<CompiledModule>` (for example, compiled once and
@@ -67,8 +86,20 @@ impl Vm {
     /// runs its top-level code. Only for binaries from a trusted source (see
     /// [`CompiledModule::from_bytes`]).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.load_bytes_without(bytes, &[])
+    }
+
+    /// [`Vm::load_bytes`], as [`Vm::load_compiled_without`]. The program
+    /// goes on using `bytes`: those of a file can stay there ([`map_file`]).
+    ///
+    /// [`map_file`]: crate::map_file
+    pub fn load_bytes_without(
+        &mut self,
+        bytes: impl Into<Bytes>,
+        without: &[String],
+    ) -> Result<()> {
         let start = std::time::Instant::now();
-        let module = self.decode(bytes)?;
+        let module = self.decode(&bytes.into())?;
         let decode_time = start.elapsed();
         self.load_compiled_inner(
             module,
@@ -76,11 +107,12 @@ impl Vm {
                 decode: decode_time,
                 ..LoadTimings::default()
             },
+            without,
         )
     }
 
     /// A `.tslc` binary's module, its host classes this VM's.
-    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<CompiledModule> {
+    pub(crate) fn decode(&self, bytes: &Bytes) -> Result<CompiledModule> {
         CompiledModule::from_bytes_with(bytes, &|name| {
             self.host_sigs
                 .iter()
@@ -94,6 +126,8 @@ impl Vm {
         module: CompiledModule,
         // The compile or decode time (the rest is measured here).
         timings: LoadTimings,
+        // See `load_compiled_without`.
+        without: &[String],
     ) -> Result<()> {
         if self.machine.is_some() {
             return Err(Error::State(
@@ -120,8 +154,7 @@ impl Vm {
             .collect();
         self.warnings = module.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
-        static NEXT_MODULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        self.module_id = NEXT_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.module_id = next_module_id();
         let machine = self.machine.insert(Machine::with_native(
             module.bytecode,
             hosts,
@@ -134,6 +167,16 @@ impl Vm {
             Box::new(asyncs::AsyncQueue::default()),
         );
         machine.set_interrupt_flag(self.interrupt.clone());
+        if let Some(watch) = self.watch.take() {
+            machine.set_watch(watch);
+        }
+        if let Some(clock) = self.clock.take() {
+            machine.heap().set_clock(clock);
+        }
+        if let Some(intl) = self.intl.take() {
+            machine.heap().set_intl(intl);
+        }
+        machine.set_to_run(without, false);
         let result = machine.run_init();
         let micro = match result {
             Ok(()) => self.run_microtasks(),
@@ -148,6 +191,68 @@ impl Vm {
         micro
     }
 
+    /// [`Vm::replace`] with a `.tslc` binary (see
+    /// [`Vm::load_bytes_without`]).
+    pub fn replace_bytes(&mut self, bytes: impl Into<Bytes>, without: &[String]) -> Result<()> {
+        let module = self.decode(&bytes.into())?;
+        self.replace(&module, without)
+    }
+
+    /// Goes on with `module`, compiled of the modules of the running program
+    /// and others ([`Linking`](crate::Linking)): it takes over the values
+    /// of the running one, and the modules it has besides run, those named
+    /// `without` excepted (old versions, which may have failed to). Calls
+    /// made through functions got before fail; `Vm::get` gives those of
+    /// `module`. No code of the VM may be running.
+    ///
+    /// Fails with [`Error::State`] and the VM as it was when a value of the
+    /// running program has no place in `module`: the program must be loaded
+    /// into another VM then.
+    pub fn replace(&mut self, module: &CompiledModule, without: &[String]) -> Result<()> {
+        if module.host_sig_hash != binary::host_sig_hash(&self.host_sigs) {
+            return Err(Error::Binary(
+                "compiled module was built for a different set of host functions".into(),
+            ));
+        }
+        let native = self.native_code(module)?;
+        let Some(machine) = &mut self.machine else {
+            return Err(Error::State("no module is loaded".into()));
+        };
+        (machine.replace(module.bytecode.clone(), native)).map_err(Error::State)?;
+        self.exports = (module.exports.iter())
+            .map(|e| (e.name.clone(), e.clone()))
+            .collect();
+        self.module_id = next_module_id();
+        machine.set_to_run(without, false);
+        machine.run_init()?;
+        self.run_microtasks()
+    }
+
+    /// Runs the modules named `names` of the running program, which it was
+    /// loaded or went on ([`Vm::replace`]) without. When one fails, those
+    /// after it do not run, now or later; when one fails after it waited at
+    /// an `await`, [`Vm::skip_modules`] says so of them.
+    pub fn run_modules(&mut self, names: &[String]) -> Result<()> {
+        let Some(machine) = &mut self.machine else {
+            return Err(Error::State("no module is loaded".into()));
+        };
+        machine.set_to_run(names, true);
+        let ran = machine.run_init();
+        if ran.is_err() {
+            machine.set_to_run(names, false);
+        }
+        ran?;
+        self.run_microtasks()
+    }
+
+    /// Those of the modules named `names` that did not run do not run any
+    /// more with others.
+    pub fn skip_modules(&mut self, names: &[String]) {
+        if let Some(machine) = &mut self.machine {
+            machine.set_to_run(names, false);
+        }
+    }
+
     /// Compiles `source` and runs its top-level code.
     pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
         let start = std::time::Instant::now();
@@ -159,6 +264,7 @@ impl Vm {
                 compile,
                 ..LoadTimings::default()
             },
+            &[],
         )
     }
 }

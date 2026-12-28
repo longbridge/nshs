@@ -1,0 +1,11 @@
+console.log: 1 a 0 4 ab -1 10 abb -2
+console.log: 7 7 6
+console.log: { k: -2 } -3 { k: -2 }
+console.log: [ { n: 6 } ] 2 4 6 4
+console.log: 4
+console.log: { a: 3 }
+console.log: 3
+console.log: b undefined
+console.log: [ { v: 3 } ]
+console.log: 6
+console.log: abc

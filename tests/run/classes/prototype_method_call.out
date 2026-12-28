@@ -1,0 +1,14 @@
+console.log: mine Tag
+console.log: Animal true true a. a! a!
+console.log: Dog false false d. d! d!
+console.log: true false Dog
+console.log: 3 s
+console.log: true true true true
+console.log: ABC [ 1, 2, 3 ] true
+console.log: [object Null] [object Undefined] [object Number] [object String] [object Boolean] [object Array] [object Object] [object Function] [object Map] [object Set] [object Date] [object RegExp] [object Error] [object Object] [object Promise] [object Uint8Array] [object BigInt]
+console.log: false true true false true
+console.log: 4 null Animal
+console.log: true
+console.log: true RangeError false
+console.log: true
+console.log: true true true true true true

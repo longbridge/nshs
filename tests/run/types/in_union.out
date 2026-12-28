@@ -1,0 +1,6 @@
+console.log: [ true, false ]
+console.log: [ false, true ]
+console.log: z [ true, false ]
+console.log: g [ true, false ]
+console.log: q [ false, true ]
+console.log: nope [ false, false ]

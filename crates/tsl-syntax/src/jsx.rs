@@ -79,7 +79,9 @@ impl Desugar {
         let mut props: Vec<(Ident, Expr)> = Vec::new();
         for a in el.attrs {
             match a {
-                JsxAttr::Named { name, value, span } => {
+                JsxAttr::Named {
+                    name, value, span, ..
+                } => {
                     // `<C disabled />`
                     let value = value.unwrap_or(Expr {
                         kind: ExprKind::Bool(true),
@@ -144,7 +146,7 @@ impl Desugar {
                         });
                     }
                 }
-                JsxChild::Expr(e) => items.push(e),
+                JsxChild::Expr(e) | JsxChild::Element(e) => items.push(e),
                 JsxChild::Spread(e) => {
                     self.not_implemented("spread JSX children", e.span);
                     return None;

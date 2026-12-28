@@ -282,6 +282,7 @@ fn fuzz_differential_interp_vs_jit_and_gc_stress() {
             gc: GcConfig {
                 gc_percent: 50,
                 min_heap: 4096,
+                burst_heap: 0,
                 incremental: true,
                 memory_limit: 0,
                 verify: false,

@@ -30,14 +30,14 @@ pub(super) fn new_object_skip_zero(
     if block.handler.is_some() {
         return 0;
     }
-    let (size, _) = c.h.classes[class as usize];
+    let (size, _) = c.h.prog.class(class);
     if size <= 8 || size > 256 {
         return 0;
     }
     let mut aliases = vec![dst];
     let mut written_bytes = [0u8; 32];
     for inst in &block.insts[inst_idx + 1..] {
-        if may_collect_inst(c.f, inst, c.ids, &c.h.no_gc) {
+        if may_collect_inst(c.f, inst, c.ids) {
             break;
         }
         match inst {
@@ -99,14 +99,13 @@ pub(super) fn rooted_vars(
     f: &mir::Function,
     live: &tsl_mir::live::Liveness,
     ids: &Callable,
-    no_gc: &[bool],
 ) -> Vec<bool> {
     let mut rooted = vec![false; f.vars.len()];
     for (bi, block) in f.blocks.iter().enumerate() {
         let after =
             tsl_mir::live::live_after(block, &live.live_out[bi], live.handler_live[bi].as_ref());
         for (i, inst) in block.insts.iter().enumerate() {
-            if may_collect_inst(f, inst, ids, no_gc) {
+            if may_collect_inst(f, inst, ids) {
                 let def = inst.def();
                 for v in after[i].iter() {
                     if Some(v) != def {
@@ -130,32 +129,26 @@ pub(super) fn rooted_vars(
 }
 
 /// Which functions of `batch` (and everything they directly call) can never
-/// allocate or trigger garbage collection: sets them in `no_gc`, where
-/// those compiled before are. (A call of a function that is not `callable`
+/// allocate or trigger garbage collection: says so in `callable`, as it
+/// does of those compiled before. (A call of a function that is not in it
 /// goes through the runtime, which may.)
-pub(crate) fn compute_no_gc(batch: &[(u32, mir::Function)], callable: &[bool], no_gc: &mut [bool]) {
+pub(crate) fn compute_no_gc(batch: &[(u32, mir::Function)], callable: &mut Callable) {
     for (i, _) in batch {
-        no_gc[*i as usize] = true;
+        callable.set_no_gc(*i, true);
     }
     loop {
         let mut changed = false;
-        for (fi, f) in batch {
-            let fi = *fi as usize;
-            if !no_gc[fi] {
+        for (i, f) in batch {
+            if !callable.no_gc(*i) {
                 continue;
             }
             let ok = f.blocks.iter().all(|b| {
                 b.handler.is_none()
                     && !matches!(b.term, Terminator::Throw(_))
-                    && b.insts.iter().all(|inst| match inst {
-                        Inst::Call { func, .. } => {
-                            callable[func.0 as usize] && no_gc[func.0 as usize]
-                        }
-                        _ => !may_collect(f, inst),
-                    })
+                    && b.insts.iter().all(|i| !may_collect_inst(f, i, callable))
             });
             if !ok {
-                no_gc[fi] = false;
+                callable.set_no_gc(*i, false);
                 changed = true;
             }
         }
@@ -165,14 +158,9 @@ pub(crate) fn compute_no_gc(batch: &[(u32, mir::Function)], callable: &[bool], n
     }
 }
 
-pub(super) fn may_collect_inst(
-    f: &mir::Function,
-    inst: &Inst,
-    ids: &Callable,
-    no_gc: &[bool],
-) -> bool {
+pub(super) fn may_collect_inst(f: &mir::Function, inst: &Inst, ids: &Callable) -> bool {
     match inst {
-        Inst::Call { func, .. } if ids.contains(func.0) && no_gc[func.0 as usize] => false,
+        Inst::Call { func, .. } if ids.no_gc(func.0) => false,
         _ => may_collect(f, inst),
     }
 }

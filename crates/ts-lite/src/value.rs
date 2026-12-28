@@ -2,7 +2,7 @@
 
 use tsl_runtime::{array_get, array_len, array_set, str_ref, ElemLayout, Heap, Raw};
 
-use crate::Type;
+use crate::{HostCx, Type};
 
 /// A Rust type that maps to a TypeScript value type (design doc 6.3).
 /// Values are copied in both directions.
@@ -239,12 +239,140 @@ impl TsValue for String {
 /// let run = vm.get_func::<(), String>("run").unwrap();
 /// assert_eq!(run.call(&mut vm, ()).unwrap(), "a b");
 /// ```
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct AnyValue(Raw, std::marker::PhantomData<*const ()>);
 
 impl AnyValue {
-    pub fn read<'a>(&self, cx: &'a mut crate::HostCx<'_>) -> tsl_interp::ValueRef<'a> {
+    /// `undefined`.
+    pub const UNDEFINED: Self = Self(tsl_runtime::UNDEFINED, std::marker::PhantomData);
+    /// `null`.
+    pub const NULL: Self = Self(tsl_runtime::NULL, std::marker::PhantomData);
+
+    /// Looks into the value in place.
+    pub fn read<'a>(&self, cx: &'a mut HostCx<'_>) -> tsl_interp::ValueRef<'a> {
         cx.value(self.0)
+    }
+}
+
+/// Making, reading and calling values.
+///
+/// A new value is not kept by the collector: it is alive until the host
+/// function returns (or gives it to TypeScript) or runs TypeScript code
+/// ([`AnyValue::call`], [`AnyValue::get`] of a getter, [`AnyValue::set`] of
+/// a setter). Keep what is used after that in a [`crate::Root`].
+///
+/// ```
+/// use ts_lite::{AnyValue, HostCx, HostModule, Vm};
+///
+/// let mut vm = Vm::new();
+/// vm.register_module(HostModule::new("host:map").func(
+///     "mapValues",
+///     |cx: &mut HostCx, o: AnyValue, f: AnyValue| -> AnyValue {
+///         let out = AnyValue::object(cx, &[]);
+///         let _out = ts_lite::Root::new(cx, &out);
+///         for key in o.keys(cx) {
+///             let value = o.get(cx, &key).unwrap_or(AnyValue::UNDEFINED);
+///             let made = f.call(cx, &[value]).unwrap_or(AnyValue::NULL);
+///             let _ = out.set(cx, &key, made);
+///         }
+///         out
+///     },
+/// ))
+/// .unwrap();
+/// vm.load(
+///     "map.ts",
+///     r#"
+/// import { mapValues } from "host:map";
+/// export function run(): string {
+///   return JSON.stringify(mapValues({ a: 1, b: 2 }, (n: number): number => n * 10));
+/// }
+/// "#,
+/// )
+/// .unwrap();
+/// let run = vm.get_func::<(), String>("run").unwrap();
+/// assert_eq!(run.call(&mut vm, ()).unwrap(), r#"{"a":10,"b":20}"#);
+/// ```
+impl AnyValue {
+    fn of(raw: Raw) -> Self {
+        Self(raw, std::marker::PhantomData)
+    }
+
+    pub fn number(cx: &mut HostCx<'_>, n: f64) -> Self {
+        Self::of(cx.any_number(n))
+    }
+
+    pub fn bool(cx: &mut HostCx<'_>, b: bool) -> Self {
+        Self::of(cx.any_bool(b))
+    }
+
+    pub fn string(cx: &mut HostCx<'_>, s: impl AsRef<str>) -> Self {
+        Self::of(cx.alloc_str(s))
+    }
+
+    /// A new `any[]`.
+    pub fn array(cx: &mut HostCx<'_>, items: &[AnyValue]) -> Self {
+        let items: Vec<Raw> = items.iter().map(|v| v.0).collect();
+        Self::of(cx.any_array(&items))
+    }
+
+    /// A new object with the properties `fields`.
+    pub fn object(cx: &mut HostCx<'_>, fields: &[(&str, AnyValue)]) -> Self {
+        let keys: Vec<&str> = fields.iter().map(|f| f.0).collect();
+        let values: Vec<Raw> = fields.iter().map(|f| f.1 .0).collect();
+        Self::of(cx.any_object(&keys, &values))
+    }
+
+    /// The value `v` converts to, as TypeScript sees it (`Vec<u8>` is a
+    /// `u8[]`).
+    pub fn from<T: TsValue>(cx: &mut HostCx<'_>, v: T) -> Self {
+        Self::of(__derive::to_any_raw(v, cx.heap()))
+    }
+
+    /// Whether both are the same object (or `undefined`, or `null`):
+    /// numbers, strings and booleans are compared by reading them.
+    pub fn is(&self, other: &AnyValue) -> bool {
+        self.0 == other.0
+    }
+
+    /// `Object.keys(this)`.
+    pub fn keys(&self, cx: &mut HostCx<'_>) -> Vec<String> {
+        cx.any_keys(self.0)
+    }
+
+    /// Element `i` of an array (`undefined` past its end, and for what is
+    /// no array).
+    pub fn item(&self, cx: &mut HostCx<'_>, i: usize) -> Self {
+        Self::of(cx.any_item(self.0, i))
+    }
+
+    /// Property `name` of an object if it is a data property: reading it
+    /// runs no TypeScript code.
+    pub fn field(&self, cx: &mut HostCx<'_>, name: &str) -> Option<Self> {
+        cx.any_field(self.0, name).map(Self::of)
+    }
+
+    /// `this[name]`, running a getter. The error is the value thrown.
+    pub fn get(&self, cx: &mut HostCx<'_>, name: &str) -> Result<Self, AnyValue> {
+        cx.any_get(self.0, name).map(Self::of).map_err(Self::of)
+    }
+
+    /// `this[name] = value`, running a setter. The error is the value
+    /// thrown.
+    pub fn set(&self, cx: &mut HostCx<'_>, name: &str, value: AnyValue) -> Result<(), AnyValue> {
+        cx.any_set(self.0, name, value.0).map_err(Self::of)
+    }
+
+    /// `this(...args)`, the arguments converted to the parameters' types
+    /// (as calls through `any` do). The error is the value thrown.
+    pub fn call(&self, cx: &mut HostCx<'_>, args: &[AnyValue]) -> Result<Self, AnyValue> {
+        let args: Vec<Raw> = args.iter().map(|v| v.0).collect();
+        cx.any_call(self.0, &args).map(Self::of).map_err(Self::of)
+    }
+}
+
+impl crate::GcRef for AnyValue {
+    fn raw(&self) -> Raw {
+        self.0
     }
 }
 

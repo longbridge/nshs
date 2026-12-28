@@ -168,6 +168,7 @@ fn type_spans(t: &mut ast::TypeExpr, span: Span) {
                         sig_params(ps);
                         type_spans(ret, span);
                     }
+                    ast::MemberSig::Index(ty) => type_spans(ty, span),
                 }
             }
         }
@@ -176,14 +177,12 @@ fn type_spans(t: &mut ast::TypeExpr, span: Span) {
             all(ts);
         }
         T::Func {
-            type_params,
             params: ps,
             ret,
             span: s,
             ..
         } => {
             *s = span;
-            params(type_params);
             all(ps);
             type_spans(ret, span);
         }

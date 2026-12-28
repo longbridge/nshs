@@ -6,7 +6,7 @@ use tsl_diagnostics::{
 };
 
 use super::Origin;
-use crate::{CastTarget, ClassKind, PrimKind, Program, TypeOfTag, TypeTest};
+use crate::{called_alike, CastTarget, ClassKind, PrimKind, Program, TypeOfTag, TypeTest};
 
 /// The type tests origins pass.
 pub(super) struct Types<'p> {
@@ -28,10 +28,7 @@ impl<'p> Types<'p> {
 
     /// Whether class `k` is one of the program's or an object literal's.
     pub(super) fn plain(&self, k: u32) -> bool {
-        matches!(
-            self.prog.classes[k as usize].kind,
-            ClassKind::Plain | ClassKind::ObjectLiteral
-        )
+        self.prog.classes[k as usize].kind.is_plain()
     }
 
     /// What `typeof` gives for values of origin `o`, among these tags.
@@ -46,7 +43,7 @@ impl<'p> Types<'p> {
                 // (A function with properties: its function is `#call`.)
                 let called = || class.field_names.iter().any(|n| n == CALL_MEMBER);
                 Some(match class.kind {
-                    ClassKind::ClassValue => TypeOfTag::Function,
+                    ClassKind::ClassValue | ClassKind::Function => TypeOfTag::Function,
                     ClassKind::BigInt => TypeOfTag::BigInt,
                     ClassKind::Symbol => TypeOfTag::Symbol,
                     _ if called() => TypeOfTag::Function,
@@ -75,8 +72,10 @@ impl<'p> Types<'p> {
             TypeTest::Prim(p) if boxed(p) == Origin::Int && o == Origin::Int => return None,
             TypeTest::Prim(p) => o == boxed(p),
             TypeTest::Array => matches!(o, Origin::Array(_)),
-            TypeTest::RefArray if matches!(o, Origin::Array(_)) => return None,
-            TypeTest::RefArray => false,
+            TypeTest::RefArray | TypeTest::PrimArray(_) if matches!(o, Origin::Array(_)) => {
+                return None
+            }
+            TypeTest::RefArray | TypeTest::PrimArray(_) => false,
             TypeTest::Function => matches!(o, Origin::Func(_)),
             TypeTest::Class(of) => match o {
                 Origin::Class(k) => self.instances.get(of as usize)?.binary_search(&k).is_ok(),
@@ -134,11 +133,34 @@ impl<'p> Types<'p> {
         }
     }
 
+    /// Whether class `k` or one it extends is an instance of the generic
+    /// class that `of` is one of.
+    fn same_generic(&self, k: u32, of: u32) -> bool {
+        let generic = |k: u32| {
+            let name = &self.prog.classes[k as usize].name;
+            name.split_once('<').map(|(generic, _)| generic)
+        };
+        let Some(of) = generic(of) else {
+            return false;
+        };
+        std::iter::successors(Some(k), |&k| self.prog.classes[k as usize].parent)
+            .any(|k| generic(k) == Some(of))
+    }
+
     /// Whether a place of type `ty` may hold values of origin `o`.
     pub(super) fn held(&self, o: Origin, ty: &CastTarget) -> bool {
         match ty {
             CastTarget::OrNullish { inner, .. } => self.held(o, inner),
             CastTarget::Union(ts) => ts.iter().any(|t| self.held(o, t)),
+            CastTarget::Rec(i) => match self.prog.casts.get(*i as usize) {
+                Some(CastTarget::Rec(_)) | None => true,
+                Some(to) => self.held(o, to),
+            },
+            // (Another instance of the same generic class is used as this
+            // one: `C<Dog>` as `C<Animal>`.)
+            CastTarget::Class(c) if matches!(o, Origin::Class(k) if self.same_generic(k, *c)) => {
+                true
+            }
             // (Whatever its parameters: calls pass what it takes.)
             CastTarget::Func { .. } => !matches!(
                 o,
@@ -180,6 +202,10 @@ impl<'p> Types<'p> {
                 (o, to) => when(o == to),
             },
             CastTarget::Str | CastTarget::StrIn(_) => when(o == Origin::Str),
+            CastTarget::Object => when(!matches!(
+                o,
+                Origin::Str | Origin::Num | Origin::Int | Origin::Bool
+            )),
             CastTarget::Class(c) => match class {
                 Some(_) => when(self.passes(o, TypeTest::Class(*c)) != Some(false)),
                 None => FAILS,
@@ -210,10 +236,8 @@ impl<'p> Types<'p> {
                 Origin::Func(f) => {
                     let f = &self.prog.funcs[f as usize];
                     let tys: Vec<_> = f.params.iter().map(|p| f.vars[p.0 as usize]).collect();
-                    let fits = tys.len() <= params.len() + 1
-                        && (tys.get(1..)).is_some_and(|t| *t == params[..tys.len() - 1])
-                        && (ret.is_none() || f.ret == *ret);
-                    when(fits)
+                    let own = tys.get(1..);
+                    when(own.is_some_and(|own| called_alike(own, f.ret, params, *ret)))
                 }
                 _ => FAILS,
             },
@@ -252,6 +276,7 @@ pub(super) fn inner_cast(to: &CastTarget) -> (&CastTarget, bool) {
             | CastTarget::Array(_)
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
+            | CastTarget::Object
     );
     (to, nullish || any)
 }

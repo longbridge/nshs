@@ -191,7 +191,7 @@ fn class_declarations_round_trip_through_the_checker() {
     let (hosts, diags) = tsl_driver::host_declarations(&sources, decl);
     assert!(diags.is_empty(), "{}", sources.render_all(&diags));
     let check = |sources: &mut ts_lite::SourceMap, src: &str| {
-        let file = sources.add("use.ts", src);
+        let file = sources.add("use.ts", src.to_owned());
         let diags = tsl_driver::check(sources, file, &hosts);
         sources.render_all(&diags)
     };

@@ -1,0 +1,16 @@
+console.log: 2 5
+console.log: 8
+console.log: 2
+console.log: {"x":1,"b":1,"a":{"z":1,"y":[2]},"c":2,"k":3} {"b":1,"a":{"z":1,"y":[2]},"c":2}
+console.log: 3
+console.log: 3
+console.log: { a: [ 1, { b: null } ] }
+console.log: 5
+console.log: 9
+console.log: Map(1) { 'a' => [ { type: 'reset' } ] }
+console.log: 2 5
+console.log: 2
+console.log: 2
+console.log: function function h
+console.log: d 2
+console.log: true
