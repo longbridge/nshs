@@ -54,10 +54,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The JS backend test runs the cases in node; `using` declarations
-      # need node 24 (windows-latest ships 22).
+      # need node 24 (windows-latest ships 22), Uint8Array's toBase64 node 25.
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 25
 
       - name: Workspace test suite (with JIT / default features)
         run: cargo test --workspace
