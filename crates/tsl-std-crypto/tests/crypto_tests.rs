@@ -494,5 +494,7 @@ fn web_crypto() {
     vm.load("web.ts", include_str!("web.ts"))
         .and_then(|()| vm.block_on_idle())
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(*out.borrow(), include_str!("web.out"));
+    // (A Windows checkout may have the expected file with `\r\n` endings.)
+    let want = include_str!("web.out").replace("\r\n", "\n");
+    assert_eq!(*out.borrow(), want);
 }

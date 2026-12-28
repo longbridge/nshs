@@ -131,7 +131,10 @@ clearTimeout(gone);
     assert!(first >= start + std::time::Duration::from_millis(1000));
     vm.run_timers(start).unwrap();
     assert!(log.borrow().is_empty());
-    let mut at = start;
+    // From when the program set its timers, not from before `load` (which
+    // a slow machine may take over 500 ms to compile): 1 ms before, as on a
+    // fast one.
+    let mut at = first - std::time::Duration::from_millis(1001);
     for _ in 0..5 {
         at += std::time::Duration::from_millis(1000);
         vm.run_timers(at).unwrap();
