@@ -3,7 +3,7 @@
 
 use tsl_bytecode::{Class, OwnFields};
 use tsl_diagnostics::names::{is_hidden_field, MemberName};
-use tsl_mir::{DynParam, ElemKind};
+use tsl_mir::{items::Name, DynParam, ElemKind};
 use tsl_runtime::{array_index, sort_index_names, Heap, Raw, OWN_IF_DEFINED};
 
 /// Whether `raw`, a field of kind `elem`, holds `undefined`.
@@ -22,7 +22,7 @@ pub(crate) fn property_of(name: &str) -> Option<&str> {
 }
 
 /// A field of a class: its name, offset, representation and conversion.
-pub(crate) type Field = (String, u32, ElemKind, DynParam);
+pub(crate) type Field = (Name, u32, ElemKind, DynParam);
 
 /// Calls `f` with the fields of `raw`, an instance of `class`, that are
 /// properties of it, in the order of the properties, and their values.

@@ -6,7 +6,7 @@
 
 use tsl_bytecode::Program;
 use tsl_diagnostics::names::{setter, MemberName};
-use tsl_mir::{CastTarget, ClassKind, ElemKind, PrimKind};
+use tsl_mir::{CastTarget, ClassKind, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, is_nullish, num, str_len, ErrorKind, Heap, Raw, RuntimeError,
     ValueKind, NULL, PRIM_REF, UNDEFINED,
@@ -69,7 +69,7 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         CastTarget::Null => "null".into(),
         CastTarget::Undefined => "undefined".into(),
         CastTarget::Class(c) | CastTarget::Tuple { class: c, .. } => {
-            prog.classes[*c as usize].name.clone()
+            prog.classes[*c as usize].name.to_string()
         }
         CastTarget::Func { name, .. } => name.clone(),
         CastTarget::OrNullish {
@@ -456,7 +456,7 @@ pub(crate) unsafe fn checked_cast(
             unsafe {
                 crate::own::each_own_field(heap, class, v, &mut |field, _| {
                     if crate::own::property_of(&field.0) == Some(&field.0) {
-                        names.push(field.0.clone());
+                        names.push(field.0.to_string());
                     }
                 });
                 if let Some(area) = heap.ext_area(v) {
@@ -852,9 +852,7 @@ pub(crate) unsafe fn dyn_set(
                 if let Some(class) = prog.class_of_type(t, first_class) {
                     // (Not a method's function: what the object was made
                     // with, as `tsl_mir::resolve_flows` relies on.)
-                    let own = |f: &&(String, u32, ElemKind, tsl_mir::DynParam)| {
-                        f.0 == name && !name.is_compiler_field()
-                    };
+                    let own = |f: &&crate::own::Field| f.0 == name && !name.is_compiler_field();
                     if let Some(field) = class.fields.iter().find(own) {
                         set_class_field(heap, prog, first_class, obj, class, field, value)?;
                         return Ok(SetOutcome::Done);

@@ -4,6 +4,7 @@ use std::{collections::HashMap, fmt};
 
 use tsl_mir::{
     self as mir,
+    items::Items,
     table::{Lists, Table, Texts, Words},
     BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
 };
@@ -49,7 +50,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     }
     let classes: Vec<Class> = (prog.classes.iter())
         .map(|c| Class {
-            name: c.name.clone(),
+            name: c.name.clone().into(),
             kind: c.kind,
             parent: c.parent,
             size: c.size,
@@ -58,10 +59,12 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 .iter()
                 .zip(&c.fields)
                 .zip(&c.field_casts)
-                .map(|((n, (off, k)), cast)| (n.clone(), *off, *k, cast.clone()))
+                .map(|((n, (off, k)), cast)| (n.as_str().into(), *off, *k, cast.clone()))
                 .collect(),
-            methods: c.methods.clone(),
-            init: c.initial_words(),
+            methods: (c.methods.iter())
+                .map(|(n, slot)| (n.as_str().into(), *slot))
+                .collect(),
+            init: c.initial_words().into(),
             own: Default::default(),
             key: c.key,
         })
@@ -1583,7 +1586,7 @@ fn loop_entries(
     code: &[Op],
     block_start: &[u32],
     alloc: &crate::regalloc::RegAlloc,
-) -> Box<[LoopEntry]> {
+) -> Items<LoopEntry> {
     let mut heads: Vec<u32> = Vec::new();
     for (pc, op) in code.iter().enumerate() {
         if let Some(t) = op.jump_target(pc as u32).filter(|t| *t as usize <= pc) {

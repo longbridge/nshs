@@ -19,6 +19,7 @@ mod inline;
 mod inst;
 mod int_arith;
 mod int_range;
+pub mod items;
 mod licm;
 pub mod live;
 mod loc;

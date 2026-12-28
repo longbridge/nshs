@@ -69,7 +69,7 @@ impl Linking {
                     tsl_mir::ClassKind::ObjectLiteral | tsl_mir::ClassKind::Tuple
                 )
             })
-            .map(|c| (c.key, c.fields.iter().map(|f| f.0.clone()).collect()))
+            .map(|c| (c.key, c.fields.iter().map(|f| f.0.to_string()).collect()))
             .collect();
         Self {
             modules: (running.modules.iter())

@@ -4,20 +4,23 @@
 //! of which one run uses few.
 
 use std::{
+    alloc::Layout,
     cell::RefCell,
     fmt,
-    marker::PhantomData,
     ops::{Index, Range},
     sync::{
         atomic::{AtomicPtr, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
 };
 
 use serde::{de, de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
 use tsl_mem::Zeroed;
 
-use crate::codec::{decode, encode, ALIGNED};
+use crate::{
+    codec::{decode, encode, ALIGNED},
+    items::Room,
+};
 
 /// Bytes shared by what is kept in them.
 #[derive(Clone)]
@@ -342,18 +345,85 @@ const BLOCK: usize = 64;
 
 type Block<T> = [AtomicPtr<T>; BLOCK];
 
+/// The items a [`Table`] decoded so far, [`BLOCK`] in each block (null: none
+/// of them, or not that one). Most items of a program are never used.
+struct Decoded<T> {
+    blocks: Zeroed<AtomicPtr<Block<T>>>,
+    /// Where blocks and items are, with what these have ([`Items`]).
+    ///
+    /// [`Items`]: crate::items::Items
+    room: Mutex<Room>,
+}
+
+impl<T> Decoded<T> {
+    /// For a table of `n` items.
+    fn new(n: usize) -> Self {
+        Self {
+            blocks: Zeroed::new(n.div_ceil(BLOCK)),
+            room: Mutex::default(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize, block: &AtomicPtr<Block<T>>) -> Option<&T> {
+        // SAFETY: the pointers are of a block and an item in the room, both
+        // whole when the pointer is there, and dropped by `forget` only.
+        unsafe {
+            let block = block.load(Ordering::Acquire).as_ref()?;
+            block[i % BLOCK].load(Ordering::Acquire).as_ref()
+        }
+    }
+
+    /// Item `i`, which `make` makes unless another thread was faster.
+    fn fill(&self, i: usize, block: &AtomicPtr<Block<T>>, make: impl FnOnce() -> T) -> &T {
+        let mut room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(item) = self.get(i, block) {
+            return item;
+        }
+        // SAFETY: new memory of the room for each, written before anything
+        // sees it; `forget` drops the item before the room.
+        unsafe {
+            let item = room.within(make);
+            let at = room.take(Layout::new::<T>()).cast::<T>();
+            at.write(item);
+            let mut items = block.load(Ordering::Acquire);
+            if items.is_null() {
+                items = room.take(Layout::new::<Block<T>>()).cast().as_ptr();
+                items.write(std::array::from_fn(|_| AtomicPtr::default()));
+                block.store(items, Ordering::Release);
+            }
+            (*items)[i % BLOCK].store(at.as_ptr(), Ordering::Release);
+            at.as_ref()
+        }
+    }
+
+    fn forget(&mut self) {
+        for block in self.blocks.iter_mut() {
+            let block = std::mem::replace(block.get_mut(), std::ptr::null_mut());
+            // SAFETY: see `Decoded::get`; nothing else has them.
+            let Some(items) = (unsafe { block.as_mut() }) else {
+                continue;
+            };
+            for item in items {
+                let item = *item.get_mut();
+                if !item.is_null() {
+                    // SAFETY: as above.
+                    unsafe { item.drop_in_place() };
+                }
+            }
+        }
+        *self.room.get_mut().unwrap_or_else(PoisonError::into_inner) = Room::default();
+    }
+}
+
 /// Items kept encoded: each is decoded when it is first used, and kept.
 #[derive(Serialize)]
 #[serde(bound = "")]
 pub struct Table<T> {
     ends: Words,
     bytes: Bytes,
-    /// The items decoded so far, [`BLOCK`] in each (null: none of them, or
-    /// not that one). Most items of a program are never used.
     #[serde(skip)]
-    decoded: Zeroed<AtomicPtr<Block<T>>>,
-    #[serde(skip)]
-    _items: PhantomData<T>,
+    decoded: Decoded<T>,
 }
 
 // SAFETY: items are made and dropped by any thread, and shared by all.
@@ -383,12 +453,11 @@ impl<T: Serialize> Table<T> {
 
 impl<T> Table<T> {
     fn of(ends: Words, bytes: Bytes) -> Self {
-        let decoded = Zeroed::new(ends.len().div_ceil(BLOCK));
+        let decoded = Decoded::new(ends.len());
         Self {
             ends,
             bytes,
             decoded,
-            _items: PhantomData,
         }
     }
 
@@ -402,20 +471,7 @@ impl<T> Table<T> {
 
     /// Drops what was decoded: the items used again are decoded again.
     pub fn forget(&mut self) {
-        for block in self.decoded.iter_mut() {
-            let block = std::mem::replace(block.get_mut(), std::ptr::null_mut());
-            if block.is_null() {
-                continue;
-            }
-            // SAFETY: see `Table::item`, and nothing else has them.
-            let items = unsafe { *Box::from_raw(block) };
-            for item in items.map(AtomicPtr::into_inner) {
-                if !item.is_null() {
-                    // SAFETY: as above.
-                    drop(unsafe { Box::from_raw(item) });
-                }
-            }
-        }
+        self.decoded.forget();
     }
 }
 
@@ -444,18 +500,12 @@ impl<T: DeserializeOwned> Table<T> {
     #[inline]
     pub unsafe fn get_unchecked(&self, i: usize) -> &T {
         // SAFETY: guaranteed by the caller.
-        self.item(i, unsafe { self.decoded.get_unchecked(i / BLOCK) })
+        self.item(i, unsafe { self.decoded.blocks.get_unchecked(i / BLOCK) })
     }
 
     #[inline]
     fn item<'t>(&'t self, i: usize, block: &'t AtomicPtr<Block<T>>) -> &'t T {
-        // SAFETY: a pointer in a cell is that of a boxed block or item,
-        // dropped with the table.
-        let item = unsafe {
-            let block = block.load(Ordering::Acquire).as_ref();
-            block.and_then(|b| b[i % BLOCK].load(Ordering::Acquire).as_ref())
-        };
-        match item {
+        match self.decoded.get(i, block) {
             Some(item) => item,
             None => self.decode(i, block),
         }
@@ -463,30 +513,7 @@ impl<T: DeserializeOwned> Table<T> {
 
     #[cold]
     fn decode<'t>(&'t self, i: usize, block: &'t AtomicPtr<Block<T>>) -> &'t T {
-        let block = fill(block, || std::array::from_fn(|_| AtomicPtr::default()));
-        fill(&block[i % BLOCK], || self.unpack(i))
-    }
-}
-
-/// What `cell` points to, made by `make` if it is null.
-fn fill<V>(cell: &AtomicPtr<V>, make: impl FnOnce() -> V) -> &V {
-    // SAFETY: as in `Table::item`.
-    if let Some(value) = unsafe { cell.load(Ordering::Acquire).as_ref() } {
-        return value;
-    }
-    let new = Box::into_raw(Box::new(make()));
-    let (success, failure) = (Ordering::AcqRel, Ordering::Acquire);
-    match cell.compare_exchange(std::ptr::null_mut(), new, success, failure) {
-        // SAFETY: as above.
-        Ok(_) => unsafe { &*new },
-        Err(other) => {
-            // (Another thread was faster.)
-            // SAFETY: nothing else has `new`; `other` as above.
-            unsafe {
-                drop(Box::from_raw(new));
-                &*other
-            }
-        }
+        self.decoded.fill(i, block, || self.unpack(i))
     }
 }
 
@@ -495,7 +522,7 @@ impl<T: DeserializeOwned> Index<usize> for Table<T> {
     #[inline]
     fn index(&self, i: usize) -> &T {
         assert!(i < self.len(), "no item {i} of {}", self.len());
-        self.item(i, &self.decoded[i / BLOCK])
+        self.item(i, &self.decoded.blocks[i / BLOCK])
     }
 }
 

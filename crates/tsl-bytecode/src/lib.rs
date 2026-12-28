@@ -10,7 +10,10 @@ mod regalloc;
 
 pub use codegen::{generate, CodegenError};
 pub use dispatch::{Dispatch, Entries, ITable};
-use tsl_mir::table::{Lists, Table, Texts, Words};
+use tsl_mir::{
+    items::{Items, Name},
+    table::{Lists, Table, Texts, Words},
+};
 pub use tsl_mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, SourceLoc, TypeTest};
 
 /// A register index inside the current frame.
@@ -978,20 +981,20 @@ pub struct Function {
     pub n_regs: u32,
     pub n_params: u32,
     pub ret: Option<MTy>,
-    pub code: Box<[Op]>,
+    pub code: Items<Op>,
     /// Extended multi-field opcodes referenced by [`Op::Ext`].
-    pub ext: Box<[ExtOp]>,
+    pub ext: Items<ExtOp>,
     /// Argument registers of calls, host calls and concatenations.
-    pub arg_pool: Box<[Reg]>,
+    pub arg_pool: Items<Reg>,
     /// Registers that hold heap references: the GC roots of a frame.
-    pub ptr_regs: Box<[Reg]>,
+    pub ptr_regs: Items<Reg>,
     /// Exception handlers: an error raised by an instruction in
     /// `start..end` continues at `target` with the error in `reg`.
-    pub handlers: Box<[Handler]>,
+    pub handlers: Items<Handler>,
     /// Where loops jump back to, sorted by `pc`: there native code can take
     /// over ([`tsl_mir::osr`]).
     #[serde(default)]
-    pub loops: Box<[LoopEntry]>,
+    pub loops: Items<LoopEntry>,
 }
 
 /// What is told of a [`Function`], not needed to run it.
@@ -1021,7 +1024,7 @@ pub struct LoopEntry {
     /// The MIR block.
     pub block: u32,
     /// The MIR variables live there, and the registers they are in.
-    pub live: Box<[(u32, Reg)]>,
+    pub live: Items<(u32, Reg)>,
 }
 
 impl Op {
@@ -1107,18 +1110,18 @@ pub struct Handler {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Class {
-    pub name: String,
+    pub name: Name,
     pub kind: tsl_mir::ClassKind,
     pub parent: Option<u32>,
     pub size: u32,
     /// Name, offset, representation and `any` conversion of each field
     /// (for dynamic access).
-    pub fields: Vec<(String, u32, tsl_mir::ElemKind, tsl_mir::DynParam)>,
+    pub fields: Items<(Name, u32, tsl_mir::ElemKind, tsl_mir::DynParam)>,
     /// Method names and vtable slots (for dynamic calls).
-    pub methods: Vec<(String, u32)>,
+    pub methods: Items<(Name, u32)>,
     /// The non-zero words of a new object
     /// ([`tsl_mir::ClassLayout::initial_words`]).
-    pub init: Vec<(u32, u64)>,
+    pub init: Items<(u32, u64)>,
     /// What listing the own properties of its objects needs, made when it
     /// first is.
     #[serde(skip)]

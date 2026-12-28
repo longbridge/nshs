@@ -153,7 +153,11 @@ impl Vm {
             .map(|e| (e.name.clone(), e))
             .collect();
         self.warnings = module.warnings;
-        let hosts = std::mem::take(&mut self.host_fns);
+        // (No more are registered.)
+        self.host_sigs.shrink_to_fit();
+        self.host_docs.shrink_to_fit();
+        let mut hosts = std::mem::take(&mut self.host_fns);
+        hosts.shrink_to_fit();
         self.module_id = next_module_id();
         let machine = self.machine.insert(Machine::with_native(
             module.bytecode,

@@ -266,7 +266,7 @@ impl Machine {
             return name.to_string();
         }
         if let Some(class) = self.vm.prog.class_of_type(t.0, self.vm.first_class) {
-            return class.name.clone();
+            return class.name.to_string();
         }
         match self.vm.closure_types.iter().position(|c| *c == t.0) {
             Some(f) => format!("Closure({})", self.vm.prog.infos[f].name),

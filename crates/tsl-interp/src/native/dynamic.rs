@@ -2,6 +2,7 @@
 
 use tsl_bytecode::Program;
 use tsl_diagnostics::names::{MemberName, CALL_MEMBER, NEW_MEMBER};
+use tsl_mir::items::Name;
 use tsl_runtime::{
     aux_of, is_nullish,
     native::{pending, VmCtx},
@@ -416,7 +417,7 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
         let class = type_id_of_object(kind).and_then(|t| prog.class_of_type(t, e.vm.first_class));
         if let Some(class) = class.filter(|_| !e.heap.is_dyn(obj)) {
             if !class.fields.iter().any(|f| f.0 == name) {
-                let getter = |m: &&(String, u32)| m.0.getter_of() == Some(name);
+                let getter = |m: &&(Name, u32)| m.0.getter_of() == Some(name);
                 if let Some(m) = class.methods.iter().find(getter) {
                     return dyn_call(ctx, Some(&m.0), &[obj]);
                 }

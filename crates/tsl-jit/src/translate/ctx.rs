@@ -838,7 +838,7 @@ impl Ctx<'_, '_> {
             .iconst(types::I64, !(tsl_gc::ARENA_SIZE as i64 - 1));
         let arena = self.b.ins().band(container, mask);
         let off = self.b.ins().isub(container, arena);
-        let page = self.b.ins().ushr_imm_u(off, 13); // PAGE_SIZE == 8192
+        let page = self.b.ins().ushr_imm_u(off, i64::from(tsl_gc::PAGE_SHIFT));
         let dirty_addr = self.b.ins().iadd(arena, page);
         let one = self.b.ins().iconst(types::I8, 1);
         self.b

@@ -887,9 +887,9 @@ mod tests {
         }
         let _ = popped;
         // Exactly 999 strings (16-byte slots), the array object (32-byte
-        // slot) and its buffer (1024 8-byte slots plus the header: two 8 KiB
+        // slot) and its buffer (1024 8-byte slots plus the header: three
         // pages) remain besides the shared strings; the garbage is gone.
-        let buf_bytes = 2 * 8192;
+        let buf_bytes = 3 * tsl_gc::PAGE_SIZE;
         assert_eq!(
             heap.stats().bytes_in_use,
             999 * 16 + 32 + buf_bytes + crate::string::SHARED_BYTES

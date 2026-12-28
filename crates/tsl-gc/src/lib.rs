@@ -28,8 +28,12 @@ use std::{alloc::Layout, ptr::NonNull};
 
 pub use size_class::{class_of, CLASS_SIZES, MAX_SMALL};
 
-pub const PAGE_SIZE: usize = 8 << 10;
-pub const ARENA_SIZE: usize = 1 << 20;
+/// `log2` of [`PAGE_SIZE`].
+pub const PAGE_SHIFT: u32 = 12;
+/// Small, as most programs have a few objects of each of many sizes: what a
+/// page does not hold is wasted.
+pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+pub const ARENA_SIZE: usize = 512 << 10;
 const PAGES_PER_ARENA: usize = ARENA_SIZE / PAGE_SIZE;
 const NO_SPAN: u32 = u32::MAX;
 
@@ -207,16 +211,17 @@ impl Arena {
     }
 
     /// Lets the system take those of the free pages of `mask` that come at
-    /// least `min` together.
+    /// least `min` together. (With those next to them it was offered before:
+    /// its own pages may be larger, and it takes whole ones only.)
     fn scavenge(&mut self, mask: u128, min: usize) {
-        let mut rest = mask & self.free_pages & !self.scavenged_pages;
+        let mut rest = mask & self.free_pages;
         while rest != 0 {
             let start = rest.trailing_zeros() as usize;
             let len = (!(rest >> start)).trailing_zeros() as usize;
             // (Page 0 is never free.)
             let run = ((1u128 << len) - 1) << start;
             rest &= !run;
-            if len >= min {
+            if len >= min && run & !self.scavenged_pages != 0 {
                 // SAFETY: pages of the arena, which are free.
                 let at = unsafe { self.base.as_ptr().add(start * PAGE_SIZE) };
                 tsl_mem::unused(at, len * PAGE_SIZE);
@@ -239,8 +244,8 @@ enum SpanKind {
     Large,
 }
 
-/// Maximum bitmap words per span (`PAGE_SIZE / 16 / 64 == 8`, 512 slots).
-const MAX_SPAN_WORDS: usize = 8;
+/// Maximum bitmap words per span (4: 256 slots).
+const MAX_SPAN_WORDS: usize = PAGE_SIZE / 16 / 64;
 
 /// Computes the 24-bit fixed-point reciprocal of `obj_size / 8` so slot index
 /// is `((addr - base) >> 3) * magic >> 24` without hardware division.
@@ -408,10 +413,10 @@ const ARRAY_CHUNK_SLOTS: usize = 1024;
 /// Number of array pointer slots counted as 1 mark work unit.
 const SLOTS_PER_WORK: usize = 8;
 
-/// Minimum contiguous free pages (8 * 8 KiB = 64 KiB) in a retained arena to
+/// Minimum contiguous free pages (16 * 4 KiB = 64 KiB) in a retained arena to
 /// advise unused to the OS while the program runs ([`Heap::trim`] gives all
 /// back).
-const MIN_SCAVENGE_PAGES: usize = 8;
+const MIN_SCAVENGE_PAGES: usize = 16;
 
 /// Unswept spans swept at each run refill (besides those swept to find
 /// space), so that sweeping finishes long before the next cycle.
@@ -929,7 +934,8 @@ impl Heap {
 
     fn new_small_span(&mut self, class: usize, scan: bool) -> u32 {
         let obj_size = CLASS_SIZES[class] as usize;
-        let n_pages = (obj_size * 8).div_ceil(PAGE_SIZE).max(1);
+        // (Large ones are few.)
+        let n_pages = (obj_size * 4).div_ceil(PAGE_SIZE);
         let n_objs = (n_pages * PAGE_SIZE / obj_size) as u32;
         let (arena, first_page) = self.alloc_pages(n_pages);
         let id = self.new_span_slot();
@@ -1081,8 +1087,7 @@ impl Heap {
     fn locate(&self, obj: NonNull<ObjHeader>) -> (u32, u32) {
         let addr = obj.as_ptr() as usize;
         let base = addr & !(ARENA_SIZE - 1);
-        // PAGE_SIZE == 8192
-        let page = (addr - base) >> 13;
+        let page = (addr - base) >> PAGE_SHIFT;
         // SAFETY: every object lies in an arena whose first page holds a
         // header. Objects of huge arenas start at page 1.
         let span_id = unsafe { (*(base as *const ArenaHeader)).page_span[page] };
@@ -1133,7 +1138,7 @@ impl Heap {
             if container >= MIN_ADDRESS {
                 let addr = container as usize;
                 let base = addr & !(ARENA_SIZE - 1);
-                let page = (addr - base) >> 13;
+                let page = (addr - base) >> PAGE_SHIFT;
                 // SAFETY: `container` lies in an arena whose page 0 holds
                 // `ArenaHeader`.
                 unsafe {
@@ -1888,7 +1893,7 @@ impl Marker<'_> {
         let n_arenas = self.heap.arenas.len();
         for ai in 0..n_arenas {
             let header = self.heap.arenas[ai].base.as_ptr() as *mut ArenaHeader;
-            // Fast scan 8 dirty-page bytes per load (16 u64 words per 1 MiB
+            // Fast scan 8 dirty-page bytes per load (16 u64 words per
             // arena). SAFETY: page 0 of every arena holds `ArenaHeader`.
             let dirty_words = unsafe { (*header).dirty_page.as_ptr() as *const u64 };
             for w in 0..(PAGES_PER_ARENA / 8) {

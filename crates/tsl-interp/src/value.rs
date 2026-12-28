@@ -97,7 +97,7 @@ pub(crate) fn instance_of(
         if target_is_generic_base {
             let kname = &prog.classes[k as usize].name;
             if let Some((base, _)) = kname.split_once('<') {
-                if base == target_name {
+                if *target_name == base {
                     return true;
                 }
             }

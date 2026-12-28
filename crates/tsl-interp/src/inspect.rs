@@ -175,7 +175,7 @@ impl<'a> Inspector<'a> {
         unsafe {
             each_own_field(self.heap, class, raw, &mut |(name, _, elem, _), v| {
                 if !is_hidden_field(name) {
-                    out.push((name.clone(), elem_val(*elem, v)));
+                    out.push((name.to_string(), elem_val(*elem, v)));
                 }
             });
         }
@@ -664,7 +664,7 @@ impl<'a> Inspector<'a> {
                 Some(Val::Ref(r)) if !is_nullish(r) => r,
                 _ => 0,
             };
-            let name = class.name.as_str();
+            let name: &str = &class.name;
             // `Buffer` of module `buffer` (a `Uint8Array`, so with its
             // view fields): `<Buffer 68 69>`, at most `INSPECT_MAX_BYTES`
             // (50) bytes.
