@@ -1,0 +1,15 @@
+console.log: B { x: 1, y: 2 } hi1 true
+console.log: Q { z: 1 } true
+console.log: T { q: 2 }
+console.log: C { z: 1, w: 2 } 1
+console.log: u7 v3 V { id: 3, tag: 'v' }
+console.log: k1
+console.log: B { x: 1, y: 2 }
+console.log: 1
+console.log: 1
+console.log: A { v: 1, w: 2 }
+console.log: 1 2 C
+console.log: 5
+console.log: 8
+console.log: [ 1, 2 ]
+console.log: 4

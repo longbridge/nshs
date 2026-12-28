@@ -1,0 +1,10 @@
+console.log: 1
+console.log: 1
+console.log: [ 2, 5, null ]
+console.log: 1
+console.log: L { m: Map(1) { 'a' => 1 } } true
+console.log: 3 255
+console.log: 3
+console.log: x
+console.log: 3 s
+console.log: 4

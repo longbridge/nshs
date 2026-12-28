@@ -15,30 +15,11 @@ use std::rc::Rc;
 use casts::{cast_target_of, dyn_param, iface_meta, type_desc};
 use layout::{layouts, mty, prim_kind, untyped_array_rows, ClassIndex};
 use tables::Tables;
-use tsl_diagnostics::{map::HashMap, FileId, SourceMap, Span};
+use tsl_diagnostics::{map::HashMap, shown_name, FileId, SourceMap, Span};
 use tsl_hir as hir;
 use tsl_hir::{ExprKind, LabelId, Ty};
 
 use crate::*;
-
-fn span_to_loc(sources: Option<&SourceMap>, span: Span) -> SourceLoc {
-    let Some(sm) = sources else {
-        return SourceLoc::NONE;
-    };
-    if span.start == 0 && span.end == 0 {
-        return SourceLoc::NONE;
-    }
-    let idx = span.file.0 as usize;
-    // (Larger file numbers cannot be packed, or mean inlined locations.)
-    if idx >= sm.len() || span.file.0 >= SourceLoc::INLINED {
-        return SourceLoc::NONE;
-    }
-    let (line0, _) = sm.file(span.file).line_col(span.start);
-    SourceLoc {
-        file: span.file.0,
-        line: (line0 + 1) as u32,
-    }
-}
 
 /// Lowers a type-checked program. The program must not contain errors.
 pub fn lower_program(prog: &hir::Program) -> Program {
@@ -86,6 +67,21 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             func.dyn_sig.rest = true;
         }
     }
+    for (f, entry) in &prog.any_entries {
+        if let Some(func) = funcs.get_mut(f.0 as usize) {
+            func.dyn_sig.entry = Some(entry.0);
+        }
+    }
+    for (f, info) in &prog.closures {
+        if let Some(func) = funcs.get_mut(f.0 as usize) {
+            func.dyn_sig.closure = info.clone();
+        }
+    }
+    for (f, key) in &prog.closure_keys {
+        if let Some(func) = funcs.get_mut(f.0 as usize) {
+            func.dyn_sig.closure.key = *key;
+        }
+    }
     for (f, t) in std::mem::take(&mut tables.closure_types) {
         if let Some(func) = funcs.get_mut(f as usize) {
             if !func.dyn_sig.types.contains(&t) {
@@ -95,7 +91,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
     }
     let source_files = match sources {
         Some(sm) => (0..sm.len())
-            .map(|i| sm.file(FileId(i as u32)).name.clone())
+            .map(|i| shown_name(&sm.file(FileId(i as u32)).name).into_owned())
             .collect(),
         None => Vec::new(),
     };
@@ -132,6 +128,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         untyped_array_rows(itables, classes.len() as u32, &tables.array_types)
     });
     part("lower: array checks", || tables.array_checks(prog));
+    tables.array_keys(prog);
     let ifaces = part("lower: interfaces", || {
         prog.ifaces
             .iter()
@@ -167,11 +164,17 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             .iter()
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
+        global_keys: match prog.type_keys.is_empty() {
+            true => Vec::new(),
+            false => prog.globals.iter().map(|g| g.key).collect(),
+        },
         casts: tables.casts.list,
         types: prog.types.iter().map(type_desc).collect(),
         n_ics: tables.n_ics,
         key_lists: std::mem::take(&mut tables.key_lists),
+        own_lists: std::mem::take(&mut tables.own_lists),
         source_files,
+        positions: std::mem::take(&mut tables.positions),
         inline_locs: Vec::new(),
         strings: tables.strings,
         init: FuncId(prog.init.0),
@@ -293,7 +296,7 @@ impl<'a> FnBuilder<'a> {
         sources: Option<&'a SourceMap>,
         f: &hir::Function,
     ) -> Self {
-        let func_loc = span_to_loc(sources, f.span);
+        let func_loc = tables.loc(sources, f.span);
         let mut b = Self {
             classes,
             index,
@@ -393,7 +396,9 @@ impl<'a> FnBuilder<'a> {
                 _ => DynRet::Ref,
             },
             rest: false,
+            entry: None,
             types: Vec::new(),
+            closure: Default::default(),
         };
         Function {
             dyn_sig,
@@ -423,7 +428,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn with_span<R>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> R) -> R {
-        let loc = span_to_loc(self.sources, span);
+        let loc = self.tables.loc(self.sources, span);
         if loc.is_valid() {
             let prev = std::mem::replace(&mut self.cur_loc, loc);
             let out = f(self);

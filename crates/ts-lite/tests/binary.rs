@@ -251,3 +251,34 @@ export function run(name: string | null): number { return make(depth([["a"], "b"
         .get_func::<(f64,), ts_lite::HostRef<Counter>>("make")
         .is_ok());
 }
+
+#[test]
+fn a_program_runs_from_its_file_and_gives_memory_back() {
+    let bytes = Vm::default()
+        .compile("main.ts", COMPLEX_SRC)
+        .and_then(|module| module.to_bytes())
+        .unwrap();
+    let file = std::env::temp_dir().join(format!("tsl-mapped-{}.tslc", std::process::id()));
+    std::fs::write(&file, bytes).unwrap();
+    // SAFETY: nothing else knows the file.
+    let mapped = unsafe { ts_lite::map_file(&file) }.unwrap();
+    let mut vm = Vm::default();
+    vm.forget_sources();
+    assert!(vm.has_ts_module("buffer"));
+    vm.load_bytes_without(mapped, &[]).unwrap();
+    // (It is there as long as it is used.)
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..3 {
+        let args = (
+            r#"[{"name":"ab-12","count":4}]"#.to_string(),
+            "p".to_string(),
+        );
+        let items = vm.get_func::<(String, String), Vec<String>>("processItems");
+        assert_eq!(items.unwrap().call(&mut vm, args).unwrap(), ["p:ab#12=8"]);
+        let url = vm.get_func::<(String,), String>("urlAndBuffer").unwrap();
+        let out = url.call(&mut vm, ("http://x.y/ab".to_string(),)).unwrap();
+        assert_eq!(out, "x.y|2f6162");
+        vm.collect_gc();
+        vm.trim_memory();
+    }
+}

@@ -1,0 +1,33 @@
+console.log: 2 1 2 10 5
+console.log: 2 10 5
+console.log: 2 1
+console.log: 7 16
+console.log: 0 1 sub base s b
+console.log: 0 9
+console.log: A:3:r B<B:7:r> C<B<C:100:r>> C<B<D:100:r>>
+console.log: C<B<D:7:r>> C<B<C:8:r>> undefined undefined 3 2 20 20 r [ 8, 9 ]
+console.log: 11 11 110
+console.log: 55 55 7 3 C<B<C:55:r>>
+console.log: A:4:r B<B:8:r> C<B<C:100:r>> C<B<D:100:r>>
+console.log: C<B<D:7:r>> C<B<C:8:r>> undefined undefined 3 3 30 30 r [ 8, 9 ]
+console.log: 12 12 120
+console.log: 55 55 7 4 C<B<C:55:r>>
+console.log: 10 x!
+console.log: 9
+console.log: z
+console.log: 2 10 [ 1 ] [ 10 ] 1 10 false
+console.log: 1 2 1 2 1
+console.log: 9 18 Foo
+console.log: 11 11,1
+console.log: 21 21,2
+console.log: 31 31,3
+console.log: t 4
+console.log: 10
+console.log: [ 'a', 'b' ]
+console.log: 7 7
+console.log: [ true, false ]
+console.log: 2 1 2 10 5
+console.log: T2 { t: 1 } 6 7 12 7 6
+console.log: U { t: 1 } 5 6 6
+console.log: 1 6
+console.log: [ 3, 2, 5 ]

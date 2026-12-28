@@ -1,0 +1,13 @@
+console.log: A { a: 1 } false
+console.log: 3 1 A { a: 1, x: 3 } true
+console.log: R { a: 1 }
+console.log: R { a: 1, req: 3 } { a: 1, req: 3 } {"a":1,"req":3}
+console.log: TypeError
+console.log: B { w: 1, v: 1, b: 'q' } [ 'w', 'v', 'b' ]
+console.log: D { w: 'x', k: 1 }
+console.log: C { a: 1, z: 1 }
+console.log: E { a: 1 } false [ 'a' ]
+console.log: a
+console.log: E { a: 1, x: 1 } true
+console.log: F { a: 1, q: 3 } [ 'a', 'q' ]
+console.log: K { y: 2, z: 'z' } {"y":2,"z":"z"}

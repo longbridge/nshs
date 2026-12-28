@@ -9,7 +9,11 @@ use tsl_hir as hir;
 use tsl_hir::{ExprKind, Ty};
 
 use super::coerce::{literal_narrowing, same_value};
-use crate::{hir_build::error_expr, Checker};
+use crate::{
+    hir_build::{error_expr, mk},
+    iface::conform::fn_like,
+    Checker,
+};
 
 impl Checker<'_> {
     /// Opens (see `implicit_open`) the object types in `t`, the target of
@@ -36,10 +40,95 @@ impl Checker<'_> {
                 let members = self.members_of(m).unwrap_or_default();
                 for f in &members.fields {
                     self.open_dynamic_target(f.1, seen);
+                    self.open_view_of(f.1);
+                }
+                // (A `Box<number>` its method gives, or takes, as a
+                // `Box<any>`: which object it is of is not known.)
+                for (_, params, ret) in &members.methods {
+                    self.open_view_of(*ret);
+                    for &p in params {
+                        self.open_viewed(p);
+                    }
                 }
                 for g in members.methods.iter().filter(|g| g.0.is_getter()) {
                     self.open_dynamic_target(g.2, seen);
                 }
+            }
+        }
+    }
+
+    /// Opens the parameters of the functions a value of type `t` holds,
+    /// which becomes `any`: itself, a member of a union (an optional
+    /// callback), and those in its properties and elements (`props.onOpen`,
+    /// `props` being `any`).
+    pub(super) fn open_called_dynamically(&mut self, t: Ty) {
+        if self.probing > 0 || self.called_dynamically.contains(&t) {
+            return;
+        }
+        let before = self.opened_ifaces.len();
+        let mut todo = vec![t];
+        while let Some(t) = todo.pop() {
+            if !self.called_dynamically.insert(t) {
+                continue;
+            }
+            for m in t.flat().members() {
+                if m.is_nullish() || m.is_dynamic() {
+                    continue;
+                }
+                if let Some((params, ret)) = m.signature() {
+                    for p in params {
+                        self.open_dynamic_target(p, &mut Vec::new());
+                    }
+                    // (A function it returns is called so too.)
+                    todo.push(ret);
+                } else if let Some(e) = m.elem().or_else(|| m.dict_value()) {
+                    todo.push(e);
+                } else if let Some(es) = m.tuple_fields() {
+                    todo.extend(es);
+                } else if m.is_structural() {
+                    let members = self.members_of(m).unwrap_or_default();
+                    todo.extend(members.fields.iter().map(|f| f.1));
+                    for (_, params, r) in &members.methods {
+                        todo.push(*r);
+                        for &p in params {
+                            self.open_dynamic_target(p, &mut Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+        // (Not looked at again: a speculation's undo keeps them.)
+        let opened = self.opened_ifaces[before..].to_vec();
+        self.sticky_opened.extend(opened);
+    }
+
+    /// Opens what the arguments of function type `target` (or of one of its
+    /// members) hold, where function `from`, used as such, takes `any`
+    /// (`(props: any) => E` as `(props: Props) => E`).
+    pub(super) fn open_passed_dynamically(&mut self, from: Ty, target: Ty) {
+        let Some((takes, _)) = from.signature() else {
+            return;
+        };
+        if !takes.iter().any(|t| t.is_dynamic()) {
+            return;
+        }
+        for m in target.members() {
+            let Some((given, _)) = m.signature() else {
+                continue;
+            };
+            for (t, g) in takes.iter().zip(given) {
+                if t.is_dynamic() && !g.is_dynamic() {
+                    self.open_called_dynamically(g);
+                }
+            }
+        }
+    }
+
+    /// Has the properties of values of the object types `types` read by name.
+    pub(crate) fn open_ifaces_of(&mut self, types: &[Ty]) {
+        for t in types {
+            if !self.opened_ifaces.contains(t) {
+                self.opened_ifaces.push(*t);
             }
         }
     }
@@ -53,10 +142,21 @@ impl Checker<'_> {
         if x.ty == Ty::Error || target == Ty::Error {
             return error_expr(span);
         }
+        // `x as never` stands where any type is wanted: an `any`.
+        let target = if target == Ty::Never { Ty::Any } else { target };
         if x.ty == target {
             return x;
         }
         let from = x.ty;
+        // (No value, nor an object with a property of type `never`: in code
+        // of a generic function not reached for this instance.)
+        let none = match from.kind_ref() {
+            hir::TyKind::Object(fields, _) => fields.iter().any(|f| f.1 == Ty::Never),
+            _ => from == Ty::Never,
+        };
+        if none {
+            return self.coerce(hir::Expr { ty: Ty::Never, ..x }, target);
+        }
         // To literal types of the value's (`m[2] as "class" | "interface"`,
         // `Object.keys(o) as K[]`): the same representation, the values
         // are not checked (as in TypeScript).
@@ -65,13 +165,29 @@ impl Checker<'_> {
             x.ty = target;
             return x;
         }
+        if from.is_dynamic() && !target.is_dynamic() {
+            if let Some(func) = self.any_to_promise_or(target) {
+                let args = vec![hir::Expr { ty: Ty::Any, ..x }];
+                return mk(ExprKind::Call { func, args }, target, span);
+            }
+        }
         let mark = self.diags.len();
         let y = self.coerce(x.clone(), target);
         let converted = self.has_errors_since(mark);
         self.diags.truncate(mark);
-        if !converted && same_value(&x, &y) {
+        // (A primitive as `any`, `unknown` or a union with its type is boxed:
+        // the same value.)
+        let widened = from
+            .members()
+            .iter()
+            .all(|m| (target.members().iter()).any(|t| m == t || m.lit_within(*t)));
+        if !converted && (same_value(&x, &y) || target.is_dynamic() || widened) {
             return y;
         }
+        let x = match self.cast_view(x, target) {
+            Ok(view) => return view,
+            Err(x) => x,
+        };
         // A class instance as an object type with optional properties the
         // class does not declare (`err as { code?: string }`): they are
         // read from the object's dynamic area (design doc 11.17).
@@ -122,6 +238,10 @@ impl Checker<'_> {
                         || t.lit_within(m)
                         || self.same_repr_subtype(t, m)
                         || self.upcasts_to(t, m)
+                        // (A class of the interface's, `animal as Dog`.)
+                        || m.is_structural()
+                            && self.class_index(t).is_some()
+                            && self.can_coerce_to(t, m)
                 })
             });
         if downcast && !target.is_dynamic() {
@@ -132,16 +252,27 @@ impl Checker<'_> {
                 _ => false,
             };
             if !d.has_errors() && y.ty == target && checked(&y) {
+                // (A JSON object in an `unknown` reads by name, as in an
+                // `any`.)
+                if from.is_dynamic() {
+                    self.open_dynamic_target(target, &mut Vec::new());
+                }
                 return y;
             }
+        }
+        if from.is_dynamic() && target == Ty::AnyObject {
+            return mk(ExprKind::CheckedCast(Box::new(x)), target, span);
         }
         if let Some(w) = self.fn_downcast(&x, target, span) {
             return w;
         }
         // `unknown` or `any` as a function type (`ctx.get(key) as () => T`):
         // as `any` is converted, through an adapter checking what it
-        // returns (a value of `unknown` is one of `any`).
-        if from.is_dynamic() && target.members().iter().any(|t| t.signature().is_some()) {
+        // returns (a value of `unknown` is one of `any`). So does one of
+        // several function types, called as it was made when it is of it.
+        let is_function = |t: &Ty| t.signature().is_some();
+        let functions = (from.members().iter()).all(|m| m.is_nullish() || is_function(m));
+        if (from.is_dynamic() || functions) && target.members().iter().any(is_function) {
             let mut a = x.clone();
             a.ty = Ty::Any;
             let (y, d) = self.speculate(|c| c.coerce(a, target));
@@ -152,7 +283,7 @@ impl Checker<'_> {
         // An object type as one with properties of narrower types (`items as
         // Item<"bold" | "italic">[]` for `Item<"bold" | "italic" | "link">[]`):
         // the target read by name, its properties checked when read.
-        if let Some(opened) = self.struct_narrowing(from, target) {
+        if self.struct_narrowing(from, target).is_some() {
             self.perf(
                 codes::PERF_OPEN_IFACE,
                 format!(
@@ -161,14 +292,7 @@ impl Checker<'_> {
                 span,
                 "build the objects with the narrower types",
             );
-            for t in opened {
-                if !self.opened_ifaces.contains(&t) {
-                    self.opened_ifaces.push(t);
-                }
-            }
-            let mut x = x;
-            x.ty = target;
-            return x;
+            return self.narrow_struct(x, target).expect("a narrower type");
         }
         // A union of object types as an object type some of its members
         // convert to (`row as { title: string }` for `{ week: number } |
@@ -208,11 +332,20 @@ impl Checker<'_> {
         error_expr(span)
     }
 
+    /// `x`, of an object type, as object type `target` of narrower
+    /// properties and results of methods, checked when read and called.
+    pub(crate) fn narrow_struct(&mut self, x: hir::Expr, target: Ty) -> Option<hir::Expr> {
+        let opened = self.struct_narrowing(x.ty, target)?;
+        self.open_ifaces_of(&opened);
+        Some(hir::Expr { ty: target, ..x })
+    }
+
     /// Object type (or array of such, or with `null` / `undefined`)
     /// `target` when it has properties of object type `from` with narrower
     /// types (of their values, checked when read; object types and arrays
-    /// of them likewise), or optional ones `from` lacks (`undefined`); the
-    /// object types read by name. (`from` may have other properties.)
+    /// of them likewise) or methods with narrower results (likewise), or
+    /// optional ones `from` lacks (`undefined`); the object types read by name.
+    /// (`from` may have other properties.)
     fn struct_narrowing(&mut self, from: Ty, target: Ty) -> Option<Vec<Ty>> {
         let mut out = Vec::new();
         self.struct_narrowing_in(from, target, &mut out, &mut Vec::new())?;
@@ -240,6 +373,21 @@ impl Checker<'_> {
             }
             return self.struct_narrowing_in(f, t, out, seen);
         }
+        // (A dictionary of any values, `Record<string, unknown>`: the
+        // properties are looked for when used.)
+        let open = |v: Ty| v.is_dynamic() || v.is_union();
+        if from.dict_value().is_some_and(open) && target.is_structural() {
+            let want = self.members_of(target)?;
+            let read = want.fields.iter().all(|f| self.castable(f.1));
+            if !read || !want.methods.is_empty() || want.ctor.is_some() || !want.generic.is_empty()
+            {
+                return None;
+            }
+            if !out.contains(&target) {
+                out.push(target);
+            }
+            return Some(());
+        }
         if from.is_union() || target.is_union() || !from.is_structural() || !target.is_structural()
         {
             return None;
@@ -259,28 +407,66 @@ impl Checker<'_> {
         if want.ctor.is_some() || !want.generic.is_empty() {
             return None;
         }
+        // (An interface extending `from`, `animal as Dog`: the members it
+        // adds are looked for when used.)
+        let extends = self.can_coerce_to(target, from);
         // (Properties, and accessors: the names of a class's somewhere.)
         let mut pairs = Vec::new();
+        let mut results = Vec::new();
         for (n, u, _) in &want.fields {
-            match have.fields.iter().find(|f| f.0 == *n) {
-                Some(f) => pairs.push((*u, f.1)),
+            match have.property(n) {
+                Some(t) => pairs.push((*u, t)),
                 // (Lacking an optional one: read as `undefined`.)
-                None if u.has_member(Ty::Undefined) && self.castable(*u) => {}
+                None if extends && self.read_by_adapter(*u) => {}
+                None if (extends || u.has_member(Ty::Undefined)) && self.castable(*u) => {}
                 None => return None,
             }
         }
         for (n, ps, r) in &want.methods {
-            let m = have.methods.iter().find(|m| m.0 == *n)?;
+            let Some(m) = have.methods.iter().find(|m| m.0 == *n) else {
+                // (A property of the one, an accessor of the other.)
+                let field = n.accessor_of().and_then(|p| have.property(p));
+                if let Some(t) = field {
+                    if n.is_getter() {
+                        pairs.push((*r, t));
+                    }
+                    continue;
+                }
+                if extends {
+                    continue;
+                }
+                return None;
+            };
             if n.is_getter() && ps.is_empty() && m.1.is_empty() {
                 pairs.push((*r, m.2));
-            } else if !(n.is_setter() && ps.len() == 1 && m.1.len() == 1 && *r == m.2) {
-                return None;
+            } else if n.is_setter() {
+                if ps.len() != 1 || m.1.len() != 1 || *r != m.2 {
+                    return None;
+                }
+            } else {
+                // (Arguments are passed on as to a method that fits.)
+                let wider = |c: &mut Self, (p, q): (&Ty, &Ty)| {
+                    p == q || c.can_coerce_to(*p, *q) || c.can_coerce_to(*q, *p)
+                };
+                if m.1.len() > ps.len() || !ps.iter().zip(&m.1).all(|p| wider(self, p)) {
+                    return None;
+                }
+                if *r != m.2 && !self.can_coerce_to(m.2, *r) {
+                    results.push(*r);
+                    pairs.push((*r, m.2));
+                }
             }
         }
         seen.push((from, target));
+        let mut fn_results = Vec::new();
         let fits = pairs.into_iter().all(|(u, t)| {
             if u == t {
                 return true;
+            }
+            // (Functions with narrower results.)
+            if fn_like(t) && fn_like(u) {
+                fn_results.push(u);
+                return self.can_coerce_to(t, u) || self.result_narrows(t, u);
             }
             // (A narrower union: `string | undefined` of `string | null |
             // undefined`.)
@@ -300,6 +486,14 @@ impl Checker<'_> {
         }
         if !out.contains(&target) {
             out.push(target);
+        }
+        // (Checked where the methods are called.)
+        results.extend(fn_results);
+        if !results.is_empty() {
+            for r in results {
+                self.register_cast_target(r);
+            }
+            self.narrowed_ifaces.insert(target);
         }
         Some(())
     }
@@ -348,11 +542,7 @@ impl Checker<'_> {
             e.span,
             "build the object with all of its properties",
         );
-        for t in opened {
-            if !self.opened_ifaces.contains(&t) {
-                self.opened_ifaces.push(t);
-            }
-        }
+        self.open_ifaces_of(&opened);
         let mut e = e;
         e.ty = target;
         Ok(e)
@@ -396,7 +586,7 @@ impl Checker<'_> {
         // A property of an object type for a dictionary (`nodes: { a:
         // string }` for `nodes?: Record<string, string> | null`): read by
         // name, so copied into a dictionary when read.
-        if depth > 0 && matches!(from.kind_ref(), hir::TyKind::Object(_)) {
+        if depth > 0 && matches!(from.kind_ref(), hir::TyKind::Object(..)) {
             if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
                 let methods = self.members_of(from).map(|m| m.methods.clone());
                 // (Accessor pairs too: a name used for an accessor anywhere is
@@ -516,46 +706,19 @@ impl Checker<'_> {
         // `style: Record<string, number>` for `ViewStyle`: as TypeScript,
         // which does not hold its values against optional properties, its
         // entries checked when read.)
-        if from.dict_value().is_some() && target.is_structural() && target.elem().is_none() {
-            let Some(want) = self.members_of(target) else {
+        if (from.dict_value().is_some() || from == Ty::AnyObject)
+            && target.is_structural()
+            && target.elem().is_none()
+        {
+            let want = self.members_of(target).and_then(|m| m.only_properties());
+            let Some(want) = want.filter(|w| !w.is_empty()) else {
                 return false;
             };
-            let fits = !want.fields.is_empty()
-                && want.methods.iter().all(|m| {
-                    m.0.is_setter()
-                        || (m.0.is_getter() && m.2.has_member(Ty::Undefined) && self.castable(m.2))
-                })
-                && want
-                    .fields
-                    .clone()
-                    .iter()
-                    .all(|f| f.1.has_member(Ty::Undefined) && self.castable(f.1));
-            if !fits {
+            let optional = |t: Ty| t.has_member(Ty::Undefined) && self.castable(t);
+            if !want.iter().all(|p| optional(p.1)) {
                 return false;
             }
-            missing.extend(want.fields.iter().map(|f| f.0.clone()));
-            if !opened.contains(&target) {
-                opened.push(target);
-            }
-            return true;
-        }
-        if from == Ty::AnyObject && target.is_structural() && target.elem().is_none() {
-            let Some(want) = self.members_of(target) else {
-                return false;
-            };
-            // (Accessor names are a class's somewhere: `get#n` / `set#n`.)
-            let optional = want
-                .fields
-                .iter()
-                .all(|f| f.1.has_member(Ty::Undefined) && self.castable(f.1))
-                && want.methods.iter().all(|m| {
-                    m.0.is_setter()
-                        || (m.0.is_getter() && m.2.has_member(Ty::Undefined) && self.castable(m.2))
-                });
-            if !optional || want.fields.is_empty() {
-                return false;
-            }
-            missing.extend(want.fields.iter().map(|f| f.0.clone()));
+            missing.extend(want.into_iter().map(|p| p.0));
             if !opened.contains(&target) {
                 opened.push(target);
             }
@@ -736,9 +899,7 @@ impl Checker<'_> {
                 .find(|f| f.0 == n)
                 .map(|f| f.1)
                 .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
-            crate::iface::conform::fn_like(u)
-                && !accessor
-                && have_ty.is_none_or(|t| c.fn_field_fits(t, u))
+            fn_like(u) && !accessor && have_ty.is_none_or(|t| c.fn_field_fits(t, u))
         };
         // (A function of another signature, `fn_field_converts`: its class
         // is not among those holding the property's type, so it is read by
@@ -816,13 +977,12 @@ impl Checker<'_> {
     fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
         // An object type whose properties the target has (`{} as T`): the
         // target's other properties, required ones included.
-        if matches!(from.kind_ref(), tsl_hir::TyKind::Object(_)) && target.is_structural() {
+        if matches!(from.kind_ref(), tsl_hir::TyKind::Object(..)) && target.is_structural() {
             let have = self.members_of(from)?;
             let want = self.members_of(target)?;
-            let fits = have.fields.iter().all(|(n, t, _)| {
-                want.fields
-                    .iter()
-                    .any(|(m, u, _)| m == n && (u == t || self.same_repr_subtype(*u, *t)))
+            let fits = have.only_properties()?.iter().all(|(n, t)| {
+                want.property(n)
+                    .is_some_and(|u| u == *t || self.same_repr_subtype(u, *t))
             });
             if !fits {
                 return None;
@@ -830,13 +990,14 @@ impl Checker<'_> {
             let missing: Vec<String> = want
                 .fields
                 .iter()
-                .filter(|(n, _, _)| !have.fields.iter().any(|f| f.0 == *n))
-                .map(|f| f.0.clone())
+                .map(|f| &*f.0)
                 .chain(
-                    want.methods
-                        .iter()
-                        .map(|m| m.0.getter_of().unwrap_or(&m.0).to_string()),
+                    (want.methods.iter())
+                        .filter(|m| !m.0.is_setter())
+                        .map(|m| m.0.getter_of().unwrap_or(&m.0)),
                 )
+                .filter(|n| have.property(n).is_none())
+                .map(str::to_string)
                 .collect();
             return (!missing.is_empty()).then_some(missing);
         }
@@ -847,14 +1008,14 @@ impl Checker<'_> {
             if !target.is_structural() {
                 return None;
             }
-            let want = self.members_of(target)?;
-            if !want.methods.is_empty() || want.fields.is_empty() {
+            let want = self.members_of(target)?.only_properties()?;
+            if want.is_empty() {
                 return None;
             }
-            let fits = want.fields.iter().all(|(_, u, _)| {
-                *u == v || self.same_repr_subtype(v, *u) || self.can_coerce_to(v, *u)
-            });
-            return fits.then(|| want.fields.iter().map(|f| f.0.clone()).collect());
+            let fits = want
+                .iter()
+                .all(|&(_, u)| u == v || self.same_repr_subtype(v, u) || self.can_coerce_to(v, u));
+            return fits.then(|| want.into_iter().map(|p| p.0).collect());
         }
         let class = self.class_index(from)?;
         if !target.is_structural() || self.classes[class].is_abstract {
@@ -862,13 +1023,19 @@ impl Checker<'_> {
         }
         let mut rest = (*self.members_of(target)?).clone();
         let mut missing = Vec::new();
+        // What a `catch` caught (an `Error`; TypeScript's `unknown`): also
+        // properties the target requires (`e as { code: string }`),
+        // checked when read.
+        let caught = self.error_class() == Some(class);
         let declares = |c: &Self, n: &str| {
             c.classes[class].field(n).is_some()
                 || c.classes[class].method(n).is_some()
                 || c.classes[class].method(&getter(n)).is_some()
         };
         rest.fields.retain(|(n, t, _)| {
-            let optional = t.has_member(Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any);
+            let optional = t.has_member(Ty::Undefined)
+                || matches!(*t, Ty::Unknown | Ty::Any)
+                || (caught && self.castable(*t));
             if declares(self, n) || !optional {
                 return true;
             }
@@ -931,18 +1098,26 @@ impl Checker<'_> {
             t.is_numeric()
                 || t == Ty::Bool
                 || t == Ty::Str
+                || t == Ty::AnyObject
                 || self.class_index(t).is_some()
                 || t.is_structural()
         };
         if t.is_nullish() || simple(t) || t.is_literal() {
             return true;
         }
+        // (A function in an array or a dictionary, which is not converted:
+        // one called as the type is. Others get an adapter, see
+        // `any_to_callable`.)
+        if t.signature().is_some() {
+            return !seen.is_empty() && !t.has_rest();
+        }
         if let Some(e) = t.elem() {
             if seen.contains(&t) {
                 return true;
             }
             seen.push(t);
-            let ok = e.is_dynamic() || self.castable_in(e, seen);
+            // (`never[]` is `[]`: any array.)
+            let ok = e.is_dynamic() || e == Ty::Never || self.castable_in(e, seen);
             seen.pop();
             return ok;
         }

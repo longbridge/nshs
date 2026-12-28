@@ -28,7 +28,7 @@ export function _lengthOf(v: unknown): number {
   const n = lengthOf(v);
   return typeof n === "number" ? n : 0;
 }
-import { Buffer } from "buffer";
+import { Buffer, _bytesOf } from "buffer";
 
 /**
  * Strips ANSI/VT escape sequences (such as SGR color codes and cursor-control
@@ -71,7 +71,7 @@ export function stripVTControlCharacters(str: string): string {
  *
  * @example
  * ```ts
- * import { Buffer } from "buffer";
+ * import { Buffer, _bytesOf } from "buffer";
  * import { inspect } from "util";
  *
  * inspect("hi");                    // "'hi'"
@@ -280,14 +280,14 @@ export function _isDeepEqual(val1: unknown, val2: unknown): boolean {
 /**
  * WHATWG-compatible UTF-8 text encoder.
  *
- * Encodes JavaScript strings into UTF-8 byte arrays (`u8[]`).
+ * Encodes JavaScript strings into UTF-8 byte arrays.
  */
 export class TextEncoder {
   /** Encoding name supported by this encoder (always `"utf-8"`). */
   readonly encoding: string = "utf-8";
 
   /**
-   * Encodes `input` into a UTF-8 byte array (`u8[]`).
+   * Encodes `input` into a UTF-8 byte array.
    *
    * Returns an empty byte array when `input` is omitted or `""`.
    *
@@ -302,9 +302,28 @@ export class TextEncoder {
    * const bytes = encoder.encode("hi!"); // [104, 105, 33]
    * ```
    */
-  encode(input?: string): u8[] {
+  encode(input?: string): Uint8Array {
     const s = input !== undefined ? input : "";
-    return _core.strToBytes(s, "utf8");
+    return new Uint8Array(__adoptBytes(_core.strToBytes(s, "utf8")));
+  }
+
+  /**
+   * Encodes as much of `source` as fits into `destination`.
+   *
+   * @param source - String to encode.
+   * @param destination - Array that receives the bytes.
+   * @returns How many UTF-16 units of `source` were read, and how many bytes written.
+   */
+  encodeInto(source: string, destination: Uint8Array): { read: number; written: number } {
+    let read = 0;
+    let written = 0;
+    for (const char of source) {
+      const bytes = _core.strToBytes(char, "utf8");
+      if (written + bytes.length > destination.length) break;
+      for (const b of bytes) destination[written++] = b;
+      read += char.length;
+    }
+    return { read, written };
   }
 }
 
@@ -319,7 +338,7 @@ export interface TextDecoderOptions {
 /**
  * WHATWG-compatible binary text decoder.
  *
- * Decodes `Buffer` or `u8[]` byte sequences into strings using the configured character encoding.
+ * Decodes byte sequences (buffers and views of them) into strings using the configured character encoding.
  */
 export class TextDecoder {
   /** Canonical name of the character encoding (e.g. `"utf-8"`). */
@@ -354,7 +373,7 @@ export class TextDecoder {
   }
 
   /**
-   * Decodes a {@link Buffer} or `u8[]` byte sequence into a string using this
+   * Decodes a byte sequence (a buffer or a view of one) into a string using this
    * decoder's configured {@link TextDecoder.encoding}, {@link TextDecoder.fatal},
    * and {@link TextDecoder.ignoreBOM} settings.
    *
@@ -366,7 +385,7 @@ export class TextDecoder {
    *
    * @example
    * ```ts
-   * import { Buffer } from "buffer";
+   * import { Buffer, _bytesOf } from "buffer";
    * import { TextEncoder, TextDecoder } from "util";
    *
    * const bytes = new TextEncoder().encode("café");
@@ -375,10 +394,9 @@ export class TextDecoder {
    * decoder.decode(Buffer.from("ok"));  // "ok"
    * ```
    */
-  decode(input?: Buffer | u8[]): string {
+  decode(input?: ArrayBuffer | ArrayBufferView): string {
     if (input === undefined) return "";
-    const bytes: u8[] = input instanceof Buffer ? input._raw() : input;
-    return _core.textDecode(bytes, this.encoding, this.fatal, this.ignoreBOM);
+    return _core.textDecode(_bytesOf(input), this.encoding, this.fatal, this.ignoreBOM);
   }
 }
 
@@ -676,7 +694,7 @@ export function callbackify<A, R>(
  *
  * @example
  * ```ts
- * import { Buffer } from "buffer";
+ * import { Buffer, _bytesOf } from "buffer";
  * import { types } from "util";
  *
  * types.isDate(new Date());          // true

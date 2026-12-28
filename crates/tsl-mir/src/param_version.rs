@@ -134,29 +134,60 @@ fn int_version(f: &Function, ps: &[Var]) -> Function {
 
 /// Whether each block lies on a cycle (exception edges included).
 fn in_loop(f: &Function) -> Vec<bool> {
-    let succs = |b: usize| {
-        let mut s: Vec<usize> = f.blocks[b].term.successors().collect();
-        if let Some((h, _)) = f.blocks[b].handler {
-            s.push(h.0 as usize);
-        }
-        s
-    };
-    (0..f.blocks.len())
+    // The strongly connected components of the blocks (Tarjan's algorithm,
+    // without recursion): a block is in a loop when it is not alone in its
+    // own, or leads to itself.
+    let n = f.blocks.len();
+    let succs: Vec<Vec<usize>> = (f.blocks.iter())
         .map(|b| {
-            let mut seen = vec![false; f.blocks.len()];
-            let mut work = succs(b);
-            while let Some(x) = work.pop() {
-                if x == b {
-                    return true;
+            let handler = b.handler.map(|(h, _)| h.0 as usize);
+            b.term.successors().chain(handler).collect()
+        })
+        .collect();
+    let mut out = vec![false; n];
+    let mut order = vec![0usize; n];
+    let mut low = vec![0usize; n];
+    let mut open = vec![false; n];
+    let (mut stack, mut next) = (Vec::new(), 1);
+    for root in 0..n {
+        let mut path = Vec::new();
+        if order[root] == 0 {
+            path.push((root, 0));
+        }
+        while let Some(&mut (b, ref mut at)) = path.last_mut() {
+            if *at == 0 {
+                (order[b], low[b], open[b]) = (next, next, true);
+                next += 1;
+                stack.push(b);
+            }
+            let to = succs[b].get(*at).copied();
+            *at += 1;
+            match to {
+                Some(to) if order[to] == 0 => path.push((to, 0)),
+                Some(to) => {
+                    out[b] |= to == b;
+                    if open[to] {
+                        low[b] = low[b].min(order[to]);
+                    }
                 }
-                if !seen[x] {
-                    seen[x] = true;
-                    work.extend(succs(x));
+                None => {
+                    path.pop();
+                    if let Some(&(up, _)) = path.last() {
+                        low[up] = low[up].min(low[b]);
+                    }
+                    if low[b] == order[b] {
+                        let first = stack.iter().rposition(|&x| x == b).expect("open");
+                        let alone = first + 1 == stack.len();
+                        for x in stack.drain(first..) {
+                            open[x] = false;
+                            out[x] |= !alone;
+                        }
+                    }
                 }
             }
-            false
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// The `F64` parameters whose values (through copies and sums) reach an

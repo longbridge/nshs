@@ -7,10 +7,8 @@
  * - **Valid range**: Timestamps are clipped to `±8.64e15` ms (`±100,000,000`
  *   days around `1970-01-01T00:00:00.000Z`). Any value outside this range or
  *   non-finite becomes an invalid date (`getTime()` returns `NaN`).
- * - **UTC-only environment**: Because ts-lite does not bundle a local time
- *   zone database, local time is always UTC: `getHours()` equals
- *   `getUTCHours()`, `setHours()` equals `setUTCHours()`, and
- *   `getTimezoneOffset()` returns `0` for valid dates.
+ * - **Local time**: the system's time zone (its `TZ`), or the one of the
+ *   embedding program's clock.
  * - **Zero-based months**: Month arguments and return values use `0` for
  *   January through `11` for December, while days of the month are `1`-based.
  *
@@ -24,7 +22,27 @@
  * @module
  */
 
-import { now as __dateNow } from "native:date";
+import { now as __dateNow, localOffset as __localOffset } from "native:date";
+
+/** The UTC time of local time `t` (milliseconds as if local time were UTC). */
+function __fromLocal(t: number): number {
+  if (isNaN(t)) {
+    return NaN;
+  }
+  const before = __localOffset(t - __MS_PER_DAY);
+  const after = __localOffset(t + __MS_PER_DAY);
+  // (A time the clocks skip counts from the offset before; one they repeat
+  // is the first of the two.)
+  if (before !== after && __localOffset(t - before) !== before && __localOffset(t - after) === after) {
+    return __timeClip(t - after);
+  }
+  return __timeClip(t - before);
+}
+
+/** `new Date(y, mon, ...)`'s time: {@link __makeTime} in local time. */
+function __makeLocal(y: number, mon: number, d: number, h: number, min: number, s: number, ms: number): number {
+  return __fromLocal(__makeTime(y, mon, d, h, min, s, ms));
+}
 
 const __MS_PER_DAY = 86400000;
 const __DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -95,32 +113,11 @@ const __MONTH_LONG = [
 ];
 
 /**
- * The options of `toLocaleDateString`, `toLocaleTimeString` and
- * `toLocaleString`: which parts of the date and time are written, and how
- * (those of `Intl.DateTimeFormat`; see the differences document).
- */
-interface DateTimeFormatOptions {
-  localeMatcher?: "lookup" | "best fit";
-  weekday?: "long" | "short" | "narrow";
-  era?: "long" | "short" | "narrow";
-  year?: "numeric" | "2-digit";
-  month?: "numeric" | "2-digit" | "long" | "short" | "narrow";
-  day?: "numeric" | "2-digit";
-  hour?: "numeric" | "2-digit";
-  minute?: "numeric" | "2-digit";
-  second?: "numeric" | "2-digit";
-  timeZoneName?: "short" | "long" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric";
-  formatMatcher?: "basic" | "best fit";
-  hour12?: boolean;
-  timeZone?: string;
-}
-
-/**
  * `t` (a valid time) written as `en-US` does with options `o`, the date
  * and time parts defaulted as `which` (`"date"`, `"time"` or `"any"`)
  * says when `o` names none of them.
  */
-function __localeFormat(t: number, o: DateTimeFormatOptions | undefined, which: string): string {
+function __localeFormat(t: number, o: Intl.DateTimeFormatOptions | undefined, which: string): string {
   let weekday = o?.weekday;
   let year = o?.year;
   let month = o?.month;
@@ -128,6 +125,9 @@ function __localeFormat(t: number, o: DateTimeFormatOptions | undefined, which: 
   let hour = o?.hour;
   let minute = o?.minute;
   let second = o?.second;
+  if (o?.timeZone !== "UTC") {
+    t += __localOffset(t);
+  }
   const hasDate = weekday !== undefined || year !== undefined || month !== undefined || day !== undefined;
   const hasTime = hour !== undefined || minute !== undefined || second !== undefined;
   if (which !== "time" && !hasDate && (which === "date" || !hasTime)) {
@@ -274,7 +274,8 @@ function __parseDate(s: string): number {
   let min = 0;
   let sec = 0;
   let ms = 0;
-  if (i < s.length && (s.charAt(i) === "T" || s.charAt(i) === " ")) {
+  const timed = i < s.length && (s.charAt(i) === "T" || s.charAt(i) === " ");
+  if (timed) {
     h = __digits(s, i + 1, 2);
     if (h < 0 || s.charAt(i + 3) !== ":") {
       return NaN;
@@ -304,8 +305,11 @@ function __parseDate(s: string): number {
     }
   }
   let offset = 0;
+  // (A date with a time and no zone is local time.)
+  let local = timed;
   if (i < s.length) {
     const c = s.charAt(i);
+    local = local && c !== "Z" && c !== "+" && c !== "-";
     if (c === "Z") {
       i++;
     } else if (c === "+" || c === "-") {
@@ -321,7 +325,117 @@ function __parseDate(s: string): number {
   if (i !== s.length) {
     return NaN;
   }
-  return __makeTime(year, month - 1, day, h, min - offset, sec, ms);
+  const t = __makeTime(year, month - 1, day, h, min - offset, sec, ms);
+  return local ? __fromLocal(t) : t;
+}
+
+/**
+ * A date as `toString` and `toUTCString` write them, or as people do
+ * (`Dec 10, 2026 8:30 PM`, `10 December 2026`, `12/10/2026`): the words and
+ * numbers of a month, a day, a year, a time and a zone, in local time when
+ * no zone is named. `NaN` for anything else.
+ */
+function __parseText(s: string): number {
+  let year = NaN;
+  let month = -1;
+  let day = NaN;
+  let time: number[] | undefined;
+  let offset: number | undefined;
+  let i = 0;
+  const digit = (at: number): boolean => at < s.length && s.charCodeAt(at) >= 48 && s.charCodeAt(at) <= 57;
+  while (i < s.length) {
+    const c = s.charAt(i);
+    if (c === "(") {
+      // A comment: the zone's name.
+      while (i < s.length && s.charAt(i) !== ")") {
+        i++;
+      }
+      i++;
+    } else if ((c === "+" || c === "-") && digit(i + 1) && (time !== undefined || offset !== undefined)) {
+      let j = i + 1;
+      let digits = "";
+      while (digit(j) || (j < s.length && s.charAt(j) === ":")) {
+        digits += s.charAt(j) === ":" ? "" : s.charAt(j);
+        j++;
+      }
+      const n = parseInt(digits.length <= 2 ? digits + "00" : digits, 10);
+      offset = (Math.floor(n / 100) * 60 + (n % 100)) * (c === "-" ? -1 : 1);
+      i = j;
+    } else if (digit(i)) {
+      const from = i;
+      while (digit(i)) {
+        i++;
+      }
+      const n = parseInt(s.slice(from, i), 10);
+      if (i < s.length && s.charAt(i) === ":" && time === undefined) {
+        time = [n, 0, 0, 0];
+        for (let k = 1; k < 3 && i < s.length && s.charAt(i) === ":" && digit(i + 1); k++) {
+          const at = i + 1;
+          i = at;
+          while (digit(i)) {
+            i++;
+          }
+          time[k] = parseInt(s.slice(at, i), 10);
+        }
+        if (i < s.length && s.charAt(i) === "." && digit(i + 1)) {
+          const at = i;
+          i++;
+          while (digit(i)) {
+            i++;
+          }
+          time[3] = Math.floor(parseFloat("0" + s.slice(at, i)) * 1000);
+        }
+        if (time[0] > 24 || time[1] > 59 || time[2] > 59) {
+          return NaN;
+        }
+      } else if (i < s.length && s.charAt(i) === "/" && month < 0) {
+        month = n - 1;
+        i++;
+      } else if (isNaN(day) && i - from <= 2) {
+        day = n;
+      } else if (isNaN(year)) {
+        year = i - from <= 2 ? n + (n < 50 ? 2000 : 1900) : n;
+      } else {
+        return NaN;
+      }
+    } else if (c.toLowerCase() !== c.toUpperCase()) {
+      const from = i;
+      while (i < s.length && s.charAt(i).toLowerCase() !== s.charAt(i).toUpperCase()) {
+        i++;
+      }
+      const word = s.slice(from, i).toLowerCase();
+      if (word === "am" || word === "pm") {
+        if (time === undefined || time[0] < 1 || time[0] > 12) {
+          return NaN;
+        }
+        time[0] = (time[0] % 12) + (word === "pm" ? 12 : 0);
+      } else if (word === "z" || word === "gmt" || word === "utc") {
+        offset = 0;
+      } else if (word.length >= 3) {
+        const m = __MONTH_LONG.findIndex((name: string): boolean => name.toLowerCase().startsWith(word));
+        if (m >= 0 && month < 0) {
+          month = m;
+        } else if (!__DAY_LONG.some((name: string): boolean => name.toLowerCase().startsWith(word))) {
+          return NaN;
+        }
+      } else {
+        return NaN;
+      }
+    } else if (c === " " || c === "," || c === "/" || c === "-") {
+      i++;
+    } else {
+      return NaN;
+    }
+  }
+  if (isNaN(day)) {
+    day = 1;
+  }
+  if (isNaN(year) || month < 0 || month > 11 || day < 1 || day > 31) {
+    return NaN;
+  }
+  const [h, min, sec, ms] = time ?? [0, 0, 0, 0];
+  const t = __makeTime(year, month, day, h, min, sec, ms);
+  return offset === undefined ? __fromLocal(t) : __timeClip(t - offset * 60000);
 }
 
 /**
@@ -329,8 +443,7 @@ function __parseDate(s: string): number {
  * (`1970-01-01T00:00:00.000Z`), or `NaN` if the date is invalid.
  *
  * @remarks
- * All local-time getters and setters operate in UTC in ts-lite. Setter methods
- * mutate the `Date` instance in place and return the updated epoch timestamp
+ * Setter methods mutate the `Date` instance in place and return the updated epoch timestamp
  * (or `NaN` if the resulting date is invalid).
  *
  * @example
@@ -349,7 +462,7 @@ class Date {
    * - `new Date()` — current timestamp from the host clock.
    * - `new Date(ms)` — timestamp in milliseconds since the Unix epoch.
    * - `new Date(isoString)` — parsed via {@link Date.parse}.
-   * - `new Date(year, month, day?, hours?, minutes?, seconds?, ms?)` — date/time components in UTC (two-digit years `0..99` map to `1900..1999`).
+   * - `new Date(year, month, day?, hours?, minutes?, seconds?, ms?)` — local date/time components (two-digit years `0..99` map to `1900..1999`).
    *
    * @remarks
    * Out-of-range component values roll over naturally (e.g. `new Date(2026, 1, 0)`
@@ -387,13 +500,13 @@ class Date {
     if (value === undefined) {
       this.t = __dateNow();
     } else if (typeof value === "string") {
-      this.t = __parseDate(value);
+      this.t = Date.parse(value);
     } else if (value instanceof Date) {
       this.t = value.t;
     } else if (month === undefined) {
       this.t = __timeClip(value);
     } else {
-      this.t = Date.UTC(value, month, day, hours, minutes, seconds, ms);
+      this.t = __fromLocal(Date.UTC(value, month, day, hours, minutes, seconds, ms));
     }
   }
   /**
@@ -414,7 +527,7 @@ class Date {
     return __dateNow();
   }
   /**
-   * Parses an ISO 8601 date/time string into epoch milliseconds.
+   * Parses a date/time string (ISO 8601) into epoch milliseconds.
    *
    * @remarks
    * Accepted format:
@@ -426,9 +539,10 @@ class Date {
    *   truncated toward zero). `24:00:00.000` is accepted as midnight of the next
    *   day.
    * - Optional time zone suffix: `Z` or `±HH:mm`. When omitted, the timestamp
-   *   is interpreted in UTC.
+   *   is local time if it has a time part, else UTC.
    *
-   * Any trailing characters or malformed fields return `NaN`.
+   * Also what {@link toString} and {@link toUTCString} write, and dates as
+   * people write them (`Dec 10, 2026 8:30 PM`). Anything else is `NaN`.
    *
    * @param s - ISO 8601 date string to parse.
    * @returns Milliseconds since the Unix epoch, or `NaN` if `s` cannot be parsed.
@@ -441,7 +555,8 @@ class Date {
    * ```
    */
   static parse(s: string): number {
-    return __parseDate(s);
+    const t = __parseDate(s);
+    return isNaN(t) ? __parseText(s) : t;
   }
   /**
    * Computes epoch milliseconds from UTC date and time components.
@@ -538,25 +653,27 @@ class Date {
   /**
    * Returns the difference in minutes between UTC and local time.
    *
-   * In ts-lite, local time is always UTC, so this returns `0` for valid dates
-   * and `NaN` for invalid dates.
-   *
-   * @returns `0` for valid dates, or `NaN` if invalid.
+   * @returns Minutes local time is behind UTC (negative east of it), or
+   *   `NaN` for an invalid date.
    */
   getTimezoneOffset(): number {
-    return isNaN(this.t) ? NaN : 0;
+    return isNaN(this.t) ? NaN : __localOffset(this.t) / -60000 + 0;
   }
-  private part(i: i32): number {
+  /** The time in UTC, or as if local time were UTC. */
+  private at(utc: boolean): number {
+    return utc ? this.t : this.t + __localOffset(this.t);
+  }
+  private part(i: i32, utc: boolean): number {
     if (isNaN(this.t)) {
       return NaN;
     }
-    return __civil(this.t)[i];
+    return __civil(this.at(utc))[i];
   }
-  private timePart(div: number, mod: number): number {
+  private timePart(div: number, mod: number, utc: boolean): number {
     if (isNaN(this.t)) {
       return NaN;
     }
-    return Math.floor(__civil(this.t)[4] / div) % mod;
+    return Math.floor(__civil(this.at(utc))[4] / div) % mod;
   }
   /**
    * Returns the full year (e.g. `2026`), or `NaN` if invalid.
@@ -564,7 +681,20 @@ class Date {
    * @returns Four-digit (or signed extended) year, or `NaN`.
    */
   getFullYear(): number {
-    return this.part(0);
+    return this.part(0, false);
+  }
+  /** The year from 1900 on (`2026` is `126`). */
+  getYear(): number {
+    return this.getFullYear() - 1900;
+  }
+  /** Sets the year; `0` to `99` are those from 1900 on. */
+  setYear(year: number): number {
+    const y = Math.trunc(year);
+    return this.setFullYear(y >= 0 && y <= 99 ? 1900 + y : year);
+  }
+  /** The date as {@link toUTCString} writes it. */
+  toGMTString(): string {
+    return this.toUTCString();
   }
   /**
    * Returns the zero-based month (`0` = January through `11` = December), or
@@ -573,7 +703,7 @@ class Date {
    * @returns Month index `0..11`, or `NaN`.
    */
   getMonth(): number {
-    return this.part(1);
+    return this.part(1, false);
   }
   /**
    * Returns the day of the month (`1..31`), or `NaN` if invalid.
@@ -581,7 +711,7 @@ class Date {
    * @returns Day of the month `1..31`, or `NaN`.
    */
   getDate(): number {
-    return this.part(2);
+    return this.part(2, false);
   }
   /**
    * Returns the day of the week (`0` = Sunday through `6` = Saturday), or `NaN`
@@ -590,7 +720,7 @@ class Date {
    * @returns Weekday index `0..6`, or `NaN`.
    */
   getDay(): number {
-    return this.part(3);
+    return this.part(3, false);
   }
   /**
    * Returns the hour of the day (`0..23`), or `NaN` if invalid.
@@ -598,7 +728,7 @@ class Date {
    * @returns Hour `0..23`, or `NaN`.
    */
   getHours(): number {
-    return this.timePart(3600000, 24);
+    return this.timePart(3600000, 24, false);
   }
   /**
    * Returns the minutes past the hour (`0..59`), or `NaN` if invalid.
@@ -606,7 +736,7 @@ class Date {
    * @returns Minutes `0..59`, or `NaN`.
    */
   getMinutes(): number {
-    return this.timePart(60000, 60);
+    return this.timePart(60000, 60, false);
   }
   /**
    * Returns the seconds past the minute (`0..59`), or `NaN` if invalid.
@@ -614,7 +744,7 @@ class Date {
    * @returns Seconds `0..59`, or `NaN`.
    */
   getSeconds(): number {
-    return this.timePart(1000, 60);
+    return this.timePart(1000, 60, false);
   }
   /**
    * Returns the milliseconds past the second (`0..999`), or `NaN` if invalid.
@@ -622,7 +752,7 @@ class Date {
    * @returns Milliseconds `0..999`, or `NaN`.
    */
   getMilliseconds(): number {
-    return this.timePart(1, 1000);
+    return this.timePart(1, 1000, false);
   }
   /**
    * Returns the full year in UTC, or `NaN` if invalid.
@@ -630,7 +760,7 @@ class Date {
    * @returns Full year in UTC, or `NaN`.
    */
   getUTCFullYear(): number {
-    return this.getFullYear();
+    return this.part(0, true);
   }
   /**
    * Returns the zero-based month (`0..11`) in UTC, or `NaN` if invalid.
@@ -638,7 +768,7 @@ class Date {
    * @returns Month index `0..11` in UTC, or `NaN`.
    */
   getUTCMonth(): number {
-    return this.getMonth();
+    return this.part(1, true);
   }
   /**
    * Returns the day of the month (`1..31`) in UTC, or `NaN` if invalid.
@@ -646,7 +776,7 @@ class Date {
    * @returns Day of the month `1..31` in UTC, or `NaN`.
    */
   getUTCDate(): number {
-    return this.getDate();
+    return this.part(2, true);
   }
   /**
    * Returns the day of the week (`0` = Sunday through `6` = Saturday) in UTC,
@@ -655,7 +785,7 @@ class Date {
    * @returns Weekday index `0..6` in UTC, or `NaN`.
    */
   getUTCDay(): number {
-    return this.getDay();
+    return this.part(3, true);
   }
   /**
    * Returns the hour of the day (`0..23`) in UTC, or `NaN` if invalid.
@@ -663,7 +793,7 @@ class Date {
    * @returns Hour `0..23` in UTC, or `NaN`.
    */
   getUTCHours(): number {
-    return this.getHours();
+    return this.timePart(3600000, 24, true);
   }
   /**
    * Returns the minutes (`0..59`) in UTC, or `NaN` if invalid.
@@ -671,7 +801,7 @@ class Date {
    * @returns Minutes `0..59` in UTC, or `NaN`.
    */
   getUTCMinutes(): number {
-    return this.getMinutes();
+    return this.timePart(60000, 60, true);
   }
   /**
    * Returns the seconds (`0..59`) in UTC, or `NaN` if invalid.
@@ -679,7 +809,7 @@ class Date {
    * @returns Seconds `0..59` in UTC, or `NaN`.
    */
   getUTCSeconds(): number {
-    return this.getSeconds();
+    return this.timePart(1000, 60, true);
   }
   /**
    * Returns the milliseconds (`0..999`) in UTC, or `NaN` if invalid.
@@ -687,16 +817,16 @@ class Date {
    * @returns Milliseconds `0..999` in UTC, or `NaN`.
    */
   getUTCMilliseconds(): number {
-    return this.getMilliseconds();
+    return this.timePart(1, 1000, true);
   }
 
   /** Replaces some parts (index 0: year ... 6: ms) and recomputes the time value. */
-  private set(from: i32, a: number, b?: number, c?: number, d?: number): number {
+  private set(utc: boolean, from: i32, a: number, b?: number, c?: number, d?: number): number {
     const t = isNaN(this.t) && from === 0 ? 0 : this.t;
     if (isNaN(t)) {
       return NaN;
     }
-    const p = __civil(t);
+    const p = __civil(utc ? t : t + __localOffset(t));
     const ms = p[4];
     const parts = [
       p[0],
@@ -717,7 +847,8 @@ class Date {
     if (d !== undefined && from + 3 < 7) {
       parts[from + 3] = d;
     }
-    this.t = __makeTime(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]);
+    const set = __makeTime(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]);
+    this.t = utc ? set : __fromLocal(set);
     return this.t;
   }
   /**
@@ -742,7 +873,7 @@ class Date {
    * ```
    */
   setFullYear(year: number, month?: number, day?: number): number {
-    return this.set(0, year, month, day);
+    return this.set(false, 0, year, month, day);
   }
   /**
    * Sets the zero-based month (and optionally day of the month) for this date
@@ -753,7 +884,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN` if this date is invalid or the result overflows.
    */
   setMonth(month: number, day?: number): number {
-    return this.set(1, month, day);
+    return this.set(false, 1, month, day);
   }
   /**
    * Sets the day of the month for this date in place.
@@ -772,7 +903,7 @@ class Date {
    * ```
    */
   setDate(day: number): number {
-    return this.set(2, day);
+    return this.set(false, 2, day);
   }
   /**
    * Sets the hours (and optionally minutes, seconds, and milliseconds) for this
@@ -785,7 +916,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN` if this date is invalid or the result overflows.
    */
   setHours(hours: number, minutes?: number, seconds?: number, ms?: number): number {
-    return this.set(3, hours, minutes, seconds, ms);
+    return this.set(false, 3, hours, minutes, seconds, ms);
   }
   /**
    * Sets the minutes (and optionally seconds and milliseconds) for this date.
@@ -796,7 +927,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setMinutes(minutes: number, seconds?: number, ms?: number): number {
-    return this.set(4, minutes, seconds, ms);
+    return this.set(false, 4, minutes, seconds, ms);
   }
   /**
    * Sets the seconds (and optionally milliseconds) for this date.
@@ -806,7 +937,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setSeconds(seconds: number, ms?: number): number {
-    return this.set(5, seconds, ms);
+    return this.set(false, 5, seconds, ms);
   }
   /**
    * Sets the milliseconds for this date.
@@ -815,7 +946,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setMilliseconds(ms: number): number {
-    return this.set(6, ms);
+    return this.set(false, 6, ms);
   }
   /**
    * Sets the full year (and optionally month and day) in UTC.
@@ -826,7 +957,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCFullYear(year: number, month?: number, day?: number): number {
-    return this.set(0, year, month, day);
+    return this.set(true, 0, year, month, day);
   }
   /**
    * Sets the zero-based month (and optionally day of the month) in UTC.
@@ -836,7 +967,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCMonth(month: number, day?: number): number {
-    return this.set(1, month, day);
+    return this.set(true, 1, month, day);
   }
   /**
    * Sets the day of the month in UTC.
@@ -845,7 +976,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCDate(day: number): number {
-    return this.set(2, day);
+    return this.set(true, 2, day);
   }
   /**
    * Sets the hours (and optionally minutes, seconds, and milliseconds) in UTC.
@@ -857,7 +988,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCHours(hours: number, minutes?: number, seconds?: number, ms?: number): number {
-    return this.set(3, hours, minutes, seconds, ms);
+    return this.set(true, 3, hours, minutes, seconds, ms);
   }
   /**
    * Sets the minutes (and optionally seconds and milliseconds) in UTC.
@@ -868,7 +999,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCMinutes(minutes: number, seconds?: number, ms?: number): number {
-    return this.set(4, minutes, seconds, ms);
+    return this.set(true, 4, minutes, seconds, ms);
   }
   /**
    * Sets the seconds (and optionally milliseconds) in UTC.
@@ -878,7 +1009,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCSeconds(seconds: number, ms?: number): number {
-    return this.set(5, seconds, ms);
+    return this.set(true, 5, seconds, ms);
   }
   /**
    * Sets the milliseconds in UTC.
@@ -887,7 +1018,7 @@ class Date {
    * @returns The updated timestamp in milliseconds, or `NaN`.
    */
   setUTCMilliseconds(ms: number): number {
-    return this.set(6, ms);
+    return this.set(true, 6, ms);
   }
 
   /**
@@ -914,7 +1045,7 @@ class Date {
     const p = __civil(this.t);
     const y = p[0];
     const year = y >= 0 && y <= 9999 ? __pad(y, 4) : (y < 0 ? "-" : "+") + __pad(Math.abs(y), 6);
-    return year + "-" + __pad(p[1] + 1, 2) + "-" + __pad(p[2], 2) + "T" + this.time() + "." + __pad(p[4] % 1000, 3) + "Z";
+    return year + "-" + __pad(p[1] + 1, 2) + "-" + __pad(p[2], 2) + "T" + this.time(true) + "." + __pad(p[4] % 1000, 3) + "Z";
   }
   /**
    * Returns the JSON representation of this date for {@link JSON.stringify}.
@@ -934,12 +1065,12 @@ class Date {
   toJSON(): string | null {
     return isNaN(this.t) ? null : this.toISOString();
   }
-  private time(): string {
-    const ms = __civil(this.t)[4];
+  private time(utc: boolean): string {
+    const ms = __civil(this.at(utc))[4];
     return __pad(Math.floor(ms / 3600000), 2) + ":" + __pad(Math.floor(ms / 60000) % 60, 2) + ":" + __pad(Math.floor(ms / 1000) % 60, 2);
   }
-  private year(): string {
-    const y = this.getFullYear();
+  private year(utc: boolean): string {
+    const y = this.part(0, utc);
     return (y < 0 ? "-" : "") + __pad(Math.abs(y), 4);
   }
   /**
@@ -952,11 +1083,11 @@ class Date {
     if (isNaN(this.t)) {
       return "Invalid Date";
     }
-    const p = __civil(this.t);
-    return __DAY_NAMES[p[3]] + " " + __MONTH_NAMES[p[1]] + " " + __pad(p[2], 2) + " " + this.year();
+    const p = __civil(this.at(false));
+    return __DAY_NAMES[p[3]] + " " + __MONTH_NAMES[p[1]] + " " + __pad(p[2], 2) + " " + this.year(false);
   }
   /**
-   * Formats the time portion in UTC (e.g.
+   * Formats the time portion in local time (e.g.
    * `"08:30:00 GMT+0000 (Coordinated Universal Time)"`), or `"Invalid Date"` if
    * invalid.
    *
@@ -966,7 +1097,10 @@ class Date {
     if (isNaN(this.t)) {
       return "Invalid Date";
     }
-    return this.time() + " GMT+0000 (Coordinated Universal Time)";
+    const minutes = __localOffset(this.t) / 60000;
+    const east = Math.abs(minutes);
+    const zone = (minutes < 0 ? "-" : "+") + __pad(Math.floor(east / 60), 2) + __pad(Math.floor(east) % 60, 2);
+    return this.time(false) + " GMT" + zone + (minutes === 0 ? " (Coordinated Universal Time)" : "");
   }
   /**
    * Formats both date and time components as a human-readable string, or
@@ -988,36 +1122,35 @@ class Date {
     return this.toDateString() + " " + this.toTimeString();
   }
   /**
-   * Formats the date as `en-US` does (e.g. `"12/10/2026"`, or with
+   * Formats the date as people write it (e.g. `"12/10/2026"`, or with
    * `{ month: "long", day: "numeric", year: "numeric" }`
    * `"December 10, 2026"`), or `"Invalid Date"` if invalid.
    *
-   * @param locales - Ignored: the format is always `en-US`'s (see the
-   *   differences document).
+   * @param locales - The languages asked for (see {@link Intl}).
    * @param options - The parts written and how.
    */
-  toLocaleDateString(locales?: string | string[], options?: DateTimeFormatOptions): string {
-    return isNaN(this.t) ? "Invalid Date" : __localeFormat(this.t, options, "date");
+  toLocaleDateString(locales?: string | readonly string[], options?: Intl.DateTimeFormatOptions): string {
+    return __dateToLocale(this.t, locales, options, "date");
   }
   /**
-   * Formats the time as `en-US` does (e.g. `"8:30:00 AM"`), or
+   * Formats the time as people write it (e.g. `"8:30:00 AM"`), or
    * `"Invalid Date"` if invalid.
    *
-   * @param locales - Ignored, as for {@link toLocaleDateString}.
+   * @param locales - As for {@link toLocaleDateString}.
    * @param options - The parts written and how.
    */
-  toLocaleTimeString(locales?: string | string[], options?: DateTimeFormatOptions): string {
-    return isNaN(this.t) ? "Invalid Date" : __localeFormat(this.t, options, "time");
+  toLocaleTimeString(locales?: string | readonly string[], options?: Intl.DateTimeFormatOptions): string {
+    return __dateToLocale(this.t, locales, options, "time");
   }
   /**
-   * Formats the date and time as `en-US` does (e.g.
+   * Formats the date and time as people write it (e.g.
    * `"12/10/2026, 8:30:00 AM"`), or `"Invalid Date"` if invalid.
    *
-   * @param locales - Ignored, as for {@link toLocaleDateString}.
+   * @param locales - As for {@link toLocaleDateString}.
    * @param options - The parts written and how.
    */
-  toLocaleString(locales?: string | string[], options?: DateTimeFormatOptions): string {
-    return isNaN(this.t) ? "Invalid Date" : __localeFormat(this.t, options, "any");
+  toLocaleString(locales?: string | readonly string[], options?: Intl.DateTimeFormatOptions): string {
+    return __dateToLocale(this.t, locales, options, "any");
   }
   /**
    * Formats the date in RFC 7231 / HTTP-date UTC format (e.g.
@@ -1036,44 +1169,6 @@ class Date {
       return "Invalid Date";
     }
     const p = __civil(this.t);
-    return __DAY_NAMES[p[3]] + ", " + __pad(p[2], 2) + " " + __MONTH_NAMES[p[1]] + " " + this.year() + " " + this.time() + " GMT";
-  }
-}
-
-/**
- * Internationalization: only `DateTimeFormat`, always formatting as
- * `en-US` does (see the differences document).
- */
-namespace Intl {
-  /** The locale and settings a `DateTimeFormat` uses. */
-  export interface ResolvedDateTimeFormatOptions {
-    locale: string;
-    calendar: string;
-    numberingSystem: string;
-    timeZone: string;
-  }
-  /** Formats dates and times (as `en-US` does, in UTC). */
-  export class DateTimeFormat {
-    private options: DateTimeFormatOptions | undefined;
-    /**
-     * @param locales - Ignored: the format is always `en-US`'s.
-     * @param options - The parts written and how.
-     */
-    constructor(locales?: string | string[], options?: DateTimeFormatOptions) {
-      this.options = options;
-    }
-    /**
-     * Formats `date` (now by default): its date part unless the options
-     * name other parts. Throws `RangeError` for an invalid date.
-     */
-    format(date?: Date | number): string {
-      const t = date === undefined ? Date.now() : typeof date === "number" ? date : date.getTime();
-      if (isNaN(t)) throw new RangeError("Invalid time value");
-      return __localeFormat(t, this.options, "date");
-    }
-    /** The locale and settings used: `en-US`, Gregorian, in UTC. */
-    resolvedOptions(): ResolvedDateTimeFormatOptions {
-      return { locale: "en-US", calendar: "gregory", numberingSystem: "latn", timeZone: "UTC" };
-    }
+    return __DAY_NAMES[p[3]] + ", " + __pad(p[2], 2) + " " + __MONTH_NAMES[p[1]] + " " + this.year(true) + " " + this.time(true) + " GMT";
   }
 }

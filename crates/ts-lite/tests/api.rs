@@ -77,7 +77,7 @@ fn host_functions_receive_and_return_values() {
     match bad.call(&mut vm, ()) {
         Err(Error::Runtime(e)) => {
             assert_eq!(e.message, "boom");
-            assert_eq!(e.stack, vec!["bad (host.ts:2)".to_string()]);
+            assert_eq!(e.stack, vec!["bad (host.ts:2:31)".to_string()]);
         }
         other => panic!("expected a runtime error, got {other:?}"),
     }
@@ -143,6 +143,7 @@ fn garbage_is_collected_and_memory_stays_bounded() {
         gc: ts_lite::GcConfig {
             gc_percent: 100,
             min_heap: 256 << 10,
+            burst_heap: 0,
             incremental: true,
             memory_limit: 0,
             verify: false,
@@ -280,7 +281,7 @@ export function trace(): string {
     assert_eq!(jit.6, (35, -10));
     assert_eq!(
         jit.7,
-        "RangeError: division by zero\n    at div (jit.ts:6)\n    at trace (jit.ts:15)"
+        "RangeError: division by zero\n    at div (jit.ts:6:22)\n    at trace (jit.ts:15:9)"
     );
 }
 
@@ -344,6 +345,7 @@ const once: number = add(1, 2);
 "#;
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         jit_tier_calls: 3,
+        jit_background: false,
         ..ts_lite::VmConfig::default()
     });
     vm.load("tier.ts", src).unwrap();
@@ -376,6 +378,51 @@ const once: number = add(1, 2);
     }
     assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 4);
     assert_eq!(native(&vm), ["add", "sum"]);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn functions_go_on_interpreted_while_they_are_compiled() {
+    let src = r#"
+class Node { constructor(public value: number, public next: Node | null) {} }
+function push(list: Node | null, n: number): Node { return new Node(n, list); }
+function total(list: Node | null): number {
+  let sum = 0;
+  for (let at = list; at !== null; at = at.next) sum += at.value;
+  return sum;
+}
+export function run(n: number): number {
+  let list: Node | null = null;
+  for (let i = 1; i <= n; i++) list = push(list, i);
+  return total(list);
+}
+"#;
+    // (Each on a thread of its own: they share the compiling one.)
+    let programs = (0..4).map(|i| {
+        std::thread::spawn(move || {
+            let mut vm = Vm::with_config(ts_lite::VmConfig {
+                jit_tier_calls: 3,
+                jit_loop_rounds: 16,
+                ..ts_lite::VmConfig::default()
+            });
+            vm.load("background.ts", src).unwrap();
+            let run = vm.get_func::<(i32,), i32>("run").unwrap();
+            let mut calls = 0;
+            // (Dropped with functions still being compiled.)
+            let enough = if i == 0 { 0 } else { 2 };
+            while vm.function_tiers().0.len() < enough || calls < 10 {
+                assert_eq!(run.call(&mut vm, (100,)).unwrap(), 5050);
+                calls += 1;
+                assert!(calls < 1_000_000, "nothing is compiled");
+            }
+            for _ in 0..100 {
+                assert_eq!(run.call(&mut vm, (100,)).unwrap(), 5050);
+            }
+        })
+    });
+    for program in programs.collect::<Vec<_>>() {
+        program.join().unwrap();
+    }
 }
 
 #[test]

@@ -6,6 +6,10 @@ use std::fmt;
 
 use serde::{de, ser, Deserialize, Serialize};
 
+/// The name of a newtype struct whose bytes are written where they are
+/// aligned as `u64`s are, when what is written starts so.
+pub const ALIGNED: &str = "$aligned";
+
 /// Appends `value` to `out`.
 pub fn encode<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), BinError> {
     let mut enc = BinEncoder {
@@ -66,6 +70,19 @@ impl BinEncoder {
                 break;
             }
         }
+    }
+
+    /// Writes how many bytes to skip, those, and `value`: bytes, which are
+    /// aligned then after their number.
+    fn write_aligned<T: ?Sized + Serialize>(&mut self, value: &T) -> BinResult<()> {
+        let mut bytes = Vec::new();
+        encode(value, &mut bytes)?;
+        let len = bytes.iter().take_while(|b| **b & 0x80 != 0).count() + 1;
+        let skip = (self.out.len() + 1 + len).wrapping_neg() % 8;
+        self.out.push(skip as u8);
+        self.out.resize(self.out.len() + skip, 0);
+        self.out.extend(bytes);
+        Ok(())
     }
 
     fn write_zigzag(&mut self, v: i64) {
@@ -187,9 +204,12 @@ impl ser::Serializer for &mut BinEncoder {
 
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
+        name: &'static str,
         value: &T,
     ) -> BinResult<()> {
+        if name == ALIGNED {
+            return self.write_aligned(value);
+        }
         value.serialize(self)
     }
 
@@ -509,9 +529,13 @@ impl<'de> de::Deserializer<'de> for &mut BinDecoder<'de> {
 
     fn deserialize_newtype_struct<V: de::Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> BinResult<V::Value> {
+        if name == ALIGNED {
+            let skip = self.read_u8()?;
+            self.take(skip.into())?;
+        }
         visitor.visit_newtype_struct(self)
     }
 

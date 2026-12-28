@@ -23,7 +23,7 @@ use tsl_syntax::ast;
 use crate::{Binding, Checker, FnCtx};
 
 /// A variable holding an evolving array.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Slot {
     Local(LocalId),
     Global(GlobalId),
@@ -96,27 +96,45 @@ impl Checker<'_> {
                 return;
             }
             if !forward.first.is_empty() {
-                for j in forward.before(i) {
+                for j in forward.before(stmts, i) {
                     if !ctx.forward.contains_key(&stmts[j].span) {
                         self.forward_declare(ctx, &stmts[j], out);
                     }
                 }
             }
-            if let Some(at) = evolving_decl(s) {
-                if !ctx.probing && !ctx.evolved.contains_key(&at) {
-                    self.probe(ctx, range(&stmts[i..]), |this, ctx| {
-                        let mut scratch = Vec::new();
-                        for s in &stmts[i..] {
-                            this.check_stmt(ctx, s, &mut scratch);
-                        }
-                    });
-                }
-            }
-            match ctx.forward.get(&s.span).copied() {
+            self.probe_evolving(ctx, s, &stmts[i..]);
+            // (The class of an object of static members is at the same place.)
+            let declares = matches!(
+                s.kind,
+                ast::StmtKind::Let { .. } | ast::StmtKind::Function(_)
+            );
+            match ctx.forward.get(&s.span).copied().filter(|_| declares) {
                 Some(local) => self.forward_define(ctx, s, local, out),
                 None => self.check_stmt(ctx, s, out),
             }
         }
+    }
+
+    /// The first pass for `decl`, when it declares an evolving array or
+    /// variable: over `stmts`, those that may use it, with it.
+    pub(crate) fn probe_evolving(
+        &mut self,
+        ctx: &mut FnCtx,
+        decl: &ast::Stmt,
+        stmts: &[ast::Stmt],
+    ) {
+        let Some(at) = evolving_decl(decl) else {
+            return;
+        };
+        if ctx.probing || ctx.evolved.contains_key(&at) {
+            return;
+        }
+        self.probe(ctx, range(stmts), |this, ctx| {
+            let mut scratch = Vec::new();
+            for s in stmts {
+                this.check_stmt(ctx, s, &mut scratch);
+            }
+        });
     }
 
     /// Declares the variable or function of declaration `decl` before it,
@@ -142,10 +160,25 @@ impl Checker<'_> {
             } => {
                 let ty = match ty {
                     Some(t) => Some(self.resolve_type_in(ctx, t)),
-                    None => self.self_referring_type(ctx, name, init),
+                    None => match &init.kind {
+                        // (`new C()`, of a class that may use the variable.)
+                        ast::ExprKind::New {
+                            class, type_args, ..
+                        } if type_args.is_empty() && self.is_plain_class(ctx, class) => {
+                            let class = ast::TypeExpr::Named(class.clone());
+                            Some(self.resolve_type_in(ctx, &class))
+                        }
+                        _ => self.self_referring_type(ctx, name, init),
+                    },
                 };
                 (*kind, name, ty)
             }
+            ast::StmtKind::Let {
+                kind,
+                name,
+                ty: Some(ty),
+                init: None,
+            } => (*kind, name, Some(self.resolve_type_in(ctx, ty))),
             ast::StmtKind::Function(f) => {
                 let ty = match &f.ret {
                     Some(r) if f.params.iter().all(|p| p.ty.is_some()) => {
@@ -180,9 +213,26 @@ impl Checker<'_> {
         // before it is a `TypeError`.)
         let local = ctx.add_local(&name.name, ty);
         self.declare_let(ctx, kind, name, local);
+        if let ast::StmtKind::Function(f) = &decl.kind {
+            if !f.overloads.is_empty() {
+                let sigs = self.resolve_overloads(&f.overloads);
+                ctx.local_overloads.insert(local, sigs);
+            }
+            if let Some(p) = self.resolve_predicate(&f.params, f.ret.as_ref()) {
+                ctx.local_predicates.insert(local, p);
+            }
+        }
         ctx.forward.insert(decl.span, local);
         let init = self.missing_value(ty, name.span);
         out.push(crate::hir::Stmt::Let { local, init });
+    }
+
+    /// Whether `name` is a class without type parameters.
+    fn is_plain_class(&mut self, ctx: &mut FnCtx, name: &ast::Ident) -> bool {
+        match self.resolve_name(ctx, &name.name) {
+            Some(Binding::Class(c)) => self.classes[c].type_params.is_empty(),
+            _ => false,
+        }
     }
 
     /// Checks declaration `decl` declared before it as `local` (see
@@ -195,14 +245,22 @@ impl Checker<'_> {
         out: &mut Vec<crate::hir::Stmt>,
     ) {
         let name = match &decl.kind {
+            // (Nothing more: it is set later.)
+            ast::StmtKind::Let { init: None, .. } => return,
             ast::StmtKind::Let { name, .. } => name,
             ast::StmtKind::Function(f) => &f.name,
             _ => unreachable!("a forward declaration"),
         };
-        if let Some(scope) = ctx.scopes.last_mut() {
-            scope.remove(&name.name);
-        }
+        // (What it is initialized with may use the variable: found around it.)
+        let declared = ctx.scopes.last_mut().and_then(|s| s.remove(&name.name));
+        let around = declared
+            .map(|b| (name.name.clone(), b))
+            .into_iter()
+            .collect();
+        let at = ctx.scopes.len().saturating_sub(1);
+        ctx.scopes.insert(at, around);
         self.check_stmt(ctx, decl, out);
+        ctx.scopes.remove(at);
         let Some(Binding::Local { id, .. }) =
             ctx.scopes.last().and_then(|s| s.get(&name.name)).copied()
         else {
@@ -223,6 +281,12 @@ impl Checker<'_> {
             ty,
             span: decl.span,
         }));
+        // (One variable: the functions before may set it.)
+        let mutable =
+            matches!(&decl.kind, ast::StmtKind::Let { kind, .. } if *kind == ast::LetKind::Let);
+        if let Some(scope) = ctx.scopes.last_mut() {
+            scope.insert(name.name.clone(), Binding::Local { id: local, mutable });
+        }
     }
 
     /// Runs the first pass `check` over the statements in `probed` on a
@@ -328,6 +392,25 @@ impl Checker<'_> {
             None if ctx.probing => Some(Ty::array(Ty::Never)),
             None => None,
         }
+    }
+
+    /// Whether `slot`, read before it is assigned, is a variable whose type
+    /// is being found: `undefined` is of that type then.
+    pub(crate) fn evolving_unset(&mut self, ctx: &mut FnCtx, slot: Slot) -> bool {
+        if !ctx.evolving.iter().any(|(s, _)| *s == slot) {
+            return false;
+        }
+        let ty = match slot {
+            Slot::Local(id) => Some(&mut ctx.locals[id.0 as usize].ty),
+            Slot::Global(id) => self.globals[id.0 as usize].ty.as_mut(),
+        };
+        if let Some(ty) = ty {
+            *ty = match *ty {
+                Ty::Never => Ty::Undefined,
+                t => Ty::union([t, Ty::Undefined]),
+            };
+        }
+        true
     }
 
     /// While probing: notes that `x`, if an evolving array, is used as the

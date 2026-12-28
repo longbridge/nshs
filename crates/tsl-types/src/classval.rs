@@ -1,7 +1,8 @@
 //! Classes as values (C7e): `typeof C`, constructor types `new (...) => T`,
 //! `new expr(args)`, `x instanceof expr`, and static members via class values.
 //!
-//! Each class used as a value gets a zero-field companion class `#class:<Name>`
+//! Each class used as a value gets a companion class (whose fields hold the
+//! variables a local class captures, see `localclass.rs`) `#class:<Name>`
 //! and a singleton module global initialized at the start of `init`. Its
 //! `#new` method constructs an instance, `#hasInstance` performs `instanceof`,
 //! static fields are exposed via `get#x` / `set#x` reading/writing the class's
@@ -12,24 +13,143 @@
 
 use tsl_diagnostics::{
     codes,
-    names::{getter, setter, MemberName},
+    map::HashSet,
+    names::{getter, setter, MemberName, MAKER, NEW_MEMBER},
     Span,
 };
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty};
 use tsl_syntax::ast::{self, Access};
 
 use crate::{
-    class::{ClassInfo, MethodInfo, ResolveState, StaticMember},
-    hir_build::{error_expr, mk},
+    class::{ClassInfo, FieldInfo, MethodInfo, ResolveState, StaticMember},
+    hir_build::{error_expr, mk, seq},
     iface::{CtorSig, IfaceInfo, Members},
-    synth::Params,
+    synth::{return_call, Params},
     Checker, FnCtx, GlobalInfo, RetMode,
 };
 
 /// The user-facing class name without internal `#mK.` / `#localK.` / namespace
-/// prefixes.
+/// prefixes and type arguments.
 pub(crate) fn short_class_name(name: &str) -> &str {
+    let name = name.split('<').next().unwrap_or(name);
     name.rsplit('.').next().unwrap_or(name)
+}
+
+/// The method of a class value telling whether what it holds of the class's
+/// captured variables is what is staged.
+const SAME_CAPTURES: &str = "#same";
+
+/// The fields of a class value that hold what its class captures, and the
+/// staging globals they are of (`localclass.rs`). None for a class that
+/// captures nothing.
+struct Held {
+    comp: hir::ClassId,
+    ty: Ty,
+    globals: Vec<GlobalId>,
+    fields: Vec<FieldInfo>,
+    /// The field with the function that gives the object with the static
+    /// members of the class (see [`ast::Statics`]).
+    statics: Option<usize>,
+}
+
+/// A public static member of a class that is one of an object.
+enum HeldStatic {
+    /// Reads field `.0` of the object, of type `.1`.
+    Get(usize, Ty),
+    /// Writes it.
+    Set(usize, Ty),
+    Method(MethodInfo),
+}
+
+impl Held {
+    /// The object field `i` gives from `place`.
+    fn object(&self, i: usize, place: Place) -> hir::Expr {
+        let ty = self.fields[i].ty;
+        let (_, ret) = ty.signature().expect("a function giving the object");
+        let callee = Box::new(mk(ExprKind::Load(place), ty, Span::default()));
+        let args = Vec::new();
+        mk(ExprKind::CallClosure { callee, args }, ret, Span::default())
+    }
+
+    /// Field `i` of `this`, and its staging global.
+    fn places(&self, i: usize) -> (Place, Place) {
+        let this = ExprKind::Load(Place::Local(LocalId(0)));
+        let field = Place::Field {
+            object: Box::new(mk(this, self.ty, Span::default())),
+            class: self.comp,
+            field: i as u32,
+        };
+        (field, Place::Global(self.globals[i]))
+    }
+
+    fn copy(&self, i: usize, to: Place, from: Place) -> hir::Stmt {
+        let ty = self.fields[i].ty;
+        let value = Box::new(mk(ExprKind::Load(from), ty, Span::default()));
+        let assign = ExprKind::Assign { place: to, value };
+        hir::Stmt::Expr(mk(assign, ty, Span::default()))
+    }
+
+    /// The constructor's body: the fields from what is staged.
+    fn keep(&self) -> Vec<hir::Stmt> {
+        let copy = |i| {
+            let (field, global) = self.places(i);
+            self.copy(i, field, global)
+        };
+        (0..self.fields.len()).map(copy).collect()
+    }
+
+    /// Stages what the fields hold.
+    fn give_back(&self) -> Vec<hir::Stmt> {
+        let copy = |i| {
+            let (field, global) = self.places(i);
+            self.copy(i, global, field)
+        };
+        (0..self.fields.len()).map(copy).collect()
+    }
+
+    /// Whether the fields hold what is staged.
+    fn same(&self) -> hir::Expr {
+        let load = |i: usize, p: Place| {
+            let ty = self.fields[i].ty;
+            Box::new(mk(ExprKind::Load(p), ty, Span::default()))
+        };
+        // (The first: whether anything was staged when the value was made.)
+        let mut all = load(0, self.places(0).0);
+        // (Each run of the function has its own object.)
+        if let Some(i) = self.statics {
+            let (field, global) = self.places(i);
+            let same = ExprKind::Compare {
+                op: hir::CmpOp::Eq,
+                lhs: Box::new(self.object(i, field)),
+                rhs: Box::new(self.object(i, global)),
+            };
+            let rhs = Box::new(mk(same, Ty::Bool, Span::default()));
+            let both = ExprKind::Logical {
+                and: true,
+                lhs: all,
+                rhs,
+            };
+            return mk(both, Ty::Bool, Span::default());
+        }
+        for i in 1..self.fields.len() {
+            let (field, global) = self.places(i);
+            let same = ExprKind::Compare {
+                op: hir::CmpOp::Eq,
+                lhs: load(i, field),
+                rhs: load(i, global),
+            };
+            all = Box::new(mk(
+                ExprKind::Logical {
+                    and: true,
+                    lhs: all,
+                    rhs: Box::new(mk(same, Ty::Bool, Span::default())),
+                },
+                Ty::Bool,
+                Span::default(),
+            ));
+        }
+        *all
+    }
 }
 
 impl Checker<'_> {
@@ -111,21 +231,19 @@ impl Checker<'_> {
         let ty = Ty::new_interface(&display);
         let mut methods = Vec::new();
         if !is_abstract {
-            methods.push(("#new".to_string(), params.clone(), ret));
+            methods.push((NEW_MEMBER.to_string(), params.clone(), ret));
         }
         methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
         let members = Members {
-            overloads: Default::default(),
-            fields: Vec::new(),
             methods,
-            rest_methods: Default::default(),
-            generic: Vec::new(),
+            rest_methods: rest.then(|| NEW_MEMBER.to_string()).into_iter().collect(),
             ctor: Some(CtorSig {
                 params,
                 ret,
                 rest,
                 is_abstract,
             }),
+            ..Members::default()
         };
         self.ifaces.push(IfaceInfo {
             name: display,
@@ -139,8 +257,6 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
-            index: None,
-            index_ty: None,
         });
         self.ctor_ifaces.insert(key, ty);
         ty
@@ -149,20 +265,10 @@ impl Checker<'_> {
     /// Resolves `typeof C` for a class `class`.
     pub(crate) fn class_typeof(&mut self, class: usize, span: Span) -> Ty {
         if !self.classes[class].type_params.is_empty() {
-            let tps = self.classes[class].type_params.clone();
-            if crate::all_defaulted(&tps) {
-                if let Some(inst) = self.instantiate_class(class, Vec::new(), span) {
-                    return self.class_typeof(inst, span);
-                }
-                return Ty::Error;
-            }
-            let name = short_class_name(&self.classes[class].name).to_string();
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("using generic class `{name}` as a value requires explicit type arguments (e.g. `{name}<T>`)"),
-                span,
-            );
-            return Ty::Error;
+            return match self.typeof_class_instance(class, span) {
+                Some(inst) => self.class_typeof(inst, span),
+                None => Ty::Error,
+            };
         }
         if let Some(&ty) = self.class_typeofs.get(&class) {
             return ty;
@@ -185,29 +291,26 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
-            index: None,
-            index_ty: None,
         });
         self.class_typeofs.insert(class, ty);
 
         let ctor_id = self.classes[class].ctor;
-        let ctor_params = self.funcs[ctor_id.0 as usize].params.clone();
-        let ctor_rest = self.class_ctor_has_rest(class);
+        let (ctor_params, _) = self.value_params(ctor_id);
+        let ctor_rest = self.func_shape(ctor_id).rest;
+        let mut rest_methods = HashSet::default();
         let class_ty = self.classes[class].ty;
         let is_abstract = self.classes[class].is_abstract;
 
         let mut methods = Vec::new();
         if !is_abstract {
-            methods.push(("#new".to_string(), ctor_params.clone(), class_ty));
+            methods.push((NEW_MEMBER.to_string(), ctor_params.clone(), class_ty));
+            if ctor_rest {
+                rest_methods.insert(NEW_MEMBER.to_string());
+            }
         }
         methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
 
-        let mut statics: Vec<(String, StaticMember)> = self.classes[class]
-            .statics
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        statics.sort_by(|a, b| a.0.cmp(&b.0));
+        let statics = self.own_statics(class);
 
         let mut has_name = false;
         for (name, member) in statics {
@@ -225,7 +328,7 @@ impl Checker<'_> {
                         has_name = true;
                     }
                     let ft = self.static_field_ty(class, &name, global);
-                    self.accessor_names.insert(name.clone());
+                    self.note_accessor(&name);
                     methods.push((getter(&name), Vec::new(), ft));
                     if !readonly {
                         methods.push((setter(&name), vec![ft], Ty::Void));
@@ -239,49 +342,56 @@ impl Checker<'_> {
                         has_name = true;
                     }
                     if let Some(prop) = name.accessor_of() {
-                        self.accessor_names.insert(prop.to_string());
+                        self.note_accessor(prop);
                     }
-                    let params = self.funcs[func.0 as usize].params.clone();
                     let ret = self.method_ret(func, span);
+                    let (params, _) = self.value_params(func);
+                    if self.func_shape(func).rest {
+                        rest_methods.insert(name.clone());
+                    }
                     methods.push((name, params, ret));
                 }
             }
         }
+        for (name, member) in self.statics_members(class) {
+            if name.getter_of().unwrap_or(&name) == "name" {
+                has_name = true;
+            }
+            if let Some(prop) = name.accessor_of() {
+                self.note_accessor(prop);
+            }
+            let (params, ret, rest) = match member {
+                HeldStatic::Get(_, ty) => (Vec::new(), ty, false),
+                HeldStatic::Set(_, ty) => (vec![ty], Ty::Void, false),
+                HeldStatic::Method(m) => {
+                    let ret = self.method_ret(m.func, span);
+                    let rest = self.func_shape(m.func).rest;
+                    (self.value_params(m.func).0, ret, rest)
+                }
+            };
+            if rest {
+                rest_methods.insert(name.clone());
+            }
+            methods.push((name, params, ret));
+        }
         if !has_name {
-            self.accessor_names.insert("name".to_string());
+            self.note_accessor("name");
             methods.push((getter("name"), Vec::new(), Ty::Str));
         }
 
         self.ifaces[iface_idx].members = std::rc::Rc::new(Members {
-            overloads: Default::default(),
-            fields: Vec::new(),
             methods,
-            rest_methods: Default::default(),
-            generic: Vec::new(),
+            rest_methods,
             ctor: Some(CtorSig {
                 params: ctor_params,
                 ret: class_ty,
                 rest: ctor_rest,
                 is_abstract,
             }),
+            ..Members::default()
         });
         self.ifaces[iface_idx].state = ResolveState::Done;
         ty
-    }
-
-    /// Whether class `class`'s constructor (own or inherited) ends with a rest
-    /// parameter.
-    fn class_ctor_has_rest(&self, class: usize) -> bool {
-        let mut cur = Some(class);
-        while let Some(c) = cur {
-            if self.classes[c].item != usize::MAX {
-                if let Some(ctor) = &self.class_decl(c).ctor {
-                    return ctor.params.last().is_some_and(|p| p.param.rest);
-                }
-            }
-            cur = self.classes[c].parent;
-        }
-        false
     }
 
     /// Type of a static field `name` (with global `global`) of `class`,
@@ -291,7 +401,13 @@ impl Checker<'_> {
             return ty;
         }
         // Walk up to the declaring class to find the static field initializer.
-        let mut cur = Some(class);
+        // (A generic class has its parent once it has type arguments.)
+        let mut cur = Some(match self.classes[class].statics.get(name) {
+            Some(StaticMember::Field { owner, .. }) if self.classes[class].parent.is_none() => {
+                *owner
+            }
+            _ => class,
+        });
         let mut found = None;
         while let Some(c) = cur {
             if self.classes[c].item != usize::MAX {
@@ -302,14 +418,14 @@ impl Checker<'_> {
                     .find(|f| f.is_static && f.name.name == name)
                 {
                     if let Some(init) = &f.init {
-                        found = Some((c, init.clone()));
+                        found = Some((c, init.clone(), f.readonly));
                         break;
                     }
                 }
             }
             cur = self.classes[c].parent;
         }
-        let Some((owner, init)) = found else {
+        let Some((owner, init, readonly)) = found else {
             return Ty::Error;
         };
         if !self.typeof_pending.insert(global) {
@@ -322,6 +438,7 @@ impl Checker<'_> {
         let mut ty = Ty::Error;
         self.with_ns(ns, |this| {
             this.probe(&mut ctx, None, |this, ctx| {
+                this.keep_literals = readonly;
                 ty = this.check_expr(ctx, &init, None).ty;
             });
         });
@@ -342,10 +459,12 @@ impl Checker<'_> {
         let comp_ty = Ty::new_class(&comp_name);
         let comp = self.classes.len();
 
-        // Default empty constructor for the zero-field companion class.
+        // The constructor of the companion class, which keeps what `class`
+        // captures.
         let params = Params::method(comp, comp_ty, &[]);
         let name = format!("{comp_name}.constructor");
-        let comp_ctor = self.build_func(name, params, Ty::Void, Vec::new(), &[]);
+        let held = self.held_captures(class, comp, comp_ty);
+        let comp_ctor = self.build_func(name, params, Ty::Void, held.keep(), &[]);
 
         let mut methods: Vec<MethodInfo> = Vec::new();
         let mut vtable: Vec<FuncId> = Vec::new();
@@ -355,9 +474,13 @@ impl Checker<'_> {
                           name: String,
                           params: Vec<Ty>,
                           ret: Ty,
+                          rest: bool,
                           body: Vec<hir::Stmt>| {
             let params = Params::method(comp, comp_ty, &params);
             let func = this.build_func(format!("{comp_name}.{name}"), params, ret, body, &[]);
+            if rest {
+                this.rest_methods.push(func);
+            }
             let slot = vtable.len() as u32;
             vtable.push(func);
             methods.push(MethodInfo {
@@ -367,6 +490,7 @@ impl Checker<'_> {
                 owner: comp,
                 access: Access::Public,
                 is_abstract: false,
+                type_args: None,
             });
         };
 
@@ -374,24 +498,14 @@ impl Checker<'_> {
         // classes).
         if !self.classes[class].is_abstract {
             let ctor_id = self.classes[class].ctor;
-            let ctor_params = self.funcs[ctor_id.0 as usize].params.clone();
+            let (ctor_params, given) = self.value_params(ctor_id);
             let class_ty = self.classes[class].ty;
-            let args: Vec<hir::Expr> = ctor_params
-                .iter()
-                .enumerate()
-                .map(|(i, &pt)| {
-                    mk(
-                        ExprKind::Load(Place::Local(LocalId((i + 1) as u32))),
-                        pt,
-                        Span::default(),
-                    )
-                })
-                .collect();
+            let mut body = held.give_back();
             let new_expr = mk(
                 ExprKind::New {
                     class: hir::ClassId(class as u32),
-                    ctor: ctor_id,
-                    args,
+                    ctor: self.given_callee(ctor_id, given),
+                    args: Params::method(comp, comp_ty, &ctor_params).args(),
                 },
                 class_ty,
                 Span::default(),
@@ -400,10 +514,14 @@ impl Checker<'_> {
                 self,
                 &mut methods,
                 &mut vtable,
-                "#new".to_string(),
+                NEW_MEMBER.to_string(),
                 ctor_params,
                 class_ty,
-                vec![hir::Stmt::Return(Some(new_expr))],
+                self.func_shape(ctor_id).rest,
+                {
+                    body.push(hir::Stmt::Return(Some(new_expr)));
+                    body
+                },
             );
         }
 
@@ -427,17 +545,28 @@ impl Checker<'_> {
             "#hasInstance".to_string(),
             vec![Ty::Unknown],
             Ty::Bool,
+            false,
             vec![hir::Stmt::Return(Some(inst_expr))],
         );
 
+        if !held.fields.is_empty() {
+            let same = vec![hir::Stmt::Return(Some(held.same()))];
+            let name = SAME_CAPTURES.to_string();
+            add_method(
+                self,
+                &mut methods,
+                &mut vtable,
+                name,
+                Vec::new(),
+                Ty::Bool,
+                false,
+                same,
+            );
+        }
+
         // Public static fields (live getters/setters on the real globals) and
         // public static methods (forwarding calls).
-        let mut statics: Vec<(String, StaticMember)> = self.classes[class]
-            .statics
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        statics.sort_by(|a, b| a.0.cmp(&b.0));
+        let statics = self.own_statics(class);
 
         let mut has_name = false;
         for (name, member) in statics {
@@ -463,6 +592,7 @@ impl Checker<'_> {
                         getter(&name),
                         Vec::new(),
                         ft,
+                        false,
                         vec![hir::Stmt::Return(Some(load))],
                     );
                     if !readonly {
@@ -485,6 +615,7 @@ impl Checker<'_> {
                             setter(&name),
                             vec![ft],
                             Ty::Void,
+                            false,
                             vec![hir::Stmt::Expr(assign)],
                         );
                     }
@@ -496,35 +627,72 @@ impl Checker<'_> {
                     if name.getter_of().unwrap_or(&name) == "name" {
                         has_name = true;
                     }
-                    let params = self.funcs[func.0 as usize].params.clone();
                     let ret = self.method_ret(func, span);
-                    let call_args: Vec<hir::Expr> = params
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &pt)| {
-                            mk(
-                                ExprKind::Load(Place::Local(LocalId((i + 1) as u32))),
-                                pt,
-                                Span::default(),
-                            )
-                        })
-                        .collect();
-                    let call = mk(
-                        ExprKind::Call {
-                            func,
-                            args: call_args,
-                        },
-                        ret,
-                        Span::default(),
-                    );
-                    let body = if ret == Ty::Void {
-                        vec![hir::Stmt::Expr(call)]
-                    } else {
-                        vec![hir::Stmt::Return(Some(call))]
+                    let (params, given) = self.value_params(func);
+                    let rest = self.func_shape(func).rest;
+                    let call = ExprKind::Call {
+                        func: self.given_callee(func, given),
+                        args: Params::method(comp, comp_ty, &params).args(),
                     };
-                    add_method(self, &mut methods, &mut vtable, name, params, ret, body);
+                    let body = return_call(mk(call, ret, Span::default()), ret);
+                    add_method(
+                        self,
+                        &mut methods,
+                        &mut vtable,
+                        name,
+                        params,
+                        ret,
+                        rest,
+                        body,
+                    );
                 }
             }
+        }
+        for (name, member) in self.statics_members(class) {
+            let Some(i) = held.statics else { break };
+            if name.getter_of().unwrap_or(&name) == "name" {
+                has_name = true;
+            }
+            let object = held.object(i, held.places(i).0);
+            let holder = self.class_index(object.ty).expect("a class");
+            let field = |i: usize| Place::Field {
+                object: Box::new(object.clone()),
+                class: hir::ClassId(holder as u32),
+                field: i as u32,
+            };
+            let (params, ret, rest, body) = match member {
+                HeldStatic::Get(i, ty) => {
+                    let load = mk(ExprKind::Load(field(i)), ty, Span::default());
+                    (Vec::new(), ty, false, vec![hir::Stmt::Return(Some(load))])
+                }
+                HeldStatic::Set(i, ty) => {
+                    let given = ExprKind::Load(Place::Local(LocalId(1)));
+                    let value = Box::new(mk(given, ty, Span::default()));
+                    let place = field(i);
+                    let set = mk(ExprKind::Assign { place, value }, ty, Span::default());
+                    (vec![ty], Ty::Void, false, vec![hir::Stmt::Expr(set)])
+                }
+                HeldStatic::Method(m) => {
+                    let ret = self.method_ret(m.func, span);
+                    let (params, given) = self.value_params(m.func);
+                    let mut args = vec![object];
+                    args.extend(Params::method(comp, comp_ty, &params).args());
+                    let func = self.given_callee(m.func, given);
+                    let call = mk(ExprKind::Call { func, args }, ret, Span::default());
+                    let rest = self.func_shape(m.func).rest;
+                    (params, ret, rest, return_call(call, ret))
+                }
+            };
+            add_method(
+                self,
+                &mut methods,
+                &mut vtable,
+                name,
+                params,
+                ret,
+                rest,
+                body,
+            );
         }
         if !has_name {
             let name_lit = mk(
@@ -539,6 +707,7 @@ impl Checker<'_> {
                 getter("name"),
                 Vec::new(),
                 Ty::Str,
+                false,
                 vec![hir::Stmt::Return(Some(name_lit))],
             );
         }
@@ -548,7 +717,7 @@ impl Checker<'_> {
             ty: comp_ty,
             item: usize::MAX,
             parent: None,
-            fields: Vec::new(),
+            fields: held.fields,
             methods,
             vtable,
             statics: tsl_diagnostics::map::HashMap::default(),
@@ -564,6 +733,7 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             late_slots: Vec::new(),
             operators: Vec::new(),
+            index: None,
         });
 
         let global = GlobalId(self.globals.len() as u32);
@@ -577,27 +747,207 @@ impl Checker<'_> {
         (comp, global)
     }
 
-    /// Evaluates class `class` in value position (e.g. `const C = MyClass;`).
-    pub(crate) fn class_as_value(&mut self, class: usize, span: Span) -> hir::Expr {
-        if !self.classes[class].type_params.is_empty() {
-            let tps = self.classes[class].type_params.clone();
-            if crate::all_defaulted(&tps) {
-                return match self.instantiate_class(class, Vec::new(), span) {
-                    Some(inst) => self.class_as_value(inst, span),
-                    None => error_expr(span),
-                };
+    /// The static members of `class` itself, without those its object has
+    /// (see [`Self::statics_members`]).
+    fn own_statics(&mut self, class: usize) -> Vec<(String, StaticMember)> {
+        let of_object = self.statics_members(class);
+        let property = |name: &str| name.accessor_of().unwrap_or(name).to_owned();
+        let of_object: HashSet<String> = of_object.iter().map(|m| property(&m.0)).collect();
+        let statics = &self.classes[class].statics;
+        let mut statics: Vec<(String, StaticMember)> = (statics.iter())
+            .filter(|(name, _)| !of_object.contains(&property(name)))
+            .map(|(name, &member)| (name.clone(), member))
+            .collect();
+        statics.sort_by(|a, b| a.0.cmp(&b.0));
+        statics
+    }
+
+    /// The public static members of `class` that are those of an object (see
+    /// [`ast::Statics`]), as members of its value.
+    fn statics_members(&mut self, class: usize) -> Vec<(String, HeldStatic)> {
+        let Some(statics) = self.class_decl(class).statics.clone() else {
+            return Vec::new();
+        };
+        let Some(holder) = self.statics_holder(class) else {
+            return Vec::new();
+        };
+        let public = |n: &str| !n.starts_with('#') && !statics.hidden.iter().any(|h| h == n);
+        let mut members = Vec::new();
+        for (i, f) in self.classes[holder].fields.iter().enumerate() {
+            if !public(&f.name) || f.name.is_captured() {
+                continue;
             }
-            let name = short_class_name(&self.classes[class].name).to_string();
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("using generic class `{name}` as a value requires explicit type arguments (e.g. `{name}<T>`)"),
-                span,
-            );
-            return error_expr(span);
+            members.push((getter(&f.name), HeldStatic::Get(i, f.ty)));
+            if !f.readonly {
+                members.push((setter(&f.name), HeldStatic::Set(i, f.ty)));
+            }
         }
+        for m in &self.classes[holder].methods {
+            if public(&m.name) {
+                members.push((m.name.clone(), HeldStatic::Method(m.clone())));
+            }
+        }
+        members
+    }
+
+    /// What the value of `class` holds of the variables `class` captures.
+    fn held_captures(&mut self, class: usize, comp: usize, ty: Ty) -> Held {
+        let mut held = Held {
+            comp: hir::ClassId(comp as u32),
+            ty,
+            globals: Vec::new(),
+            fields: Vec::new(),
+            statics: None,
+        };
+        let staging = self.staging_globals(class);
+        if staging.is_empty() {
+            return held;
+        }
+        // (Set once captures have been staged.)
+        self.globals.push(GlobalInfo {
+            name: format!("#staged#{class}"),
+            ty: Some(Ty::Bool),
+            span: Span::default(),
+            maybe_unset: false,
+        });
+        held.globals.push(GlobalId(self.globals.len() as u32 - 1));
+        held.globals.extend(staging);
+        let object = self.class_decl(class).statics.as_ref();
+        let captures = self.class_captures.get(&class);
+        let object = object.zip(captures).and_then(|(s, captures)| {
+            let capture = captures.iter().find(|c| c.name == s.object)?;
+            held.globals.iter().position(|g| *g == capture.global)
+        });
+        held.statics = object;
+        for (i, g) in held.globals.iter().enumerate() {
+            held.fields.push(FieldInfo {
+                name: format!("#held{i}"),
+                ty: self.globals[g.0 as usize].ty.unwrap_or(Ty::Error),
+                readonly: true,
+                access: Access::Private,
+                owner: comp,
+                set_by: comp,
+                narrowed: None,
+                span: Span::default(),
+                init: None,
+                param: None,
+            });
+        }
+        held
+    }
+
+    /// Evaluates class `class` in value position (e.g. `const C = MyClass;`).
+    /// Of one that captures variables, the value holds them: each run of the
+    /// function around it gives another (the mentions in one run the same).
+    pub(crate) fn class_as_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: usize,
+        span: Span,
+    ) -> hir::Expr {
+        if !self.classes[class].type_params.is_empty() {
+            return match self.typeof_class_instance(class, span) {
+                Some(inst) => self.class_as_value(ctx, inst, span),
+                None => error_expr(span),
+            };
+        }
+        let mut stmts = self.stage_class_captures_stmts(ctx, class, span);
         let typeof_ty = self.class_typeof(class, span);
-        let (_, global) = self.ensure_class_value(class, span);
-        mk(ExprKind::Load(Place::Global(global)), typeof_ty, span)
+        let (comp, global) = self.ensure_class_value(class, span);
+        let value = mk(ExprKind::Load(Place::Global(global)), typeof_ty, span);
+        let Some(same) = self.classes[comp].method(SAME_CAPTURES).map(|m| m.func) else {
+            return value;
+        };
+        let staged = format!("#staged#{class}");
+        let staged = self.globals.iter().position(|g| g.name == staged);
+        let staged = GlobalId(staged.expect("made with the value") as u32);
+        let assign = |g: GlobalId, value: hir::Expr| {
+            let ty = value.ty;
+            let value = Box::new(value);
+            let place = Place::Global(g);
+            mk(ExprKind::Assign { place, value }, ty, span)
+        };
+        let yes = mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span);
+        stmts.push(hir::Stmt::Expr(assign(staged, yes)));
+        let (comp_ty, ctor) = (self.classes[comp].ty, self.classes[comp].ctor);
+        let last = mk(ExprKind::Load(Place::Global(global)), comp_ty, span);
+        let is_same = ExprKind::Call {
+            func: same,
+            args: vec![last],
+        };
+        let new = ExprKind::New {
+            class: hir::ClassId(comp as u32),
+            ctor,
+            args: Vec::new(),
+        };
+        let value = mk(
+            ExprKind::Cond {
+                cond: Box::new(mk(is_same, Ty::Bool, span)),
+                then: Box::new(value),
+                else_: Box::new(assign(global, mk(new, typeof_ty, span))),
+            },
+            typeof_ty,
+            span,
+        );
+        seq(stmts, value, typeof_ty, span)
+    }
+
+    /// The generic class that `e` of type `ty`, a constant, is.
+    fn generic_alias(&mut self, ctx: &mut FnCtx, e: &ast::Expr, ty: Ty) -> Option<ast::Ident> {
+        let ast::ExprKind::Ident(id) = &e.kind else {
+            return None;
+        };
+        let constant = matches!(
+            self.lookup(ctx, &id.name)?,
+            crate::Binding::Local { mutable: false, .. }
+                | crate::Binding::Captured(_)
+                | crate::Binding::Global { mutable: false, .. }
+        );
+        let class = *self.class_typeofs.iter().find(|(_, t)| **t == ty)?.0;
+        let template = self.classes[class].template.filter(|_| constant)?;
+        let name = self.classes[template].name.clone();
+        let found =
+            matches!(self.lookup(ctx, &name), Some(crate::Binding::Class(c)) if c == template);
+        found.then_some(ast::Ident { name, span: e.span })
+    }
+
+    /// Whether `ty` has a generic construct signature.
+    fn makes_generic(&mut self, ty: Ty) -> bool {
+        self.module.generic_ctors
+            && self
+                .members_of(ty)
+                .is_some_and(|m| m.generic.iter().any(|g| g.0 == NEW_MEMBER))
+    }
+
+    /// The generic class `e` names as a value with the generic construct
+    /// signature `target` has: what makes its instances.
+    pub(crate) fn generic_maker(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        target: Ty,
+    ) -> Option<ast::Expr> {
+        let ast::ExprKind::Ident(id) = &e.kind else {
+            return None;
+        };
+        let Some(crate::Binding::Class(class)) = self.lookup(ctx, &id.name) else {
+            return None;
+        };
+        if self.classes[class].type_params.is_empty() || !self.makes_generic(target) {
+            return None;
+        }
+        let name = format!("{}{MAKER}", self.classes[class].name);
+        let Some(crate::Binding::Class(_)) = self.module_get(&name) else {
+            return None;
+        };
+        Some(ast::Expr {
+            kind: ast::ExprKind::New {
+                class: ast::Ident { name, span: e.span },
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span: e.span,
+        })
     }
 
     /// `new expr(args)` where `expr` is a value of constructor type.
@@ -609,6 +959,41 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let callee = self.check_expr(ctx, callee_expr, None);
+        if callee.ty == Ty::Error {
+            return self.failed_call(ctx, args, span);
+        }
+        if self.makes_generic(callee.ty) {
+            let e = |kind| ast::Expr { kind, span };
+            let make = e(ast::ExprKind::Member {
+                object: Box::new(callee_expr.clone()),
+                property: ast::Ident {
+                    name: NEW_MEMBER.into(),
+                    span,
+                },
+                optional: false,
+            });
+            let call = e(ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(make),
+                type_args: type_args.to_vec(),
+                args: args.to_vec(),
+            });
+            return self.check_expr(ctx, &call, None);
+        }
+        if !type_args.is_empty() {
+            if let Some(class) = self.generic_alias(ctx, callee_expr, callee.ty) {
+                let new = ast::Expr {
+                    kind: ast::ExprKind::New {
+                        class,
+                        type_args: type_args.to_vec(),
+                        args: args.to_vec(),
+                    },
+                    span,
+                };
+                return self.check_expr(ctx, &new, None);
+            }
+        }
         if let Some(t) = type_args.first() {
             self.error(
                 codes::NOT_IMPLEMENTED,
@@ -616,9 +1001,15 @@ impl Checker<'_> {
                 t.span(),
             );
         }
-        let callee = self.check_expr(ctx, callee_expr, None);
-        if callee.ty == Ty::Error {
-            return self.failed_call(ctx, args, span);
+        if callee.ty == Ty::Any {
+            // The class found at run time: `#new` of its value.
+            self.perf(
+                codes::PERF_ANY_CALL,
+                "class of `new` chosen at run time (it is an `any` value)".into(),
+                span,
+                "give the class a type, `new (...) => T`",
+            );
+            return self.any_call(ctx, callee, Some(Ok((NEW_MEMBER, span))), args, span);
         }
         let (dispatch_ty, ctor) = if let Some(c) = self.ctor_sig_of(callee.ty) {
             (callee.ty, c)
@@ -683,7 +1074,7 @@ impl Checker<'_> {
         let Some(members) = self.members_of(dispatch_ty) else {
             return error_expr(span);
         };
-        let Some(method_idx) = members.methods.iter().position(|m| m.0 == "#new") else {
+        let Some(method_idx) = members.methods.iter().position(|m| m.0 == NEW_MEMBER) else {
             return error_expr(span);
         };
         let checked_args = if ctor.rest {
@@ -730,7 +1121,7 @@ impl Checker<'_> {
     }
 
     /// Checks `args` against a signature whose last parameter is a rest array.
-    fn check_rest_args(
+    pub(crate) fn check_rest_args(
         &mut self,
         ctx: &mut FnCtx,
         name: &str,
@@ -740,16 +1131,9 @@ impl Checker<'_> {
     ) -> Vec<hir::Expr> {
         let fixed = params.len() - 1;
         let rest_ty = params[fixed];
-        let elem = rest_ty.elem().unwrap_or(Ty::Error);
-        if args.len() < fixed {
-            return self.check_args(ctx, name, params, args, span);
-        }
-        let mut out = Vec::with_capacity(params.len());
-        for (a, &p) in args[..fixed].iter().zip(&params[..fixed]) {
-            out.push(self.check_expr_coerce(ctx, a, p));
-        }
-        let rest_expr = self.rest_array(ctx, &args[fixed..], elem, span);
-        out.push(rest_expr);
+        let given = args.len().min(fixed);
+        let mut out = self.check_args(ctx, name, &params[..fixed], &args[..given], span);
+        out.push(self.rest_array(ctx, &args[given..], rest_ty, span));
         out
     }
 
@@ -814,6 +1198,7 @@ impl Checker<'_> {
     /// `init` so class values and generic static fields are always ready before
     /// any user code.
     pub(crate) fn prepend_class_value_inits(&mut self) {
+        // (Of a program others go on from: each value is made once.)
         let mut stmts = Vec::new();
         // Initialize static fields of instantiated generic classes.
         let generic_insts: Vec<usize> = (0..self.classes.len())
@@ -829,9 +1214,14 @@ impl Checker<'_> {
             for i in generic_insts {
                 let decl = self.class_decl(i);
                 let ns = self.class_ns(i);
+                let mut code = Vec::new();
                 self.with_ns(ns, |this| {
-                    this.init_statics_for(&mut ctx, i, decl, &mut stmts);
+                    this.init_statics_for(&mut ctx, i, decl, &mut code);
                 });
+                if let Some((file, key)) = self.class_run_key(i) {
+                    code = vec![self.run_once(file, &format!("{key} statics"), code)];
+                }
+                stmts.append(&mut code);
             }
             if !ctx.locals.is_empty() {
                 if let Some(init) = &mut self.init {
@@ -843,7 +1233,7 @@ impl Checker<'_> {
             let mut pairs: Vec<(usize, (usize, GlobalId))> =
                 self.class_values.iter().map(|(&c, &v)| (c, v)).collect();
             pairs.sort_by_key(|(c, _)| *c);
-            for (_, (comp, global)) in pairs {
+            for (class, (comp, global)) in pairs {
                 let ctor = self.classes[comp].ctor;
                 let ty = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
                 let new_obj = mk(
@@ -855,14 +1245,18 @@ impl Checker<'_> {
                     ty,
                     Span::default(),
                 );
-                stmts.push(hir::Stmt::Expr(mk(
+                let mut made = hir::Stmt::Expr(mk(
                     ExprKind::Assign {
                         place: Place::Global(global),
                         value: Box::new(new_obj),
                     },
                     ty,
                     Span::default(),
-                )));
+                ));
+                if let Some((file, key)) = self.class_run_key(class) {
+                    made = self.run_once(file, &format!("{key} value"), vec![made]);
+                }
+                stmts.push(made);
             }
         }
         if !stmts.is_empty() {

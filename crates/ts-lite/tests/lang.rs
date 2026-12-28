@@ -125,9 +125,12 @@ fn run_modes(path: &Path, compat: bool) -> CaseResult {
                 // The lazy modes go over to native code in the middle of
                 // loops: at once with `gc_stress`, else after some rounds.
                 jit_loop_rounds: if gc_stress { 1 } else { 16 },
+                // One of them while they are being compiled.
+                jit_background: jit_select.is_some(),
                 gc: ts_lite::GcConfig {
                     gc_percent: 25,
                     min_heap: 16 << 10,
+                    burst_heap: 0,
                     incremental: true,
                     memory_limit: 0,
                     verify: false,
@@ -205,7 +208,16 @@ fn check_case(path: &Path) -> CaseResult {
         .unwrap();
     add_modules(&mut vm, path);
     match vm.load(&name, &source) {
-        Err(Error::Compile { rendered, .. }) => Ok(rendered),
+        Err(Error::Compile {
+            rendered,
+            diagnostics,
+        }) => {
+            // (`rendered` has the errors only.)
+            let warnings = (diagnostics.iter())
+                .filter(|d| d.severity != ts_lite::Severity::Error)
+                .map(|d| format!("\nwarning[{}]: {}\n", d.code, d.message));
+            Ok(std::iter::once(rendered).chain(warnings).collect())
+        }
         Ok(()) => Err("it compiled, but a check test must fail to compile".into()),
         Err(e) => Err(format!("unexpected error {e}")),
     }

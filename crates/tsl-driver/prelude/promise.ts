@@ -40,6 +40,23 @@ function __queueMicrotask(f: () => void): void {
  * `Vm::run_microtasks` after calling into TypeScript.
  */
 export function __runMicrotasks(): void {
+  __runJobs();
+  __throwUnhandled();
+}
+
+/** Called when no callback is left (`FinalizationRegistry`): whether it did
+ * something, which may have queued more. */
+let __afterJobs: (() => boolean) | null = null;
+
+/** The queued callbacks alone (`Vm::run_jobs`). */
+export function __runJobs(): void {
+  __drainJobs();
+  while (__afterJobs !== null && __afterJobs()) {
+    __drainJobs();
+  }
+}
+
+function __drainJobs(): void {
   while (__microtaskHead < __microtaskTail) {
     const q = __microtasks;
     const head = __microtaskHead;
@@ -62,15 +79,18 @@ export function __runMicrotasks(): void {
       f();
     }
   }
-  // Promises rejected with no handler by the time no callback is left
-  // (Node's unhandled rejections): the first one's reason thrown.
-  if (__unhandled.length > 0) {
-    const list = __unhandled;
-    __unhandled = [];
-    for (let i: i32 = 0; i >= 0 && i < list.length; i++) {
-      if (!list[i].isHandled()) {
-        throw list[i].settledReason()!;
-      }
+}
+
+/**
+ * Promises rejected with no handler by the time no callback is left
+ * (Node's unhandled rejections): the first one's reason thrown, the others
+ * left for the next call.
+ */
+export function __throwUnhandled(): void {
+  while (__unhandled.length > 0) {
+    const p = __unhandled.shift()!;
+    if (!p.isHandled()) {
+      throw p.settledReason()!;
     }
   }
 }
@@ -79,138 +99,23 @@ export function __runMicrotasks(): void {
 let __unhandled: __AnyPromise[] = [];
 
 /**
- * Represents the eventual completion (or failure) of an asynchronous operation
- * and its resulting value.
- *
- * In addition to the standard ECMAScript `Promise` API, ts-lite exposes
- * {@link fulfill}, {@link fail}, {@link onSettled}, {@link isSettled}, and
- * {@link unwrap} for direct settlement and host integration.
- *
- * @remarks
- * A `Promise` starts in the pending state and transitions at most once to
- * either fulfilled (with a value of type `T`) or rejected (with an
- * {@link Error}). Once settled, its state and outcome are immutable and any
- * subsequent calls to `resolve`/`reject` (or {@link fulfill}/{@link fail}) are
- * silently ignored.
- *
- * @template T - Type of the fulfilled value.
- *
- * @example
- * Creating and chaining a `Promise`:
- * ```ts
- * const p = new Promise<number>((resolve) => {
- *   resolve(21);
- * })
- *   .then((n) => n * 2)
- *   .catch(() => 0);
- * console.log(await p); // 42
- * ```
- */
-/**
- * What every `Promise<T>` is, whatever its `T`: a promise reached through
- * `unknown` or `any` (its type argument not known statically) is followed
- * through this class (`Promise.resolve`, `await`).
+ * What every `Promise<T>` is, whatever its `T`: whether it is settled and
+ * what is to run once it is. A promise reached through `unknown` or `any`
+ * (its type argument not known statically) is followed through this class
+ * (`Promise.resolve`, `await`).
  */
 abstract class __AnyPromise {
-  /** Calls `f` once this promise settles: with its value, or its reason
-   * (`failed`). */
-  abstract followSettled(f: (failed: boolean, value: unknown, reason: Error | undefined) => void): void;
   /** 0: pending, 1: fulfilled, 2: rejected. */
-  abstract settledState(): i32;
-  /** The fulfilled value (once fulfilled). */
-  abstract settledValue(): unknown;
-  /** The rejection reason (once rejected). */
-  abstract settledReason(): Error | undefined;
-  /** Whether a callback was ever registered for this promise. */
-  abstract isHandled(): boolean;
-}
-
-class Promise<T> extends __AnyPromise {
-  /** 0: pending, 1: fulfilled, 2: rejected. */
-  private state: i32 = 0;
-  /** The fulfilled value once settled (uninitialized while pending or rejected). */
-  value!: T;
-  private reason: Error | undefined = undefined;
+  protected state: i32 = 0;
+  protected reason: Error | undefined = undefined;
   private reaction1: (() => void) | undefined = undefined;
   private reactions: (() => void)[] | undefined = undefined;
   private handled: boolean = false;
-  /**
-   * Creates a new `Promise`.
-   *
-   * If `executor` is provided, it runs synchronously with `resolve` and
-   * `reject` callbacks; any synchronous error thrown by `executor` rejects the
-   * promise. When omitted, the promise starts pending and can be settled later
-   * via {@link fulfill} or {@link fail}.
-   *
-   * @param executor - Optional executor function receiving `resolve` and `reject` callbacks.
-   *
-   * @example
-   * Standard executor form:
-   * ```ts
-   * const delayed = new Promise<string>((resolve, reject) => {
-   *   setTimeout(() => resolve("ready"), 10);
-   * });
-   * console.log(await delayed); // "ready"
-   * ```
-   *
-   * @example
-   * Deferred settlement without an executor:
-   * ```ts
-   * const deferred = new Promise<number>();
-   * deferred.fulfill(7);
-   * console.log(await deferred); // 7
-   * ```
-   */
-  constructor(executor?: (resolve: (value: T) => void, reject: (reason: Error) => void) => void) {
-    super();
-    if (executor !== undefined) {
-      this.runExecutor(executor);
-    }
-  }
-  private runExecutor(
-    executor: (resolve: (value: T) => void, reject: (reason: Error) => void) => void,
-  ): void {
-    try {
-      executor(
-        (v: T): void => this.fulfill(v),
-        (e: Error): void => this.fail(e),
-      );
-    } catch (e) {
-      this.fail(e);
-    }
-  }
-  /**
-   * Transitions the promise to the fulfilled state with `value` if it is still
-   * pending. Subsequent calls after settlement are ignored.
-   *
-   * Any registered settlement reactions are queued onto the microtask queue in
-   * registration order.
-   *
-   * @param value - Value with which to fulfill the promise.
-   *
-   * @example
-   * ```ts
-   * const p = new Promise<string>();
-   * p.fulfill("ok");
-   * p.fulfill("ignored");
-   * console.log(await p); // "ok"
-   * ```
-   */
-  fulfill(value: T): void {
-    if (this.state !== 0) {
-      return;
-    }
-    this.value = value;
-    this.state = 1;
-    const r1 = this.reaction1;
-    if (r1 !== undefined) {
-      this.reaction1 = undefined;
-      __queueMicrotask(r1);
-      if (this.reactions !== undefined) {
-        this.settleRest();
-      }
-    }
-  }
+  /** Whether `resolve` was called: what settles it is decided. */
+  protected resolved: boolean = false;
+
+  /** The fulfilled value (once fulfilled). */
+  abstract settledValue(): unknown;
   /**
    * Transitions the promise to the rejected state with `reason` if it is still
    * pending. Subsequent calls after settlement are ignored.
@@ -236,6 +141,10 @@ class Promise<T> extends __AnyPromise {
     if (!this.handled) {
       __unhandled.push(this);
     }
+    this.settled();
+  }
+  /** Queues what waits for the promise, which has just settled. */
+  protected settled(): void {
     const r1 = this.reaction1;
     if (r1 !== undefined) {
       this.reaction1 = undefined;
@@ -284,29 +193,166 @@ class Promise<T> extends __AnyPromise {
    *
    * @returns `true` if settled; `false` if still pending.
    */
+  isSettled(): boolean {
+    return this.state !== 0;
+  }
+  /** Calls `f` once this promise settles: with its value, or its reason
+   * (`failed`). */
   followSettled(f: (failed: boolean, value: unknown, reason: Error | undefined) => void): void {
     this.onSettled((): void => {
       if (this.state === 2) {
         f(true, undefined, this.reason);
       } else {
-        f(false, this.value, undefined);
+        f(false, this.settledValue(), undefined);
       }
     });
   }
+  /** 0: pending, 1: fulfilled, 2: rejected. */
   settledState(): i32 {
     return this.state;
   }
-  settledValue(): unknown {
-    return this.value;
-  }
+  /** The rejection reason (once rejected). */
   settledReason(): Error | undefined {
     return this.reason;
   }
+  /** Whether a callback was ever registered for this promise. */
   isHandled(): boolean {
     return this.handled;
   }
-  isSettled(): boolean {
-    return this.state !== 0;
+}
+
+/**
+ * Represents the eventual completion (or failure) of an asynchronous operation
+ * and its resulting value.
+ *
+ * In addition to the standard ECMAScript `Promise` API, ts-lite exposes
+ * {@link fulfill}, {@link fail}, {@link onSettled}, {@link isSettled}, and
+ * {@link unwrap} for direct settlement and host integration.
+ *
+ * @remarks
+ * A `Promise` starts in the pending state and transitions at most once to
+ * either fulfilled (with a value of type `T`) or rejected (with an
+ * {@link Error}). Once settled, its state and outcome are immutable and any
+ * subsequent calls to `resolve`/`reject` (or {@link fulfill}/{@link fail}) are
+ * silently ignored.
+ *
+ * @template T - Type of the fulfilled value.
+ *
+ * @example
+ * Creating and chaining a `Promise`:
+ * ```ts
+ * const p = new Promise<number>((resolve) => {
+ *   resolve(21);
+ * })
+ *   .then((n) => n * 2)
+ *   .catch(() => 0);
+ * console.log(await p); // 42
+ * ```
+ */
+class Promise<T> extends __AnyPromise {
+  /** The result of `f(...args)`, what it throws included. */
+  static try<T, A extends unknown[]>(f: (...args: A) => T | Promise<T>, ...args: A): Promise<T> {
+    try {
+      return Promise.resolve<T>(f(...args));
+    } catch (e) {
+      return Promise.reject<T>(e);
+    }
+  }
+
+  /** The fulfilled value once settled (uninitialized while pending or rejected). */
+  value!: T;
+  /**
+   * Creates a new `Promise`.
+   *
+   * If `executor` is provided, it runs synchronously with `resolve` and
+   * `reject` callbacks; any synchronous error thrown by `executor` rejects the
+   * promise. When omitted, the promise starts pending and can be settled later
+   * via {@link fulfill} or {@link fail}.
+   *
+   * @param executor - Optional executor function receiving `resolve` and `reject` callbacks.
+   *
+   * @example
+   * Standard executor form:
+   * ```ts
+   * const delayed = new Promise<string>((resolve, reject) => {
+   *   setTimeout(() => resolve("ready"), 10);
+   * });
+   * console.log(await delayed); // "ready"
+   * ```
+   *
+   * @example
+   * Deferred settlement without an executor:
+   * ```ts
+   * const deferred = new Promise<number>();
+   * deferred.fulfill(7);
+   * console.log(await deferred); // 7
+   * ```
+   */
+  constructor(
+    executor?: (resolve: (value: T | Promise<T>) => void, reject: (reason: Error) => void) => void,
+  ) {
+    super();
+    if (executor !== undefined) {
+      this.runExecutor(executor);
+    }
+  }
+  private runExecutor(
+    executor: (resolve: (value: T | Promise<T>) => void, reject: (reason: Error) => void) => void,
+  ): void {
+    try {
+      executor(
+        (v: T | Promise<T>): void => this.settleWith(v),
+        (e: Error): void => this.failWith(e),
+      );
+    } catch (e) {
+      this.failWith(e);
+    }
+  }
+  /** What `resolve` does: takes the outcome of `value` when it is a promise. */
+  private settleWith(value: T | Promise<T>): void {
+    if (this.resolved || this.state !== 0) {
+      return;
+    }
+    if (value === this) {
+      this.fail(new TypeError("Chaining cycle detected for promise #<Promise>"));
+      return;
+    }
+    this.resolved = true;
+    this.follow(value);
+  }
+  /** What `reject` does. */
+  private failWith(reason: Error): void {
+    if (!this.resolved) {
+      this.fail(reason);
+    }
+  }
+  /**
+   * Transitions the promise to the fulfilled state with `value` if it is still
+   * pending. Subsequent calls after settlement are ignored.
+   *
+   * Any registered settlement reactions are queued onto the microtask queue in
+   * registration order.
+   *
+   * @param value - Value with which to fulfill the promise.
+   *
+   * @example
+   * ```ts
+   * const p = new Promise<string>();
+   * p.fulfill("ok");
+   * p.fulfill("ignored");
+   * console.log(await p); // "ok"
+   * ```
+   */
+  fulfill(value: T): void {
+    if (this.state !== 0) {
+      return;
+    }
+    this.value = value;
+    this.state = 1;
+    this.settled();
+  }
+  settledValue(): unknown {
+    return this.value;
   }
   /**
    * Returns the fulfilled value synchronously, or throws the rejection reason
@@ -360,7 +406,7 @@ class Promise<T> extends __AnyPromise {
    * console.log(result); // 30
    * ```
    */
-  then<R, E = R>(f: (value: T) => R, g?: (reason: Error) => E): Promise<Awaited<R> | Awaited<E>> {
+  then<R, E = R>(f: (value: T) => R, g?: (reason: any) => E): Promise<Awaited<R> | Awaited<E>> {
     const p = new Promise<Awaited<R> | Awaited<E>>();
     this.onSettled((): void => {
       try {
@@ -368,43 +414,45 @@ class Promise<T> extends __AnyPromise {
           if (g === undefined) {
             p.fail(this.reason!);
           } else {
-            Promise.settle<Awaited<R> | Awaited<E>>(p, g(this.reason!));
+            p.follow(g(this.reason!));
           }
           return;
         }
-        Promise.settle<Awaited<R> | Awaited<E>>(p, f(this.value));
+        p.follow(f(this.value));
       } catch (e) {
         p.fail(e);
       }
     });
     return p;
   }
-  /** Settles `p` with `v`: once `v` settles if it is a promise. */
-  private static settle<V>(p: Promise<V>, v: V | Promise<V>): void {
+  /** Settles this promise with `v`: once `v` settles if it is a promise
+   * (which a callback of its own asks for, as in JavaScript). */
+  private follow(v: T | Promise<T>): void {
     if (v instanceof Promise) {
-      if (__isType<Promise<V>>(v)) {
-        const q = __sameType<Promise<V>>(v);
-        q.onSettled((): void => {
+      if (__isType<Promise<T>>(v)) {
+        const q = __sameType<Promise<T>>(v);
+        const settled = (): void => {
           if (q.state === 2) {
-            p.fail(q.reason!);
+            this.fail(q.reason!);
           } else {
-            p.fulfill(q.value);
+            this.fulfill(q.value);
           }
-        });
+        };
+        __queueMicrotask((): void => q.onSettled(settled));
       } else {
-        // (A `V` of `any` / `unknown`: a promise of any type argument.)
-        Promise.anyPromise(v).followSettled(
-          (failed: boolean, x: unknown, reason: Error | undefined): void => {
-            if (failed) {
-              p.fail(reason!);
-            } else {
-              p.fulfill(Promise.ofUnknown<V>(x));
-            }
-          },
-        );
+        // (A `T` of `any` / `unknown`: a promise of any type argument.)
+        const q = Promise.anyPromise(v);
+        const settled = (failed: boolean, x: unknown, reason: Error | undefined): void => {
+          if (failed) {
+            this.fail(reason!);
+          } else {
+            this.fulfill(Promise.ofUnknown<T>(x));
+          }
+        };
+        __queueMicrotask((): void => q.followSettled(settled));
       }
     } else {
-      p.fulfill(v);
+      this.fulfill(v);
     }
   }
   /**
@@ -431,7 +479,7 @@ class Promise<T> extends __AnyPromise {
    * console.log(value); // 0
    * ```
    */
-  catch<R>(f: (reason: Error) => R): Promise<T | Awaited<R>> {
+  catch<R>(f: (reason: any) => R): Promise<T | Awaited<R>> {
     const p = new Promise<T | Awaited<R>>();
     this.onSettled((): void => {
       if (this.state !== 2) {
@@ -439,7 +487,7 @@ class Promise<T> extends __AnyPromise {
         return;
       }
       try {
-        Promise.settle<T | Awaited<R>>(p, f(this.reason!));
+        p.follow(f(this.reason!));
       } catch (e) {
         p.fail(e);
       }
@@ -469,22 +517,8 @@ class Promise<T> extends __AnyPromise {
    * console.log(value, busy); // "done" false
    * ```
    */
-  finally(f: () => void): Promise<T> {
-    const p = new Promise<T>();
-    this.onSettled((): void => {
-      try {
-        f();
-      } catch (e) {
-        p.fail(e);
-        return;
-      }
-      if (this.state === 2) {
-        p.fail(this.reason!);
-      } else {
-        p.fulfill(this.value);
-      }
-    });
-    return p;
+  finally(f?: () => unknown): Promise<T> {
+    return Promise.finallyOf<T>(this, f);
   }
   /**
    * Creates an already-fulfilled `Promise<void>`.
@@ -581,8 +615,8 @@ class Promise<T> extends __AnyPromise {
     const p = new Promise<T>();
     return {
       promise: p,
-      resolve: (value: T): void => p.fulfill(value),
-      reject: (reason: Error): void => p.fail(reason),
+      resolve: (value: T | Promise<T>): void => p.settleWith(value),
+      reject: (reason: Error): void => p.failWith(reason),
     };
   }
   /** Fulfills with `null` when this promise fulfills; rejects like it (tuple combinators). */
@@ -812,6 +846,78 @@ class Promise<T> extends __AnyPromise {
     );
     return p;
   }
+  /** The value of `from`, a promise of any type argument, as a `T`. */
+  private static valueOf<T>(from: __AnyPromise): T {
+    return from.settledValue() as T;
+  }
+  /** `then` of `from`, a promise of any type argument, used as a
+   * `Promise<T>` (the compiler's, for calls through another instance). */
+  private static thenOf<T, R, E = R>(
+    from: __AnyPromise,
+    f: (value: T) => R,
+    g?: (reason: any) => E,
+  ): Promise<Awaited<R> | Awaited<E>> {
+    const p = new Promise<Awaited<R> | Awaited<E>>();
+    from.onSettled((): void => {
+      try {
+        if (from.settledState() === 2) {
+          if (g === undefined) {
+            p.fail(from.settledReason()!);
+          } else {
+            p.follow(g(from.settledReason()!));
+          }
+          return;
+        }
+        p.follow(f(from.settledValue() as T));
+      } catch (e) {
+        p.fail(e);
+      }
+    });
+    return p;
+  }
+  /** `catch`, as {@link thenOf}. */
+  private static catchOf<T, R>(
+    from: __AnyPromise,
+    f: (reason: any) => R,
+  ): Promise<T | Awaited<R>> {
+    const p = new Promise<T | Awaited<R>>();
+    from.onSettled((): void => {
+      try {
+        if (from.settledState() !== 2) {
+          p.fulfill(from.settledValue() as T);
+          return;
+        }
+        p.follow(f(from.settledReason()!));
+      } catch (e) {
+        p.fail(e);
+      }
+    });
+    return p;
+  }
+  /** `finally`, as {@link thenOf}: what `f` returns is waited for. */
+  private static finallyOf<T>(from: __AnyPromise, f?: () => unknown): Promise<T> {
+    const p = new Promise<T>();
+    from.onSettled((): void => {
+      try {
+        const r = f === undefined ? undefined : f();
+        const waited = r instanceof Promise ? r : Promise.resolve<unknown>(undefined);
+        const outcome = new Promise<T>();
+        waited.onSettled((): void => {
+          if (waited.state === 2) {
+            outcome.fail(waited.reason!);
+          } else if (from.settledState() === 2) {
+            outcome.fail(from.settledReason()!);
+          } else {
+            outcome.fulfill(from.settledValue() as T);
+          }
+        });
+        p.follow(outcome);
+      } catch (e) {
+        p.fail(e);
+      }
+    });
+    return p;
+  }
   /** `from` as a promise of another type of values: settled as `from` is, its
    * value converted (the compiler's conversion of what an overriding method
    * returns to what the overridden one does). */
@@ -934,7 +1040,7 @@ interface PromiseRejectedResult {
   /** Discriminant indicating the promise rejected. */
   status: "rejected";
   /** The error with which the promise rejected. */
-  reason: Error;
+  reason: any;
 }
 
 /**
@@ -983,7 +1089,7 @@ interface PromiseWithResolvers<T> {
   /** The pending promise. */
   promise: Promise<T>;
   /** Fulfills `promise` with `value` (no effect once settled). */
-  resolve: (value: T) => void;
+  resolve: (value: T | Promise<T>) => void;
   /** Rejects `promise` with `reason` (no effect once settled). */
   reject: (reason: Error) => void;
 }

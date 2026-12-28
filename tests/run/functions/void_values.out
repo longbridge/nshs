@@ -1,4 +1,14 @@
-console.log: true
+console.log: undef
+console.log: undefined undefined true undefined undefined
+console.log: undefined [ undefined ] [ undefined, undefined ] { v: undefined }
 console.log: undefined
 console.log: undefined
-console.log: false
+console.log: [ undefined, undefined ] 2
+console.log: undefined true
+console.log: undefined undefined
+console.log: undefined
+console.log: undefined
+console.log: undefined 1
+console.log: dflt
+console.log: 3
+console.log: u 3

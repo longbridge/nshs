@@ -74,9 +74,7 @@ pub(crate) fn function(
     // References live across a call during which the collector may run get
     // a place in the root slot (leaf/no-GC functions have no such calls).
     let live = (!leaf && f.vars.iter().any(|t| t.is_ref())).then(|| tsl_mir::live::liveness(f));
-    let rooted = live
-        .as_ref()
-        .map(|l| rooted_vars(f, l, ids, &helpers.no_gc));
+    let rooted = live.as_ref().map(|l| rooted_vars(f, l, ids));
     let mut n_refs = 0u32;
     let offsets: Vec<Option<u32>> = f
         .vars
@@ -113,7 +111,7 @@ pub(crate) fn function(
     let bail = b.create_block();
     b.append_block_param(bail, types::I32);
     b.set_cold_block(bail);
-    let func_loc = f.source.pack();
+    let func_loc = f.source.bits();
     if func_loc != 0 {
         b.set_srcloc(ir::SourceLoc::new(func_loc));
     }
@@ -165,7 +163,7 @@ pub(crate) fn function(
             tsl_mir::live::live_after(block, &l.live_out[bi], l.handler_live[bi].as_ref())
         });
         for (i, inst) in block.insts.iter().enumerate() {
-            let loc = block.loc_at(i).pack();
+            let loc = block.loc_at(i).bits();
             c.cur_loc = if loc != 0 { loc } else { func_loc };
             if c.cur_loc != 0 {
                 c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
@@ -179,7 +177,7 @@ pub(crate) fn function(
             });
             translate_inst(&mut c, block, i, inst);
         }
-        let term_loc = block.term_loc.pack();
+        let term_loc = block.term_loc.bits();
         c.cur_loc = if term_loc != 0 { term_loc } else { func_loc };
         if c.cur_loc != 0 {
             c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
@@ -538,24 +536,24 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         }
         // A function not compiled yet: through the entry table once it is
         // (directly in its own calling convention), the runtime until then.
-        Inst::Call { dst, func, args } if !c.ids.contains(func.0) => {
+        Inst::Call { dst, func, args } if c.ids.get(func.0).is_none() => {
             let k = c.i32c(func.0 as i64);
             c.call_dispatch(k, Helper::Call, &[k], args, *dst, true);
         }
         Inst::Call { dst, func, args } => {
-            let id = c.ids.get(func.0).expect("callable");
-            let fref = c.m.declare_func_in_func(id, c.b.func);
+            let native = c.ids.get(func.0).expect("callable");
+            let fref = c.m.declare_func_in_func(native.id, c.b.func);
             let mut vals = vec![ctx];
             for a in args {
                 vals.push(c.get(*a));
             }
             let call = c.b.ins().call(fref, &vals);
-            if !c.h.no_gc[func.0 as usize] {
+            if !native.no_gc {
                 let spilled = c.spill_roots();
                 c.stack_map(call, &spilled);
             }
             let result = c.b.inst_results(call).first().copied();
-            if !c.h.no_fail[func.0 as usize] {
+            if !native.no_fail {
                 c.check_pending();
             }
             if let (Some(d), Some(r)) = (dst, result) {
@@ -876,9 +874,13 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.b.switch_to_block(join);
             c.set(*dst, result);
         }
-        Inst::NewObject { dst, class } => {
+        Inst::NewObject { dst, class, own } => {
             let skip_zero = new_object_skip_zero(c, block, inst_idx, *dst, *class);
             let o = c.new_object(*class, skip_zero);
+            if *own != 0 {
+                let own = c.i32c(*own as i64);
+                c.b.ins().store(mem(), own, o, AUX);
+            }
             c.set(*dst, o);
         }
         Inst::FieldGet {
@@ -1101,6 +1103,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 TypeTest::Str => (tt::STR, 0),
                 TypeTest::Array => (tt::ARRAY, 0),
                 TypeTest::RefArray => (tt::REF_ARRAY, 0),
+                TypeTest::PrimArray(k) => (tt::PRIM_ARRAY, k.tag() as i64),
                 TypeTest::Function => (tt::FUNCTION, 0),
                 TypeTest::TypeOf(t) => (tt::TYPE_OF, t as i64),
                 TypeTest::FnType(t) => (tt::FN_TYPE, t as i64),
@@ -1141,7 +1144,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let join = c.b.create_block();
             c.b.append_block_param(join, types::I64);
             let slow = c.b.create_block();
-            if let Some(kind) = c.h.casts[*target as usize] {
+            if let Some(kind) = c.h.prog.casts[*target as usize] {
                 // A box of exactly this primitive: take its value.
                 let fast = c.b.create_block();
                 let boxed = c.b.create_block();
@@ -1297,10 +1300,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             // vtables[class * vt_stride + slot]
             let obj = c.get_raw(args[0]);
             let (class, ok) = c.class_of(obj);
-            let row = if c.h.vt_stride == 1 {
+            let row = if c.h.prog.vt_stride == 1 {
                 class
             } else {
-                c.b.ins().imul_imm_u(class, c.h.vt_stride as i64)
+                c.b.ins().imul_imm_u(class, c.h.prog.vt_stride as i64)
             };
             let i = c.b.ins().iadd_imm_s(row, *slot as i64);
             let func = c.table_func(ctx_offset::VTABLES, i, ok);
@@ -1317,12 +1320,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let ret = dst.map(|d| clif_ty(c.ty(d)));
             let code = sig_code(&params, ret);
             let guarded = (code != 0)
-                .then(|| c.h.iface_targets.get(&(*iface, *method)))
-                .flatten()
+                .then(|| c.h.prog.iface_targets(*iface, *method))
                 .filter(|targets| {
-                    targets
-                        .iter()
-                        .all(|&(_, fid)| c.ids.contains(fid) && c.h.func_sigs[fid as usize] == code)
+                    let direct = |f| c.ids.get(f).is_some_and(|n| n.sig == code);
+                    !targets.is_empty() && targets.iter().all(|[_, f]| direct(*f))
                 });
             if let Some(targets) = guarded {
                 // Polymorphic guarded direct dispatch (1..=4 implementing
@@ -1342,20 +1343,20 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 for a in args {
                     vals.push(c.get(*a));
                 }
-                for &(cls, fid) in targets {
+                for &[cls, fid] in targets {
                     let hit = c.b.create_block();
                     let next = c.b.create_block();
                     let matches = c.b.ins().icmp_imm_u(IntCC::Equal, class, cls as i64);
                     c.b.ins().brif(matches, hit, NO_ARGS, next, NO_ARGS);
 
                     c.b.switch_to_block(hit);
-                    let id = c.ids.get(fid).expect("callable");
-                    let fref = c.m.declare_func_in_func(id, c.b.func);
+                    let native = c.ids.get(fid).expect("callable");
+                    let fref = c.m.declare_func_in_func(native.id, c.b.func);
                     let spilled = c.spill_roots();
                     let call = c.b.ins().call(fref, &vals);
                     c.stack_map(call, &spilled);
                     let result = c.b.inst_results(call).first().copied();
-                    if !c.h.no_fail[fid as usize] {
+                    if !native.no_fail {
                         c.check_pending();
                     }
                     if let Some(r) = result {
@@ -1448,7 +1449,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             }
         }
         other => {
-            if may_collect_inst(c.f, other, c.ids, &c.h.no_gc) {
+            if may_collect_inst(c.f, other, c.ids) {
                 c.fresh_objs.clear();
             } else if let Some(d) = other.def() {
                 c.fresh_objs.remove(&d);

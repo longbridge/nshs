@@ -1,0 +1,8 @@
+console.log: B A
+console.log: true
+console.log: Circle? undefined
+console.log: Dot? undefined
+console.log: Dot? undefined
+console.log: Circle { kind: 'Circle', own: 'Circle', r: 1 } Dot Dot
+console.log: true true E2 x E3: q true
+console.log: sub

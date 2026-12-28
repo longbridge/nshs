@@ -119,6 +119,8 @@ interface Iterable<T> {
  */
 interface Iterator<T, TReturn = void, TNext = undefined> {
   next(v?: TNext): IteratorResult<T, TReturn>;
+  return?(v?: TReturn): IteratorResult<T, TReturn>;
+  throw?(e: Error): IteratorResult<T, TReturn>;
 }
 
 /**
@@ -131,6 +133,8 @@ interface Iterator<T, TReturn = void, TNext = undefined> {
  */
 interface IterableIterator<T, TReturn = void, TNext = undefined> {
   next(v?: TNext): IteratorResult<T, TReturn>;
+  return?(v?: TReturn): IteratorResult<T, TReturn>;
+  throw?(e: Error): IteratorResult<T, TReturn>;
   [Symbol.iterator](): Generator<T, TReturn, TNext>;
 }
 
@@ -158,6 +162,8 @@ interface AsyncIterable<T> {
  */
 interface AsyncIterator<T, TReturn = void, TNext = undefined> {
   next(v?: TNext): Promise<IteratorResult<T, TReturn>>;
+  return?(v?: TReturn): Promise<IteratorResult<T, TReturn>>;
+  throw?(e: Error): Promise<IteratorResult<T, TReturn>>;
 }
 
 /**
@@ -170,6 +176,8 @@ interface AsyncIterator<T, TReturn = void, TNext = undefined> {
  */
 interface AsyncIterableIterator<T, TReturn = void, TNext = undefined> {
   next(v?: TNext): Promise<IteratorResult<T, TReturn>>;
+  return?(v?: TReturn): Promise<IteratorResult<T, TReturn>>;
+  throw?(e: Error): Promise<IteratorResult<T, TReturn>>;
   [Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
 }
 
@@ -392,9 +400,13 @@ class Generator<T, TReturn = void, TNext = undefined> {
 
 /** A queued `next(v)` call on an `AsyncGenerator`. */
 class __AsyncGenReq<T, TReturn, TNext> {
+  promise: Promise<IteratorResult<T, TReturn>> = new Promise<IteratorResult<T, TReturn>>();
+  /** `mode` as the generator's; `ret` for a `return`, `thrown` a `throw`. */
   constructor(
-    public promise: Promise<IteratorResult<T, TReturn>>,
+    public mode: i32,
     public sent: TNext | undefined,
+    public ret: TReturn,
+    public thrown: Error | null,
   ) {}
 }
 
@@ -433,10 +445,16 @@ class __AsyncGenReq<T, TReturn, TNext> {
 class AsyncGenerator<T, TReturn = void, TNext = undefined> {
   /** Value passed into the generator by the active {@link next} request. */
   sent: TNext | undefined = undefined;
-  private ret!: TReturn;
+  /** The value of the `return` that ends the generator. */
+  ret!: TReturn;
   /** Never assigned: `undefined`, the value of the results after the one
    * that completes the generator (as in JavaScript). */
   private readonly none!: TReturn;
+  /** How a `yield` resumes: 0 by `next`, 1 by `return`, 2 by `throw`. */
+  mode: i32 = 0;
+  /** What a `throw` resumes a `yield` with. */
+  thrown: Error | null = null;
+  private started: boolean = false;
   private done: boolean = false;
   private running: boolean = false;
   private current: Promise<IteratorResult<T, TReturn>> | null = null;
@@ -477,16 +495,41 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
    * ```
    */
   next(v?: TNext): Promise<IteratorResult<T, TReturn>> {
-    const p = new Promise<IteratorResult<T, TReturn>>();
     if (this.done && !this.running) {
+      const p = new Promise<IteratorResult<T, TReturn>>();
       p.fulfill({ value: this.none, done: true });
       return p;
     }
-    this.queue.push(new __AsyncGenReq<T, TReturn, TNext>(p, v));
+    return this.ask(new __AsyncGenReq<T, TReturn, TNext>(0, v, this.none, null));
+  }
+  /**
+   * Ends the generator as if the suspended `yield` were `return v`, running
+   * any enclosing `finally` blocks. (`for await...of` calls it when its loop
+   * is left early.)
+   *
+   * @param v - The generator's return value.
+   * @returns A `Promise` of `{ value: v, done: true }`, or of what a
+   *   `finally` block yields.
+   */
+  return(v?: TReturn): Promise<IteratorResult<T, TReturn>> {
+    return this.ask(new __AsyncGenReq<T, TReturn, TNext>(1, undefined, v!, null));
+  }
+  /**
+   * Throws `e` from the suspended `yield`.
+   *
+   * @param e - The error to throw.
+   * @returns A `Promise` of the next {@link IteratorResult}, rejected when
+   *   the generator does not catch `e`.
+   */
+  throw(e: Error): Promise<IteratorResult<T, TReturn>> {
+    return this.ask(new __AsyncGenReq<T, TReturn, TNext>(2, undefined, this.none, e));
+  }
+  private ask(req: __AsyncGenReq<T, TReturn, TNext>): Promise<IteratorResult<T, TReturn>> {
+    this.queue.push(req);
     if (!this.running) {
       this.pump();
     }
-    return p;
+    return req.promise;
   }
   private pump(): void {
     if (this.qHead >= this.queue.length) {
@@ -498,12 +541,23 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
     }
     const req = this.queue[this.qHead];
     this.qHead++;
+    if (req.mode !== 0 && !this.started) {
+      this.done = true;
+    }
     if (this.done) {
-      req.promise.fulfill({ value: this.none, done: true });
+      if (req.mode === 2) {
+        req.promise.fail(req.thrown!);
+      } else {
+        req.promise.fulfill({ value: req.ret, done: true });
+      }
       this.pump();
       return;
     }
+    this.started = true;
     this.running = true;
+    this.mode = req.mode;
+    this.ret = req.ret;
+    this.thrown = req.thrown;
     this.current = req.promise;
     this.sent = req.sent;
     this.step();
@@ -538,4 +592,54 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
   [Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext> {
     return this;
   }
+}
+
+/** The values of `xs`, one member of a union a `for...of` iterates, as those
+ * of all its members (`U`, which includes `T`). */
+function* __valuesOf<T, U>(xs: Iterable<T>): Generator<U> {
+  for (const x of xs) yield x;
+}
+
+/** A generator of the values of `it`, an iterator written by hand, for an
+ * {@link Iterable}. */
+function* __iterated<T>(it: Iterator<T>): Generator<T> {
+  let open = false;
+  try {
+    for (;;) {
+      const r = it.next();
+      if (r.done) return;
+      open = true;
+      yield r.value;
+      open = false;
+    }
+  } finally {
+    if (open) it.return?.();
+  }
+}
+
+/** As {@link __iterated}, for an {@link AsyncIterable}. */
+async function* __asyncIterated<T>(it: AsyncIterator<T>): AsyncGenerator<T> {
+  let open = false;
+  try {
+    for (;;) {
+      const r = await it.next();
+      if (r.done) return;
+      open = true;
+      yield r.value;
+      open = false;
+    }
+  } finally {
+    if (open) await it.return?.();
+  }
+}
+
+/** As {@link __valuesOf}, for an async member of what a `for await...of`
+ * iterates. */
+async function* __asyncValuesOf<T, U>(xs: AsyncIterable<T>): AsyncGenerator<U> {
+  for await (const x of xs) yield x;
+}
+
+/** As {@link __asyncValuesOf}, for a sync member: its values awaited. */
+async function* __awaitedValuesOf<T, U>(xs: Iterable<T>): AsyncGenerator<U> {
+  for (const x of xs) yield await x;
 }

@@ -34,7 +34,7 @@ fn child_count(children: &[JsxChild]) -> usize {
         .iter()
         .filter(|c| match c {
             JsxChild::Text { raw, .. } => jsx_text(raw).is_some(),
-            JsxChild::Expr(_) | JsxChild::Spread(_) => true,
+            JsxChild::Expr(_) | JsxChild::Element(_) | JsxChild::Spread(_) => true,
         })
         .count()
 }
@@ -50,7 +50,12 @@ impl Compiler<'_> {
         let mut function_source = false;
         for attr in el.attrs {
             match attr {
-                JsxAttr::Named { name, value, .. } => {
+                JsxAttr::Named {
+                    name,
+                    value,
+                    braces,
+                    ..
+                } => {
                     let Some(name) = self.attr_name(&name) else {
                         continue;
                     };
@@ -60,7 +65,7 @@ impl Compiler<'_> {
                         Some(Expr {
                             kind: ExprKind::JsxElement(child),
                             ..
-                        }) => {
+                        }) if !braces => {
                             let value = self.element(*child, g);
                             props.push(format!("get {k}() {{ return {value}; }}"));
                         }
@@ -154,7 +159,12 @@ impl Compiler<'_> {
         let mut out = Vec::new();
         for attr in attrs {
             match attr {
-                JsxAttr::Named { name, value, span } => {
+                JsxAttr::Named {
+                    name,
+                    value,
+                    braces,
+                    span,
+                } => {
                     let Some(name) = self.attr_name(&name) else {
                         continue;
                     };
@@ -177,12 +187,14 @@ impl Compiler<'_> {
                         Some(Expr {
                             kind: ExprKind::JsxElement(child),
                             ..
-                        }) => self.element(*child, g),
+                        }) if !braces => self.element(*child, g),
                         Some(e) => {
                             // `<If>`'s `else` is a branch, kept as a child
-                            // expression is.
+                            // expression is: `else={label()}` follows `label`
+                            // (an element is made once).
+                            let kept = name == "else" && !matches!(e.kind, ExprKind::JsxElement(_));
                             let e = self.expression(e);
-                            if name == "else" {
+                            if kept {
                                 self.value(e, g, Mode::Value)
                             } else {
                                 g.hole(e)
@@ -262,7 +274,7 @@ impl Compiler<'_> {
                 other => {
                     let at = match &other {
                         JsxChild::Text { span, .. } => *span,
-                        JsxChild::Expr(e) | JsxChild::Spread(e) => e.span,
+                        JsxChild::Expr(e) | JsxChild::Element(e) | JsxChild::Spread(e) => e.span,
                     };
                     self.error(ONE_CHILD, at);
                     return "undefined".to_owned();

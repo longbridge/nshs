@@ -1,0 +1,18 @@
+console.log: d 1
+console.log: d 2
+console.log: 1 2
+console.log: 6 10
+console.log: 42 8
+console.log: [ [ 's', 1 ], [ undefined, 2 ] ]
+console.log: 3 9 5
+console.log: 101 102 5
+console.log: 3 8 6
+console.log: 9 7
+console.log: [ 1, 4, 9, 2 ]
+console.log: g
+console.log: b
+console.log: [ 9, 2 ] [ 1, 2 ] X
+console.log: 11 3q,w 3z,y 13
+console.log: 1 6
+console.log: own4
+console.log: [object Array] true z

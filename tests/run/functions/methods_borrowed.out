@@ -1,0 +1,47 @@
+console.log: 5 1
+console.log: 6 1 6
+console.log: 5
+console.log: 5
+console.log: 7
+console.log: 7
+console.log: 8
+console.log: 7
+console.log: 9
+console.log: sq:4 base:0
+console.log: 16 0
+console.log: [ 4, 2 ] 0
+console.log: h2! z?
+console.log: 101 0
+console.log: function
+console.log: 18 2 2/3
+console.log: 2/18
+console.log: function 4 4
+console.log: 4
+console.log: sq function
+console.log: 4
+console.log: function
+console.log: sq function
+console.log: 4
+console.log: x-k y-z w-k q-k 1j!
+console.log: 4
+console.log: function
+console.log: 4
+console.log: 3
+console.log: 5
+console.log: 8 2
+console.log: 2
+console.log: 9
+console.log: 10
+console.log: 2
+console.log: t1t2t subt1subt2t [ 'closed' ] lit1lit2x
+console.log: impl1impl2i
+console.log: o1o2o
+console.log: impl5,o5,subt5
+console.log: 1
+console.log: 3
+console.log: 3
+console.log: 2
+console.log: 2
+console.log: 3
+console.log: 2
+console.log: 3 2

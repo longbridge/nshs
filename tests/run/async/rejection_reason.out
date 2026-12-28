@@ -1,0 +1,8 @@
+console.log: X1 x true
+console.log: rep x
+console.log: E2:X1
+console.log: 6
+console.log: Error: x
+console.log: 1
+console.log: Error
+console.log: 0

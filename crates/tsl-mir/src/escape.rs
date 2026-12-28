@@ -206,7 +206,7 @@ fn collect_candidates(
     for (bi, block) in f.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let kind = match inst {
-                Inst::NewObject { dst, class } if defs[dst.0 as usize] == 1 => {
+                Inst::NewObject { dst, class, .. } if defs[dst.0 as usize] == 1 => {
                     Some((*dst, AllocKind::Object { class: *class }))
                 }
                 Inst::NewClosure { dst, captures, .. } if defs[dst.0 as usize] == 1 => Some((
@@ -1242,7 +1242,8 @@ fn fold_object_typetest(classes: &[ClassLayout], class: u32, test: TypeTest) -> 
         | TypeTest::Number
         | TypeTest::Str
         | TypeTest::Array
-        | TypeTest::RefArray => Some(false),
+        | TypeTest::RefArray
+        | TypeTest::PrimArray(_) => Some(false),
         TypeTest::Class(c) => Some(is_subclass(classes, class, c)),
         TypeTest::Object => (!is_class_val).then_some(true),
         TypeTest::Function | TypeTest::FnType(_) => (!is_class_val).then_some(false),
@@ -1268,6 +1269,7 @@ mod tests {
             assigned: Vec::new(),
             methods: Vec::new(),
             vtable: Vec::new(),
+            key: 0,
         }
     }
 
@@ -1281,6 +1283,7 @@ mod tests {
             itables: Vec::new(),
             array_types: Vec::new(),
             globals: Vec::new(),
+            global_keys: Vec::new(),
             strings: Vec::new(),
             init: FuncId(0),
             hosts: Vec::new(),
@@ -1288,7 +1291,9 @@ mod tests {
             types: Vec::new(),
             n_ics: 0,
             key_lists: Vec::new(),
+            own_lists: Vec::new(),
             source_files: Vec::new(),
+            positions: Vec::new(),
             inline_locs: Vec::new(),
         }
     }
@@ -1314,6 +1319,7 @@ mod tests {
                     Inst::NewObject {
                         dst: Var(1),
                         class: 0,
+                        own: 0,
                     },
                     Inst::FieldSet {
                         object: Var(1),
@@ -1361,7 +1367,9 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: SourceLoc::NONE,
         };
@@ -1396,6 +1404,7 @@ mod tests {
                     insts: vec![Inst::NewObject {
                         dst: Var(1),
                         class: 0,
+                        own: 0,
                     }],
                     term: Terminator::Jump(BlockId(1)),
                     locs: Vec::new(),
@@ -1407,6 +1416,7 @@ mod tests {
                         Inst::NewObject {
                             dst: Var(2),
                             class: 0,
+                            own: 0,
                         },
                         Inst::FieldGet {
                             dst: Var(3),
@@ -1449,7 +1459,9 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: SourceLoc::NONE,
         };
@@ -1506,7 +1518,9 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: SourceLoc::NONE,
         };

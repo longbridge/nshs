@@ -1,0 +1,12 @@
+console.log: 1 { y: 2 }
+console.log: 2 1 [ 'x' ]
+console.log: 1 hi 5
+console.log: 1 -2 a
+console.log: k e
+console.log: 1 2 9 2
+console.log: 1 { y: 2 }
+console.log: 2
+console.log: 1 1
+console.log: 2 1
+console.log: 2 T na
+console.log: [ 1, 1 ] [ -1, 2 ]

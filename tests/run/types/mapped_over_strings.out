@@ -1,0 +1,15 @@
+console.log: { a: 1, b: 2 }
+console.log: A
+console.log: { q: true, z: false }
+console.log: 1
+console.log: x
+console.log: 3 s
+console.log: 4
+console.log: { a: 1, b: 2 }
+console.log: A
+console.log: { q: true, z: false }
+console.log: 1
+console.log: x
+console.log: n 3
+console.log: { v: 2 }
+console.log: 1

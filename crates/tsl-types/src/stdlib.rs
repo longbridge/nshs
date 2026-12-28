@@ -10,42 +10,103 @@ use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
 use crate::{
+    destructure::{member, name_expr},
     hir_build::{error_expr, mk, seq},
-    Checker, FnCtx,
+    Binding, Checker, FnCtx,
 };
 
 fn num(x: f64, span: Span) -> hir::Expr {
     mk(ExprKind::Const(Const::F64(x)), Ty::F64, span)
 }
 
+/// `e` without `as any`.
+fn plain(e: &ast::Expr) -> &ast::Expr {
+    match &e.kind {
+        ast::ExprKind::As { expr, .. } => plain(expr),
+        _ => e,
+    }
+}
+
+fn is_global_ident(e: &ast::Expr) -> bool {
+    matches!(&e.kind, ast::ExprKind::Ident(id) if id.name == "globalThis")
+}
+
+/// The names of the constants of `module` that are `globalThis`.
+pub(crate) fn global_aliases(module: &ast::Module) -> Vec<String> {
+    let alias = |item: &ast::Item| match item {
+        ast::Item::Stmt(ast::Stmt {
+            kind:
+                ast::StmtKind::Let {
+                    kind: ast::LetKind::Const,
+                    name,
+                    init: Some(init),
+                    ..
+                },
+            ..
+        }) if is_global_ident(plain(init)) => Some(
+            name.name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&name.name)
+                .to_string(),
+        ),
+        _ => None,
+    };
+    module.items.iter().filter_map(alias).collect()
+}
+
 impl Checker<'_> {
-    /// Whether `e` is `globalThis` (not shadowed).
+    /// Whether `e` is `globalThis` (not shadowed), or a constant that is it.
     pub(crate) fn is_global_this(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
-        matches!(&e.kind, ast::ExprKind::Ident(id) if id.name == "globalThis")
-            && self.lookup(ctx, "globalThis").is_none()
+        let ast::ExprKind::Ident(id) = &e.kind else {
+            return false;
+        };
+        if id.name == "globalThis" {
+            return self.lookup(ctx, "globalThis").is_none();
+        }
+        // (`const g = globalThis;`.)
+        self.is_global_name(&id.name)
+            && matches!(self.lookup(ctx, &id.name), Some(Binding::Global { id, .. })
+                if self.global_init(id).is_some_and(|e| is_global_ident(plain(e))))
+    }
+
+    /// Whether `name` is `globalThis` or the name of a constant that is it.
+    fn is_global_name(&self, name: &str) -> bool {
+        name == "globalThis" || self.global_aliases.iter().any(|a| a == name)
     }
 
     /// `globalThis.x...` (a member, call, index or optional chain whose
     /// innermost object is `globalThis.x`): the same expression with `x`
-    /// in its place, when `x` is not shadowed by a local variable.
-    pub(crate) fn strip_global_this(&mut self, ctx: &FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
-        fn at_root(e: &ast::Expr) -> bool {
+    /// in its place, when `x` is not shadowed by a local variable; a
+    /// property programs add (`globalThis.mine = 1`) is one of an object of
+    /// the prelude's (as is `(globalThis as any).x` where there is no global
+    /// `x`). `written`: the expression is assigned to or deleted.
+    pub(crate) fn strip_global_this(
+        &mut self,
+        ctx: &FnCtx,
+        e: &ast::Expr,
+        written: bool,
+    ) -> Option<ast::Expr> {
+        type IsGlobal<'a> = &'a dyn Fn(&str) -> bool;
+        fn at_root(e: &ast::Expr, is_global: IsGlobal) -> bool {
             matches!(&e.kind, ast::ExprKind::Member { object, .. }
-                if matches!(&object.kind, ast::ExprKind::Ident(id) if id.name == "globalThis"))
+                if matches!(&plain(object).kind, ast::ExprKind::Ident(id) if is_global(&id.name)))
         }
-        fn root(e: &mut ast::Expr) -> Option<&mut ast::Expr> {
-            if at_root(e) {
+        fn root<'e>(e: &'e mut ast::Expr, is_global: IsGlobal) -> Option<&'e mut ast::Expr> {
+            if at_root(e, is_global) {
                 return Some(e);
             }
             match &mut e.kind {
                 ast::ExprKind::Member { object, .. } | ast::ExprKind::Index { object, .. } => {
-                    root(object)
+                    root(object, is_global)
                 }
-                ast::ExprKind::Call { callee, .. } => root(callee),
-                ast::ExprKind::Chain(inner) => root(inner),
+                ast::ExprKind::Call { callee, .. } => root(callee, is_global),
+                ast::ExprKind::Chain(inner) => root(inner, is_global),
                 _ => None,
             }
         }
+        let is_global = |name: &str| self.is_global_name(name);
+        let whole = at_root(e, &is_global);
         // A cheap test first: only chains are rewritten.
         if !matches!(
             e.kind,
@@ -57,14 +118,14 @@ impl Checker<'_> {
             return None;
         }
         let mut out = e.clone();
-        let r = root(&mut out)?;
+        let r = root(&mut out, &is_global)?;
         let ast::ExprKind::Member {
             object, property, ..
         } = &r.kind
         else {
             return None;
         };
-        if !self.is_global_this(ctx, object) {
+        if !self.is_global_this(ctx, plain(object)) {
             return None;
         }
         let local = ctx.scopes.iter().any(|s| s.contains_key(&property.name));
@@ -79,8 +140,43 @@ impl Checker<'_> {
             );
             return None;
         }
+        if self.module_get(&property.name).is_none() {
+            let added = ast::Ident::prelude("__globalObject", object.span);
+            let name = property.name.clone();
+            r.kind = member(&name_expr(&added.name, object.span), &name, r.span).kind;
+            // (Of its declared type but where it is written.)
+            if let Some(ty) = self.global_var(&name).filter(|_| !(whole && written)) {
+                let expr = Box::new(r.clone());
+                r.kind = ast::ExprKind::As { expr, ty };
+            }
+            return Some(out);
+        }
         r.kind = ast::ExprKind::Ident(property.clone());
         Some(out)
+    }
+
+    /// The type of the variable `name` that `declare global` declares.
+    fn global_var(&mut self, name: &str) -> Option<ast::TypeExpr> {
+        let module = self.module;
+        let (_, ty, ns) = module.global.vars.iter().find(|(n, ..)| n == name)?;
+        let (ty, span) = (self.with_ns(ns.clone(), |c| c.resolve_type(ty)), ty.span());
+        Some(ast::TypeExpr::Internal(ty.to_raw(), span))
+    }
+
+    /// `x` declared by `declare global`, not found otherwise: as
+    /// `globalThis.x`, of its type but where it is `written`.
+    pub(crate) fn global_var_named(&mut self, id: &ast::Ident, written: bool) -> Option<ast::Expr> {
+        let ty = self.global_var(&id.name)?;
+        let object = ast::Ident::prelude("__globalObject", id.span);
+        let e = member(&name_expr(&object.name, id.span), &id.name, id.span);
+        if written {
+            return Some(e);
+        }
+        let expr = Box::new(e);
+        Some(ast::Expr {
+            kind: ast::ExprKind::As { expr, ty },
+            span: id.span,
+        })
     }
 
     /// `Symbol.for(key)` (the qualified name `Symbol.for` of the prelude's
@@ -251,11 +347,13 @@ impl Checker<'_> {
         // (Warnings about dynamic paths do not count; interfaces opened by
         // the trial conversion stay closed.)
         let opened = self.opened_ifaces.len();
+        self.probing += 1;
         let (_, diags) = crate::prof("can_coerce_to", || {
             self.speculate(|c| {
                 c.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to)
             })
         });
+        self.probing -= 1;
         self.opened_ifaces.truncate(opened);
         let ok = !diags
             .iter()
@@ -318,7 +416,20 @@ impl Checker<'_> {
                         })
                         .collect(),
                 ),
-                hir::TyKind::Array(elem) => hir::TypeDesc::Array {
+                hir::TyKind::Literal(base, values) if base == Ty::F64 => hir::TypeDesc::NumIn(
+                    values
+                        .into_iter()
+                        .filter_map(|v| match v {
+                            hir::Lit::Num(bits) => Some(bits),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                hir::TyKind::Literal(_, values) => match values[..] {
+                    [hir::Lit::Bool(b)] => hir::TypeDesc::BoolIs(b),
+                    _ => hir::TypeDesc::Value(Ty::Bool),
+                },
+                hir::TyKind::Array(elem) | hir::TyKind::ReadonlyArray(elem) => hir::TypeDesc::Array {
                     elem: self.type_desc(elem),
                     elem_ty: elem,
                 },
@@ -329,7 +440,7 @@ impl Checker<'_> {
                 hir::TyKind::Union(members) => {
                     hir::TypeDesc::Union(members.into_iter().map(|m| self.type_desc(m)).collect())
                 }
-                hir::TyKind::Object(_) | hir::TyKind::Interface(_) => {
+                hir::TyKind::Object(..) | hir::TyKind::Interface(_) => {
                     match self.members_of(ty) {
                         None => other("its members are not known".into()),
                         Some(members) => {
@@ -353,12 +464,13 @@ impl Checker<'_> {
                                     .iter()
                                     .map(|(name, fty, _)| (name.clone(), self.type_desc(*fty)))
                                     .collect();
-                                let shape = Ty::object(
+                                let shape = ty.object_like(
                                     all.iter().map(|(n, t, _)| (n.clone(), *t)).collect(),
                                 );
                                 let order: Vec<String> = all.iter().map(|f| f.0.clone()).collect();
                                 let class = self.shape_class(shape, &order);
                                 hir::TypeDesc::Object {
+                                    others: members.index.map(|t| self.type_desc(t)),
                                     class: hir::ClassId(class as u32),
                                     fields,
                                 }
@@ -367,7 +479,7 @@ impl Checker<'_> {
                     }
                 }
                 _ => other(
-                    "only numbers, booleans, strings, string literal types, arrays, records, object types, interfaces and their unions are described".into(),
+                    "only numbers, booleans, strings, their literal types, arrays, records, object types, interfaces and their unions are described".into(),
                 ),
             }
         };
@@ -390,15 +502,13 @@ impl Checker<'_> {
         let ex = |kind| ast::Expr { kind, span };
         let elem = match type_args.first() {
             Some(t) => self.resolve_type(t),
-            None => match expected.and_then(|t| t.non_null().elem()) {
-                Some(t) => t,
-                None => {
-                    self.error(
-                        codes::CANNOT_INFER,
-                        "cannot infer the element type of `new Array`",
-                        span,
-                    );
-                    return self.failed_call(ctx, args, span);
+            // (`any`, as in TypeScript; the elements given have theirs.)
+            None => match (expected.and_then(|t| t.non_null().elem()), args) {
+                (Some(t), _) => t,
+                (None, [] | [_]) => Ty::Any,
+                (None, items) => {
+                    let literal = ex(ast::ExprKind::Array(items.to_vec()));
+                    return self.check_expr(ctx, &literal, None);
                 }
             },
         };
@@ -416,7 +526,7 @@ impl Checker<'_> {
                         mk(ExprKind::Const(Const::Undefined), t, span)
                     }
                     t if t.is_numeric() => self.literal(0.0, true, Some(t), span),
-                    Ty::Unknown => mk(ExprKind::Const(Const::Undefined), Ty::Unknown, span),
+                    Ty::Unknown | Ty::Any => mk(ExprKind::Const(Const::Undefined), elem, span),
                     // Elements that may be `undefined` (or `null`): that value.
                     t if t.has_member(Ty::Undefined) => {
                         mk(ExprKind::Const(Const::Undefined), t, span)
@@ -480,19 +590,31 @@ impl Checker<'_> {
         else {
             return None;
         };
+        if property.name != "fill" {
+            return None;
+        }
+        // (`Array(n)` is `new Array(n)`.)
+        let called = match &object.kind {
+            ast::ExprKind::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } => self.called_class(ctx, callee, type_args, args),
+            _ => None,
+        };
         let ast::ExprKind::New {
             class,
             type_args,
             args: new_args,
-        } = &object.kind
+        } = &called.as_ref().unwrap_or(object).kind
         else {
             return None;
         };
         let [n] = new_args.as_slice() else {
             return None;
         };
-        if property.name != "fill"
-            || class.name != "Array"
+        if class.name != "Array"
             || !matches!(
                 self.lookup(ctx, "Array"),
                 None | Some(crate::Binding::Namespace(_))

@@ -1,0 +1,8 @@
+console.log: function function function
+console.log: function function function true true true
+console.log: 4
+console.log: [ 's', 's' ]
+console.log: [ [ 1, 1 ], [ 2, 2 ] ] 1
+console.log: [ 1, true ]
+console.log: has g
+console.log: function function true

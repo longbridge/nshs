@@ -159,6 +159,30 @@ function __regexAdvance(s: string, i: number, unicode: boolean): number {
  * ```
  */
 class RegExp {
+  /** `text` as a pattern matching itself. */
+  static escape(text: string): string {
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      const c = text.charCodeAt(i);
+      const letter = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+      if (letter && i === 0) {
+        out += "\\x" + c.toString(16);
+      } else if ("^$\\.*+?()[]{}|/".includes(ch)) {
+        out += "\\" + ch;
+      } else if (",-=<>#&!%:;@~'`\"".includes(ch)) {
+        out += "\\x" + c.toString(16);
+      } else if (c >= 9 && c <= 13) {
+        out += "\\" + "tnvfr".charAt(c - 9);
+      } else if (c === 32) {
+        out += "\\x20";
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
   /** Escaped pattern source string (or `"(?:)"` for an empty pattern). */
   readonly source: string;
   /** Canonical alphabetically sorted string of enabled flag characters. */
@@ -647,8 +671,8 @@ class RegExp {
     return out;
   }
 
-  // `s.replace(re, f)` with a callback of 1 to 6 parameters (the checker
-  // picks the one for the callback): the match, then the other arguments
+  // `s.replace(re, f)` with a callback of 1 to 6 parameters, or more (the
+  // checker picks the one for the callback): the match, then the other arguments
   // (groups, the position, the text, the named groups) as `any`.
 
   static __strReplace1(s: string, re: RegExp, all: boolean, f: (m: string) => string): string {
@@ -658,7 +682,7 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: unknown) => string,
+    f: (m: string, p1: any) => string,
   ): string {
     return re.__replaceWith(s, (m: string, a: unknown[]): string => f(m, __regexArg(a, 0)), all);
   }
@@ -666,7 +690,7 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: unknown, p2: unknown) => string,
+    f: (m: string, p1: any, p2: any) => string,
   ): string {
     return re.__replaceWith(
       s,
@@ -678,7 +702,7 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: unknown, p2: unknown, p3: unknown) => string,
+    f: (m: string, p1: any, p2: any, p3: any) => string,
   ): string {
     return re.__replaceWith(
       s,
@@ -690,7 +714,7 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: unknown, p2: unknown, p3: unknown, p4: unknown) => string,
+    f: (m: string, p1: any, p2: any, p3: any, p4: any) => string,
   ): string {
     return re.__replaceWith(
       s,
@@ -703,7 +727,7 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: unknown, p2: unknown, p3: unknown, p4: unknown, p5: unknown) => string,
+    f: (m: string, p1: any, p2: any, p3: any, p4: any, p5: any) => string,
   ): string {
     return re.__replaceWith(
       s,
@@ -718,6 +742,15 @@ class RegExp {
         ),
       all,
     );
+  }
+  /** With a rest parameter, or more parameters. */
+  static __strReplaceAll(
+    s: string,
+    re: RegExp,
+    all: boolean,
+    f: (m: string, ...args: any[]) => string,
+  ): string {
+    return re.__replaceWith(s, (m: string, a: unknown[]): string => f(m, ...a), all);
   }
 }
 

@@ -37,6 +37,16 @@ fn changes(e: &Expr) -> Option<bool> {
     }
 }
 
+/// Whether `e` makes an object each time it is evaluated (`{ … }`, `[…]`).
+pub(super) fn makes_object(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Object(_) | ExprKind::ObjectComputed(_) | ExprKind::Array(_) => true,
+        ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => makes_object(expr),
+        ExprKind::Cond { then, else_, .. } => makes_object(then) && makes_object(else_),
+        _ => false,
+    }
+}
+
 struct FindDynamic(bool);
 
 pub(super) fn is_function(e: &Expr) -> bool {

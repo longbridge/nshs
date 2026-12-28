@@ -1,0 +1,5 @@
+console.log: [ 5, 2, '4.0', 3, 8, [ 12 ], 6, 6, [ 1, 2 ] ] [ 6, 2, '4.0', 3, 9, [ 13 ], 7, 6, [ 1, 2 ] ]
+console.log: p 5
+console.log: p 6
+console.log: k1 6
+console.log: k1 7

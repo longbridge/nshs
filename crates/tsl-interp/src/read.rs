@@ -5,11 +5,17 @@
 use std::borrow::Cow;
 
 use tsl_bytecode::Program;
-use tsl_diagnostics::names::is_hidden_field;
+use tsl_diagnostics::names::{is_hidden_field, is_symbol};
 use tsl_mir::{ClassKind, ElemKind};
-use tsl_runtime::{array_get, array_len, array_prim, str_ref, Heap, Raw, ValueKind, PRIM_REF};
+use tsl_runtime::{
+    array_get, array_index, array_len, array_prim, sort_index_names, str_ref, Heap, Raw, ValueKind,
+    PRIM_REF,
+};
 
-use crate::fields::field;
+use crate::{
+    fields::field,
+    own::{each_own_field, is_undefined},
+};
 
 /// What [`own_fields`] found `raw` to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +48,7 @@ pub(crate) fn elem_of_prim(tag: u8) -> ElemKind {
 /// # Safety
 ///
 /// `raw` must be a live object with such a field.
-unsafe fn read(raw: Raw, off: u32, elem: ElemKind) -> Raw {
+pub(crate) unsafe fn read(raw: Raw, off: u32, elem: ElemKind) -> Raw {
     let off = off as u16;
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -57,8 +63,19 @@ unsafe fn read(raw: Raw, off: u32, elem: ElemKind) -> Raw {
     }
 }
 
-/// Visits the own enumerable data properties of object `raw` in order
-/// (those of its class that are `undefined` are left out: an optional
+/// The `count` 8-byte words of `raw` from `off` on.
+///
+/// # Safety
+///
+/// `raw` must be a live object of a class with fields up to the last of
+/// them, and not change while they are used.
+pub(crate) unsafe fn words<'a>(raw: Raw, off: u32, count: usize) -> &'a [u64] {
+    // SAFETY: guaranteed by the caller; objects are 8-byte aligned.
+    unsafe { std::slice::from_raw_parts((raw as *const u8).add(off as usize).cast(), count) }
+}
+
+/// Visits the own enumerable data properties of object `raw` with names in
+/// order (those of its class that are `undefined` are left out: an optional
 /// property an object literal omits is one).
 ///
 /// # Safety
@@ -71,6 +88,12 @@ pub(crate) unsafe fn own_fields(
     raw: Raw,
     f: &mut dyn FnMut(&str, ElemKind, Raw),
 ) -> Own {
+    // (None whose key is a symbol.)
+    let f = &mut |name: &str, elem, v| {
+        if !is_symbol(name) {
+            f(name, elem, v);
+        }
+    };
     // SAFETY: guaranteed by the caller; the offsets are of its class.
     unsafe {
         if heap.is_dyn(raw) {
@@ -80,12 +103,13 @@ pub(crate) unsafe fn own_fields(
         if heap.is_dict(raw) {
             let (keys, values) = tsl_runtime::dict_entries(raw);
             let elem = elem_of_prim(tsl_runtime::dict_value_prim(raw));
-            for i in 0..array_len(keys) as i64 {
-                // (The place of a deleted entry: 0.)
-                let k = array_get(keys, i).unwrap_or(0);
-                if k != 0 {
-                    f(&str_ref(k), elem, array_get(values, i).unwrap_or(0));
-                }
+            // (The place of a deleted entry: 0.)
+            let mut live: Vec<(i64, Raw)> = (0..array_len(keys) as i64)
+                .filter_map(|i| Some((i, array_get(keys, i).filter(|&k| k != 0)?)))
+                .collect();
+            sort_index_names(&mut live, |&(_, k)| array_index(&str_ref(k)));
+            for (i, k) in live {
+                f(&str_ref(k), elem, array_get(values, i).unwrap_or(0));
             }
             return Own::Object;
         }
@@ -119,8 +143,6 @@ pub(crate) unsafe fn own_fields(
                     }
                 }
             }
-            // No own enumerable properties.
-            ClassKind::RegExp | ClassKind::ArrayBuffer | ClassKind::DataView => {}
             // A tuple (type `[A, B]`, fields `0`, `1`, ...).
             ClassKind::Tuple => {
                 let mut items: Vec<_> = class
@@ -134,31 +156,43 @@ pub(crate) unsafe fn own_fields(
                 }
                 return Own::Tuple;
             }
-            _ => {
-                for (name, off, elem, _) in &class.fields {
-                    let v = read(raw, *off, *elem);
-                    // (Most of an object whose type has many optional
-                    // properties; then ES private fields and hidden method
-                    // fields.)
-                    let absent = match elem {
-                        ElemKind::F64 => v == tsl_runtime::UNDEFINED_F64,
-                        e => e.is_ref() && v == tsl_runtime::UNDEFINED,
-                    };
-                    if !absent && !is_hidden_field(name) {
-                        f(name, *elem, v);
-                    }
-                }
-            }
+            _ => {}
         }
+        // (None of a built-in class.)
+        let each_field = |f: &mut dyn FnMut(&str, ElemKind, Raw)| {
+            if matches!(
+                class.kind,
+                ClassKind::TypedArray(_)
+                    | ClassKind::RegExp
+                    | ClassKind::ArrayBuffer
+                    | ClassKind::DataView
+            ) {
+                return;
+            }
+            each_own_field(heap, class, raw, &mut |(name, _, elem, _), v| {
+                // (Neither ES private fields nor hidden method fields.)
+                if !is_undefined(*elem, v) && !is_hidden_field(name) {
+                    f(name, *elem, v);
+                }
+            });
+        };
+        let Some(area) = heap.ext_area(raw) else {
+            each_field(f);
+            return Own::Object;
+        };
         // Then the enumerable data properties of its dynamic area (design
         // doc 11.17: `const o: any = {}; o.k = v`), in the order they were
         // added.
-        if let Some(d) = heap.ext_area(raw) {
-            heap.each_dyn_data(d, &mut |name, v| {
-                if !class.fields.iter().any(|f| f.0 == name) {
-                    f(name, ElemKind::Ref, v);
-                }
-            });
+        let mut props: Vec<(String, ElemKind, Raw)> = Vec::new();
+        each_field(&mut |name, elem, v| props.push((name.to_string(), elem, v)));
+        heap.each_dyn_data(area, &mut |name, v| {
+            if !class.fields.iter().any(|f| f.0 == name) {
+                props.push((name.to_string(), ElemKind::Ref, v));
+            }
+        });
+        sort_index_names(&mut props, |p| array_index(&p.0));
+        for (name, elem, v) in props {
+            f(&name, elem, v);
         }
         Own::Object
     }
@@ -276,6 +310,93 @@ impl<'a> ValueRef<'a> {
                 }
             }
         }
+    }
+
+    /// Whether it is a function or a class.
+    pub fn is_function(&self) -> bool {
+        self.view() == ValueView::Other
+            && !self.class().is_some_and(|c| c.kind == ClassKind::BigInt)
+    }
+
+    /// The name of the class it is an instance of (as
+    /// `value.constructor.name`; for an object literal's, no useful one).
+    pub fn class_name(&self) -> Option<&'a str> {
+        self.class()
+            .filter(|c| c.kind != ClassKind::ClassValue)
+            .map(|c| crate::inspect::display_name(&c.name))
+    }
+
+    /// Whether it is an instance of the class named `name` or of one
+    /// extending it.
+    pub fn is_instance(&self, name: &str) -> bool {
+        self.classes().any(|c| {
+            c.kind != ClassKind::ClassValue && crate::inspect::display_name(&c.name) == name
+        })
+    }
+
+    /// Its class and those it extends.
+    fn classes(&self) -> impl Iterator<Item = &'a tsl_bytecode::Class> {
+        let classes = &self.prog.classes;
+        std::iter::successors(self.class(), move |c| {
+            c.parent.map(|parent| &classes[parent as usize])
+        })
+    }
+
+    /// Whether it is an instance of `Error` or a class extending it.
+    pub fn is_error(&self) -> bool {
+        let classes = &self.prog.classes;
+        let Some(error) = self
+            .prog
+            .errors
+            .as_ref()
+            .map(|e| &classes[e.error as usize])
+        else {
+            return false;
+        };
+        std::iter::successors(self.class(), |c| Some(&classes[c.parent? as usize]))
+            .any(|c| std::ptr::eq(c, error))
+    }
+
+    /// The time a `Date` stands for, in milliseconds since the Unix epoch.
+    pub fn date(&self) -> Option<f64> {
+        if self.class_name() != Some("Date") {
+            return None;
+        }
+        match self.field("t")?.view() {
+            ValueView::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The bytes of an `ArrayBuffer`, a typed array or a `DataView`.
+    pub fn bytes(&self) -> Option<&'a [u8]> {
+        // (A class extending one has its fields, `Buffer`.)
+        let view = self.classes().find_map(|class| match class.kind {
+            ClassKind::ArrayBuffer => Some(false),
+            ClassKind::TypedArray(_) | ClassKind::DataView => Some(true),
+            _ => None,
+        })?;
+        let number = |name| match self.field(name)?.view() {
+            ValueView::Number(n) => Some(n as usize),
+            _ => None,
+        };
+        let raw = self.field("__bytes")?.object();
+        // SAFETY: the bytes of a live buffer, an array of `u8` (whose
+        // elements follow the header of its storage).
+        let all = unsafe {
+            match array_len(raw) as usize {
+                0 => &[][..],
+                len => {
+                    let data = *((raw as *const u8).add(8) as *const *const u8);
+                    std::slice::from_raw_parts(data.add(8), len)
+                }
+            }
+        };
+        if !view {
+            return Some(all);
+        }
+        let at = number("__offset")?;
+        all.get(at..at + number("byteLength")?)
     }
 
     /// The length of an array or a tuple, else 0.

@@ -178,7 +178,7 @@ pub(super) unsafe extern "C" fn call_virtual(
         let e = env(ctx);
         let args = std::slice::from_raw_parts(args, n as usize);
         let class = type_id_of(args[0]) - e.vm.first_class;
-        let callee = e.vm.prog.classes[class as usize].vtable[slot as usize];
+        let callee = e.vm.prog.dispatch.vtable(class, slot);
         call_func(ctx, callee, args)
     }
 }
@@ -196,7 +196,7 @@ pub(super) unsafe extern "C" fn call_iface(
         let Some(t) = itable(&e.vm.prog, e.heap, args[0], e.vm.first_class, iface as u16) else {
             return call_iface_dyn(ctx, iface, method, args);
         };
-        let callee = t.methods[method as usize];
+        let callee = t.method(method as usize);
         call_func(ctx, callee, args)
     }
 }
@@ -216,7 +216,7 @@ pub(super) unsafe extern "C" fn new_closure(
 ) -> u64 {
     unsafe {
         let e = env(ctx);
-        let ty = e.vm.closure_types[func as usize].expect("closure function");
+        let ty = tsl_runtime::GcTypeId(e.vm.closure_types[func as usize]);
         let obj = e.heap.alloc_object_aux(ty, 8 + 8 * n, func);
         for (k, &v) in std::slice::from_raw_parts(caps, n as usize)
             .iter()

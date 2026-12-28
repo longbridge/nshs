@@ -16,9 +16,12 @@ use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 use tsl_syntax::ast;
 
 use crate::{
-    class::MethodInfo,
+    class::{GenericMethod, MethodInfo},
+    defaults::Given,
     destructure::{e, ident, member, name_expr},
+    generics::GenericSig,
     hir_build::{error_expr, mk, seq},
+    overriding::MethodRef,
     synth::{return_call, Params},
     Binding, Checker, FnCtx,
 };
@@ -33,8 +36,8 @@ pub(crate) enum Write<'e> {
     Update { increment: bool, prefix: bool },
 }
 
-/// Bound-method adapters, by class and method name.
-pub(crate) type BoundMethods = HashMap<(usize, String), FuncId>;
+/// Bound-method adapters, by class, method name and type arguments.
+pub(crate) type BoundMethods = HashMap<(usize, String, Option<Vec<Ty>>), FuncId>;
 
 impl Checker<'_> {
     /// Whether `class` reads `name` through an accessor (it has a getter or
@@ -64,7 +67,8 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let id = ident(&name, property.span);
-        self.instance_call(ctx, obj, class, &id, &[], span)
+        let e = self.instance_call(ctx, obj, class, &id, &[], span);
+        self.as_receiver(class, class, &name, e)
     }
 
     /// A new constant temporary holding `value`, declared in the current
@@ -107,7 +111,7 @@ impl Checker<'_> {
         else {
             return None;
         };
-        if !self.accessor_names.contains(&property.name) {
+        if !self.accessors.any(&property.name) {
             return None;
         }
         let mut stmts = Vec::new();
@@ -141,6 +145,14 @@ impl Checker<'_> {
                     span,
                 ));
             }
+        }
+        // `super.x = v`: the base class's setter, called on `this`.
+        if matches!(object.kind, ast::ExprKind::Super) {
+            let parent = self.super_object(ctx, span)?.0;
+            let set = self.classes[parent].method(&setter(&property.name));
+            let param = set.map(|m| self.funcs[m.func.0 as usize].params[0]);
+            let recv = (**object).clone();
+            return Some(self.write_accessor(ctx, recv, property, param, write, stmts, span));
         }
         // An instance accessor: the receiver's type is needed first. Paths
         // (`a.b.c`) are typed without evaluating them; anything else goes to
@@ -272,7 +284,15 @@ impl Checker<'_> {
                 (new, (!prefix).then_some(old))
             }
         };
-        let value = self.check_expr_coerce(ctx, &new, param);
+        let value = self.check_expr_for(ctx, &new, param);
+        let nullish = [Ty::Null, Ty::Undefined].into_iter();
+        let not_given = Ty::union(nullish.filter(|&t| !value.ty.has_member(t)));
+        let mut value = self.coerce_value(ctx, value, param);
+        // (As it is known to be after the assignment, as in TypeScript.)
+        let known = param.without(not_given);
+        if known != param && known != Ty::Never {
+            value = self.narrow_expr(value, known);
+        }
         let value = self.bind_temp(ctx, value, &mut stmts);
         let builtin = property.name == "length"
             && self
@@ -313,17 +333,17 @@ impl Checker<'_> {
         &mut self,
         obj: hir::Expr,
         class: usize,
-        m: &MethodInfo,
+        m: MethodRef,
         span: Span,
     ) -> hir::Expr {
         let ret = self.method_ret(m.func, span);
-        let params = self.funcs[m.func.0 as usize].params.clone();
-        let fty = Ty::func(params, ret);
-        let key = (class, m.name.clone());
+        let (params, given) = self.value_params(m.func);
+        let (fty, tuple) = Self::value_type(params, ret, self.func_shape(m.func).rest);
+        let key = (class, m.name.to_string(), m.type_args.map(<[Ty]>::to_vec));
         let w = match self.bound_methods.get(&key) {
             Some(&w) => w,
             None => {
-                let w = self.bound_adapter(class, m, fty, span);
+                let w = self.bound_adapter(class, m, given, (fty, tuple), span);
                 self.bound_methods.insert(key, w);
                 w
             }
@@ -338,23 +358,105 @@ impl Checker<'_> {
         )
     }
 
+    /// `o.method` without a call for generic method `g`: of the type
+    /// arguments the function type expected gives (of their constraints, or
+    /// `unknown`, where it gives none: `typeof p.then`).
+    pub(crate) fn generic_method_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: usize,
+        g: &GenericMethod,
+        span: Span,
+    ) -> hir::Expr {
+        let expected = self.call_expected.filter(|e| e.0 == span).map(|e| e.1);
+        let m = &self.class_decl(g.owner).methods[g.mi];
+        self.check_access(ctx, g.access, g.owner, &m.name.name, span);
+        // (A generic function: the object itself, until it is converted.)
+        let is_function = |t: Ty| t.non_null().signature().is_some();
+        if g.name == ast::CALL_METHOD && !expected.is_some_and(is_function) {
+            return obj;
+        }
+        self.generic_method_of(obj, (class, g), Err(expected), span)
+    }
+
+    /// [`Self::generic_method_value`] of method `g` of `class`, of the type
+    /// arguments given, or those the function type expected gives.
+    pub(crate) fn generic_method_of(
+        &mut self,
+        obj: hir::Expr,
+        (class, g): (usize, &GenericMethod),
+        type_args: Result<Vec<Ty>, Option<Ty>>,
+        span: Span,
+    ) -> hir::Expr {
+        let m = &self.class_decl(g.owner).methods[g.mi];
+        let sig = GenericSig {
+            type_params: &m.type_params,
+            params: &m.params,
+            ret: m.ret.as_ref(),
+            outer: self.classes[g.owner].type_args.clone(),
+            ns: self.class_ns(g.owner),
+        };
+        let tys = match type_args {
+            Ok(tys) => tys,
+            Err(expected) => self.value_type_args(&sig, expected),
+        };
+        let instance = self.instantiate_method(g.owner, g.mi, tys.clone(), span);
+        let slot = self.generic_slot(class, &g.name, &tys);
+        let func = self.classes[class].vtable.get(slot as usize).copied();
+        let (Some(_), Some(func)) = (instance, func) else {
+            return error_expr(span);
+        };
+        let method = MethodRef {
+            name: &g.name,
+            type_args: Some(&tys),
+            slot,
+            func,
+        };
+        self.bound_method(obj, class, method, span)
+    }
+
+    /// `super.method` without a call: a closure capturing `this` that calls
+    /// the base class's method itself.
+    pub(crate) fn super_method_value(
+        &mut self,
+        this: hir::Expr,
+        m: &MethodInfo,
+        span: Span,
+    ) -> hir::Expr {
+        let ret = self.method_ret(m.func, span);
+        let (params, given) = self.value_params(m.func);
+        let (fty, tuple) = Self::value_type(params, ret, self.func_shape(m.func).rest);
+        let params = Params::closure(fty, span);
+        let mut args = vec![params.captured(this.ty)];
+        args.extend(self.with_tuple(params.args(), tuple, span));
+        let func = self.given_callee(m.func, given);
+        let body = return_call(mk(ExprKind::Call { func, args }, ret, span), ret);
+        self.build_closure(&format!("<super.{}>", m.name), params, this, body)
+    }
+
     /// The function of closures of type `fty` that call method `m` of the
-    /// object of `class` they capture.
-    pub(crate) fn bound_adapter(
+    /// object of `class` they capture, passing `given`.
+    fn bound_adapter(
         &mut self,
         class: usize,
-        m: &MethodInfo,
-        fty: Ty,
+        method: MethodRef,
+        given: Given,
+        (fty, tuple): (Ty, Option<Ty>),
         span: Span,
     ) -> FuncId {
         let (_, ret) = fty.signature().expect("a function type");
         let recv_ty = self.classes[class].ty;
         let params = Params::closure(fty, span);
         let mut args = vec![params.captured(recv_ty)];
-        args.extend(params.args());
-        let kind = ExprKind::CallVirtual { slot: m.slot, args };
+        args.extend(self.with_tuple(params.args(), tuple, span));
+        let (name, func) = (method.name.to_string(), method.func);
+        let callee = self.given_callee(func, given);
+        let kind = self.virtual_call(class, method, callee, args);
         let body = return_call(mk(kind, ret, span), ret);
-        let name = format!("<bound {}.{}>", self.classes[class].name, m.name);
-        self.build_func(name, params, ret, body, &[recv_ty])
+        let shown = format!("<bound {}.{name}>", self.classes[class].name);
+        let w = self.build_func(shown, params, ret, body, &[recv_ty]);
+        self.note_function_value(w, func, &name);
+        w
     }
 }

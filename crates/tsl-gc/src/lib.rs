@@ -8,7 +8,7 @@
 //!   two loads.
 //! * A **span** is a run of [`PAGE_SIZE`] pages holding objects of a single
 //!   size class, or one large object. Spans are either *scan* (their objects
-//!   contain pointers) or *noscan* (the collector never looks inside them).
+//!   may contain pointers) or *noscan* (the collector never looks inside them).
 //! * Allocation and mark bits live in per-span side bitmaps, not in object
 //!   headers.
 //!
@@ -28,8 +28,12 @@ use std::{alloc::Layout, ptr::NonNull};
 
 pub use size_class::{class_of, CLASS_SIZES, MAX_SMALL};
 
-pub const PAGE_SIZE: usize = 8 << 10;
-pub const ARENA_SIZE: usize = 1 << 20;
+/// `log2` of [`PAGE_SIZE`].
+pub const PAGE_SHIFT: u32 = 12;
+/// Small, as most programs have a few objects of each of many sizes: what a
+/// page does not hold is wasted.
+pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+pub const ARENA_SIZE: usize = 512 << 10;
 const PAGES_PER_ARENA: usize = ARENA_SIZE / PAGE_SIZE;
 const NO_SPAN: u32 = u32::MAX;
 
@@ -60,6 +64,84 @@ pub enum Trace {
     Slots { start: u32 },
 }
 
+/// The registered types. A program has tens of thousands, most of them traced
+/// like many others.
+#[derive(Default)]
+struct Types {
+    /// By type, its [`Trace`]: 0 for no pointers, `start << 1 | 1` for slots,
+    /// or `at << 1` for fields at the offsets that start at `offsets[at]`.
+    traces: Vec<u32>,
+    /// Lists of offsets, each after its length (and one item that is of
+    /// none).
+    offsets: Vec<u32>,
+    /// Finalizers, by type (none for those it is too short for).
+    finalizers: Vec<Option<Finalizer>>,
+}
+
+/// A [`Trace`] of [`Types`].
+enum Pointers<'a> {
+    None,
+    Fields(&'a [u32]),
+    Slots(usize),
+}
+
+impl Types {
+    fn len(&self) -> u32 {
+        self.traces.len() as u32
+    }
+
+    /// The trace of fields at `offsets`, for `traces`.
+    fn fields(&mut self, offsets: &[u32]) -> u32 {
+        if offsets.is_empty() {
+            return 0;
+        }
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let at = self.offsets.len() as u32;
+        self.offsets.push(offsets.len() as u32);
+        self.offsets.extend_from_slice(offsets);
+        at << 1
+    }
+
+    fn truncate(&mut self, n: u32) {
+        let forgotten = self.traces.drain(n as usize..);
+        // (Types have the offsets registered with them.)
+        let fields = forgotten.filter(|t| *t != 0 && t & 1 == 0);
+        if let Some(first) = fields.min() {
+            self.offsets.truncate((first >> 1) as usize);
+        }
+        self.finalizers.truncate(n as usize);
+    }
+
+    fn is_leaf(&self, ty: u32) -> bool {
+        self.traces[ty as usize] == 0
+    }
+
+    fn finalizer(&self, ty: u32) -> Option<Finalizer> {
+        self.finalizers.get(ty as usize).copied().flatten()
+    }
+
+    /// # Safety
+    ///
+    /// `ty` must be registered.
+    #[inline(always)]
+    unsafe fn pointers(&self, ty: u32) -> Pointers<'_> {
+        // SAFETY: guaranteed by the caller, and by how `traces` are made.
+        unsafe {
+            match *self.traces.get_unchecked(ty as usize) {
+                0 => Pointers::None,
+                slots if slots & 1 == 1 => Pointers::Slots((slots >> 1) as usize),
+                fields => {
+                    let at = (fields >> 1) as usize;
+                    let len = *self.offsets.get_unchecked(at) as usize;
+                    Pointers::Fields(self.offsets.get_unchecked(at + 1..at + 1 + len))
+                }
+            }
+        }
+    }
+}
+
 /// Free slots of one size class being allocated by bumping `next` up to
 /// `end` (both 0 when there is no run).
 #[repr(C)]
@@ -69,8 +151,21 @@ pub struct Run {
     pub end: usize,
 }
 
-/// Index of the run for objects of size class `class` in [`Heap::runs_ptr`].
+/// Objects of this size class (over 128 bytes) and larger ones are few in
+/// most programs: those without pointers share the (scan) spans of those
+/// with some, rather than have pages of their own.
+const FIRST_SHARED: usize = 9;
+
+/// Whether an object of size class `class` goes to a scan span, `scan` when
+/// it has pointers.
+fn in_scan_span(class: usize, scan: bool) -> bool {
+    scan || class >= FIRST_SHARED
+}
+
+/// Index of the run for objects of size class `class` in [`Heap::runs_ptr`]
+/// (`scan`: with pointers).
 pub fn run_index(class: usize, scan: bool) -> usize {
+    let scan = in_scan_span(class, scan);
     scan as usize * CLASS_SIZES.len() + class
 }
 
@@ -103,6 +198,39 @@ struct Arena {
     huge: bool,
 }
 
+impl Arena {
+    /// The pages of `mask`, consecutive ones, are used again.
+    fn reuse(&mut self, mask: u128) {
+        if self.scavenged_pages & mask != 0 {
+            self.scavenged_pages &= !mask;
+            let first = mask.trailing_zeros() as usize;
+            // SAFETY: pages of the arena.
+            let at = unsafe { self.base.as_ptr().add(first * PAGE_SIZE) };
+            tsl_mem::used(at, mask.count_ones() as usize * PAGE_SIZE);
+        }
+    }
+
+    /// Lets the system take those of the free pages of `mask` that come at
+    /// least `min` together. (With those next to them it was offered before:
+    /// its own pages may be larger, and it takes whole ones only.)
+    fn scavenge(&mut self, mask: u128, min: usize) {
+        let mut rest = mask & self.free_pages;
+        while rest != 0 {
+            let start = rest.trailing_zeros() as usize;
+            let len = (!(rest >> start)).trailing_zeros() as usize;
+            // (Page 0 is never free.)
+            let run = ((1u128 << len) - 1) << start;
+            rest &= !run;
+            if len >= min && run & !self.scavenged_pages != 0 {
+                // SAFETY: pages of the arena, which are free.
+                let at = unsafe { self.base.as_ptr().add(start * PAGE_SIZE) };
+                tsl_mem::unused(at, len * PAGE_SIZE);
+                self.scavenged_pages |= run;
+            }
+        }
+    }
+}
+
 /// A partially-scanned large pointer-slot array (`Slots`).
 struct ArrayChunk {
     obj: NonNull<ObjHeader>,
@@ -116,8 +244,8 @@ enum SpanKind {
     Large,
 }
 
-/// Maximum bitmap words per span (`PAGE_SIZE / 16 / 64 == 8`, 512 slots).
-const MAX_SPAN_WORDS: usize = 8;
+/// Maximum bitmap words per span (4: 256 slots).
+const MAX_SPAN_WORDS: usize = PAGE_SIZE / 16 / 64;
 
 /// Computes the 24-bit fixed-point reciprocal of `obj_size / 8` so slot index
 /// is `((addr - base) >> 3) * magic >> 24` without hardware division.
@@ -233,6 +361,11 @@ pub struct Config {
     pub gc_percent: u32,
     /// Never collect below this heap size.
     pub min_heap: usize,
+    /// While a program fills a heap of `min_heap` again in no time, the
+    /// size grows, up to this one: many collections of little each take
+    /// longer than they are worth. For a small `min_heap`; nothing where it
+    /// is no larger.
+    pub burst_heap: usize,
     /// Mark incrementally (design doc 4.5, v2): marking is spread over
     /// the allocation slow paths, with a write barrier; only the start
     /// and the end of a cycle stop the program.
@@ -251,12 +384,17 @@ impl Default for Config {
         Self {
             gc_percent: 100,
             min_heap: 4 << 20,
+            burst_heap: 4 << 20,
             incremental: true,
             memory_limit: 0,
             verify: false,
         }
     }
 }
+
+/// Collections that come faster than this are those of a program that
+/// allocates a lot ([`Config::burst_heap`]).
+const BURST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Base work units per incremental step (one step per allocation slow
 /// path, which hands out up to 64 objects). Smaller steps cost
@@ -275,9 +413,10 @@ const ARRAY_CHUNK_SLOTS: usize = 1024;
 /// Number of array pointer slots counted as 1 mark work unit.
 const SLOTS_PER_WORK: usize = 8;
 
-/// Minimum contiguous free pages (8 * 8 KiB = 64 KiB) in a retained arena to
-/// advise unused to the OS.
-const MIN_SCAVENGE_PAGES: usize = 8;
+/// Minimum contiguous free pages (16 * 4 KiB = 64 KiB) in a retained arena to
+/// advise unused to the OS while the program runs ([`Heap::trim`] gives all
+/// back).
+const MIN_SCAVENGE_PAGES: usize = 16;
 
 /// Unswept spans swept at each run refill (besides those swept to find
 /// space), so that sweeping finishes long before the next cycle.
@@ -294,9 +433,7 @@ pub struct Heap {
     partial: [Vec<Vec<u32>>; 2],
     /// The current run per [`run_index`].
     runs: Box<[Run]>,
-    types: Vec<Trace>,
-    /// Finalizer of each type, if any.
-    finalizers: Vec<Option<Finalizer>>,
+    types: Types,
     /// Live objects of types with finalizers.
     finalizable: Vec<NonNull<ObjHeader>>,
     /// Live `WeakRef` cells (16B: header + weak target at offset 8).
@@ -307,6 +444,10 @@ pub struct Heap {
     stats: Stats,
     config: Config,
     threshold: usize,
+    /// [`Config::min_heap`], or more while the program allocates a lot.
+    min_heap: usize,
+    /// When the last collection ended.
+    collected: Option<std::time::Instant>,
     mark_stack: Vec<NonNull<ObjHeader>>,
     /// Partially-scanned large pointer-slot arrays (chunked incremental
     /// marking).
@@ -354,14 +495,14 @@ impl Drop for Heap {
         for obj in std::mem::take(&mut self.finalizable) {
             // SAFETY: the object is still allocated.
             let ty = unsafe { (*obj.as_ptr()).type_id };
-            if let Some(f) = self.finalizers[ty as usize] {
+            if let Some(f) = self.types.finalizer(ty) {
                 // SAFETY: the finalizer belongs to the object's type.
                 unsafe { f(obj) };
             }
         }
         for arena in self.arenas.drain(..) {
             // SAFETY: allocated in `new_arena` with this layout.
-            unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
+            unsafe { tsl_mem::free(arena.base, arena.layout) };
         }
     }
 }
@@ -376,14 +517,15 @@ impl Heap {
             current: [vec![NO_SPAN; n], vec![NO_SPAN; n]],
             partial: [vec![Vec::new(); n], vec![Vec::new(); n]],
             runs: vec![Run::default(); 2 * n].into_boxed_slice(),
-            types: Vec::new(),
-            finalizers: Vec::new(),
+            types: Types::default(),
             finalizable: Vec::new(),
             weak_cells: Vec::new(),
             ephemerons: Vec::new(),
             stats: Stats::default(),
             config,
             threshold: config.min_heap,
+            min_heap: config.min_heap,
+            collected: None,
             mark_stack: Vec::new(),
             mark_chunks: Vec::new(),
             marking: false,
@@ -398,17 +540,92 @@ impl Heap {
     }
 
     pub fn register_type(&mut self, trace: Trace) -> TypeId {
-        self.types.push(trace);
-        self.finalizers.push(None);
-        TypeId(self.types.len() as u32 - 1)
+        let trace = match trace {
+            Trace::Leaf => 0,
+            Trace::Fields(offsets) => self.types.fields(&offsets),
+            Trace::Slots { start } => start << 1 | 1,
+        };
+        self.types.traces.push(trace);
+        TypeId(self.types.len() - 1)
+    }
+
+    /// Registers types of which the fields that are pointers are given as
+    /// `layouts` (their byte offsets from the object start), one for each of
+    /// `types`: the number of its layout. Returns the first (the others
+    /// follow).
+    pub fn register_types<'a>(
+        &mut self,
+        layouts: impl IntoIterator<Item = &'a [u32]>,
+        types: &[u32],
+    ) -> TypeId {
+        let first = self.types.len();
+        let traces: Vec<u32> = (layouts.into_iter())
+            .map(|offsets| self.types.fields(offsets))
+            .collect();
+        let of = types.iter().map(|layout| traces[*layout as usize]);
+        self.types.traces.extend(of);
+        TypeId(first)
     }
 
     /// Registers a type whose objects run `finalizer` when they are
     /// collected or when the heap is dropped.
     pub fn register_finalized_type(&mut self, trace: Trace, finalizer: Finalizer) -> TypeId {
         let ty = self.register_type(trace);
-        self.finalizers[ty.0 as usize] = Some(finalizer);
+        self.types.finalizers.resize(ty.0 as usize + 1, None);
+        self.types.finalizers[ty.0 as usize] = Some(finalizer);
         ty
+    }
+
+    /// Number of registered types.
+    pub fn n_types(&self) -> u32 {
+        self.types.len()
+    }
+
+    /// Whether objects of type `ty` have no pointers.
+    pub fn is_leaf(&self, ty: TypeId) -> bool {
+        self.types.is_leaf(ty.0)
+    }
+
+    /// Forgets the types from number `n` on, whose objects get others next
+    /// ([`Heap::for_each_live`]). They must have no finalizers.
+    pub fn forget_types(&mut self, n: u32) {
+        self.types.truncate(n);
+    }
+
+    /// Calls `f` with the header of every object left by the collection
+    /// ([`Heap::collect`]) just done. A header changed to another type must
+    /// be one traced in the same way.
+    pub fn for_each_live(&mut self, mut f: impl FnMut(NonNull<ObjHeader>)) {
+        self.finish_sweep();
+        self.each_allocated(|addr, _| {
+            f(NonNull::new(addr as *mut ObjHeader).expect("an object"));
+        });
+    }
+
+    /// Calls `f` with the address and the bytes of every allocated object.
+    fn each_allocated(&self, mut f: impl FnMut(usize, usize)) {
+        for span in &self.spans {
+            match span.kind {
+                SpanKind::Free => {}
+                SpanKind::Small => {
+                    let run = self.runs[run_index(span.class as usize, span.scan)];
+                    let size = span.obj_size as usize;
+                    for (w, &bits) in span.alloc.iter().enumerate().take(span.words as usize) {
+                        let mut bits = bits;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let addr = span.base + (w * 64 + bit) * size;
+                            // (The unused tail of the active run holds none.)
+                            if !(run.next..run.end).contains(&addr) {
+                                f(addr, size);
+                            }
+                        }
+                    }
+                }
+                SpanKind::Large => f(span.base, span.n_pages as usize * PAGE_SIZE),
+            }
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -421,46 +638,16 @@ impl Heap {
     /// Walks all currently allocated objects across every active span and
     /// aggregates live object counts and byte footprints by [`TypeId`].
     pub fn dump_by_type(&self) -> Vec<TypeUsage> {
-        let mut counts = vec![0u64; self.types.len()];
-        let mut bytes = vec![0usize; self.types.len()];
-        for span in &self.spans {
-            match span.kind {
-                SpanKind::Free => {}
-                SpanKind::Small => {
-                    let run = self.runs[run_index(span.class as usize, span.scan)];
-                    let base = span.base;
-                    let size = span.obj_size as usize;
-                    let words = span.words as usize;
-                    for (w, &bits_init) in span.alloc.iter().enumerate().take(words) {
-                        let mut bits = bits_init;
-                        while bits != 0 {
-                            let bit = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let addr = base + (w * 64 + bit) * size;
-                            if addr >= run.next && addr < run.end {
-                                continue;
-                            }
-                            // SAFETY: allocated slot outside active unused run
-                            // tail holds an initialized header.
-                            let tid = unsafe { (*(addr as *const ObjHeader)).type_id } as usize;
-                            if tid < counts.len() {
-                                counts[tid] += 1;
-                                bytes[tid] += size;
-                            }
-                        }
-                    }
-                }
-                SpanKind::Large => {
-                    // SAFETY: live large span holds an initialized header at
-                    // `span.base`.
-                    let tid = unsafe { (*(span.base as *const ObjHeader)).type_id } as usize;
-                    if tid < counts.len() {
-                        counts[tid] += 1;
-                        bytes[tid] += span.n_pages as usize * PAGE_SIZE;
-                    }
-                }
+        let mut counts = vec![0u64; self.types.len() as usize];
+        let mut bytes = vec![0usize; self.types.len() as usize];
+        self.each_allocated(|addr, size| {
+            // SAFETY: an allocated object has an initialized header.
+            let tid = unsafe { (*(addr as *const ObjHeader)).type_id } as usize;
+            if tid < counts.len() {
+                counts[tid] += 1;
+                bytes[tid] += size;
             }
-        }
+        });
         let mut out = Vec::new();
         for (i, (&count, &b)) in counts.iter().zip(&bytes).enumerate() {
             if count > 0 {
@@ -478,7 +665,7 @@ impl Heap {
     /// Allocates a 16-byte weak reference cell (`header` + weak `target` at
     /// offset 8). `ty` must be registered with [`Trace::Leaf`].
     pub fn alloc_weak(&mut self, ty: TypeId, target: u64) -> NonNull<ObjHeader> {
-        debug_assert!(matches!(self.types[ty.0 as usize], Trace::Leaf));
+        debug_assert!(self.types.is_leaf(ty.0));
         let obj = self.alloc(ty, HEADER_SIZE + 8, 0);
         // SAFETY: `obj` has 8 bytes after the header.
         unsafe { (obj.as_ptr().cast::<u8>().add(HEADER_SIZE) as *mut u64).write(target) };
@@ -489,7 +676,7 @@ impl Heap {
     /// Allocates a 24-byte ephemeron entry (`header` + weak `key` at offset 8
     /// + `value` at offset 16). `ty` must be registered with [`Trace::Leaf`].
     pub fn alloc_ephemeron(&mut self, ty: TypeId, key: u64, value: u64) -> NonNull<ObjHeader> {
-        debug_assert!(matches!(self.types[ty.0 as usize], Trace::Leaf));
+        debug_assert!(self.types.is_leaf(ty.0));
         let obj = self.alloc(ty, HEADER_SIZE + 16, 0);
         // SAFETY: `obj` has 16 bytes after the header.
         unsafe {
@@ -529,7 +716,7 @@ impl Heap {
     /// Allocates a zeroed object of `size` bytes (header included).
     pub fn alloc(&mut self, ty: TypeId, size: usize, aux: u32) -> NonNull<ObjHeader> {
         assert!(size >= HEADER_SIZE);
-        let scan = !matches!(self.types[ty.0 as usize], Trace::Leaf);
+        let scan = !self.types.is_leaf(ty.0);
         let ptr = match class_of(size) {
             Some(class) => self.alloc_small(class, scan),
             None => {
@@ -544,7 +731,7 @@ impl Heap {
             let header = ptr.as_ptr() as *mut ObjHeader;
             header.write(ObjHeader { type_id: ty.0, aux });
             let obj = NonNull::new_unchecked(header);
-            if self.finalizers[ty.0 as usize].is_some() {
+            if self.types.finalizer(ty.0).is_some() {
                 self.finalizable.push(obj);
             }
             obj
@@ -557,8 +744,8 @@ impl Heap {
     #[inline]
     pub fn alloc_leaf_uninit(&mut self, ty: TypeId, size: usize, aux: u32) -> NonNull<ObjHeader> {
         debug_assert!(size >= HEADER_SIZE);
-        debug_assert!(matches!(self.types[ty.0 as usize], Trace::Leaf));
-        debug_assert!(self.finalizers[ty.0 as usize].is_none());
+        debug_assert!(self.types.is_leaf(ty.0));
+        debug_assert!(self.types.finalizer(ty.0).is_none());
         let ptr = match class_of(size) {
             Some(class) => self.alloc_small(class, false),
             None => {
@@ -590,8 +777,8 @@ impl Heap {
         aux: u32,
     ) -> NonNull<ObjHeader> {
         debug_assert!(size >= HEADER_SIZE);
-        debug_assert!(self.finalizers[ty.0 as usize].is_none());
-        let scan = !matches!(self.types[ty.0 as usize], Trace::Leaf);
+        debug_assert!(self.types.finalizer(ty.0).is_none());
+        let scan = !self.types.is_leaf(ty.0);
         let ptr = match class_of(size) {
             Some(class) => self.alloc_small(class, scan),
             None => {
@@ -609,6 +796,7 @@ impl Heap {
     }
 
     fn alloc_small(&mut self, class: usize, scan: bool) -> NonNull<u8> {
+        let scan = in_scan_span(class, scan);
         let size = CLASS_SIZES[class] as usize;
         let run = &mut self.runs[run_index(class, scan)];
         if run.end - run.next < size {
@@ -746,7 +934,8 @@ impl Heap {
 
     fn new_small_span(&mut self, class: usize, scan: bool) -> u32 {
         let obj_size = CLASS_SIZES[class] as usize;
-        let n_pages = (obj_size * 8).div_ceil(PAGE_SIZE).max(1);
+        // (Large ones are few.)
+        let n_pages = (obj_size * 4).div_ceil(PAGE_SIZE);
         let n_objs = (n_pages * PAGE_SIZE / obj_size) as u32;
         let (arena, first_page) = self.alloc_pages(n_pages);
         let id = self.new_span_slot();
@@ -840,7 +1029,7 @@ impl Heap {
                         let bit = 1u128 << p;
                         arena.free_pages &= !bit;
                         arena.idle_free_pages &= !bit;
-                        arena.scavenged_pages &= !bit;
+                        arena.reuse(bit);
                         return (i as u32, p as u32);
                     }
                     continue;
@@ -851,7 +1040,7 @@ impl Heap {
                     if arena.free_pages & want == want {
                         arena.free_pages &= !want;
                         arena.idle_free_pages &= !want;
-                        arena.scavenged_pages &= !want;
+                        arena.reuse(want);
                         return (i as u32, start as u32);
                     }
                     start += 1;
@@ -872,14 +1061,7 @@ impl Heap {
     fn new_arena(&mut self, size: usize, huge: bool) -> u32 {
         let size = size.div_ceil(ARENA_SIZE) * ARENA_SIZE;
         let layout = Layout::from_size_align(size, ARENA_SIZE).expect("arena layout");
-        let base = {
-            // SAFETY: the layout has a non-zero size.
-            let raw = unsafe { std::alloc::alloc(layout) };
-            match NonNull::new(raw) {
-                Some(p) => p,
-                None => std::alloc::handle_alloc_error(layout),
-            }
-        };
+        let base = tsl_mem::alloc(layout);
         // SAFETY: the first page is ours; initialize the header.
         unsafe {
             (base.as_ptr() as *mut ArenaHeader).write(ArenaHeader {
@@ -905,8 +1087,7 @@ impl Heap {
     fn locate(&self, obj: NonNull<ObjHeader>) -> (u32, u32) {
         let addr = obj.as_ptr() as usize;
         let base = addr & !(ARENA_SIZE - 1);
-        // PAGE_SIZE == 8192
-        let page = (addr - base) >> 13;
+        let page = (addr - base) >> PAGE_SHIFT;
         // SAFETY: every object lies in an arena whose first page holds a
         // header. Objects of huge arenas start at page 1.
         let span_id = unsafe { (*(base as *const ArenaHeader)).page_span[page] };
@@ -957,7 +1138,7 @@ impl Heap {
             if container >= MIN_ADDRESS {
                 let addr = container as usize;
                 let base = addr & !(ARENA_SIZE - 1);
-                let page = (addr - base) >> 13;
+                let page = (addr - base) >> PAGE_SHIFT;
                 // SAFETY: `container` lies in an arena whose page 0 holds
                 // `ArenaHeader`.
                 unsafe {
@@ -968,6 +1149,21 @@ impl Heap {
                 // SAFETY: guaranteed by the caller.
                 unsafe { Marker { heap: self }.mark(val) };
             }
+        }
+    }
+
+    /// The write barrier for several references stored into `container`
+    /// ([`Heap::write_barrier`]).
+    ///
+    /// # Safety
+    ///
+    /// As for [`Heap::write_barrier`].
+    pub unsafe fn write_barrier_all(&mut self, container: u64, vals: &[u64]) {
+        // (Not marking, the first tells all there is to tell.)
+        let refs = vals.iter().filter(|v| **v >= MIN_ADDRESS);
+        for &val in refs.take(if self.marking { usize::MAX } else { 1 }) {
+            // SAFETY: guaranteed by the caller.
+            unsafe { self.write_barrier(container, val) };
         }
     }
 
@@ -988,6 +1184,22 @@ impl Heap {
             // SAFETY: page 0 of every arena holds `ArenaHeader`.
             unsafe { (*header).dirty_page = [0; PAGES_PER_ARENA] };
         }
+    }
+
+    /// To be called at the end of a collection: how large the heap may be
+    /// before the next, whatever is live.
+    fn pace(&mut self) {
+        if self.config.min_heap >= self.config.burst_heap {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let before = self.collected.replace(now);
+        let burst = before.is_some_and(|t| now.duration_since(t) < BURST_INTERVAL);
+        self.min_heap = if burst {
+            (self.min_heap * 2).min(self.config.burst_heap)
+        } else {
+            self.config.min_heap
+        };
     }
 
     /// Young-generation allocation budget between minor collections.
@@ -1093,8 +1305,9 @@ impl Heap {
         self.stats.bytes_in_use = self.old_bytes;
         self.stats.collections += 1;
         self.stats.live_after_last_gc = self.old_bytes;
+        self.pace();
         let nursery = self.minor_budget();
-        self.threshold = (self.old_bytes + nursery).max(self.config.min_heap);
+        self.threshold = (self.old_bytes + nursery).max(self.min_heap);
         let limit = self.config.memory_limit;
         if limit > 0 {
             self.threshold = self
@@ -1196,10 +1409,11 @@ impl Heap {
         self.stats.bytes_in_use = live;
         self.stats.collections += 1;
         self.stats.live_after_last_gc = live;
+        self.pace();
         let grown = live / 100 * self.config.gc_percent as usize;
-        self.major_threshold = (live + grown).max(self.config.min_heap);
+        self.major_threshold = (live + grown).max(self.min_heap);
         let nursery = self.minor_budget();
-        self.threshold = (live + nursery).max(self.config.min_heap);
+        self.threshold = (live + nursery).max(self.min_heap);
         let limit = self.config.memory_limit;
         if limit > 0 {
             // Collect earlier near the limit, but not continuously.
@@ -1265,7 +1479,32 @@ impl Heap {
         while let Some(id) = self.unswept.pop() {
             self.sweep_span(id);
         }
-        self.release_empty_arenas();
+        // (Those the heap is expected to need before the next collection are
+        // kept, up to the collection threshold: it avoids unmapping and
+        // faulting in the same memory again every cycle.)
+        let empty = !1u128;
+        let busy = self
+            .arenas
+            .iter()
+            .filter(|a| a.huge || a.free_pages != empty);
+        let keep = (self.threshold / ARENA_SIZE).saturating_sub(busy.count());
+        self.release_empty_arenas(keep.max(1));
+        for arena in self.arenas.iter_mut().filter(|a| !a.huge) {
+            // (Pages that were free at the last collection too: hot churn
+            // pages are not given back.)
+            arena.scavenge(arena.idle_free_pages, MIN_SCAVENGE_PAGES);
+            arena.idle_free_pages = arena.free_pages;
+        }
+    }
+
+    /// Gives all memory that no object uses back to the system: for a
+    /// program that is idle, after a collection ([`Heap::collect`]).
+    pub fn trim(&mut self) {
+        self.finish_sweep();
+        self.release_empty_arenas(0);
+        for arena in self.arenas.iter_mut().filter(|a| !a.huge) {
+            arena.scavenge(!0, 1);
+        }
     }
 
     #[inline]
@@ -1430,7 +1669,7 @@ impl Heap {
             self.finalizable.swap_remove(i);
             // SAFETY: the object is unreachable but not yet swept.
             let ty = unsafe { (*obj.as_ptr()).type_id };
-            if let Some(f) = self.finalizers[ty as usize] {
+            if let Some(f) = self.types.finalizer(ty) {
                 // SAFETY: the finalizer belongs to the object's type.
                 unsafe { f(obj) };
             }
@@ -1545,18 +1784,9 @@ impl Heap {
         self.free_span_slots.push(id);
     }
 
-    /// Returns arenas without any span to the system, except those the heap
-    /// is expected to need before the next collection (up to the collection
-    /// threshold), which avoids unmapping and faulting in the same memory
-    /// again every cycle.
-    fn release_empty_arenas(&mut self) {
+    /// Returns arenas without any span to the system, except `keep`.
+    fn release_empty_arenas(&mut self, mut keep: usize) {
         let all_free = !1u128;
-        let busy = self
-            .arenas
-            .iter()
-            .filter(|a| a.huge || a.free_pages != all_free)
-            .count();
-        let mut keep = (self.threshold / ARENA_SIZE).saturating_sub(busy).max(1);
         let mut i = 0;
         while i < self.arenas.len() {
             let empty = self.arenas[i].free_pages == all_free;
@@ -1570,7 +1800,7 @@ impl Heap {
                 self.stats.arena_bytes -= arena.layout.size();
                 // SAFETY: allocated in `new_arena` with this layout; no span
                 // refers to it any more.
-                unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
+                unsafe { tsl_mem::free(arena.base, arena.layout) };
                 // The arena that moved into slot `i` changes index.
                 let moved = self.arenas.len() as u32;
                 if (i as u32) < moved {
@@ -1585,128 +1815,8 @@ impl Heap {
             }
         }
         self.stats.arenas = self.arenas.len();
-        self.scavenge_free_pages();
-    }
-
-    /// Advises the OS that large contiguous runs of free pages inside retained
-    /// arenas that remained unused across consecutive GC cycles are idle
-    /// (reduces RSS for long-running services without thrashing hot churn
-    /// pages).
-    fn scavenge_free_pages(&mut self) {
-        for arena in &mut self.arenas {
-            if arena.huge {
-                continue;
-            }
-            let candidates = arena.free_pages & arena.idle_free_pages & !arena.scavenged_pages;
-            arena.idle_free_pages = arena.free_pages;
-            if candidates == 0 {
-                continue;
-            }
-            let mut p = 1usize;
-            while p < PAGES_PER_ARENA {
-                if (candidates >> p) & 1 == 0 {
-                    p += 1;
-                    continue;
-                }
-                let start = p;
-                while p < PAGES_PER_ARENA && ((candidates >> p) & 1 != 0) {
-                    p += 1;
-                }
-                let len = p - start;
-                if len >= MIN_SCAVENGE_PAGES {
-                    // SAFETY: `[start, start + len)` are free pages owned by
-                    // this arena (page 0 is never included).
-                    let ptr = unsafe { arena.base.as_ptr().add(start * PAGE_SIZE) };
-                    advise_unused_pages(ptr, len * PAGE_SIZE);
-                    let mask: u128 = if len == 128 { !0 } else { (1u128 << len) - 1 };
-                    arena.scavenged_pages |= mask << start;
-                }
-            }
-        }
     }
 }
-
-/// Shrinks `[start, start + len)` inward to whole OS pages of size `os_page`
-/// (a power of two), so `madvise` / `VirtualAlloc(MEM_RESET)` can never touch
-/// adjacent live GC pages when `os_page > PAGE_SIZE` (e.g., 16 KiB pages on
-/// Apple Silicon or 64 KiB pages on ARM64 Linux).
-#[cfg(any(unix, test))]
-pub(crate) fn align_inner_page_range(
-    start: usize,
-    len: usize,
-    os_page: usize,
-) -> Option<(usize, usize)> {
-    debug_assert!(os_page.is_power_of_two());
-    let end = start.checked_add(len)?;
-    let mask = os_page - 1;
-    let aligned_start = start.checked_add(mask)? & !mask;
-    let aligned_end = end & !mask;
-    if aligned_end > aligned_start {
-        Some((aligned_start, aligned_end - aligned_start))
-    } else {
-        None
-    }
-}
-
-#[cfg(all(unix, not(miri)))]
-fn advise_unused_pages(ptr: *mut u8, len: usize) {
-    use std::sync::OnceLock;
-
-    #[cfg(target_vendor = "apple")]
-    const MADV_RELEASE: i32 = 5; // MADV_FREE
-    #[cfg(not(target_vendor = "apple"))]
-    const MADV_RELEASE: i32 = 4; // MADV_DONTNEED
-
-    extern "C" {
-        fn getpagesize() -> i32;
-        fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
-    }
-
-    static OS_PAGE: OnceLock<usize> = OnceLock::new();
-    let os_page = *OS_PAGE.get_or_init(|| {
-        // SAFETY: `getpagesize` is a thread-safe libc query taking no
-        // arguments.
-        let p = unsafe { getpagesize() };
-        if p > 0 && (p as usize).is_power_of_two() {
-            p as usize
-        } else {
-            #[cfg(target_vendor = "apple")]
-            {
-                16384
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                4096
-            }
-        }
-    });
-
-    if let Some((aligned_addr, aligned_len)) = align_inner_page_range(ptr as usize, len, os_page) {
-        // SAFETY: `aligned_addr..aligned_addr+aligned_len` is an
-        // OS-page-aligned subrange of free pages owned by the heap.
-        unsafe {
-            let _ = madvise(aligned_addr as *mut u8, aligned_len, MADV_RELEASE);
-        }
-    }
-}
-
-#[cfg(all(windows, not(miri)))]
-fn advise_unused_pages(ptr: *mut u8, len: usize) {
-    const MEM_RESET: u32 = 0x0008_0000;
-    const PAGE_READWRITE: u32 = 0x04;
-    extern "system" {
-        fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
-    }
-    // SAFETY: `ptr..ptr+len` is a page-aligned range of committed free pages
-    // owned by the heap; `MEM_RESET` does not decommit or affect later
-    // `dealloc`.
-    unsafe {
-        let _ = VirtualAlloc(ptr, len, MEM_RESET, PAGE_READWRITE);
-    }
-}
-
-#[cfg(any(miri, not(any(unix, windows))))]
-fn advise_unused_pages(_ptr: *mut u8, _len: usize) {}
 
 /// Values below this are never object addresses (the first page of the
 /// address space is never mapped), so the collector ignores them; the VM
@@ -1783,7 +1893,7 @@ impl Marker<'_> {
         let n_arenas = self.heap.arenas.len();
         for ai in 0..n_arenas {
             let header = self.heap.arenas[ai].base.as_ptr() as *mut ArenaHeader;
-            // Fast scan 8 dirty-page bytes per load (16 u64 words per 1 MiB
+            // Fast scan 8 dirty-page bytes per load (16 u64 words per
             // arena). SAFETY: page 0 of every arena holds `ArenaHeader`.
             let dirty_words = unsafe { (*header).dirty_page.as_ptr() as *const u64 };
             for w in 0..(PAGES_PER_ARENA / 8) {
@@ -1902,9 +2012,9 @@ impl Marker<'_> {
         } else {
             len
         };
-        match self.heap.types[header.type_id as usize] {
-            Trace::Slots { start } => {
-                let start = start as usize;
+        // SAFETY: `type_id` was registered with this heap.
+        match unsafe { self.heap.types.pointers(header.type_id) } {
+            Pointers::Slots(start) => {
                 for i in start_idx..end {
                     // SAFETY: the object holds `aux` pointer slots.
                     let v = unsafe { (base.add(start + i * 8) as *const u64).read() };
@@ -1927,9 +2037,9 @@ impl Marker<'_> {
         let header = unsafe { *obj.as_ptr() };
         let base = obj.as_ptr() as *const u8;
         // SAFETY: `type_id` was registered with this heap.
-        match unsafe { self.heap.types.get_unchecked(header.type_id as usize) } {
-            Trace::Leaf => 1,
-            Trace::Fields(offsets) => {
+        match unsafe { self.heap.types.pointers(header.type_id) } {
+            Pointers::None => 1,
+            Pointers::Fields(offsets) => {
                 // Fast paths for 1- and 2-field objects (boxes, cons, binary
                 // tree nodes, arrays).
                 match offsets.len() {
@@ -1960,8 +2070,8 @@ impl Marker<'_> {
                         // Borrows soundness).
                         let ptr = offsets.as_ptr();
                         for i in 0..len {
-                            // SAFETY: `self.heap.types` entries are immutable
-                            // once registered, and `i < len`.
+                            // SAFETY: marking registers no types, and `i <
+                            // len`.
                             let off = unsafe { ptr.add(i).read() };
                             // SAFETY: the type says a pointer lives here.
                             let v = unsafe { (base.add(off as usize) as *const u64).read() };
@@ -1973,7 +2083,7 @@ impl Marker<'_> {
                     }
                 }
             }
-            Trace::Slots { .. } => self.scan_array_chunk(obj, 0, chunked),
+            Pointers::Slots(_) => self.scan_array_chunk(obj, 0, chunked),
         }
     }
 }

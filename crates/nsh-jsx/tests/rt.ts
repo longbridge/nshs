@@ -52,8 +52,8 @@ export function insert(p: Node, v: any, marker?: Node): void {
 export function prop(n: Node, name: string, v: any): void {
   n.props.push(name + "=" + show(v));
 }
-export function bindProp(n: Node, name: string, f: () => any): void {
-  n.props.push(name + "=bound:" + show(f()));
+export function bindProp(n: Node, name: string, f: () => any, made?: boolean): void {
+  n.props.push(name + (made === true ? "=made:" : "=bound:") + show(f()));
 }
 export function spread(n: Node, source: any, skip?: any): void {
   n.props.push("spread:" + show(source));
@@ -89,6 +89,10 @@ export function each(of: () => any, render: any, key?: any): any {
   return out;
 }
 export function ref(target: any, node: Node, name?: string): boolean {
+  if (typeof target === "function") {
+    target(node);
+    return true;
+  }
   return false;
 }
 export function list(props: any): any {
@@ -101,4 +105,7 @@ export function clone(desc: any): Node {
   const n = new Node("#text");
   n.props.push("template:" + JSON.stringify(desc));
   return n;
+}
+export function metaUrl(path: string): string {
+  return "app:/" + path;
 }

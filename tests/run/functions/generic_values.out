@@ -1,0 +1,58 @@
+console.log: 4 1
+console.log: 3 function
+console.log: [ 'q' ] function
+console.log: fn
+console.log: 3 1 4.0
+console.log: z
+console.log: sw
+console.log: [ [ [ 1, 5 ], [ 2, 5 ] ], [ 3, 5 ] ]
+console.log: 1 a
+console.log: 3.0 1
+console.log: 1
+console.log: 2
+console.log: [ 1 ] [ 'q' ]
+console.log: 3.0 1
+console.log: 1
+console.log: 2
+console.log: [ 1 ] [ 'q' ]
+console.log: 4 1
+console.log: 4 1
+console.log: 2 b
+console.log: [ 1, 1 ] [ 'a', 'a' ]
+console.log: 1 s
+console.log: [ 1, 'a' ]
+console.log: [ 1, 'a' ]
+console.log: [ 'a', 3 ] [ true, 3 ]
+console.log: [ 'r', 'r', 'r' ] [ 1, 1 ]
+console.log: [ [ 1 ], [ 2 ] ]
+console.log: [ 3 ]
+console.log: 2 1 [ 4, 4 ]
+console.log: 4.0
+console.log: sw
+console.log: function
+console.log: function function
+console.log: 3 5 2 function
+console.log: 3 5 2 function
+console.log: 3 5 2 function
+console.log: 3 5 2 function
+console.log: 4 1 4 2 undefined
+console.log: 3 3 3
+console.log: [ 1, 'q' ]
+console.log: [1] 6 d undefined true
+console.log: [ 1, 2 ] 3 [ 'q' ]
+console.log: z [ 2, 4 ] [ 1 ]
+console.log: [ 1 ] 1
+console.log: 3
+console.log: 2 1
+console.log: 4 1
+console.log: lit
+console.log: 3 1
+console.log: 1 [ 1, 2 ]
+console.log: [ 'a', 1 ] [ true, 'b' ]
+console.log: 2 [1] 5 5
+console.log: 1 a
+console.log: 3 9 [ 1 ] [ 'a', 'b' ] 2 1 o12 2
+console.log: 0 [ 2 ] 7 d
+console.log: 4 none 1
+console.log: a [ '1!', '2!' ]
+console.log: 1

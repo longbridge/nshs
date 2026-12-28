@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use tsl_diagnostics::Diagnostics;
 use tsl_driver::ExportInfo;
 use tsl_hir::{HostKind, HostSig, TypeTable};
+use tsl_mir::table::{decode_shared, Bytes};
 
 use crate::{Error, Result};
 
 /// Magic header of `.tslc` precompiled binaries.
 pub const MAGIC: &[u8; 4] = b"TSLC";
 /// Current `.tslc` binary format version.
-const FORMAT_VERSION: u32 = 17;
+const FORMAT_VERSION: u32 = 20;
 // Bit 0 was the removed `compressed-ptrs` mode; it is rejected as unknown.
 const FLAG_HAS_MIR: u32 = 1 << 1;
 const KNOWN_FLAGS: u32 = FLAG_HAS_MIR;
@@ -36,7 +37,6 @@ pub struct ExportSig<'a> {
 pub struct CompiledModule {
     /// Shared, so that loading a module into several VMs does not copy it.
     pub(crate) bytecode: std::sync::Arc<tsl_bytecode::Program>,
-    /// (Its functions in bytes, as native code is made from few of them.)
     pub(crate) mir: Option<std::sync::Arc<tsl_mir::Packed>>,
     pub(crate) exports: Vec<ExportInfo>,
     pub(crate) warnings: Diagnostics,
@@ -82,6 +82,20 @@ impl CompiledModule {
     /// `.tslc` artifacts (loads in interpreter mode).
     pub fn strip_mir(&mut self) {
         self.mir = None;
+    }
+
+    /// What a program going on from this one while it runs is compiled with
+    /// (`Project::link`), when this one was compiled with it too
+    /// ([`Vm::replace`](crate::Vm::replace)).
+    pub fn linking(&self) -> Option<crate::Linking> {
+        let linked = !self.bytecode.global_keys.is_empty();
+        linked.then(|| crate::Linking::from(&self.bytecode))
+    }
+
+    /// The modules of a program that others can go on from
+    /// ([`CompiledModule::linking`]).
+    pub fn modules(&self) -> &[tsl_bytecode::LinkedModule] {
+        &self.bytecode.modules
     }
 
     /// Whether this artifact contains MIR for native JIT compilation.
@@ -157,13 +171,13 @@ impl CompiledModule {
     /// The contents are not verified: load only binaries from a trusted
     /// source (a crafted one can make the interpreter or the JIT misbehave).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes_with(bytes, &|_| None)
+        Self::from_bytes_with(&bytes.to_vec().into(), &|_| None)
     }
 
     /// [`CompiledModule::from_bytes`] in which the host classes are those
     /// `class` gives by name.
     pub(crate) fn from_bytes_with(
-        bytes: &[u8],
+        bytes: &Bytes,
         class: &dyn Fn(&str) -> Option<crate::Type>,
     ) -> Result<Self> {
         if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
@@ -193,12 +207,11 @@ impl CompiledModule {
             ));
         }
 
-        let (payload, rest) = tsl_mir::codec::decode::<PayloadOwned>(&bytes[HEADER_LEN..])
+        let (payload, rest) = decode_shared::<PayloadOwned>(&bytes.slice(HEADER_LEN..bytes.len()))
             .map_err(|e| Error::Binary(format!("invalid .tslc binary payload: {e}")))?;
-        if !rest.is_empty() {
+        if rest != 0 {
             return Err(Error::Binary(format!(
-                "trailing {} bytes in .tslc binary",
-                rest.len()
+                "trailing {rest} bytes in .tslc binary"
             )));
         }
         if has_mir != payload.mir.is_some() {

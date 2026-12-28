@@ -5,14 +5,19 @@ use tsl_runtime::{native::VmCtx, Heap, RuntimeError};
 /// Fuel moved into `VmCtx::fuel` at a time.
 pub(crate) const FUEL_SLICE: u64 = 10_000;
 
+/// The host's check of running code: `Some(why)` stops it.
+pub type Watch = Box<dyn FnMut() -> Option<String>>;
+
 /// Resource limits of a machine (design doc 6.7). When enabled, loop back
 /// edges and function entries decrement `VmCtx::fuel`; when it runs out,
 /// [`Limits::tick`] checks for interrupts and limits and refills it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Limits {
     pub enabled: bool,
     /// Set from any thread to stop execution.
     pub interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Asked now and then while code runs: `Some(why)` stops it.
+    pub watch: Option<Watch>,
     /// Fuel not yet moved into `VmCtx::fuel` (`None`: unlimited).
     pub reserve: Option<u64>,
     /// Maximum bytes of live heap objects after a collection.
@@ -27,6 +32,10 @@ impl Limits {
         if self.interrupt.swap(false, Ordering::Relaxed) {
             ctx.fuel = 0;
             return Err(RuntimeError::interrupted("execution was interrupted"));
+        }
+        if let Some(why) = self.watch.as_mut().and_then(|watch| watch()) {
+            ctx.fuel = 0;
+            return Err(RuntimeError::interrupted(why));
         }
         if std::mem::take(&mut self.heap_exceeded) {
             ctx.fuel = 0;

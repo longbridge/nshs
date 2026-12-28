@@ -1,0 +1,12 @@
+console.log: called
+console.log: plain true
+console.log: called
+console.log: getter true
+console.log: async
+console.log: async plain true
+console.log: async
+console.log: async getter true
+console.log: async
+console.log: async partial true
+console.log: async
+console.log: getter of partial true

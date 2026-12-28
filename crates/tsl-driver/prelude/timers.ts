@@ -4,7 +4,7 @@
  *
  * Each timer callback runs on the host event loop and is followed by draining
  * any microtasks it queues. Delays below `1` ms (or `NaN` / `undefined`) are
- * clamped to `1` ms.
+ * `1` ms, as in Node (an embedder's clock may say otherwise).
  *
  * @remarks
  * Timer IDs are monotonically increasing positive numbers shared across
@@ -24,11 +24,6 @@
  */
 
 let __timerId: number = 0;
-
-/** As in Node, delays below 1 ms (and `NaN`) are 1 ms. */
-function __timerDelay(ms: number | undefined): number {
-  return ms === undefined || !(ms >= 1) ? 1 : ms;
-}
 
 /**
  * Schedules a callback to be invoked once after the specified delay.
@@ -56,7 +51,7 @@ function __timerDelay(ms: number | undefined): number {
  */
 function setTimeout(f: (...args: any[]) => void, ms?: number, ...args: any[]): number {
   __timerId++;
-  __timerStart(__timerDelay(ms), __timerId, (_: undefined): void => f(...args));
+  __timerStart(ms ?? 0, __timerId, (_: undefined): void => f(...args));
   return __timerId;
 }
 
@@ -88,7 +83,7 @@ function setTimeout(f: (...args: any[]) => void, ms?: number, ...args: any[]): n
 function setInterval(f: (...args: any[]) => void, ms?: number, ...args: any[]): number {
   __timerId++;
   const id = __timerId;
-  const d = __timerDelay(ms);
+  const d = ms !== undefined && ms >= 1 ? ms : 1;
   function tick(_: undefined): void {
     __timerStart(d, id, tick);
     f(...args);

@@ -1,0 +1,15 @@
+console.log: [ '0', '5', '6', 'A', 'B', 'C' ] [ 'x', 'yy' ] [ [ 'X', 'x' ], [ 'Y', 'yy' ] ]
+console.log: x
+console.log: x
+console.log: yy
+console.log: yy
+console.log: 0 { '0': 'A', '5': 'B', A: 0, B: 5 } B
+console.log: [ '0', '5', 'A', 'B' ]
+console.log: 0
+console.log: true object
+console.log: 5
+console.log: 0
+console.log: 5
+console.log: A
+console.log: B
+console.log: 5

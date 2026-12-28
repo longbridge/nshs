@@ -175,7 +175,7 @@ fn exact_classes(f: &Function) -> HashMap<Var, u32> {
     for block in &f.blocks {
         for inst in &block.insts {
             match *inst {
-                Inst::NewObject { dst, class } if defs[dst.0 as usize] == 1 => {
+                Inst::NewObject { dst, class, .. } if defs[dst.0 as usize] == 1 => {
                     known.insert(dst, class);
                 }
                 Inst::Copy { dst, src } if defs[dst.0 as usize] == 1 => {

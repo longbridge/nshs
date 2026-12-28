@@ -30,6 +30,7 @@ tsl-bytecode = { path = "crates/tsl-bytecode" }
 tsl-runtime = { path = "crates/tsl-runtime" }
 tsl-regex = { path = "crates/tsl-regex", default-features = false }
 tsl-gc = { path = "crates/tsl-gc" }
+tsl-mem = { path = "crates/tsl-mem" }
 tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
 tsl-js = { path = "crates/tsl-js" }
@@ -39,6 +40,8 @@ tsl-jit = { path = "crates/tsl-jit" }
 tsl-macros = { path = "crates/tsl-macros" }
 tsl-abi = { path = "crates/tsl-abi" }
 tsl-native = { path = "crates/tsl-native" }
+libc = "0.2"
+memmap2 = "0.9"
 libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 ryu-js = "1"
@@ -49,3 +52,6 @@ cranelift-frontend = "0.138"
 cranelift-jit = "0.138"
 cranelift-module = "0.138"
 cranelift-native = "0.138"
+# As cranelift-jit has them.
+anyhow = { version = "1", default-features = false }
+region = "3"

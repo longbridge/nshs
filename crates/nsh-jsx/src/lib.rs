@@ -38,14 +38,17 @@
 //! ([`tsl_syntax::parse_expr`]), given the JSX element's span, and the
 //! app's own expressions are moved into the holes (keeping their spans).
 //!
-//! Differences from the oxc version: the ts-lite AST does not tell
-//! `a=<E />` from `a={<E />}`, nor a child `<E />` from `{<E />}`; both
-//! compile as the former. `import.meta.url` is left to ts-lite.
+//! **`import.meta.url`** is the module's `file:` URL, as ts-lite gives it;
+//! with [`NshJsx::app_root`], what the runtime makes of the module's path
+//! in the app (`metaUrl("src/App.tsx")`).
 
 mod component;
+mod coverage;
 mod dynamic;
+mod globals;
 mod hints;
 mod host;
+mod hot;
 mod scopes;
 mod text;
 
@@ -54,6 +57,11 @@ use std::{cell::Cell, collections::HashMap};
 use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Span};
 use tsl_syntax::{ast::*, jsx_text, visit, visit::VisitMut, SyntaxTransform};
 
+pub use self::{
+    coverage::Coverage,
+    globals::{type_imports, Global},
+    hot::{accepts, HotModule, HotModules},
+};
 use self::{
     dynamic::{is_dynamic, is_function},
     scopes::Scope,
@@ -140,6 +148,10 @@ const HOLE: &str = "__nsh_h";
 /// The transform: register it in `Project::transforms`.
 #[derive(Debug, Default, Clone)]
 pub struct NshJsx {
+    /// Exports other modules have for a module.
+    pub moved: Vec<Moved>,
+    /// Modules imported for what a source mentions.
+    pub mentions: Vec<Mentioned>,
     /// The UI sets' components (export, module), for hints.
     pub components: Vec<(String, String)>,
     /// The module of the renderer's functions (`nsh:rt` when empty).
@@ -148,11 +160,154 @@ pub struct NshJsx {
     /// expressions as `JSX.Element` (as TypeScript types them); when empty,
     /// they keep the type of what they compile to.
     pub jsx_types: String,
+    /// The app's directory: `import.meta.url` of a module below it is
+    /// `metaUrl` of its path there.
+    pub app_root: Option<String>,
+    /// Globals of the app's modules (and those outside of it: every module
+    /// that is a file) that a module exports: a module using one gets its
+    /// `import`, unless it declares the name itself.
+    pub globals: Vec<Global>,
+    /// The modules that later versions of theirs replace ([`HotModule`]).
+    pub hot: HotModules,
+}
+
+/// Gives the generated items of `module` the place of the start of `file`.
+fn at_the_start(module: &mut Module, file: FileId) {
+    let at = Span::new(file, 0, 0);
+    for item in &mut module.items {
+        match item {
+            Item::Import(i) => {
+                i.span = at;
+                i.source_span = at;
+                if let Some(d) = &mut i.default {
+                    d.span = at;
+                }
+                for n in &mut i.names {
+                    n.imported.span = at;
+                    n.local.span = at;
+                }
+            }
+            Item::Export(e) => {
+                e.span = at;
+                e.source_span = at;
+                for n in &mut e.names {
+                    n.local.span = at;
+                    n.exported.span = at;
+                }
+            }
+            Item::Stmt(s) => {
+                s.span = at;
+                match &mut s.kind {
+                    StmtKind::Let { name, init, .. } => {
+                        name.span = at;
+                        if let Some(e) = init {
+                            tsl_syntax::set_spans(e, at);
+                        }
+                    }
+                    StmtKind::Expr(e) => tsl_syntax::set_spans(e, at),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl NshJsx {
+    /// The path in the app of the module at `path`.
+    fn path_in_app(&self, path: &str) -> Option<String> {
+        let root = self.app_root.as_ref()?.replace('\\', "/");
+        let path = tsl_diagnostics::shown_name(path).replace('\\', "/");
+        if root.is_empty() {
+            // (An app of no directory: its modules' paths are relative,
+            // `app.tsx`; `nsh:types` is none of them.)
+            return (!path.starts_with('/') && !path.contains(':')).then_some(path);
+        }
+        let below = path.strip_prefix(root.trim_end_matches('/'))?;
+        Some(below.strip_prefix('/')?.to_owned())
+    }
+}
+
+impl NshJsx {
+    /// The imports of the modules `text` needs by what it mentions.
+    fn mentioned(&self, text: &str) -> String {
+        let needed = |m: &&Mentioned| m.texts.iter().all(|t| text.contains(t.as_str()));
+        let modules = self.mentions.iter().filter(needed);
+        modules
+            .map(|m| format!("import {};\n", text::quote(&m.module)))
+            .collect()
+    }
+}
+
+/// A module that a module of the app imports, for its effects, when its
+/// source mentions something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mentioned {
+    /// What the source contains, all of them.
+    pub texts: Vec<String>,
+    /// The module it imports then.
+    pub module: String,
+}
+
+/// Exports of a module that another module has for it: only a program
+/// importing them loads that one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// The module the app imports them from.
+    pub module: String,
+    /// The exports.
+    pub names: Vec<String>,
+    /// The module that has them.
+    pub to: String,
+}
+
+impl NshJsx {
+    /// Has `module` import the exports of [`Self::moved`] from where they
+    /// are.
+    fn move_imports(&self, module: &mut Module) {
+        let mut more = Vec::new();
+        for item in &mut module.items {
+            let Item::Import(import) = item else {
+                continue;
+            };
+            let Some(moved) = self.moved.iter().find(|m| m.module == import.source) else {
+                continue;
+            };
+            let names = std::mem::take(&mut import.names);
+            let (there, here): (Vec<_>, Vec<_>) =
+                (names.into_iter()).partition(|n| moved.names.contains(&n.imported.name));
+            import.names = here;
+            if !there.is_empty() {
+                more.push(Item::Import(ImportDecl {
+                    source: moved.to.clone(),
+                    names: there,
+                    default: None,
+                    namespace: None,
+                    ..import.clone()
+                }));
+            }
+        }
+        module.items.extend(more);
+    }
 }
 
 impl SyntaxTransform for NshJsx {
-    fn transform(&self, path: &str, _text: &str, module: &mut Module) -> Diagnostics {
-        if !path.ends_with(".tsx") {
+    fn transform(&self, path: &str, text: &str, module: &mut Module) -> Diagnostics {
+        let in_app = self.path_in_app(path);
+        let is_file = in_app.is_some() || std::path::Path::new(path).is_absolute();
+        if is_file {
+            self.move_imports(module);
+        }
+        if let Some(hot) = self.hot.0.as_ref().and_then(|hot| hot(path)) {
+            hot::transform(module, path, text, &hot);
+        }
+        let globals = if is_file {
+            globals::imports(&self.globals, text, module) + &self.mentioned(text)
+        } else {
+            String::new()
+        };
+        let meta_path = in_app.filter(|_| text.contains("import.meta"));
+        if !path.ends_with(".tsx") && meta_path.is_none() && globals.is_empty() {
             return Diagnostics::new();
         }
         let file = module.file;
@@ -172,6 +327,7 @@ impl SyntaxTransform for NshJsx {
             jsx_type: !self.jsx_types.is_empty(),
             jsx_typed: false,
             narrowing: Vec::new(),
+            meta_path,
         };
         c.visit_module(module);
         module.narrowing_fns.append(&mut c.narrowing);
@@ -185,7 +341,7 @@ impl SyntaxTransform for NshJsx {
             .filter(|(_, used)| *used)
             .map(|(name, _)| format!("{name} as _${name}"))
             .collect();
-        if imports.is_empty() && !c.jsx_typed {
+        if imports.is_empty() && !c.jsx_typed && globals.is_empty() {
             return diags;
         }
         let runtime = if self.runtime.is_empty() {
@@ -202,6 +358,7 @@ impl SyntaxTransform for NshJsx {
                 quote(runtime)
             )
         };
+        text.push_str(&globals);
         if c.jsx_typed {
             text.push_str(&format!(
                 "import type {{ JSX as {HOLE}JSX }} from {};\n",
@@ -223,29 +380,7 @@ impl SyntaxTransform for NshJsx {
             );
             return diags;
         }
-        let at = Span::new(file, 0, 0);
-        for item in &mut prologue.items {
-            match item {
-                Item::Import(i) => {
-                    i.span = at;
-                    i.source_span = at;
-                    for n in &mut i.names {
-                        n.imported.span = at;
-                        n.local.span = at;
-                    }
-                }
-                Item::Stmt(s) => {
-                    s.span = at;
-                    if let StmtKind::Let { name, init, .. } = &mut s.kind {
-                        name.span = at;
-                        if let Some(e) = init {
-                            tsl_syntax::set_spans(e, at);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        at_the_start(&mut prologue, file);
         module.prepend(prologue);
         diags
     }
@@ -343,6 +478,8 @@ struct Compiler<'s> {
     /// functions stand for the source's expressions, so they keep the
     /// narrowing around them (`Module::narrowing_fns`).
     narrowing: Vec<Span>,
+    /// The module's path in the app: `import.meta.url` becomes its URL.
+    meta_path: Option<String>,
 }
 
 impl Compiler<'_> {
@@ -522,11 +659,11 @@ impl Compiler<'_> {
                         values.push(quote(&text));
                     }
                 }
-                JsxChild::Expr(Expr {
+                JsxChild::Element(Expr {
                     kind: ExprKind::JsxElement(el),
                     ..
                 }) => values.push(self.element(*el, g)),
-                JsxChild::Expr(e) => {
+                JsxChild::Expr(e) | JsxChild::Element(e) => {
                     let e = self.expression(e);
                     values.push(self.value(e, g, mode));
                 }

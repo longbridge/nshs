@@ -1,0 +1,16 @@
+console.log: { c: 'x' } false true false true
+console.log: [ 10, 2, 3, 4 ] 4
+console.log: { c: 'x', dyn: 5, q: [ 'r' ], w1: { z: 1 } } 5 1
+console.log: 8 [ 's' ]
+console.log: [ 2, 3 ] 4 4 1 [ 2, 3 ]
+console.log: 3 [ 1, 2, 3 ]
+console.log: [ 1, 2, 7 ]
+console.log: 42
+console.log: [ 42 ]
+console.log: undefined 2 2 undefined undefined h é undefined 3 y
+console.log: one one undefined
+console.log: undefined 2
+console.log: undefined 1
+console.log: 4 { '3': 4 }
+console.log: { '1': 'uno', '2': 'two', x: 2 } [ '1', '2', 'x' ]
+console.log: [ 26, 2, 99 ]

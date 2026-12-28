@@ -196,9 +196,10 @@ pub(super) fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
                 .enumerate()
                 .map(|(slot, f)| {
                     let name = &prog.funcs[f.0 as usize].name;
-                    let short = name.rsplit('.').next().unwrap_or(name);
+                    let short = tsl_diagnostics::names::own_part(name);
                     (short.to_string(), slot as u32)
                 })
+                .chain(class.any_methods.iter().cloned())
                 .collect(),
             field_names: class.fields.iter().map(|f| f.name.clone()).collect(),
             name: class.name.clone(),
@@ -208,6 +209,7 @@ pub(super) fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             fields,
             ptr_offsets,
             vtable: class.vtable.iter().map(|f| FuncId(f.0)).collect(),
+            key: class.key,
         };
         memo[id] = Some(l.clone());
         l

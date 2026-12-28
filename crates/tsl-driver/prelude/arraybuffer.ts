@@ -119,6 +119,8 @@ function __adoptBytes(bytes: u8[]): ArrayBuffer {
 class ArrayBuffer {
   /** The bytes (internal; views share them; set by `__adoptBytes`). */
   __bytes: u8[];
+  /** Whether they were given to another buffer (internal). */
+  __detached: boolean = false;
 
   /**
    * A buffer of `byteLength` zero bytes.
@@ -150,8 +152,50 @@ class ArrayBuffer {
     return out;
   }
 
+  /** Whether the bytes were given to another buffer (`transfer`). */
+  get detached(): boolean {
+    return this.__detached;
+  }
+  /** Whether the length can change: never. */
+  get resizable(): boolean {
+    return false;
+  }
+  /** The length: it cannot change. */
+  get maxByteLength(): number {
+    return this.__bytes.length;
+  }
+
+  /**
+   * A buffer with the bytes of this one, which has none from then on; the
+   * bytes of `newByteLength` beyond them are zeros.
+   *
+   * @throws {TypeError} If the bytes were given to another one already.
+   */
+  transfer(newByteLength?: number): ArrayBuffer {
+    if (this.__detached) {
+      throw new TypeError("Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer");
+    }
+    const len = newByteLength === undefined
+      ? this.__bytes.length
+      : __toIndex(newByteLength, "Invalid array buffer length");
+    const out = this.slice(0, len);
+    if (len > out.__bytes.length) {
+      const bytes = __zeroBytes(len);
+      for (let i: i32 = 0; i < out.__bytes.length; i++) {
+        bytes[i] = out.__bytes[i];
+      }
+      out.__bytes = bytes;
+    }
+    this.__bytes = __zeroBytes(0);
+    this.__detached = true;
+    return out;
+  }
+  transferToFixedLength(newByteLength?: number): ArrayBuffer {
+    return this.transfer(newByteLength);
+  }
+
   /** Whether `arg` is a view of a buffer (a typed array or a `DataView`). */
-  static isView(arg: unknown): boolean {
+  static isView(arg: unknown): arg is ArrayBufferView {
     return arg instanceof __ArrayBufferView;
   }
 }

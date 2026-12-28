@@ -1,0 +1,15 @@
+console.log: skip a
+console.log: run b
+console.log: 1
+console.log: 3 3
+console.log: 1 2
+console.log: 1 t
+console.log: 2
+console.log: a-b
+console.log: q-r-s
+console.log: 1x,y
+console.log: w-z 3t
+console.log: function
+console.log: true true
+console.log: true false true false
+console.log: true true false false true

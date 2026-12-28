@@ -9,10 +9,19 @@ use tsl_diagnostics::{
 };
 
 use super::{
+    locals::StaticObject,
     names::{dotted, well_known_symbol},
-    Lowerer,
+    statics, Lowerer,
 };
 use crate::ast::*;
+
+/// `const`, as in `x as const`.
+fn is_const(ty: &o::TSType<'_>) -> bool {
+    let o::TSType::TSTypeReference(r) = ty else {
+        return false;
+    };
+    matches!(&r.type_name, o::TSTypeName::IdentifierReference(i) if i.name == "const")
+}
 
 impl Lowerer {
     fn boxed(&mut self, e: &o::Expression<'_>) -> Option<Box<Expr>> {
@@ -22,6 +31,24 @@ impl Lowerer {
     pub(super) fn expr(&mut self, e: &o::Expression<'_>) -> Option<Expr> {
         let span = self.span(e.span());
         let kind = match e {
+            o::Expression::Identifier(_)
+            | o::Expression::ThisExpression(_)
+            | o::Expression::Super(_)
+                if self.locals.static_object(e.span().start).is_some() =>
+            {
+                let object = self.locals.static_object(e.span().start);
+                match object.expect("just seen") {
+                    StaticObject::This | StaticObject::Super(_) => ExprKind::This,
+                    StaticObject::Statics(name) => ExprKind::Ident(Ident {
+                        name: name.clone(),
+                        span,
+                    }),
+                    StaticObject::Class => ExprKind::Ident(Ident {
+                        name: statics::CLASS.into(),
+                        span,
+                    }),
+                }
+            }
             o::Expression::NumericLiteral(n) => {
                 let raw = n.raw.as_ref().map(|r| r.as_str()).unwrap_or("");
                 let is_int =
@@ -38,13 +65,7 @@ impl Lowerer {
                 }
             }
             o::Expression::BooleanLiteral(b) => ExprKind::Bool(b.value),
-            o::Expression::StringLiteral(s) => match s.value.as_str() {
-                Some(v) => ExprKind::Str(v.to_string()),
-                None => {
-                    self.not_implemented("strings with lone surrogates", s.span);
-                    return None;
-                }
-            },
+            o::Expression::StringLiteral(s) => string(s.value.encode_utf16(), span),
             o::Expression::TemplateLiteral(t) => self.lower_template(t)?,
             // ``tag<T>`a${x}b` `` calls `tag<T>(new
             // TemplateStringsArray(cooked, raw), x)`.
@@ -54,7 +75,19 @@ impl Lowerer {
                     self.arguments(id.span);
                     return None;
                 }
-                ExprKind::Ident(self.ident(id.name.as_str(), id.span))
+                if self.locals.is_capturing_fn(id.span.start) {
+                    let name = self.ident(id.name.as_str(), id.span);
+                    ExprKind::Member {
+                        object: Box::new(Expr {
+                            kind: ExprKind::Ident(name),
+                            span,
+                        }),
+                        property: self.ident(CALL_METHOD, id.span),
+                        optional: false,
+                    }
+                } else {
+                    ExprKind::Ident(self.reference(id.name.as_str(), id.span))
+                }
             }
             o::Expression::ParenthesizedExpression(p) => return self.expr(&p.expression),
             o::Expression::UnaryExpression(u) => self.lower_unary(u)?,
@@ -87,28 +120,40 @@ impl Lowerer {
             o::Expression::ThisExpression(t) if self.this_param => {
                 ExprKind::Ident(self.ident("#this", t.span))
             }
+            o::Expression::ThisExpression(t) if self.fn_this.is_some() => {
+                let this = Expr {
+                    kind: ExprKind::Ident(self.ident("#this", t.span)),
+                    span,
+                };
+                let (ty, used) = self.fn_this.as_mut().expect("just seen");
+                *used = true;
+                ExprKind::As {
+                    expr: Box::new(this),
+                    ty: ty.clone(),
+                }
+            }
+            o::Expression::ThisExpression(t) if self.static_this => {
+                self.static_this_used = true;
+                ExprKind::Ident(self.ident(crate::ast::STATIC_THIS, t.span))
+            }
             o::Expression::ThisExpression(_) => ExprKind::This,
             o::Expression::Super(_) => ExprKind::Super,
             o::Expression::PrivateFieldExpression(m) => return self.private_member(m),
+            // (Only the instances of the class have its private members.)
+            o::Expression::PrivateInExpression(p) => ExprKind::InstanceOf {
+                expr: self.boxed(&p.right)?,
+                class: self.ident(crate::ast::ENCLOSING_CLASS, p.left.span),
+            },
             o::Expression::StaticMemberExpression(m) => self.static_member(m)?,
             o::Expression::ComputedMemberExpression(m) => return self.computed_member(m),
             o::Expression::ArrowFunctionExpression(a) => self.lower_arrow(a, span)?,
             o::Expression::FunctionExpression(f) => self.lower_function_expr(f, span)?,
             o::Expression::ClassExpression(c) => self.lower_class_expr(c)?,
             o::Expression::NullLiteral(_) => ExprKind::Null,
-            // `import.meta`: the module's `{ url }`.
-            o::Expression::ImportMeta(_) => ExprKind::Object(vec![(
-                Ident {
-                    name: "url".into(),
-                    span,
-                },
-                Expr {
-                    kind: ExprKind::Str(self.module_url.clone()),
-                    span,
-                },
-            )]),
+            o::Expression::ImportMeta(_) => ExprKind::ImportMeta(self.module_url.clone()),
             // `import("./m")`: a promise of the module's namespace object, the
-            // module loaded with the program (a hidden namespace import).
+            // module part of the program (a hidden namespace import) and run
+            // by the first that names it: `__import(#run:m, () => m)`.
             o::Expression::ImportExpression(i)
                 if i.options.is_none()
                     && i.phase.is_none()
@@ -118,43 +163,46 @@ impl Lowerer {
                     unreachable!("a string")
                 };
                 let source = src.value.as_str().unwrap_or_default().to_string();
-                let alias = self.import_alias(&source, src.span);
+                let alias = self.import_value(&source, src.span, true);
                 let ident = |name: &str| Ident {
                     name: name.to_string(),
                     span,
                 };
+                let expr = |kind| Expr { kind, span };
+                let run = ident(&format!("{RUN_MODULE}{alias}"));
+                let namespace = Lambda {
+                    name: None,
+                    inferred_name: None,
+                    params: Vec::new(),
+                    ret: None,
+                    body: LambdaBody::Expr(Box::new(expr(ExprKind::Ident(ident(&alias))))),
+                    is_arrow: true,
+                    is_async: false,
+                    is_generator: false,
+                    span,
+                };
                 ExprKind::Call {
                     optional: false,
-                    callee: Box::new(Expr {
-                        kind: ExprKind::Member {
-                            object: Box::new(Expr {
-                                kind: ExprKind::Ident(ident("Promise")),
-                                span,
-                            }),
-                            property: ident("resolve"),
-                            optional: false,
-                        },
-                        span,
-                    }),
+                    callee: Box::new(expr(ExprKind::Ident(Ident::prelude("__import", span)))),
                     type_args: Vec::new(),
-                    args: vec![Expr {
-                        kind: ExprKind::Ident(ident(&alias)),
-                        span,
-                    }],
+                    args: vec![
+                        expr(ExprKind::Ident(run)),
+                        expr(ExprKind::Lambda(Box::new(namespace))),
+                    ],
                 }
             }
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
             // `x as const` preserves tuple shape on array literals.
-            o::Expression::TSAsExpression(a)
-                if matches!(&a.type_annotation, o::TSType::TSTypeReference(r)
-                    if matches!(&r.type_name, o::TSTypeName::IdentifierReference(i) if i.name == "const")) =>
-            {
+            o::Expression::TSAsExpression(a) if is_const(&a.type_annotation) => {
                 ExprKind::ConstAssert(self.boxed(&a.expression)?)
             }
             o::Expression::TSAsExpression(a) => ExprKind::As {
                 expr: self.boxed(&a.expression)?,
                 ty: self.type_expr(&a.type_annotation)?,
             },
+            o::Expression::TSTypeAssertion(a) if is_const(&a.type_annotation) => {
+                ExprKind::ConstAssert(self.boxed(&a.expression)?)
+            }
             o::Expression::TSTypeAssertion(a) => ExprKind::As {
                 expr: self.boxed(&a.expression)?,
                 ty: self.type_expr(&a.type_annotation)?,
@@ -173,7 +221,10 @@ impl Lowerer {
                     o::ObjectPropertyKind::ObjectProperty(p) => {
                         self.static_property_key(&p.key).is_none()
                     }
-                    _ => false,
+                    o::ObjectPropertyKind::MethodProperty(m) => {
+                        self.static_property_key(&m.key).is_none()
+                    }
+                    o::ObjectPropertyKind::SpreadProperty(_) => false,
                 });
                 if has_computed {
                     self.lower_object_computed(a)?
@@ -217,6 +268,21 @@ impl Lowerer {
                 expr: self.boxed(&i.expression)?,
                 type_args: self.type_args(Some(&i.type_arguments))?,
             },
+            // `new.target`: the class of `this`, or no constructor's.
+            o::Expression::NewTarget(_) => match self.in_ctor {
+                Some(_) => ExprKind::Member {
+                    object: Box::new(Expr {
+                        kind: ExprKind::This,
+                        span,
+                    }),
+                    property: Ident {
+                        name: "constructor".into(),
+                        span,
+                    },
+                    optional: false,
+                },
+                None => ExprKind::Ident(self.ident("undefined", e.span())),
+            },
             o::Expression::JSXElement(el) => return self.jsx_element(el),
             o::Expression::JSXFragment(f) => return self.jsx_fragment(f),
             other => {
@@ -230,18 +296,25 @@ impl Lowerer {
     /// Lowers a template literal.
     fn lower_template(&mut self, t: &o::TemplateLiteral<'_>) -> Option<ExprKind> {
         let mut quasis = Vec::new();
+        let mut exprs = Vec::new();
+        let mut inserted = t.expressions.iter();
         for q in &t.quasis {
-            match q.value.cooked.and_then(|c| c.as_str()) {
-                Some(v) => quasis.push(v.to_string()),
-                None => {
-                    self.not_implemented("this template string", q.span);
-                    return None;
+            let Some(cooked) = q.value.cooked else {
+                self.not_implemented("this template string", q.span);
+                return None;
+            };
+            let span = self.span(q.span);
+            match string(cooked.encode_utf16(), span) {
+                ExprKind::Str(v) => quasis.push(v),
+                // (Inserted, as the text cannot have it.)
+                kind => {
+                    quasis.extend([String::new(), String::new()]);
+                    exprs.push(Expr { kind, span });
                 }
             }
-        }
-        let mut exprs = Vec::new();
-        for x in &t.expressions {
-            exprs.push(self.expr(x)?);
+            if let Some(x) = inserted.next() {
+                exprs.push(self.expr(x)?);
+            }
         }
         Some(ExprKind::Template { quasis, exprs })
     }
@@ -349,11 +422,11 @@ impl Lowerer {
                 o::BinaryOperator::In => BinaryOp::In,
                 o::BinaryOperator::Instanceof => {
                     let expr = self.boxed(&b.left)?;
-                    if let Some(class) = dotted(&b.right) {
+                    if let Some(class) = self.class_name(&b.right) {
                         return Some(Expr {
                             kind: ExprKind::InstanceOf {
                                 expr,
-                                class: self.ident(&class, b.right.span()),
+                                class: self.reference(&class, b.right.span()),
                             },
                             span,
                         });
@@ -367,9 +440,23 @@ impl Lowerer {
                     });
                 }
             };
+            // (`Symbol.iterator in x`: the method's name.)
+            let symbol = match &b.left {
+                o::Expression::StaticMemberExpression(m) if op == BinaryOp::In => {
+                    well_known_symbol(m)
+                }
+                _ => None,
+            };
+            let lhs = match symbol {
+                Some(name) => Box::new(Expr {
+                    kind: ExprKind::Str(name.to_string()),
+                    span: self.span(b.left.span()),
+                }),
+                None => self.boxed(&b.left)?,
+            };
             ExprKind::Binary {
                 op,
-                lhs: self.boxed(&b.left)?,
+                lhs,
                 rhs: self.boxed(&b.right)?,
             }
         };
@@ -414,7 +501,9 @@ impl Lowerer {
             }
         };
         let value = self.boxed(&a.right)?;
+        let asserted = matches!(a.left, o::AssignmentTarget::TSNonNullExpression(_));
         let (op, value) = match op {
+            Some(AssignOp::Binary(op)) if asserted => (Some(AssignOp::Asserted(op)), value),
             // `a ||= b` is `a = a || b`.
             Some(AssignOp::Logical(op)) if is_path(&target) => {
                 let lhs = Box::new(target.clone());
@@ -437,9 +526,14 @@ impl Lowerer {
 
     /// Lowers `++x` / `x--`.
     fn lower_update(&mut self, u: &o::UpdateExpression<'_>) -> Option<ExprKind> {
+        let mut asserted = false;
         let target = match &u.argument {
+            o::SimpleAssignmentTarget::TSNonNullExpression(n) => {
+                asserted = true;
+                self.expr(&n.expression)?
+            }
             o::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Expr {
-                kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
+                kind: ExprKind::Ident(self.reference(id.name.as_str(), id.span)),
                 span: self.span(id.span),
             },
             o::SimpleAssignmentTarget::ComputedMemberExpression(m) => self.computed_member(m)?,
@@ -456,11 +550,28 @@ impl Lowerer {
                 o::UpdateOperator::Decrement => UpdateOp::Dec,
             },
             prefix: u.prefix,
+            asserted,
             target: Box::new(target),
         })
     }
 
     /// Lowers `new C(args)`.
+    /// The name of the class `e` is, when it is one (`this` in a static
+    /// member).
+    fn class_name(&mut self, e: &o::Expression<'_>) -> Option<String> {
+        if matches!(e, o::Expression::ThisExpression(_)) {
+            let object = self.locals.static_object(e.span().start);
+            if let Some(StaticObject::Class) = object {
+                return Some(statics::CLASS.into());
+            }
+        }
+        if self.static_this && matches!(e, o::Expression::ThisExpression(_)) {
+            self.static_this_used = true;
+            return Some(crate::ast::STATIC_THIS.to_string());
+        }
+        dotted(e)
+    }
+
     fn lower_new(&mut self, n: &o::NewExpression<'_>) -> Option<ExprKind> {
         if let o::Expression::Identifier(id) = &n.callee {
             match id.name.as_str() {
@@ -497,9 +608,9 @@ impl Lowerer {
                 other => args.push(self.expr(other.to_expression())?),
             }
         }
-        Some(if let Some(class) = dotted(&n.callee) {
+        Some(if let Some(class) = self.class_name(&n.callee) {
             ExprKind::New {
-                class: self.ident(&class, n.callee.span()),
+                class: self.reference(&class, n.callee.span()),
                 type_args,
                 args,
             }
@@ -542,9 +653,13 @@ impl Lowerer {
                     kind: ExprKind::Spread(self.boxed(&s.argument)?),
                     span: self.span(s.span),
                 }),
+                // (A hole: `undefined`, as reading it gives.)
                 o::ArrayExpressionElement::Elision(e) => {
-                    self.not_implemented("holes in array literals", e.span);
-                    return None;
+                    let undefined = self.ident("undefined", e.span);
+                    items.push(Expr {
+                        kind: ExprKind::Ident(undefined),
+                        span: self.span(e.span),
+                    });
                 }
                 other => items.push(self.expr(other.to_expression())?),
             }
@@ -570,19 +685,51 @@ impl Lowerer {
         })
     }
 
+    /// The value of a property: a function's `this` is the object.
+    fn property_value(&mut self, value: &o::Expression<'_>) -> Option<Expr> {
+        self.of_object = matches!(value, o::Expression::FunctionExpression(_));
+        self.expr(value)
+    }
+
+    /// `m(this: T) { ... }` of an object literal: as a function expression.
+    fn method_with_this(&mut self, f: &o::Function<'_>) -> Option<Expr> {
+        let span = self.span(f.span);
+        self.of_object = true;
+        let kind = self.lower_function_expr(f, span)?;
+        Some(Expr { kind, span })
+    }
+
+    /// `m<T>(x: T) { ... }` of an object literal.
+    fn generic_method(&mut self, f: &o::Function<'_>) -> Option<Expr> {
+        let kind = self.generic_fn_value(f)?;
+        let span = self.span(f.span);
+        Some(Expr { kind, span })
+    }
+
+    /// The entry of a method `value` named `key`.
+    fn method_entry(&mut self, key: &o::PropertyKey<'_>, value: Expr) -> Option<ObjEntry> {
+        Some(match self.static_property_key(key) {
+            Some(name) => ObjEntry::Named(name, value),
+            None => {
+                let key = self.expr(key.as_expression()?)?;
+                ObjEntry::Computed(key, value, EntryKind::Value)
+            }
+        })
+    }
+
     /// Lowers an object literal with computed keys.
     fn lower_object_computed(&mut self, a: &o::ObjectExpression<'_>) -> Option<ExprKind> {
         let mut entries = Vec::new();
         for p in &a.properties {
             match p {
                 o::ObjectPropertyKind::ObjectProperty(p) => {
-                    let value = self.expr(&p.value)?;
+                    let value = self.property_value(&p.value)?;
                     if self.static_property_key(&p.key).is_none() {
                         let Some(ke) = p.key.as_expression() else {
                             self.not_implemented("this computed property key", p.key.span());
                             return None;
                         };
-                        entries.push(ObjEntry::Computed(self.expr(ke)?, value));
+                        entries.push(ObjEntry::Computed(self.expr(ke)?, value, EntryKind::Value));
                     } else {
                         let name = self.property_key(&p.key)?;
                         entries.push(ObjEntry::Named(name, value));
@@ -591,18 +738,38 @@ impl Lowerer {
                 o::ObjectPropertyKind::MethodProperty(m) => {
                     let f = &m.value;
                     if f.type_parameters.is_some() {
-                        self.not_implemented("generic methods in object literals", m.span);
-                        return None;
+                        let value = self.generic_method(f)?;
+                        entries.push(self.method_entry(&m.key, value)?);
+                        continue;
                     }
-                    let mut name = self.property_key(&m.key)?;
-                    match m.kind {
-                        o::ObjectMethodKind::Get => name.name = getter(&name.name),
-                        o::ObjectMethodKind::Set => name.name = setter(&name.name),
-                        o::ObjectMethodKind::Method => {}
+                    if f.this_param.is_some() {
+                        let value = self.method_with_this(f)?;
+                        entries.push(self.method_entry(&m.key, value)?);
+                        continue;
                     }
+                    let kind = match m.kind {
+                        o::ObjectMethodKind::Get => EntryKind::Getter,
+                        o::ObjectMethodKind::Set => EntryKind::Setter,
+                        o::ObjectMethodKind::Method => EntryKind::Value,
+                    };
+                    // (`[key + 1]() { ... }`.)
+                    let key = match m.key.as_expression() {
+                        Some(key) if self.static_property_key(&m.key).is_none() => {
+                            Err(self.expr(key)?)
+                        }
+                        _ => Ok(self.property_key(&m.key)?),
+                    };
+                    let key = key.map(|mut name| {
+                        match m.kind {
+                            o::ObjectMethodKind::Get => name.name = getter(&name.name),
+                            o::ObjectMethodKind::Set => name.name = setter(&name.name),
+                            o::ObjectMethodKind::Method => {}
+                        }
+                        name
+                    });
                     let params = self.params(&f.params)?;
                     let mut ret = match &f.return_type {
-                        Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                        Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
                         None => None,
                     };
                     if (f.r#async || f.generator) && ret.is_some() {
@@ -612,6 +779,7 @@ impl Lowerer {
                     let lambda = Expr {
                         kind: ExprKind::Lambda(Box::new(Lambda {
                             name: None,
+                            inferred_name: None,
                             params,
                             ret,
                             body,
@@ -622,7 +790,10 @@ impl Lowerer {
                         })),
                         span: self.span(m.span),
                     };
-                    entries.push(ObjEntry::Named(name, lambda));
+                    entries.push(match key {
+                        Ok(name) => ObjEntry::Named(name, lambda),
+                        Err(key) => ObjEntry::Computed(key, lambda, kind),
+                    });
                 }
                 o::ObjectPropertyKind::SpreadProperty(s) => {
                     entries.push(ObjEntry::Spread(self.expr(&s.argument)?));
@@ -639,15 +810,22 @@ impl Lowerer {
             match p {
                 o::ObjectPropertyKind::ObjectProperty(p) => {
                     let name = self.property_key(&p.key)?;
-                    let value = self.expr(&p.value)?;
+                    let value = self.property_value(&p.value)?;
                     props.push((name, value));
                 }
                 // `m(x) { ... }`: a property holding a function.
                 o::ObjectPropertyKind::MethodProperty(m) => {
                     let f = &m.value;
                     if f.type_parameters.is_some() {
-                        self.not_implemented("generic methods in object literals", m.span);
-                        return None;
+                        let name = self.property_key(&m.key)?;
+                        let value = self.generic_method(f)?;
+                        props.push((name, value));
+                        continue;
+                    }
+                    if f.this_param.is_some() {
+                        let name = self.property_key(&m.key)?;
+                        props.push((name, self.method_with_this(f)?));
+                        continue;
                     }
                     // Accessors are recorded as `get#x` / `set#x`.
                     let mut name = self.property_key(&m.key)?;
@@ -658,7 +836,7 @@ impl Lowerer {
                     }
                     let params = self.params(&f.params)?;
                     let mut ret = match &f.return_type {
-                        Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                        Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
                         None => None,
                     };
                     if (f.r#async || f.generator) && ret.is_some() {
@@ -668,6 +846,7 @@ impl Lowerer {
                     let lambda = Expr {
                         kind: ExprKind::Lambda(Box::new(Lambda {
                             name: None,
+                            inferred_name: None,
                             params,
                             ret,
                             body,
@@ -704,9 +883,27 @@ impl Lowerer {
             }
         }
         if let o::Expression::StaticMemberExpression(m) = &c.callee {
+            if let Some(kept) = self.kept_prototype(c, m) {
+                return Some(kept);
+            }
             if self.check_reflection_call(m) {
                 return None;
             }
+            let how = m.property.name.as_str();
+            // (`f`, or a method of a prototype or a literal, which is that of
+            // its class.)
+            let is_value = match &m.object {
+                o::Expression::Identifier(_) => true,
+                o::Expression::StaticMemberExpression(f) => match &f.object {
+                    o::Expression::StaticMemberExpression(p) => p.property.name == "prototype",
+                    o::Expression::StringLiteral(_)
+                    | o::Expression::ArrayExpression(_)
+                    | o::Expression::ObjectExpression(_) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            self.calls_values |= is_value && matches!(how, "call" | "apply" | "bind");
         }
         let type_args = self.type_args(c.type_arguments.as_deref())?;
         let callee = match c.callee.without_parentheses() {
@@ -765,9 +962,16 @@ impl Lowerer {
                 return None;
             }
         }
+        let mut property = self.ident(m.property.name.as_str(), m.property.span);
+        if matches!(m.object, o::Expression::Super(_)) {
+            let object = self.locals.static_object(m.object.span().start);
+            if let Some(StaticObject::Super(owner)) = object {
+                property.name = statics::inherited(owner, &property.name);
+            }
+        }
         Some(ExprKind::Member {
             object: self.boxed(&m.object)?,
-            property: self.ident(m.property.name.as_str(), m.property.span),
+            property,
             optional: m.optional,
         })
     }
@@ -868,9 +1072,15 @@ impl Lowerer {
             self.not_implemented("optional chaining", m.span);
             return None;
         }
+        let mut object = self.boxed(&m.object)?;
+        // (Sets the property of `this`.)
+        if self.static_this && matches!(object.kind, ExprKind::Super) {
+            self.static_this_used = true;
+            object.kind = ExprKind::Ident(self.ident(crate::ast::STATIC_THIS, m.object.span()));
+        }
         Some(Expr {
             kind: ExprKind::Member {
-                object: self.boxed(&m.object)?,
+                object,
                 property: self.ident(m.property.name.as_str(), m.property.span),
                 optional: false,
             },
@@ -888,6 +1098,56 @@ impl Lowerer {
             },
             span: self.span(m.span),
         })
+    }
+
+    /// `Object.setPrototypeOf(this, new.target.prototype)` in a constructor,
+    /// and with the prototype of its own class: the prototype the object has.
+    fn kept_prototype(
+        &mut self,
+        c: &o::CallExpression<'_>,
+        m: &o::StaticMemberExpression<'_>,
+    ) -> Option<ExprKind> {
+        let class = self.in_ctor.clone()?;
+        let is_set = matches!(&m.object, o::Expression::Identifier(o) if o.name == "Object")
+            && m.property.name == "setPrototypeOf";
+        let [o::Argument::ThisExpression(_), o::Argument::StaticMemberExpression(p)] =
+            c.arguments.as_slice()
+        else {
+            return None;
+        };
+        if !is_set || p.property.name != "prototype" {
+            return None;
+        }
+        let span = self.span(c.span);
+        let e = |kind| Box::new(Expr { kind, span });
+        match &p.object {
+            o::Expression::NewTarget(_) => Some(ExprKind::This),
+            // (An object of a subclass would become one of this class.)
+            o::Expression::Identifier(id) if id.name == class.as_str() => {
+                let of = self.expr(&p.object)?;
+                let own = ExprKind::Member {
+                    object: e(ExprKind::This),
+                    property: Ident {
+                        name: "constructor".into(),
+                        span,
+                    },
+                    optional: false,
+                };
+                let same = ExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: e(own),
+                    rhs: Box::new(of),
+                };
+                let check = ExprKind::Call {
+                    callee: e(ExprKind::Ident(Ident::prelude("__keepsPrototype", span))),
+                    type_args: Vec::new(),
+                    args: vec![*e(same)],
+                    optional: false,
+                };
+                Some(ExprKind::Comma(vec![*e(check), *e(ExprKind::This)]))
+            }
+            _ => None,
+        }
     }
 
     /// Reports calls such as `Object.setPrototypeOf`. Returns true when a
@@ -930,5 +1190,43 @@ fn is_path(e: &Expr) -> bool {
         ExprKind::Index { object, index, .. } => is_path(object) && is_path(index),
         ExprKind::NonNull(x) => is_path(x),
         _ => false,
+    }
+}
+
+/// The string of `units`; one with surrogates that are no pairs, which the
+/// program's text cannot have, is made by `String.fromCharCode`.
+fn string(units: impl Iterator<Item = u16>, span: Span) -> ExprKind {
+    let units: Vec<u16> = units.collect();
+    if let Ok(s) = String::from_utf16(&units) {
+        return ExprKind::Str(s);
+    }
+    let ident = |name: &str| Ident {
+        name: name.into(),
+        span,
+    };
+    let string = Expr {
+        kind: ExprKind::Ident(ident("String")),
+        span,
+    };
+    let number = |unit: u16| Expr {
+        kind: ExprKind::Number {
+            value: f64::from(unit),
+            is_int: true,
+        },
+        span,
+    };
+    let callee = Expr {
+        kind: ExprKind::Member {
+            object: Box::new(string),
+            property: ident("fromCharCode"),
+            optional: false,
+        },
+        span,
+    };
+    ExprKind::Call {
+        optional: false,
+        callee: Box::new(callee),
+        type_args: Vec::new(),
+        args: units.into_iter().map(number).collect(),
     }
 }

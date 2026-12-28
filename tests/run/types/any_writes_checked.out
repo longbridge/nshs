@@ -1,0 +1,7 @@
+console.log: a false [ 'b', 'c' ]
+console.log: w false [ 'v' ]
+console.log: v false []
+console.log: TypeError: cannot convert a number to `() => void`
+console.log: TypeError: cannot convert a string to `number`
+console.log: TypeError: cannot convert a string to `number`
+console.log: { b: 6, c: null, a: 5 }

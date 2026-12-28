@@ -1,0 +1,11 @@
+console.log: Bag { size: 2, a: 1, b: 2 } 1 2 undefined 4 true false
+console.log: B2 { size: 0, extra: 'e', foo: [ 1 ], bar: { x: 1 }, n: 4 } 4 e
+console.log: [ [ 'size', 0 ], [ 'extra', 'e' ], [ 'bar', { x: 1 } ], [ 'n', 4 ] ] {"size":0,"extra":"e","bar":{"x":1},"n":4} { size: 0, extra: 'e', bar: { x: 1 }, n: 4 }
+console.log: size 0
+console.log: extra e
+console.log: bar { x: 1 }
+console.log: n 4
+console.log: 4 undefined [ 'first', 'p', 'q' ] G { first: undefined, p: 4, q: 5 }
+console.log: 2 { a: 1, b: 2 }
+console.log: a b 2 Num { '0': 'a', '1': 'b', length: 2 }
+console.log: 1 2 [ 'x', 'y' ]

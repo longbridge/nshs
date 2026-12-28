@@ -3,11 +3,15 @@
 pub(crate) mod adapter;
 pub(crate) mod assign;
 pub(crate) mod call;
+pub(crate) mod class_objects;
 pub(crate) mod coerce;
+pub(crate) mod fn_methods;
+pub(crate) mod indexed;
 pub(crate) mod literal;
 pub(crate) mod member;
 pub(crate) mod open;
 pub(crate) mod ops;
+mod ordered;
 
 use literal::{several_literals, tuple_targets};
 use ops::logical_bool;
@@ -65,6 +69,11 @@ impl Checker<'_> {
         e: &ast::Expr,
         expected: Option<Ty>,
     ) -> hir::Expr {
+        if let Some(target) = expected.filter(|_| self.module.generic_ctors) {
+            if let Some(maker) = self.generic_maker(ctx, e, target) {
+                return self.check_expr(ctx, &maker, None);
+            }
+        }
         let keep = std::mem::take(&mut self.keep_literals)
             || wants_literal(expected)
             || self.infer_literals;
@@ -112,11 +121,8 @@ impl Checker<'_> {
             ast::ExprKind::As { .. } | ast::ExprKind::ConstAssert(_)
         );
         let several = several_literals(x.ty);
-        let widen = if several {
-            !keep_unions && self.fresh_literal(ctx, e)
-        } else {
-            self.fresh_literal(ctx, e)
-        };
+        let fresh = self.fresh_literal(ctx, e) || self.inferred_literal_field(ctx, e, &x);
+        let widen = fresh && !(several && keep_unions);
         if !keep && !as_like && widen {
             x.ty = x.ty.widened();
         }
@@ -133,6 +139,39 @@ impl Checker<'_> {
             x = mk(ExprKind::Convert(Box::new(x)), Ty::F64, span);
         }
         x
+    }
+
+    /// Whether `e`, checked as `read`, is a `readonly` field that has the
+    /// type of its literal initializer (`readonly kind = "a"`): it widens as
+    /// a `const` does (`let k = x.kind`).
+    fn inferred_literal_field(&self, ctx: &FnCtx, e: &ast::Expr, read: &hir::Expr) -> bool {
+        let ast::ExprKind::Member {
+            object, property, ..
+        } = &e.kind
+        else {
+            return false;
+        };
+        if !read.ty.is_literal() {
+            return false;
+        }
+        let class = match (&read.kind, &object.kind) {
+            (ExprKind::Load(Place::Field { class, field, .. }), _) => {
+                self.classes[class.0 as usize].fields[*field as usize].set_by
+            }
+            (ExprKind::Load(Place::Global(_)), ast::ExprKind::Ident(id)) => {
+                let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) else {
+                    return false;
+                };
+                match self.classes[c].statics.get(&property.name) {
+                    Some(&crate::class::StaticMember::Field { owner, .. }) => owner,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.classes[class].item != usize::MAX
+            && (self.class_decl(class).fields.iter())
+                .any(|f| f.name.name == property.name && f.ty.is_none())
     }
 
     /// Whether `e` is a fresh literal, whose literal type widens where no
@@ -163,6 +202,7 @@ impl Checker<'_> {
                 Some(Binding::Global { id, .. }) => {
                     let declared = self.globals[id.0 as usize].ty;
                     self.const_globals.contains_key(&id)
+                        || self.on_demand_types.contains_key(&id)
                         || declared.is_some_and(|d| d.widened() == d)
                 }
                 _ => false,
@@ -182,7 +222,15 @@ impl Checker<'_> {
             self.evolve(ctx, e);
         }
         let span = e.span;
-        if let Some(e) = self.strip_global_this(ctx, e) {
+        // (`const m: Record<string, T> = Object.create(null)`: a dictionary
+        // of the type, as `{}` is.)
+        if expected.is_some_and(|t| t.dict_value().is_some() || t.is_structural())
+            && self.is_bare_object(ctx, e)
+        {
+            let kind = ast::ExprKind::Object(Vec::new());
+            return self.check_expr(ctx, &ast::Expr { kind, span }, expected);
+        }
+        if let Some(e) = self.strip_global_this(ctx, e, false) {
             return self.check_expr(ctx, &e, expected);
         }
         // (`new Array(n).fill(v)` takes its element type from the expected
@@ -223,6 +271,8 @@ impl Checker<'_> {
             }
             ast::ExprKind::Ident(id) => self.check_ident_expr(ctx, id, expected, span),
             ast::ExprKind::Comma(items) => self.check_comma(ctx, items, expected, span),
+            ast::ExprKind::Later(values) => self.later_value(ctx, values, expected, span),
+            ast::ExprKind::IfDefined(x) => self.check_expr(ctx, x, expected),
             ast::ExprKind::Spread(_) => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -241,25 +291,11 @@ impl Checker<'_> {
             ast::ExprKind::As { expr, ty } => self.check_as(ctx, expr, ty, span),
             ast::ExprKind::Satisfies { expr, ty } => {
                 let target = self.resolve_type_in(ctx, ty);
-                // An object literal satisfying a dictionary (`{ a: {..} }
-                // satisfies Record<string, G>`): an object of its own
-                // properties, each of the dictionary's value type (as in
-                // TypeScript, where `satisfies` only gives the context).
-                let context = match (&expr.kind, target.dict_value()) {
-                    (ast::ExprKind::Object(props), Some(v))
-                        if target.non_null() == target
-                            && !props.iter().any(|(k, _)| k.name == "...") =>
-                    {
-                        Some(Ty::object(
-                            props.iter().map(|(k, _)| (k.name.clone(), v)).collect(),
-                        ))
-                    }
-                    _ => None,
-                };
-                // (Each property checked against the value type: what
-                // satisfying the dictionary requires.)
-                if let Some(c) = context {
-                    return self.check_expr_coerce(ctx, expr, c);
+                // An object literal: checked against the type, of which its
+                // properties keep their own types (as in TypeScript, where
+                // `satisfies` only gives the context).
+                if let Some(own) = self.satisfying(ctx, expr, target) {
+                    return self.check_expr_coerce(ctx, expr, own);
                 }
                 let x = self.check_expr(ctx, expr, Some(target));
                 // Only checked: the expression keeps its own type.
@@ -344,8 +380,18 @@ impl Checker<'_> {
             ast::ExprKind::Assign { op, target, value } => {
                 self.assign(ctx, *op, target, value, span)
             }
-            ast::ExprKind::Update { op, prefix, target } => {
-                self.update(ctx, target, *op == ast::UpdateOp::Inc, *prefix, span)
+            ast::ExprKind::Update {
+                op,
+                prefix,
+                asserted,
+                target,
+            } => {
+                let increment = *op == ast::UpdateOp::Inc;
+                if *asserted {
+                    self.update_asserted(ctx, target, increment, *prefix, span)
+                } else {
+                    self.update(ctx, target, increment, *prefix, span)
+                }
             }
             // `?.` links are resolved by `optional_chain` (they occur only in
             // a `Chain`).
@@ -355,11 +401,24 @@ impl Checker<'_> {
                 args,
                 ..
             } => {
+                if let Some(new) = self.called_class(ctx, callee, type_args, args) {
+                    return self.check_expr(ctx, &new, expected);
+                }
                 // An arrow function called at once (`(() => { ... })()`)
                 // returns the expected type, as TypeScript types its result
                 // in context.
+                // (One that makes a generic function: that function type of a
+                // union, not the union.)
+                let made = |t: Ty| match &callee.kind {
+                    ast::ExprKind::Lambda(l)
+                        if l.inferred_name.as_deref() == Some(ast::GENERIC_VALUE) =>
+                    {
+                        Some(t.non_null()).filter(|t| t.signature().is_some())
+                    }
+                    _ => Some(t),
+                };
                 if let (ast::ExprKind::Lambda(lam), Some(t), true) =
-                    (&callee.kind, expected, args.is_empty())
+                    (&callee.kind, expected.and_then(made), args.is_empty())
                 {
                     if lam.params.is_empty()
                         && lam.ret.is_none()
@@ -402,22 +461,7 @@ impl Checker<'_> {
                 }
             }
             ast::ExprKind::Array(items) if !tuple_targets(expected, items.len()).is_empty() => {
-                // (Of several tuples of its length, the first it is one of:
-                // `["stock", "In stock"] | ["sale", "On sale"]`.)
-                let ts = tuple_targets(expected, items.len());
-                let t = if ts.len() == 1 {
-                    ts[0]
-                } else {
-                    ts.iter()
-                        .copied()
-                        .find(|&t| {
-                            let (_, d) = self
-                                .speculate(|c| c.check_tuple_literal(ctx, items, Some(t), span));
-                            !d.has_errors()
-                        })
-                        .unwrap_or(ts[0])
-                };
-                self.check_tuple_literal(ctx, items, Some(t), span)
+                self.check_tuple_literal(ctx, items, expected, span)
             }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
@@ -442,7 +486,7 @@ impl Checker<'_> {
             ast::ExprKind::Await(x) => self.check_await(ctx, x, span),
             ast::ExprKind::BigInt(digits) => self.bigint_literal(digits, span),
             ast::ExprKind::Yield { arg, delegate } => {
-                self.check_yield(ctx, arg.as_deref(), *delegate, span)
+                self.check_yield(ctx, arg.as_deref(), *delegate, expected, span)
             }
             ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
             ast::ExprKind::This if ctx.is_lambda => match self.capture(ctx, "this") {
@@ -475,7 +519,7 @@ impl Checker<'_> {
             ast::ExprKind::Super => {
                 self.error(
                     codes::SUPER,
-                    "`super` can only be used as `super(...)` or `super.method(...)`",
+                    "`super` can only be used as `super(...)` or `super.member`",
                     span,
                 );
                 error_expr(span)
@@ -491,7 +535,10 @@ impl Checker<'_> {
                 args,
             } => self.new_from_value(ctx, callee, type_args, args, span),
             ast::ExprKind::InstanceOf { expr, class } => {
-                self.check_instanceof(ctx, expr, class, span)
+                match self.builtin_instance_test(ctx, expr, class) {
+                    Some(test) => self.check_expr(ctx, &test, expected),
+                    None => self.check_instanceof(ctx, expr, class, span),
+                }
             }
             ast::ExprKind::InstanceOfExpr { expr, rhs } => {
                 let x = self.check_expr(ctx, expr, None);
@@ -499,7 +546,13 @@ impl Checker<'_> {
             }
             ast::ExprKind::Member {
                 object, property, ..
-            } => self.check_member_expr(ctx, ast_expr, object, property, span),
+            } => {
+                let expected = expected.map(|t| (span, t));
+                let saved = std::mem::replace(&mut self.call_expected, expected);
+                let read = self.check_member_expr(ctx, ast_expr, object, property, span);
+                self.call_expected = saved;
+                read
+            }
             ast::ExprKind::Index { object, index, .. } => {
                 let missing_ok = std::mem::take(&mut self.index_missing_ok);
                 self.dict_missing_ok = false;
@@ -521,6 +574,16 @@ impl Checker<'_> {
                 x
             }
             ast::ExprKind::Null => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
+            ast::ExprKind::ImportMeta(url) => {
+                let name = ast::Ident {
+                    name: "url".into(),
+                    span,
+                };
+                let ex = |kind| ast::Expr { kind, span };
+                let url = ex(ast::ExprKind::Str(url.clone()));
+                let meta = ex(ast::ExprKind::Object(vec![(name, url)]));
+                self.check_expr(ctx, &meta, expected)
+            }
             ast::ExprKind::NonNull(inner) => self.check_non_null(ctx, inner, span),
         }
     }
@@ -537,9 +600,7 @@ impl Checker<'_> {
         // from the expected function type.
         if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
             if !self.funcs[f.0 as usize].type_params.is_empty() {
-                // (adapted when it has fewer parameters, as below)
-                let x = self.generic_value(f, &[], expected, span);
-                return self.fewer_params(ctx, id, x, expected);
+                return self.generic_value(f, &[], expected, span);
             }
         }
         if let Some(Binding::Namespace(i)) = self.resolve_name(ctx, &id.name) {
@@ -551,9 +612,7 @@ impl Checker<'_> {
                 return self.module_namespace_value(ctx, &ns, expected, span);
             }
         }
-        let x = self.ident(ctx, id);
-        let x = self.rest_adapter(ctx, id, x, expected);
-        self.fewer_params(ctx, id, x, expected)
+        self.ident(ctx, id)
     }
 
     /// Checks a comma expression `a, b, c`.
@@ -594,11 +653,33 @@ impl Checker<'_> {
                         .map(|t| self.resolve_type_in(ctx, t))
                         .collect();
                     return match self.instantiate_class(c, tys, span) {
-                        Some(inst) => self.class_as_value(inst, span),
+                        Some(inst) => self.class_as_value(ctx, inst, span),
                         None => error_expr(span),
                     };
                 }
                 _ => {}
+            }
+        }
+        // (A method, or a local function that captures variables.)
+        if let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &expr.kind
+        {
+            let (of, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+            let method = self.class_index(of).and_then(|c| {
+                let mut methods = self.classes[c].generic_methods.iter();
+                let named = methods.find(|m| m.name == property.name && !m.is_static);
+                Some((c, named?.clone()))
+            });
+            if let Some((class, g)) = method {
+                let types = type_args.iter().map(|t| self.resolve_type_in(ctx, t));
+                let types: Vec<Ty> = types.collect();
+                let object = self.check_expr(ctx, object, None);
+                let name = &self.class_decl(g.owner).methods[g.mi].name.name;
+                self.check_access(ctx, g.access, g.owner, name, span);
+                return self.generic_method_of(object, (class, &g), Ok(types), span);
             }
         }
         self.error(
@@ -609,20 +690,39 @@ impl Checker<'_> {
         error_expr(span)
     }
 
-    /// Checks a class expression: the class value, after staging its captures.
+    /// Checks a class expression: the class value.
     fn check_class_expr(&mut self, ctx: &mut FnCtx, qualified: &str, span: Span) -> hir::Expr {
         let Some(Binding::Class(c)) = self.module_scope.get(qualified).copied() else {
             return error_expr(span);
         };
         self.bind_class_captures(ctx, c);
-        let stmts = self.stage_class_captures_stmts(ctx, c, span);
-        let val = self.class_as_value(c, span);
-        if stmts.is_empty() {
-            val
-        } else {
-            let ty = val.ty;
-            seq(stmts, val, ty, span)
-        }
+        self.class_as_value(ctx, c, span)
+    }
+
+    /// Whether `e` is `Object.create(null)`.
+    fn is_bare_object(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
+        let ast::ExprKind::Call { callee, args, .. } = &e.kind else {
+            return false;
+        };
+        let ast::ExprKind::Member {
+            object, property, ..
+        } = &callee.kind
+        else {
+            return false;
+        };
+        let of_null = matches!(
+            args[..],
+            [ast::Expr {
+                kind: ast::ExprKind::Null,
+                ..
+            }]
+        );
+        let object = matches!(&object.kind, ast::ExprKind::Ident(id) if id.name == "Object")
+            && matches!(
+                self.lookup(ctx, "Object"),
+                None | Some(Binding::Namespace(_))
+            );
+        of_null && property.name == "create" && object
     }
 
     /// Checks `expr as T`.
@@ -633,7 +733,29 @@ impl Checker<'_> {
         ty: &ast::TypeExpr,
         span: Span,
     ) -> hir::Expr {
-        let target = self.resolve_type_in(ctx, ty);
+        let mut target = self.resolve_type_in(ctx, ty);
+        let bare = ast::Expr {
+            kind: ast::ExprKind::Object(Vec::new()),
+            span: expr.span,
+        };
+        let dictionary = target.dict_value().is_some() || target.is_structural();
+        let expr = match dictionary && self.is_bare_object(ctx, expr) {
+            true => &bare,
+            false => expr,
+        };
+        // A function that returns something said to return `never` (`f as
+        // never as (p: P) => never`): it does return, as in TypeScript.
+        if target.signature().is_some_and(|(_, ret)| ret == Ty::Never) {
+            let mut of = expr;
+            while let ast::ExprKind::As { expr, .. } | ast::ExprKind::NonNull(expr) = &of.kind {
+                of = expr;
+            }
+            let (of, _) = self.speculate(|c| c.check_expr(ctx, of, Some(target)).ty);
+            if of.signature().is_none_or(|(_, ret)| ret != Ty::Never) {
+                let (params, _) = target.signature().expect("a function type");
+                target = Ty::func_rest(params.to_vec(), Ty::Any, target.has_rest());
+            }
+        }
         // An object literal without all of the target's properties (`{} as
         // T`): checked as it is, then given the type (design doc 11.17).
         let x = if matches!(expr.kind, ast::ExprKind::Object(_)) && target.is_structural() {
@@ -665,7 +787,74 @@ impl Checker<'_> {
                 return error_expr(span);
             }
         }
+        // (`chunk as R` in an instance with `R = never`, of which there is no
+        // value.)
+        let written = matches!(ty, ast::TypeExpr::Named(name) if name.name == "never");
+        if target == Ty::Never && !written && !matches!(x.ty, Ty::Never | Ty::Error) {
+            let message = "no value is of the type `never` this is said to be of";
+            return self.fail_as(ctx, x, target, message, span);
+        }
+        // (`x as T` in an instance with `T = void`: whatever it is, it is not
+        // used, as when an `any` is assigned to one.)
+        if x.ty.is_dynamic() && matches!(target, Ty::Void | Ty::Undefined) {
+            let any = self.coerce(x, Ty::Any);
+            return self.coerce(any, target);
+        }
         self.as_cast(x, target, span)
+    }
+
+    /// `x instanceof Array` and `x instanceof Function`, whose instances are
+    /// of no class here, as `Array.isArray(x)` and `typeof x ===
+    /// "function"`.
+    pub(crate) fn builtin_instance_test(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        class: &ast::Ident,
+    ) -> Option<ast::Expr> {
+        if !matches!(&*class.name, "Array" | "Function") {
+            return None;
+        }
+        let shadowed = matches!(
+            self.lookup(ctx, &class.name),
+            Some(
+                Binding::Class(_)
+                    | Binding::Local { .. }
+                    | Binding::Captured(_)
+                    | Binding::Global { .. }
+            )
+        );
+        if shadowed {
+            return None;
+        }
+        let span = expr.span;
+        let e = |kind| ast::Expr { kind, span };
+        Some(e(if class.name == "Array" {
+            let ident = |name: &str| ast::Ident {
+                name: name.to_string(),
+                span,
+            };
+            ast::ExprKind::Call {
+                callee: Box::new(e(ast::ExprKind::Member {
+                    object: Box::new(e(ast::ExprKind::Ident(ident("Array")))),
+                    property: ident("isArray"),
+                    optional: false,
+                })),
+                type_args: Vec::new(),
+                args: vec![expr.clone()],
+                optional: false,
+            }
+        } else {
+            let tag = e(ast::ExprKind::Unary {
+                op: ast::UnaryOp::TypeOf,
+                expr: Box::new(expr.clone()),
+            });
+            ast::ExprKind::Binary {
+                op: ast::BinaryOp::Eq,
+                lhs: Box::new(tag),
+                rhs: Box::new(e(ast::ExprKind::Str("function".into()))),
+            }
+        }))
     }
 
     /// Checks `expr instanceof C` with `C` a (possibly dotted) name.
@@ -676,6 +865,37 @@ impl Checker<'_> {
         class: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
+        // (A class that decides itself, `static [Symbol.hasInstance](x)`.)
+        let own = ast::Ident {
+            name: "@@hasInstance".into(),
+            span,
+        };
+        if let Some(Binding::Class(c)) = self.lookup(ctx, &class.name) {
+            if self.classes[c].statics.contains_key(&own.name) {
+                let args = std::slice::from_ref(expr);
+                return self.static_call(ctx, c, &own, &[], args, span);
+            }
+        }
+        // (Every object and function is one of `Object`.)
+        let found = self.lookup(ctx, &class.name);
+        if class.name == "Object" && (found.is_none() || found == self.prelude_get("Object")) {
+            let ex = |kind| ast::Expr { kind, span };
+            let callee = ast::ExprKind::Member {
+                object: Box::new(ex(ast::ExprKind::Ident(class.clone()))),
+                property: ast::Ident {
+                    name: "isExtensible".into(),
+                    span,
+                },
+                optional: false,
+            };
+            let call = ast::ExprKind::Call {
+                callee: Box::new(ex(callee)),
+                type_args: Vec::new(),
+                args: vec![expr.clone()],
+                optional: false,
+            };
+            return self.check_expr(ctx, &ex(call), None);
+        }
         let x = self.check_expr(ctx, expr, None);
         let direct_class = if !class.name.contains('.') {
             match self.lookup(ctx, &class.name) {
@@ -764,12 +984,24 @@ impl Checker<'_> {
 
     fn ident(&mut self, ctx: &mut FnCtx, id: &ast::Ident) -> hir::Expr {
         let span = id.span;
-        match self.resolve_name(ctx, &id.name) {
+        if let Some(import) = id.name.strip_prefix(ast::RUN_MODULE) {
+            return self.module_runs(import, span);
+        }
+        let found = self.resolve_name(ctx, &id.name);
+        if found.is_none() && id.name == "globalThis" {
+            // (Itself: the object of the properties programs add.)
+            return self.ident(ctx, &ast::Ident::prelude("__globalObject", span));
+        }
+        match found {
             Some(Binding::Local { id: local, .. }) => {
                 let missing_ok = std::mem::take(&mut self.ident_missing_ok);
                 let ty = ctx.locals[local.0 as usize].ty;
                 let e = mk(ExprKind::Load(Place::Local(local)), ty, span);
-                if ctx.narrow.contains_key(&NKey::Unassigned(local)) {
+                // (`let x;` is `undefined` until assigned.)
+                let slot = crate::evolve::Slot::Local(local);
+                if ctx.narrow.contains_key(&NKey::Unassigned(slot))
+                    && !self.evolving_unset(ctx, slot)
+                {
                     self.error(
                         codes::UNINITIALIZED,
                         format!("`{}` is used before being assigned", id.name),
@@ -807,6 +1039,14 @@ impl Checker<'_> {
                     error_expr(span)
                 }
             },
+            Some(Binding::Func(f)) if !self.passing_this && self.takes_this(f) => {
+                let name = self.value_of_this_function(f);
+                let value = ast::Expr {
+                    kind: ast::ExprKind::Ident(ast::Ident { name, span }),
+                    span,
+                };
+                self.check_expr(ctx, &value, None)
+            }
             Some(b @ (Binding::Func(_) | Binding::Host(_))) => self.function_value(b, span),
             // (A name whose import failed, reported there.)
             Some(Binding::Global { id: global, .. })
@@ -840,10 +1080,17 @@ impl Checker<'_> {
                     if !self.typeof_pending.is_empty() {
                         self.global_type_on_demand(global, false)
                     } else if !ctx.is_init {
-                        self.global_type_on_demand(global, true)
+                        self.global_type_on_demand(global, !self.param_default)
                     } else {
                         None
                     }
+                });
+                let slot = crate::evolve::Slot::Global(global);
+                let unset = ctx.narrow.contains_key(&NKey::Unassigned(slot))
+                    && self.evolving_unset(ctx, slot);
+                let known = known.map(|t| match unset {
+                    true => self.globals[global.0 as usize].ty.unwrap_or(t),
+                    false => t,
                 });
                 match known {
                     Some(ty) => {
@@ -877,17 +1124,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            Some(Binding::Enum(_)) => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!(
-                        "using enum `{}` itself as a value is not supported; use its members",
-                        id.name
-                    ),
-                    span,
-                );
-                error_expr(span)
-            }
+            Some(Binding::Enum(e)) => self.enum_value(ctx, e, span),
             Some(Binding::Namespace(i)) if !self.module.namespaces[i].starts_with('#') => {
                 self.namespace_value(ctx, i, None, span)
             }
@@ -910,16 +1147,7 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
-            Some(Binding::Class(c)) => {
-                let stmts = self.stage_class_captures_stmts(ctx, c, span);
-                let val = self.class_as_value(c, span);
-                if stmts.is_empty() {
-                    val
-                } else {
-                    let ty = val.ty;
-                    seq(stmts, val, ty, span)
-                }
-            }
+            Some(Binding::Class(c)) => self.class_as_value(ctx, c, span),
             None if self.captured_by_class(ctx, &id.name, span).is_some() => {
                 let e = self
                     .captured_by_class(ctx, &id.name, span)
@@ -931,6 +1159,9 @@ impl Checker<'_> {
                 "Infinity" => mk(ExprKind::Const(Const::F64(f64::INFINITY)), Ty::F64, span),
                 "undefined" => mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span),
                 _ => {
+                    if let Some(e) = self.global_var_named(id, false) {
+                        return self.check_expr(ctx, &e, None);
+                    }
                     self.error(
                         codes::UNRESOLVED_NAME,
                         format!("cannot find `{}` in this scope", id.name),

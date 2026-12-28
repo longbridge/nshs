@@ -1,0 +1,26 @@
+console.log: number string object undefined [ undefined, undefined ] [ 1, undefined ]
+console.log: aundefined
+console.log: number
+console.log: numberstring
+console.log: function
+console.log: 3
+console.log: function
+console.log: H { t: 1 }
+console.log: n5
+console.log: number number
+console.log: number
+console.log: [
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  'undefined',
+  'undefined'
+] [ 1, undefined, undefined, undefined, 'number', 'undefined' ]
+console.log: 6
+console.log: [ 'n', 'acc' ]
+console.log: [ 'a', 'b' ]
+console.log: [ 'a', [Function (anonymous)] ]
+console.log: [ 'a', [ 'b' ] ]
+console.log: [ 'a', [Function (anonymous)] ]
+console.log: [ 'a', [Function (anonymous)] ]

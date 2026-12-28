@@ -167,7 +167,7 @@ pub(super) unsafe extern "C" fn array_store_check(
             arr,
             index as i64,
             v,
-            ty,
+            Some(ty),
         ) {
             raise(ctx, err);
         }
@@ -229,7 +229,7 @@ pub(super) unsafe extern "C" fn new_object(ctx: *mut VmCtx, class: u32) -> u64 {
         let c = &e.vm.prog.classes[class as usize];
         let obj = e
             .heap
-            .alloc_object(e.vm.class_types[class as usize], c.size);
+            .alloc_object(tsl_runtime::GcTypeId(e.vm.first_class + class), c.size);
         crate::machine::init_fields(obj, &c.init);
         safepoint(ctx, obj)
     }
@@ -245,7 +245,7 @@ pub(super) unsafe extern "C" fn null_fail(
     use tsl_runtime::null_use as null_key;
     unsafe {
         let key = match (what >> 2) as u8 {
-            null_key::KEY_NAME => Some(env(ctx).vm.prog.strings[name as usize].clone()),
+            null_key::KEY_NAME => Some(env(ctx).vm.prog.strings[name as usize].to_owned()),
             null_key::KEY_INDEX_I32 | null_key::KEY_INDEX_F64 => {
                 Some(tsl_runtime::num::f64_to_string(index))
             }
@@ -391,6 +391,7 @@ pub(super) unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, ar
         tt::STR => TypeTest::Str,
         tt::ARRAY => TypeTest::Array,
         tt::REF_ARRAY => TypeTest::RefArray,
+        tt::PRIM_ARRAY => TypeTest::PrimArray(PrimKind::ALL[arg as usize]),
         tt::FUNCTION => TypeTest::Function,
         tt::FN_TYPE => TypeTest::FnType(arg),
         tt::TYPE_OF => TypeTest::TypeOf(tsl_mir::TypeOfTag::ALL[arg as usize]),
@@ -497,7 +498,7 @@ pub(super) unsafe extern "C" fn dict_has(ctx: *mut VmCtx, d: u64, key: u64) -> u
 
 pub(super) unsafe extern "C" fn dict_keys(ctx: *mut VmCtx, d: u64) -> u64 {
     unsafe {
-        let r = env(ctx).heap.dict_keys(d);
+        let r = env(ctx).heap.dict_keys(d, false);
         safepoint(ctx, r)
     }
 }

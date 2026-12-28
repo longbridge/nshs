@@ -1,5 +1,5 @@
 before
 uncaught RangeError: division by zero
-    at divide (runtime_error.ts:3)
-    at compute (runtime_error.ts:8)
-    at <module> (runtime_error.ts:12)
+    at divide (runtime_error.ts:3:22)
+    at compute (runtime_error.ts:8:10)
+    at <module> (runtime_error.ts:12:19)

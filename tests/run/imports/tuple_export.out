@@ -1,0 +1,8 @@
+console.log: [ 3, 3, 3 ] 3 3
+console.log: [ 1, 'x', true ] 2 1 true
+console.log: 2 S
+console.log: 3
+console.log: fulfilled rejected no
+console.log: 2
+console.log: 2 1
+console.log: 0

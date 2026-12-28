@@ -1,0 +1,20 @@
+console.log: 3.0 1
+console.log: 1
+console.log: 2
+console.log: [ 'k', 5 ] 5
+console.log: { a: 2, Symbol(tag): 1 } 1
+console.log: C { x: 3, Symbol(tag): 5 } 5 3 go5 go5 6 s true 6
+console.log: 5 go5
+console.log: { Symbol(tag): 'z' } z
+console.log: 2 4 [ 3 ] { z: 2 } gg m!
+console.log: 3.0 1
+console.log: 1
+console.log: 2
+console.log: [ 'k', 6 ] 6
+console.log: { a: 2, Symbol(tag): 1 } 1
+console.log: C { x: 3, Symbol(tag): 6 } 6 3 go6 go6 7 s true 7
+console.log: 6 go6
+console.log: { Symbol(tag): 'z' } z
+console.log: 2 4 [ 3 ] { z: 2 } gg m!
+console.log: true
+console.log: 1

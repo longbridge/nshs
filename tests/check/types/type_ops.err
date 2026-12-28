@@ -28,12 +28,6 @@ error[TSL0900]: tuple pattern has more elements than the tuple
 13 | const [p, q, r] = t;
    |       ^^^^^^^^^
 
-error[TSL0900]: the keys of a mapped type must be `keyof T` or string literals
-  --> type_ops.ts:14:10
-   |
-14 | type D = { [K in string]: number };
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^
-
 error[TSL2010]: type `Circle` has no property `side`
   --> type_ops.ts:24:37
    |

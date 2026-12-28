@@ -73,6 +73,7 @@ impl Checker<'_> {
             };
             let lambda = ast::Lambda {
                 name: None,
+                inferred_name: None,
                 params: vec![param_of(&ident("#mv", span)), param_of(param)],
                 ret: None,
                 body: ast::LambdaBody::Expr(Box::new(value.clone())),
@@ -183,7 +184,12 @@ impl Checker<'_> {
                 props.push((ident(&k, value.span), name_expr(&temp, value.span)));
             }
         }
-        let value = self.object_literal(ctx, &props, expected, span);
+        let value = if as_name.is_none() && tuple_elems(sty).is_some() {
+            let items: Vec<ast::Expr> = props.into_iter().map(|p| p.1).collect();
+            self.check_tuple_literal(ctx, &items, expected, span)
+        } else {
+            self.object_literal(ctx, &props, expected, span)
+        };
         let ty = value.ty;
         seq(stmts, value, ty, span)
     }

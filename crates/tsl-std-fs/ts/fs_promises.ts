@@ -101,7 +101,7 @@ export function readFile(
  * await writeFile("output.txt", "hello world\n", "utf8");
  * ```
  */
-export function writeFile(path: string, data: string | Buffer, options?: string | EncodingOptions): Promise<void> {
+export function writeFile(path: string, data: string | ArrayBufferView, options?: string | EncodingOptions): Promise<void> {
   return _writeFileAsync(path, data, options);
 }
 /**
@@ -119,7 +119,7 @@ export function writeFile(path: string, data: string | Buffer, options?: string 
  * await appendFile("app.log", "2026-01-01 INFO started\n");
  * ```
  */
-export function appendFile(path: string, data: string | Buffer, options?: string | EncodingOptions): Promise<void> {
+export function appendFile(path: string, data: string | ArrayBufferView, options?: string | EncodingOptions): Promise<void> {
   return _appendFileAsync(path, data, options);
 }
 /**

@@ -121,6 +121,7 @@ fn incremental_marking_keeps_mutated_objects() {
             gc: ts_lite::GcConfig {
                 gc_percent: 25,
                 min_heap: 32 << 10,
+                burst_heap: 0,
                 incremental,
                 memory_limit: 0,
                 verify: false,
@@ -170,6 +171,7 @@ export function run(): number {
             gc: ts_lite::GcConfig {
                 gc_percent: 100,
                 min_heap: 4 << 20,
+                burst_heap: 0,
                 incremental: true,
                 memory_limit,
                 verify: false,
@@ -278,6 +280,7 @@ export function keepCircle(): number {
         gc: ts_lite::GcConfig {
             gc_percent: 100,
             min_heap: 64 << 10,
+            burst_heap: 0,
             incremental: true,
             memory_limit: 0,
             verify: false,
@@ -406,6 +409,52 @@ export function badWeakRef(): string {
     }
 }
 
+/// What a `Map` or a `WeakMap` held is let go of when it is deleted, whatever
+/// else stays in the map.
+#[test]
+fn deleted_map_entries_are_released() {
+    const SRC: &str = r#"
+class Item {
+  data: number[] = [1, 2, 3];
+}
+const refs: WeakRef<Item>[] = [];
+const values = new Map<string, Item>();
+const keys = new Map<Item, number>();
+const key = {};
+const weak = new WeakMap<object, Item>();
+export function fill(): void {
+  for (let i = 0; i < 20; i++) {
+    const item = new Item();
+    refs.push(new WeakRef(item));
+    if (i < 10) values.set(`k${i}`, item);
+    else if (i < 19) keys.set(item, i);
+    else weak.set(key, item);
+  }
+}
+export function drop(): void {
+  for (let i = 0; i < 9; i++) values.delete(`k${i}`);
+  for (const [item, i] of keys) if (i !== 18) keys.delete(item);
+  weak.delete(key);
+}
+export function live(): number {
+  let n = 0;
+  for (const r of refs) if (r.deref() !== undefined) n++;
+  return n;
+}
+"#;
+    let mut vm = Vm::new();
+    vm.load("map.ts", SRC).unwrap();
+    let mut call = |name: &str| {
+        let f = vm.get_func::<(), ()>(name).unwrap();
+        f.call(&mut vm, ()).unwrap();
+        vm.collect_gc();
+    };
+    call("fill");
+    call("drop");
+    let live = vm.get_func::<(), f64>("live").unwrap();
+    assert_eq!(live.call(&mut vm, ()).unwrap(), 2.0);
+}
+
 #[test]
 fn gc_verify_and_heap_dump() {
     let src = r#"
@@ -437,6 +486,7 @@ export function run(): number {
             gc: ts_lite::GcConfig {
                 gc_percent: 50,
                 min_heap: 16 << 10,
+                burst_heap: 0,
                 incremental: true,
                 memory_limit: 0,
                 verify: true,
@@ -486,6 +536,7 @@ export function unionLoop(n: number): number {
             gc: ts_lite::GcConfig {
                 gc_percent: 100,
                 min_heap: 64 << 10,
+                burst_heap: 0,
                 incremental: true,
                 memory_limit: 0,
                 verify: false,

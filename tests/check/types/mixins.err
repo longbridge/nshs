@@ -1,0 +1,19 @@
+error[TSL0900]: this base class expression is not implemented yet
+ --> mixins.ts:8:17
+  |
+8 | class B extends all[1] {}
+  |                 ^^^^^^
+
+error[TSL0900]: this base class expression is not implemented yet
+ --> mixins.ts:9:17
+  |
+9 | class C extends (Date.now() > 0 ? X : Y) {}
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[TSL0900]: this base class expression is not implemented yet
+ --> mixins.ts:7:17
+  |
+7 | class A extends Mix(all[0]) {}
+  |                 ^^^^^^^^^^^
+  |
+  = help: call a function that only returns `class extends Base { ... }`, with a class

@@ -188,6 +188,7 @@ impl Facts {
             self.len_of = new_len_of;
             changed = true;
         }
+        changed |= !self.cmps.is_empty();
         self.cmps.clear();
         changed
     }
@@ -452,10 +453,15 @@ fn run_dataflow(
         return in_facts;
     }
     in_facts[0] = Some(Facts::default());
+    // The blocks whose facts have changed since they were looked at.
+    let mut todo = vec![true; nb];
 
     loop {
         let mut changed = false;
         for bi in 0..nb {
+            if !std::mem::take(&mut todo[bi]) {
+                continue;
+            }
             let Some(mut cur) = in_facts[bi].clone() else {
                 continue;
             };
@@ -466,10 +472,12 @@ fn run_dataflow(
             let mut propagate = |target: usize, facts: Facts| match &mut in_facts[target] {
                 None => {
                     in_facts[target] = Some(facts);
+                    todo[target] = true;
                     changed = true;
                 }
                 Some(existing) => {
                     if existing.intersect(&facts) {
+                        todo[target] = true;
                         changed = true;
                     }
                 }
@@ -784,7 +792,7 @@ struct CountedLoop {
 /// [`version_counted_loops`] (none of its blocks in `claimed_blocks`).
 fn find_counted_loop(
     f: &Function,
-    preds: &[Vec<usize>],
+    preds: &crate::cfg::Preds,
     head: usize,
     claimed_blocks: &HashSet<usize>,
 ) -> Option<CountedLoop> {
@@ -797,14 +805,14 @@ fn find_counted_loop(
     };
     let body = then.0 as usize;
     let exit = else_.0 as usize;
-    if body == head || body == exit || preds[body].as_slice() != [head] {
+    if body == head || body == exit || preds[body] != [head] {
         return None;
     }
     let Terminator::Jump(cont_id) = f.blocks[body].term else {
         return None;
     };
     let cont = cont_id.0 as usize;
-    if cont == head || cont == body || preds[cont].as_slice() != [body] {
+    if cont == head || cont == body || preds[cont] != [body] {
         return None;
     }
     if f.blocks[cont].term != Terminator::Jump(BlockId(head as u32)) {
@@ -1192,7 +1200,9 @@ mod tests {
                 params: Vec::new(),
                 ret: crate::DynRet::Void,
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: crate::SourceLoc::NONE,
         }

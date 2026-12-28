@@ -256,10 +256,11 @@ impl<'a> FnBuilder<'a> {
                     hir::TypeTest::Str => TypeTest::Str,
                     hir::TypeTest::Array => TypeTest::Array,
                     hir::TypeTest::RefArray => TypeTest::RefArray,
+                    hir::TypeTest::PrimArray(t) => TypeTest::PrimArray(prim_kind(t)),
                     hir::TypeTest::Function => TypeTest::Function,
                     hir::TypeTest::TypeOf(t) => TypeTest::TypeOf(t),
                     hir::TypeTest::FnType(t) => TypeTest::FnType(self.tables.fn_type(t)),
-                    hir::TypeTest::Class(c) => TypeTest::Class(c.0),
+                    hir::TypeTest::Class(c) | hir::TypeTest::Instance(c) => TypeTest::Class(c.0),
                     hir::TypeTest::Object => TypeTest::Object,
                     hir::TypeTest::Iface(i) => TypeTest::Iface(i.0),
                 };
@@ -281,7 +282,11 @@ impl<'a> FnBuilder<'a> {
                         ExprKind::Const(hir::Const::Null | hir::Const::Undefined)
                     )
                 };
-                if is_nullish(lhs) || is_nullish(rhs) {
+                // (Functions all compared as objects.)
+                let functions = lhs.ty.signature().is_some()
+                    && (self.prog.closures.iter())
+                        .all(|(_, c)| c.identity == hir::FnIdentity::Object);
+                if is_nullish(lhs) || is_nullish(rhs) || functions {
                     // `null` and `undefined` are each one constant: compare
                     // references.
                     self.emit(Inst::Compare {
@@ -330,7 +335,13 @@ impl<'a> FnBuilder<'a> {
         match &e.kind {
             ExprKind::Assign { place, value } => {
                 let p = self.place_ref(place, e.ty);
-                let v = self.expr(value).expect("assigned value");
+                let Some(v) = self.expr(value) else {
+                    // (`x = fail()`: it does not return.)
+                    assert_eq!(value.ty, Ty::Never, "assigned value");
+                    self.terminate(Terminator::Unreachable);
+                    self.after_jump();
+                    return None;
+                };
                 self.store(&p, v);
                 Some(v)
             }
@@ -461,9 +472,14 @@ impl<'a> FnBuilder<'a> {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let mut vs = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);
+                let fields = &self.prog.classes[class.0 as usize].fields;
+                let own = (0..).zip(fields).filter(|(_, f)| !f.declared);
+                let own = own.map(|(i, _)| i).collect();
+                let own = self.tables.own_list(own, fields.len() as u32);
                 self.emit(Inst::NewObject {
                     dst,
                     class: class.0,
+                    own,
                 });
                 vs.insert(0, dst);
                 self.emit(Inst::Call {
@@ -787,7 +803,7 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(cell)
             }
-            ExprKind::ObjectLit { class, fields } => {
+            ExprKind::ObjectLit { class, fields, own } => {
                 let refs: Vec<&hir::Expr> = fields.iter().map(|(_, e)| e).collect();
                 let vs = self.operands(&refs);
                 if let Some(arr) = self.tuple_class_array(class.0) {
@@ -804,8 +820,7 @@ impl<'a> FnBuilder<'a> {
                     items.sort_by_key(|(i, _)| *i);
                     let dst = self.new_var(MTy::Ref);
                     let elem = elem_kind(arr.elem().expect("array type"));
-                    let shape =
-                        Ty::object(c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect());
+                    let shape = c.tuple_type().expect("a tuple's class");
                     let ty = self.tables.array_type_of(shape);
                     self.emit(Inst::ArrayNew {
                         dst,
@@ -816,9 +831,12 @@ impl<'a> FnBuilder<'a> {
                     return Some(dst);
                 }
                 let dst = self.new_var(MTy::Ref);
+                let n_fields = self.classes[class.0 as usize].fields.len() as u32;
+                let own = self.tables.own_list(own.clone(), n_fields);
                 self.emit(Inst::NewObject {
                     dst,
                     class: class.0,
+                    own,
                 });
                 for ((field, _), v) in fields.iter().zip(vs) {
                     let (offset, elem) = self.classes[class.0 as usize].fields[*field as usize];
@@ -874,11 +892,11 @@ impl<'a> FnBuilder<'a> {
     /// The name of the method in vtable slot `slot` of the class of `recv`.
     fn method_name(&self, recv: Ty, slot: u32) -> String {
         let name = self
-            .prog
-            .class_of(recv.non_null())
-            .and_then(|c| self.prog.class(c).vtable.get(slot as usize))
+            .index
+            .of_type(recv.non_null().without_ext())
+            .and_then(|c| self.prog.classes[c as usize].vtable.get(slot as usize))
             .map(|f| self.prog.func(*f).name.as_str())
             .unwrap_or("");
-        name.rsplit('.').next().unwrap_or(name).to_string()
+        tsl_diagnostics::names::own_part(name).to_string()
     }
 }

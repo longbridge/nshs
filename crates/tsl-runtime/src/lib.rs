@@ -5,6 +5,8 @@
 
 mod array;
 pub mod bytes;
+mod clock;
+mod intl;
 pub mod native;
 pub mod num;
 
@@ -12,14 +14,17 @@ use std::fmt;
 
 mod dict;
 mod dynobj;
+mod own;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
-    array_get_unchecked, array_len, array_pop, array_prim, array_set, array_set_u32_unchecked,
-    array_set_u64_unchecked, array_set_u8_unchecked, layout_of, set_array_type, ElemLayout,
-    ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
+    array_get_unchecked, array_len, array_move, array_pop, array_prim, array_set,
+    array_set_u32_unchecked, array_set_u64_unchecked, array_set_u8_unchecked, layout_of,
+    set_array_type, ElemLayout, ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_entries, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
+pub use own::{with_split, OwnLists, ProgramLists, OWN_IF_DEFINED};
+pub use tsl_diagnostics::names::{array_index, sort_index_names};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
@@ -200,6 +205,10 @@ pub enum ErrorKind {
     InternalError,
     /// Any other error thrown by TypeScript code.
     Error,
+    /// This error object, thrown as it is: only between a host function
+    /// that throws it and the code that catches it (the object is not kept
+    /// alive).
+    Thrown(Raw),
     /// Execution was stopped (interrupt, fuel or heap limit, design doc
     /// 6.7). TypeScript code cannot catch it.
     Interrupted,
@@ -218,6 +227,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::InternalError => "InternalError",
             ErrorKind::Error => "Error",
             ErrorKind::Interrupted => "Interrupted",
+            ErrorKind::Thrown(_) => "Error",
             ErrorKind::Exit(_) => "Exit",
         })
     }
@@ -322,11 +332,14 @@ impl std::error::Error for RuntimeError {}
 mod regex;
 mod strfns;
 pub mod string;
+pub use clock::Clock;
+pub use intl::Intl;
 pub use strfns::{parse_int_raw, Console};
 pub use string::{str_cmp, str_eq, str_len, str_ref, with_units, StrBuilder, Units};
 pub use tsl_gc::{
     Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId, TypeUsage,
 };
+use tsl_hir::FnIdentity;
 pub use tsl_hir::Intrinsic;
 
 /// The runtime heap: a garbage-collected heap plus the object types the
@@ -335,6 +348,10 @@ pub use tsl_hir::Intrinsic;
 /// Strings are described in [`string`].
 pub struct Heap {
     gc: tsl_gc::Heap,
+    /// The host's clock (`None`: the system's).
+    clock: Option<clock::HostClock>,
+    /// The host's languages (`None`: `en-US`'s numbers and dates only).
+    intl: Option<Box<dyn Intl>>,
     /// One-byte sequential strings.
     str_one_ty: tsl_gc::TypeId,
     array_ty: tsl_gc::TypeId,
@@ -355,6 +372,8 @@ pub struct Heap {
     /// Dictionaries (see `dict`).
     dict_ty: tsl_gc::TypeId,
     shapes: Shapes,
+    /// The own properties of class instances (see `own`).
+    pub own_lists: OwnLists,
     /// Inline caches of dynamic property accesses, per site: the shape
     /// (with the top bit set) or class type id seen last, and its slot or
     /// field index. Generated code reads them ([`Heap::ics_ptr`]), so the
@@ -369,11 +388,16 @@ pub struct Heap {
     /// WeakMap ephemeron entry (24B: header + weak key at +8 + value at +16).
     ephemeron_ty: tsl_gc::TypeId,
     /// The type ids of the program's array types (see
-    /// [`Heap::register_array_types`]); other arrays have `array_ty`.
+    /// [`ProgramTypes`]); other arrays have `array_ty`.
     array_types: std::ops::Range<u32>,
-    /// The type ids of closures (see [`Heap::register_closure`]), registered
+    /// The type ids of closures (see [`ProgramTypes`]), registered
     /// one after another.
     closure_types: std::ops::Range<u32>,
+    /// How closures are compared (see [`Heap::same_function`]), by type.
+    fn_identities: Box<[FnIdentity]>,
+    /// What hashes of closures are made with, by type: their type unless it
+    /// changed ([`Heap::retype`]).
+    fn_seeds: std::collections::HashMap<u32, u32>,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
@@ -388,10 +412,17 @@ pub struct Heap {
     ext: std::collections::HashMap<Raw, Raw>,
     /// The size of `ext` after it was last pruned.
     ext_pruned: usize,
-    /// Per GC type id, whether it is a class type (see
-    /// [`Heap::register_class`]): their objects' `aux` is free and holds
-    /// [`EXT_BIT`].
-    class_types: Vec<bool>,
+    /// The values of declared functions weakly referred to: made anew
+    /// wherever the function is read, one of each lives on (see
+    /// [`Heap::lasting`]), by type.
+    declared: std::collections::HashMap<u32, Raw>,
+    /// As `declared`, those with captures: ephemerons of what they capture
+    /// first (by the type and it) and them.
+    bound: std::collections::HashMap<(u32, Raw), Raw>,
+    /// The type ids of classes (see [`ProgramTypes`]): their objects' `aux`
+    /// is free and holds [`EXT_BIT`] and the number of the list of their own
+    /// properties (see `own`).
+    class_types: std::ops::Range<u32>,
 }
 
 /// The bit of a class instance's `aux` set when it may have a dynamic area
@@ -448,11 +479,46 @@ impl Default for Heap {
     }
 }
 
+/// Where the references are in an array.
+pub const ARRAY_REFS: [u32; 2] = [8, 24];
+
+/// The types of a program ([`Heap::register_program`]).
+pub struct ProgramTypes<'a, L> {
+    /// Where the references are in objects (byte offsets), and by type the
+    /// number of its layout there: of the classes, the closures and the
+    /// arrays.
+    pub layouts: L,
+    pub types: &'a [u32],
+    pub n_classes: u32,
+    /// How the closures are compared.
+    pub closures: Box<[FnIdentity]>,
+}
+
+/// Closures of a type not compared as objects.
+struct IdentityType {
+    type_id: u32,
+    /// What hashes of them are made with.
+    seed: u32,
+    identity: FnIdentity,
+    /// Whether they capture a reference first.
+    captures: bool,
+}
+
+/// What closure `f` captures first.
+///
+/// # Safety
+///
+/// `f` must be a live closure capturing a reference first.
+unsafe fn first_capture(f: Raw) -> Raw {
+    // SAFETY: guaranteed by the caller; the captures follow the header.
+    unsafe { *((f as *const u8).add(8) as *const Raw) }
+}
+
 impl Heap {
     pub fn new(config: GcConfig) -> Self {
         let mut gc = tsl_gc::Heap::new(config);
         let str_one_ty = gc.register_type(tsl_gc::Trace::Leaf);
-        let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()));
+        let array_ty = gc.register_type(tsl_gc::Trace::Fields(ARRAY_REFS.into()));
         assert_eq!(array_ty.0, array::ARRAY_TY);
         let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
@@ -484,6 +550,8 @@ impl Heap {
         );
         let mut heap = Self {
             gc,
+            clock: None,
+            intl: None,
             str_one_ty,
             array_ty,
             regexes: Default::default(),
@@ -496,6 +564,7 @@ impl Heap {
             dyn_ty,
             dict_ty,
             shapes: Shapes::default(),
+            own_lists: OwnLists::default(),
             ics: Vec::new(),
             str_two_ty,
             str_cons_ty,
@@ -504,11 +573,15 @@ impl Heap {
             ephemeron_ty,
             array_types: 0..0,
             closure_types: 0..0,
+            fn_identities: Box::default(),
+            fn_seeds: Default::default(),
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
             ext: std::collections::HashMap::new(),
             ext_pruned: 0,
-            class_types: Vec::new(),
+            declared: Default::default(),
+            bound: Default::default(),
+            class_types: 0..0,
         };
         heap.alloc_single_chars();
         heap
@@ -537,41 +610,23 @@ impl Heap {
         unsafe { type_id_of(raw) == self.host_ty.0 }
     }
 
-    /// Registers the object type of a class whose reference fields are at
-    /// `ptr_offsets`.
-    pub fn register_class(&mut self, ptr_offsets: &[u32]) -> tsl_gc::TypeId {
-        let trace = if ptr_offsets.is_empty() {
-            tsl_gc::Trace::Leaf
-        } else {
-            tsl_gc::Trace::Fields(ptr_offsets.into())
-        };
-        let id = self.gc.register_type(trace);
-        let i = id.0 as usize;
-        if self.class_types.len() <= i {
-            self.class_types.resize(i + 1, false);
-        }
-        self.class_types[i] = true;
-        id
-    }
-
-    /// Registers `n` array types, traced as arrays: an array of one has
-    /// that type id instead of the generic one (see [`set_array_type`]).
-    /// Returns the first.
-    pub fn register_array_types(&mut self, n: u32) -> u32 {
-        let ids: Vec<u32> = (0..n)
-            .map(|_| {
-                self.gc
-                    .register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()))
-                    .0
-            })
-            .collect();
-        let first = ids.first().copied().unwrap_or(0);
-        debug_assert!(ids.iter().enumerate().all(|(i, &t)| t == first + i as u32));
-        self.array_types = first..first + n;
+    /// Registers the types of a program. Returns the first: that of class 0
+    /// (the others follow, then those of the closures and of the arrays).
+    pub fn register_program<'a, L: IntoIterator<Item = &'a [u32]>>(
+        &mut self,
+        types: ProgramTypes<'a, L>,
+    ) -> u32 {
+        let first = self.gc.register_types(types.layouts, types.types).0;
+        let closures = first + types.n_classes;
+        let arrays = closures + types.closures.len() as u32;
+        self.class_types = first..closures;
+        self.closure_types = closures..arrays;
+        self.array_types = arrays..self.n_types();
+        self.fn_identities = types.closures;
         first
     }
 
-    /// The type id of array type `i` (see [`Heap::register_array_types`]).
+    /// The type id of array type `i` (see [`ProgramTypes`]).
     pub fn array_type_id(&self, i: u32) -> u32 {
         debug_assert!(i < self.array_types.len() as u32);
         self.array_types.start + i
@@ -582,7 +637,7 @@ impl Heap {
         self.array_types.start
     }
 
-    /// The index among [`Heap::register_array_types`] of type id `t`.
+    /// The index among [`ProgramTypes`] of type id `t`.
     pub fn array_type_index(&self, t: u32) -> Option<u32> {
         self.array_types
             .contains(&t)
@@ -594,22 +649,137 @@ impl Heap {
         t == self.array_ty.0 || self.array_types.contains(&t)
     }
 
-    /// Registers the object type of a closure capture environment whose 64-bit
-    /// reference captures live at `ptr_offsets`.
-    pub fn register_closure(&mut self, ptr_offsets: &[u32]) -> tsl_gc::TypeId {
-        let trace = if ptr_offsets.is_empty() {
-            tsl_gc::Trace::Leaf
-        } else {
-            tsl_gc::Trace::Fields(ptr_offsets.into())
-        };
-        let id = self.gc.register_type(trace);
-        if self.closure_types.is_empty() {
-            self.closure_types = id.0..id.0 + 1;
-        } else {
-            debug_assert_eq!(id.0, self.closure_types.end);
-            self.closure_types.end = id.0 + 1;
+    /// How closures of type `t` are compared, if not as objects.
+    fn fn_identity(&self, t: u32) -> Option<IdentityType> {
+        let i = self
+            .closure_types
+            .contains(&t)
+            .then(|| t - self.closure_types.start)?;
+        let identity = self.fn_identities[i as usize];
+        (identity != FnIdentity::Object).then(|| IdentityType {
+            type_id: t,
+            seed: self.fn_seeds.get(&t).copied().unwrap_or(t),
+            identity,
+            captures: !self.gc.is_leaf(tsl_gc::TypeId(t)),
+        })
+    }
+
+    /// The function `f` is in JavaScript: what an adapter for another
+    /// signature stands for; any other value itself.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be 0 or a live object of the heap.
+    pub unsafe fn function_of(&self, mut f: Raw) -> Raw {
+        while let ValueKind::Object(t) = self.kind_of(f) {
+            if !(self.fn_identity(t)).is_some_and(|e| e.identity == FnIdentity::Captured) {
+                break;
+            }
+            // SAFETY: guaranteed by the caller; it captures a function.
+            f = unsafe { first_capture(f) };
         }
-        id
+        f
+    }
+
+    /// What two functions have in common exactly when they are the same one
+    /// (see [`FnIdentity`]); of other objects their address.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be 0 or a live object of the heap.
+    unsafe fn function_key(&self, f: Raw) -> (Option<IdentityType>, Raw) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let f = self.function_of(f);
+            let entry = match self.kind_of(f) {
+                ValueKind::Object(t) => self.fn_identity(t),
+                _ => None,
+            };
+            match entry {
+                Some(ref e) if e.captures => (entry, first_capture(f)),
+                Some(_) => (entry, 0),
+                None => (None, f),
+            }
+        }
+    }
+
+    /// Whether `a` and `b`, one of them a closure, are the same function.
+    ///
+    /// # Safety
+    ///
+    /// Both must be 0 or live objects of the heap.
+    pub unsafe fn same_function(&self, a: Raw, b: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let (a, b) = unsafe { (self.function_key(a), self.function_key(b)) };
+        a.1 == b.1 && a.0.map(|e| e.type_id) == b.0.map(|e| e.type_id)
+    }
+
+    /// What the hash of the object `f` as a key is made of, the same for the
+    /// same function.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be 0 or a live object of the heap.
+    pub unsafe fn identity_bits(&self, f: Raw) -> u64 {
+        // SAFETY: guaranteed by the caller.
+        let (t, object) = unsafe { self.function_key(f) };
+        object ^ u64::from(t.map_or(0, |e| e.seed))
+    }
+
+    /// Number of registered types.
+    pub fn n_types(&self) -> u32 {
+        self.gc.n_types()
+    }
+
+    /// Replaces the types of the program, those from number `first` on:
+    /// `register` registers others, and `map` gives what an object becomes:
+    /// from its type and `aux` (see [`ObjHeader`]) its new ones, of a type
+    /// with the same layout. Called right after a full collection, while no
+    /// code runs.
+    pub fn retype<R>(
+        &mut self,
+        first: u32,
+        register: impl FnOnce(&mut Heap) -> R,
+        map: impl Fn(&mut Heap, &R, u32, u32) -> (u32, u32),
+    ) -> R {
+        // (Types that are not functions compared by what they are have none.)
+        let seed = |heap: &Heap, t| heap.fn_identity(t).map(|e| e.seed);
+        let old: std::collections::HashMap<u32, u32> = (self.closure_types.clone())
+            .filter_map(|t| Some((t, seed(self, t)?)))
+            .collect();
+        self.gc.forget_types(first);
+        let types = register(self);
+        let mut objects = Vec::new();
+        self.gc.for_each_live(|obj| {
+            // SAFETY: a live object.
+            if unsafe { (*obj.as_ptr()).type_id } >= first {
+                objects.push(obj);
+            }
+        });
+        let mut seeds = std::collections::HashMap::new();
+        for obj in objects {
+            // SAFETY: a live object, to which nothing else refers now.
+            let header = unsafe { &mut *obj.as_ptr() };
+            let (ty, aux) = map(self, &types, header.type_id, header.aux);
+            if let Some(&seed) = old.get(&header.type_id) {
+                seeds.insert(ty, seed);
+            }
+            (header.type_id, header.aux) = (ty, aux);
+        }
+        // SAFETY: the functions kept live on, with their types' numbers now.
+        unsafe {
+            let declared = std::mem::take(&mut self.declared);
+            self.declared = (declared.into_values())
+                .map(|f| (type_id_of(f), f))
+                .collect();
+            let bound = std::mem::take(&mut self.bound);
+            self.bound = (bound.into_iter())
+                .filter(|&((_, of), ep)| Heap::ephemeron_key(ep) == of)
+                .map(|((_, of), ep)| ((type_id_of(Heap::ephemeron_val(ep)), of), ep))
+                .collect();
+        }
+        self.fn_seeds = seeds;
+        types
     }
 
     /// Whether type id `t` is a closure's.
@@ -706,23 +876,37 @@ impl Heap {
     /// Collects garbage fully; `roots` must mark every live reference.
     pub fn collect(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let (single, ext) = (&self.single_chars, &self.ext);
+        let (declared, bound) = (&self.declared, &self.bound);
         self.gc.collect(|m| {
             // SAFETY: the single-character strings live as long as the heap;
             // the dynamic areas' ephemerons are live (their keys are weak).
             single.iter().for_each(|&s| unsafe { m.mark(s) });
             ext.values().for_each(|&e| unsafe { m.mark(e) });
+            // SAFETY: values made to live on, and their live ephemerons.
+            declared.values().for_each(|&f| unsafe { m.mark(f) });
+            bound.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
         });
         self.prune_ext();
     }
 
+    /// Gives the memory that no object uses back to the system (see
+    /// [`tsl_gc::Heap::trim`]).
+    pub fn trim(&mut self) {
+        self.gc.trim();
+    }
+
     /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
     pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let (single, ext) = (&self.single_chars, &self.ext);
+        let (declared, bound) = (&self.declared, &self.bound);
         self.gc.step(|m| {
             // SAFETY: as in `collect`.
             single.iter().for_each(|&s| unsafe { m.mark(s) });
             ext.values().for_each(|&e| unsafe { m.mark(e) });
+            // SAFETY: values made to live on, and their live ephemerons.
+            declared.values().for_each(|&f| unsafe { m.mark(f) });
+            bound.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
         })
     }
@@ -733,6 +917,9 @@ impl Heap {
         self.ext
             .retain(|&k, &mut ep| unsafe { Heap::ephemeron_key(ep) } == k);
         self.ext_pruned = self.ext.len();
+        // SAFETY: as above.
+        self.bound
+            .retain(|k, &mut ep| unsafe { Heap::ephemeron_key(ep) } == k.1);
     }
 
     /// The dynamic area of `obj` (a dynamic object holding its properties
@@ -746,10 +933,15 @@ impl Heap {
             return None;
         }
         // SAFETY: guaranteed by the caller.
-        let t = unsafe { type_id_of(obj) } as usize;
-        if self.class_types.get(t) == Some(&true) && unsafe { aux_of(obj) } & EXT_BIT == 0 {
+        let t = unsafe { type_id_of(obj) };
+        if self.class_types.contains(&t) && unsafe { aux_of(obj) } & EXT_BIT == 0 {
             return None;
         }
+        let obj = match self.is_closure_type(t) {
+            // SAFETY: guaranteed by the caller.
+            true => unsafe { self.lasting_of(self.function_of(obj))? },
+            false => obj,
+        };
         let &ep = self.ext.get(&obj)?;
         // SAFETY: the table holds live ephemerons; a collected key reads
         // as cleared (the address may have been reused since).
@@ -782,9 +974,9 @@ impl Heap {
             }
             let d = self.alloc_dyn(&[], &[]);
             let ep = self.alloc_ephemeron(obj, d).ok()?;
+            let obj = Heap::ephemeron_key(ep);
             self.ext.insert(obj, ep);
-            let t = type_id_of(obj) as usize;
-            if self.class_types.get(t) == Some(&true) {
+            if self.class_types.contains(&type_id_of(obj)) {
                 (*(obj as *mut tsl_gc::ObjHeader)).aux |= EXT_BIT;
             }
             Some(d)
@@ -895,6 +1087,59 @@ impl Heap {
         )
     }
 
+    /// The function `f` for weak references: a value of a declared function
+    /// (or a method of an object) is made wherever it is read, but the
+    /// function lives as long as its declaration (the object), so one value
+    /// of it does; any other object itself.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be a live object of the heap.
+    unsafe fn lasting(&mut self, f: Raw) -> Raw {
+        // SAFETY: guaranteed by the caller; what `f` captures is live.
+        unsafe {
+            if let Some(known) = self.lasting_of(f) {
+                return known;
+            }
+            let t = type_id_of(f);
+            if self.fn_identity(t).is_some_and(|e| !e.captures) {
+                self.declared.insert(t, f);
+                return f;
+            }
+            let of = self.lasting(first_capture(f));
+            let ep = self.gc.alloc_ephemeron(self.ephemeron_ty, of, f);
+            self.bound.insert((t, of), ep.as_ptr() as Raw);
+            f
+        }
+    }
+
+    /// The value [`Heap::lasting`] found for `f`, if it is one of those that
+    /// need one.
+    ///
+    /// # Safety
+    ///
+    /// As [`Heap::lasting`].
+    unsafe fn lasting_of(&self, f: Raw) -> Option<Raw> {
+        // SAFETY: guaranteed by the caller; what `f` captures is live.
+        unsafe {
+            let ValueKind::Object(t) = self.kind_of(f) else {
+                return Some(f);
+            };
+            let Some(e) = self.fn_identity(t) else {
+                return Some(f);
+            };
+            if !e.captures {
+                return self.declared.get(&t).copied();
+            }
+            if first_capture(f) < tsl_gc::MIN_ADDRESS {
+                return Some(f);
+            }
+            let of = self.lasting_of(first_capture(f))?;
+            let &ep = self.bound.get(&(t, of))?;
+            (Heap::ephemeron_key(ep) == of).then(|| Heap::ephemeron_val(ep))
+        }
+    }
+
     /// Allocates a `WeakRef` cell pointing weakly to `target`.
     ///
     /// # Safety
@@ -907,6 +1152,8 @@ impl Heap {
                 "Invalid value used as weak target",
             ));
         }
+        // SAFETY: a live object.
+        let target = unsafe { self.lasting(target) };
         Ok(self.gc.alloc_weak(self.weak_ty, target).as_ptr() as Raw)
     }
 
@@ -934,6 +1181,8 @@ impl Heap {
                 "Invalid value used as weak map key",
             ));
         }
+        // SAFETY: a live object, as what a function stands for is.
+        let key = unsafe { self.lasting(self.function_of(key)) };
         Ok(self
             .gc
             .alloc_ephemeron(self.ephemeron_ty, key, value)
@@ -1004,6 +1253,7 @@ mod tests {
         let mut heap = Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            burst_heap: 0,
             incremental: true,
             memory_limit: 0,
             verify: false,
@@ -1027,6 +1277,7 @@ mod tests {
         Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            burst_heap: 0,
             incremental: true,
             memory_limit: 0,
             verify: true,
@@ -1043,10 +1294,20 @@ mod tests {
         }
     }
 
+    /// The type of a class with one reference.
+    fn class_type(heap: &mut Heap) -> tsl_gc::TypeId {
+        tsl_gc::TypeId(heap.register_program(ProgramTypes {
+            layouts: [&[8][..]],
+            types: &[0],
+            n_classes: 1,
+            closures: Box::default(),
+        }))
+    }
+
     #[test]
     fn dynamic_areas_live_and_die_with_their_objects() {
         let mut heap = ext_heap();
-        let class = heap.register_class(&[8]);
+        let class = class_type(&mut heap);
         let kept = heap.alloc_object(class, 16);
         let lost = heap.alloc_object(class, 16);
         let plain = heap.alloc_object(class, 16);
@@ -1092,7 +1353,7 @@ mod tests {
     #[test]
     fn dynamic_areas_survive_incremental_and_minor_collections() {
         let mut heap = ext_heap();
-        let class = heap.register_class(&[8]);
+        let class = class_type(&mut heap);
         let objs: Vec<Raw> = (0..200).map(|_| heap.alloc_object(class, 16)).collect();
         // SAFETY: all values come from `heap`; `objs` are rooted.
         unsafe {

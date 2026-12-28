@@ -1,0 +1,8 @@
+console.log: 3 4 true false
+console.log: 1 2
+console.log: 1001 undefined
+console.log: 2999 undefined
+console.log: 1000 x
+console.log: 5 é
+console.log: 2 8
+console.log: 3 b

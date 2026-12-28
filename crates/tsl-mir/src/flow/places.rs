@@ -273,6 +273,10 @@ impl<'p> Flow<'p> {
         self.write_place(i, s);
         // (Code reads it from what is lost.)
         let owner = match c {
+            // (See `settle_lost`.)
+            Cell::Capture(f, 0) if self.prog.funcs[f as usize].stands_for_captured() => {
+                Origin::Func(f)
+            }
             Cell::Field(k, _) => Origin::Class(k),
             Cell::Elem(t) => Origin::Array(t),
             Cell::Boxed(b) => Origin::Box(b),
@@ -339,6 +343,9 @@ impl<'p> Flow<'p> {
     /// arguments (the first: `this`, when given).
     pub(super) fn open_function(&mut self, f: u32, this: Option<Set>) {
         self.reach(f);
+        if let Some(entry) = self.prog.funcs[f as usize].dyn_sig.entry {
+            self.open_function(entry, this);
+        }
         for i in 0..self.prog.funcs[f as usize].params.len() as u32 {
             let s = match this {
                 Some(this) if i == 0 => this,
@@ -413,6 +420,22 @@ impl<'p> Flow<'p> {
         }
     }
 
+    /// `v` is written to elements of the arrays of `s`, through an `any`.
+    pub(super) fn rewrite_elems(&mut self, s: Set, v: Set) {
+        for o in self.sets.get(s).to_vec() {
+            if let Origin::Array(t) = o {
+                let v = self.held(v, self.elem_type(t));
+                self.write(Cell::Elem(t), v);
+            }
+        }
+        if self.sets.unknown(s) {
+            let new = self.join(self.any_strays, v);
+            if std::mem::replace(&mut self.any_strays, new) != new {
+                self.write_strayed();
+            }
+        }
+    }
+
     fn write_strayed(&mut self) {
         for t in 0..self.prog.array_types.len() as u32 {
             if self.lost.contains(&Origin::Array(t)) {
@@ -423,7 +446,7 @@ impl<'p> Flow<'p> {
 
     /// What [`Self::stray_elem`] may have put in arrays of type `t`.
     fn strayed(&mut self, t: u32) -> Set {
-        let mut all = Sets::EMPTY;
+        let mut all = self.held(self.any_strays, self.elem_type(t));
         let mut sites: Vec<(u32, Set)> = self.elem_strays.iter().map(|(&s, &v)| (s, v)).collect();
         sites.sort_unstable();
         for (site, v) in sites {
@@ -532,7 +555,14 @@ impl<'p> Flow<'p> {
                             self.open_function(f.0, Some(this));
                         }
                     }
-                    Origin::Func(f) => self.open_function(f, Some(this)),
+                    Origin::Func(f) => {
+                        self.open_function(f, Some(this));
+                        // (Calls through `any` call what it stands for.)
+                        if self.prog.funcs[f as usize].stands_for_captured() {
+                            let i = self.cell(Cell::Capture(f, 0));
+                            self.lose(self.places[i as usize].set);
+                        }
+                    }
                     Origin::Array(t) => self.lose_held(Cell::Elem(t)),
                     Origin::Box(b) => self.lose_held(Cell::Boxed(b)),
                 }

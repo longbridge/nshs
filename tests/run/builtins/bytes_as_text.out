@@ -1,0 +1,28 @@
+console.log: AQL6/wc= 0102faff07 AQL6_wc
+console.log: Uint8Array(5) [ 1, 2, 250, 255, 7 ] Uint8Array(3) [ 255, 0, 171 ] Uint8Array(5) [ 1, 2, 250, 255, 7 ]
+console.log: { read: 4, written: 3 } Uint8Array(4) [ 10, 11, 250, 0 ] { read: 4, written: 2 } Uint8Array(4) [ 10, 11, 250, 0 ]
+console.log: SyntaxError
+console.log: SyntaxError
+console.log: SyntaxError
+console.log: SyntaxError
+console.log: SyntaxError
+console.log: SyntaxError
+console.log: Uint8Array(3) [ 1, 2, 3 ]
+console.log: Float16Array(7) [
+  1.099609375,
+  -2.5,
+  65504,
+  Infinity,
+  1.1920928955078125e-7,
+  5.960464477539063e-8,
+  NaN
+] 7 1.099609375 14 4
+console.log: 3.140625 7
+console.log: 1.5 3e00
+console.log: 5.5 0.333251953125 -0 65504 Infinity
+console.log: true 0 6 Uint8Array(6) [ 1, 2, 3, 4, 0, 0 ] false 6
+console.log: true false
+console.log: MyErr: q
+console.log: [ 2, 3, 4 ]
+console.log: \x61\.b\*c\x20d\x2dé\n
+console.log: true true { a: 1 }

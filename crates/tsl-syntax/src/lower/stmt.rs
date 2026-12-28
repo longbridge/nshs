@@ -4,7 +4,11 @@ use oxc_ast::ast as o;
 use oxc_span::GetSpan;
 use tsl_diagnostics::{codes, Span};
 
-use super::Lowerer;
+use super::{
+    class::class_binding,
+    function::{hoist_capturing, hoist_statics},
+    Lowerer,
+};
 use crate::ast::*;
 
 impl Lowerer {
@@ -14,14 +18,15 @@ impl Lowerer {
         let span = self.span(stmt.span());
         let kind = match stmt {
             o::Statement::VariableDeclaration(d) => {
-                if let Some((name, c)) = self.class_binding(d) {
-                    match self.local_class(c, Some(name)) {
+                if let Some((id, c)) = class_binding(d) {
+                    let name = self.ident(id.name.as_str(), id.span);
+                    match self.local_class(c, Some(name), out) {
                         Some(k) => k,
                         None => return,
                     }
                 } else if self.has_generic_fn_binding(d) {
                     match self.lower_generic_fn_binding(d, false) {
-                        Some(decl) => self.local_generic_fn(decl),
+                        Some(decl) => self.local_generic_fn(decl, out),
                         None => return,
                     }
                 } else {
@@ -90,6 +95,7 @@ impl Lowerer {
                 for s in &b.body {
                     self.stmt_into(s, &mut stmts);
                 }
+                hoist_capturing(&mut stmts, |name| self.early.contains(name));
                 StmtKind::Block(Block {
                     stmts: stmts.into(),
                     span: self.span(b.span),
@@ -114,21 +120,16 @@ impl Lowerer {
                 );
                 return;
             }
-            o::Statement::FunctionDeclaration(f)
-                if f.this_param.as_ref().is_some_and(|t| {
-                    !t.type_annotation
-                        .as_ref()
-                        .is_some_and(|t| matches!(t.type_annotation, o::TSType::TSVoidKeyword(_)))
-                }) =>
-            {
-                self.not_implemented(
-                    "a function with a `this` parameter inside a function",
-                    f.span,
-                );
-                return;
-            }
-            o::Statement::FunctionDeclaration(f) => match self.function(f, false) {
-                Some(f) if !f.type_params.is_empty() => self.local_generic_fn(f),
+            o::Statement::FunctionDeclaration(f) => match self.local_function(f) {
+                Some(f) if !f.type_params.is_empty() => {
+                    let captures = self.locals.is_capturing_fn(f.name.span.start);
+                    let made = self.local_generic_fn(f, out);
+                    let class = out.last().filter(|_| captures);
+                    if let Some(StmtKind::LocalClass { qualified, .. }) = class.map(|s| &s.kind) {
+                        self.early.insert(qualified.clone());
+                    }
+                    made
+                }
                 Some(f) => StmtKind::Function(f),
                 None => return,
             },
@@ -142,7 +143,7 @@ impl Lowerer {
                     );
                     return;
                 }
-                match self.local_class(c, None) {
+                match self.local_class(c, None, out) {
                     Some(k) => k,
                     None => return,
                 }
@@ -167,9 +168,17 @@ impl Lowerer {
                 Some(k) => k,
                 None => return,
             },
-            // A local type alias: hoisted (see `local_type`).
+            // Local types are hoisted (see `local_type`).
             o::Statement::TSTypeAliasDeclaration(d) => match self.type_alias(d) {
-                Some(item) => self.local_type(item),
+                Some(item) => self.local_type(item, d.span.start),
+                None => return,
+            },
+            o::Statement::TSInterfaceDeclaration(d) => match self.interface(d) {
+                Some(item) => self.local_type(item, d.span.start),
+                None => return,
+            },
+            o::Statement::TSEnumDeclaration(d) => match self.enum_decl(d, false) {
+                Some(decl) => self.local_type(Item::Enum(decl), d.span.start),
                 None => return,
             },
             other => {
@@ -259,7 +268,20 @@ impl Lowerer {
             }
             cases.push(SwitchCase { test, body });
         }
-        Some(StmtKind::Switch { disc, cases })
+        // (One block: a class of a case may be used by one before.)
+        let mut stmts = Vec::new();
+        for case in &mut cases {
+            let of_classes = hoist_statics(&mut case.body);
+            stmts.extend(case.body.drain(..of_classes));
+        }
+        let switch = StmtKind::Switch { disc, cases };
+        if stmts.is_empty() {
+            return Some(switch);
+        }
+        let span = self.span(s.span);
+        stmts.push(Stmt { kind: switch, span });
+        let stmts = stmts.into();
+        Some(StmtKind::Block(Block { stmts, span }))
     }
 
     /// Lowers `try`/`catch`/`finally`; a destructuring catch parameter is
@@ -552,6 +574,7 @@ impl Lowerer {
         for s in &b.body {
             self.stmt_into(s, &mut stmts);
         }
+        hoist_capturing(&mut stmts, |name| self.early.contains(name));
         Block {
             stmts: stmts.into(),
             span: self.span(b.span),
@@ -673,6 +696,13 @@ impl Lowerer {
                 },
                 None => None,
             };
+            if kind == LetKind::Var && self.vars.assigns(id.span.start) {
+                if let Some(init) = init {
+                    let assigned = self.var_assigned(id, init, decl.span);
+                    out.push(assigned);
+                }
+                continue;
+            }
             out.push(Stmt {
                 kind: StmtKind::Let {
                     kind,

@@ -17,6 +17,7 @@ tsl-macros.workspace = true
 tsl-abi.workspace = true
 libloading = { workspace = true, optional = true }
 tsl-mir.workspace = true
+tsl-mem.workspace = true
 tsl-bytecode.workspace = true
 tsl-runtime.workspace = true
 tokio.workspace = true
@@ -25,6 +26,10 @@ url = "2"
 idna = "1"
 encoding_rs = "0.8"
 base64 = "0.22"
+
+# Compiled modules kept in files.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+memmap2.workspace = true
 
 [dev-dependencies]
 tsl-native-example = { path = "../tsl-native-example" }

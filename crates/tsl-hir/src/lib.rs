@@ -75,6 +75,11 @@ pub struct ITable {
 /// In [`ITable::fields`]: a property the class does not have.
 pub const ABSENT_FIELD: u32 = u32::MAX;
 
+/// In a list of the own properties of an object, the bit of an entry whose
+/// field is a property only when it is not `undefined` (an optional one, or
+/// one a spread may not have given).
+pub const OWN_IF_DEFINED: u32 = 1 << 31;
+
 /// The type of the values an [`ITable`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Implementor {
@@ -100,6 +105,10 @@ pub enum TypeDesc {
     Value(Ty),
     /// String literal types (`"a" | "b"`): a string, one of these.
     StrIn(Vec<String>),
+    /// Number literal types (`1 | 2`): a number, one of these (as bits).
+    NumIn(Vec<u64>),
+    /// `true` or `false`.
+    BoolIs(bool),
     /// `inner`, or `null` / `undefined` where allowed (a union value).
     OrNullish {
         inner: u32,
@@ -114,10 +123,12 @@ pub enum TypeDesc {
     /// a JSON value is read as the first member of its kind.
     Union(Vec<u32>),
     /// An object type or interface without methods: objects of the
-    /// (anonymous) class `class`, with these properties.
+    /// (anonymous) class `class`, with these properties, and others of the
+    /// type of its index signature, `others`.
     Object {
         class: ClassId,
         fields: Vec<(String, u32)>,
+        others: Option<u32>,
     },
     /// Another type (not described yet): its name, and why.
     Other { name: String, why: String },
@@ -133,8 +144,28 @@ pub struct Class {
     pub fields: Vec<Field>,
     /// Implementation of each virtual-method slot.
     pub vtable: Vec<FuncId>,
+    /// The generic methods calls on `any` values may name, and the slots of
+    /// their instances of `any`.
+    pub any_methods: Vec<(String, u32)>,
     pub is_abstract: bool,
     pub kind: ClassKind,
+    /// What it is, in a program that others can go on from (else 0): that
+    /// of the same class in each.
+    pub key: u64,
+}
+
+impl Class {
+    /// The tuple type whose objects are of this class.
+    pub fn tuple_type(&self) -> Option<Ty> {
+        let elem = |i: usize| {
+            let name = i.to_string();
+            self.fields.iter().find(|f| f.name == name).map(|f| f.ty)
+        };
+        let elems: Option<Vec<Ty>> = (0..self.fields.len()).map(elem).collect();
+        elems
+            .filter(|_| self.kind == ClassKind::Tuple)
+            .map(Ty::tuple)
+    }
 }
 
 /// What the runtime treats instances of a class as (for `typeof`,
@@ -148,6 +179,8 @@ pub enum ClassKind {
     Plain,
     /// The object of a class used as a value (`typeof C`).
     ClassValue,
+    /// A generic function that is a value (its function is a method).
+    Function,
     /// A tuple type `[A, B]` (fields `0`, `1`, ...).
     Tuple,
     /// The layout of an object literal type.
@@ -164,6 +197,17 @@ pub enum ClassKind {
     TypedArray(TypedArrayKind),
 }
 
+impl ClassKind {
+    /// Whether it is the class of objects that only the program makes: one
+    /// declared, or of an object literal or a function.
+    pub fn is_plain(self) -> bool {
+        matches!(
+            self,
+            ClassKind::Plain | ClassKind::ObjectLiteral | ClassKind::Function
+        )
+    }
+}
+
 /// The element type of a typed array class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypedArrayKind {
@@ -174,6 +218,7 @@ pub enum TypedArrayKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     BigInt64,
@@ -181,7 +226,7 @@ pub enum TypedArrayKind {
 }
 
 impl TypedArrayKind {
-    pub const ALL: [(TypedArrayKind, &'static str); 11] = [
+    pub const ALL: [(TypedArrayKind, &'static str); 12] = [
         (Self::Int8, "Int8Array"),
         (Self::Uint8, "Uint8Array"),
         (Self::Uint8Clamped, "Uint8ClampedArray"),
@@ -189,6 +234,7 @@ impl TypedArrayKind {
         (Self::Uint16, "Uint16Array"),
         (Self::Int32, "Int32Array"),
         (Self::Uint32, "Uint32Array"),
+        (Self::Float16, "Float16Array"),
         (Self::Float32, "Float32Array"),
         (Self::Float64, "Float64Array"),
         (Self::BigInt64, "BigInt64Array"),
@@ -199,7 +245,7 @@ impl TypedArrayKind {
     pub fn size(self) -> u32 {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
@@ -215,6 +261,8 @@ impl TypedArrayKind {
 pub struct Field {
     pub name: String,
     pub ty: Ty,
+    /// Objects have the property once it is set (`declare x: T`).
+    pub declared: bool,
 }
 
 /// The signature of a function provided by the Rust host.
@@ -230,7 +278,7 @@ pub struct HostSig {
     /// When `Some`, this host module is private and may only be imported by
     /// the listed virtual TypeScript module names (typically the TS wrapper
     /// modules bundled in the same extension).
-    pub allowed_importers: Option<Vec<String>>,
+    pub allowed_importers: Option<std::sync::Arc<[String]>>,
     /// When `Some`, calling this function is the backend primitive `prim`:
     /// the call compiles to that instruction instead of a host call (design
     /// doc 11.13, stage 2a-3). The host still implements the function, for
@@ -287,6 +335,10 @@ pub enum InstPrim {
     ReflectLength,
     ReflectCall,
     ReflectApply,
+    /// `ReflectSpread(f, name, args..., rest)`: as `ReflectCall`, or as
+    /// `ReflectApply` when `name` is `undefined`, with the elements of the
+    /// array `rest` as the last arguments.
+    ReflectSpread,
     /// `ReflectProp(o, key)`: the property as JavaScript reads it (an
     /// accessor property calls its getter; design doc 11.17).
     ReflectProp,
@@ -317,6 +369,55 @@ pub enum HostKind {
     Method(u32),
 }
 
+/// What a function made of a closure is as a JavaScript value.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClosureInfo {
+    /// Its `name` (empty: anonymous).
+    pub name: String,
+    /// Its `length`: the parameters before the first with a default value or
+    /// the rest parameter.
+    pub length: u32,
+    pub kind: FnKind,
+    pub identity: FnIdentity,
+    /// As [`Class::key`].
+    pub key: u64,
+}
+
+/// When two functions are the same one (`===`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FnIdentity {
+    /// As objects: each evaluation of a function expression makes one.
+    #[default]
+    Object,
+    /// It stands for the function that is its first capture (an adapter for
+    /// another signature): its name and length are that one's too.
+    Captured,
+    /// It is made where it is read, of a declared function, or a method and
+    /// the object it captures: the same with the same capture.
+    Value,
+}
+
+impl FnIdentity {
+    /// The one that `as u32` gives `number`.
+    pub fn from_number(number: u32) -> Self {
+        match number {
+            0 => Self::Object,
+            1 => Self::Captured,
+            _ => Self::Value,
+        }
+    }
+}
+
+/// What kind of function a value is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FnKind {
+    #[default]
+    Function,
+    Async,
+    Generator,
+    AsyncGenerator,
+}
+
 /// A whole checked module.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -328,6 +429,18 @@ pub struct Program {
     /// The methods with a rest parameter: calls through `any` pass the
     /// arguments from its position on as its array.
     pub rest_methods: Vec<FuncId>,
+    /// The functions of closures, as values.
+    pub closures: Vec<(FuncId, ClosureInfo)>,
+    /// In a program that others can go on from: [`ClosureInfo::key`] of the
+    /// functions of closures, and the keys of its types.
+    pub closure_keys: Vec<(FuncId, u64)>,
+    pub type_keys: tsl_diagnostics::map::HashMap<Ty, u64>,
+    /// And the variables telling that parts of a file's code ran.
+    pub runs: Vec<(tsl_diagnostics::FileId, GlobalId)>,
+    /// Functions taking callbacks, and what calls through `any` call for
+    /// them: a function making the callbacks given ones of the parameters'
+    /// types.
+    pub any_entries: Vec<(FuncId, FuncId)>,
     /// Runs the module's top-level statements.
     pub init: FuncId,
     pub exports: Vec<Export>,
@@ -345,15 +458,6 @@ impl Program {
     pub fn class(&self, id: ClassId) -> &Class {
         &self.classes[id.0 as usize]
     }
-
-    /// The class of a class type.
-    pub fn class_of(&self, ty: Ty) -> Option<ClassId> {
-        let uid = ty.class()?;
-        self.classes
-            .iter()
-            .position(|c| c.ty.class() == Some(uid))
-            .map(|i| ClassId(i as u32))
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +470,8 @@ pub struct Export {
 pub struct Global {
     pub name: String,
     pub ty: Ty,
+    /// As [`Class::key`].
+    pub key: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +610,8 @@ pub enum TypeTest {
     /// An array whose elements are references (`any[]`, `string[]`, arrays
     /// of objects), not numbers or booleans stored as they are.
     RefArray,
+    /// An array of this primitive type, stored as it is.
+    PrimArray(Ty),
     Function,
     /// `typeof` gives this.
     TypeOf(TypeOfTag),
@@ -513,6 +621,10 @@ pub enum TypeTest {
     FnType(Ty),
     /// An instance of the class or a subclass.
     Class(ClassId),
+    /// As `Class`, and made as one: not an object of another instance of the
+    /// generic class that is used as one of this (`Promise<any>` as
+    /// `Promise<string>`).
+    Instance(ClassId),
     /// Any object that is not a string, array or function (`typeof` is
     /// "object").
     Object,
@@ -598,7 +710,7 @@ pub enum Access {
 }
 
 /// The operator of a compound assignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompoundOp {
     Arith(BinOp),
     /// `s += x` on a string (the value is already a string).
@@ -842,6 +954,8 @@ pub enum Intrinsic {
     StrPadStart,
     StrPadEnd,
     StrRepeat,
+    /// `s.normalize(form)`.
+    StrNormalize,
     StrSplit,
     StrReplace,
     StrReplaceAll,
@@ -851,10 +965,16 @@ pub enum Intrinsic {
     StrFromCodePoint,
     NumToString,
     NumToFixed,
+    /// `x.toExponential(digits)`, as many digits as needed for -1.
+    NumToExponential,
     ParseInt,
     ParseFloat,
     ConsoleLog,
     ConsoleError,
+    /// `FnName(f)`, `FnLength(f)`: the `name` and
+    /// `length` of a function (see [`ClosureInfo`]).
+    FnName,
+    FnLength,
     /// Hashes of `Map` / `Set` keys (`i32`), consistent with `===`
     /// (SameValueZero): numbers, strings, references by identity, and
     /// union / `any` values by their runtime kind.
@@ -870,8 +990,13 @@ pub enum Intrinsic {
     /// reference unless the type is a primitive.
     JsonParse,
     AnyKeys,
+    /// The names of the properties of an object whose keys are symbols.
+    AnySymbols,
     /// `"prop" in obj` on union / `any` values (returns boolean 0/1).
     AnyHas,
+    /// `AnyHasOwn(obj, key)` (`native:object`): whether `obj` itself, not
+    /// its class, has property `key`.
+    AnyHasOwn,
     /// `AnyDefine(obj, key, value, get, set, flags)` (`native:object`):
     /// defines property `key` in the object's dynamic area (design doc
     /// 11.17), replacing what it had: an accessor property with getter /
@@ -879,18 +1004,21 @@ pub enum Intrinsic {
     /// else a data property of `value`; enumerable when `flags & 2`.
     AnyDefine,
     /// `AnyDelete(obj, key)` (`native:object`): removes property `key`
-    /// from the object's dynamic area; whether the object no longer has
-    /// it (`false` for a declared field).
+    /// from the object; a `TypeError` for a declared field that cannot be
+    /// `undefined`.
     AnyDelete,
-    /// `OwnKeys(obj)` (`native:object`): the names of the own enumerable
-    /// properties an object spread copies (`{ ...o }`): declared fields,
-    /// an object literal's getters and methods, the properties of its
-    /// dynamic area, a dictionary's keys; none for other values.
-    OwnKeys,
+    /// `ClassNames(obj)` (`native:object`): the names of the object's class
+    /// and of its base classes, without type arguments, as a `string[]`.
+    ClassNames,
     /// `Date.now()`: milliseconds since the Unix epoch; `performance.now()`:
     /// milliseconds (with a fraction) since the process started (S6).
     DateNow,
     PerfNow,
+    /// How far local time is ahead of UTC at a time, in milliseconds.
+    DateLocalOffset,
+    /// What the embedding program's `Intl` answers (see
+    /// `tsl_runtime::Intl`).
+    Intl,
     /// A `console.log` argument as text (Node's `util.inspect` format;
     /// strings as they are).
     Inspect,
@@ -908,6 +1036,15 @@ pub enum Intrinsic {
     /// Pre-allocates backing capacity for an array without changing its length:
     /// `ArrayReserve(array, capacity)`.
     ArrayReserve,
+    /// Lets go of an element that is not read again before it is written:
+    /// `ArrayVacate(array, index)`.
+    ArrayVacate,
+    /// Moves elements within an array: `ArrayMove(array, to, from, count)`;
+    /// false (nothing done) when they have to be written one by one.
+    ArrayMove,
+    /// Appends the elements `from..end` of another array:
+    /// `ArrayAppend(array, other, from, end)`; false as `ArrayMove`.
+    ArrayAppend,
     /// The extra reference of an array (`RegExpMatchArray` details) and
     /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)` (the
     /// result is the array).
@@ -978,16 +1115,21 @@ impl Intrinsic {
                 | StrPadStart
                 | StrPadEnd
                 | StrRepeat
+                | StrNormalize
                 | StrSplit
                 | StrReplace
                 | StrReplaceAll
                 | StrFromCharCode
                 | StrFromCodePoint
+                | FnName
                 | NumToString
                 | NumToFixed
+                | NumToExponential
+                | Intl
                 | JsonStringify
                 | AnyKeys
-                | OwnKeys
+                | AnySymbols
+                | ClassNames
                 | Inspect
                 | RegexExec
                 | RegexExecParts
@@ -1003,7 +1145,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 77] = {
+    pub const ALL: [Intrinsic; 88] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1024,6 +1166,7 @@ impl Intrinsic {
             StrPadStart,
             StrPadEnd,
             StrRepeat,
+            StrNormalize,
             StrSplit,
             StrReplace,
             StrReplaceAll,
@@ -1032,10 +1175,13 @@ impl Intrinsic {
             StrFromCodePoint,
             NumToString,
             NumToFixed,
+            NumToExponential,
             ParseInt,
             ParseFloat,
             ConsoleLog,
             ConsoleError,
+            FnName,
+            FnLength,
             HashNum,
             HashStr,
             HashRef,
@@ -1043,12 +1189,16 @@ impl Intrinsic {
             JsonStringify,
             JsonParse,
             AnyKeys,
+            AnySymbols,
             AnyHas,
+            AnyHasOwn,
             AnyDefine,
             AnyDelete,
-            OwnKeys,
+            ClassNames,
             DateNow,
             PerfNow,
+            DateLocalOffset,
+            Intl,
             Inspect,
             RegexCompile,
             RegexExec,
@@ -1056,6 +1206,9 @@ impl Intrinsic {
             RegexNames,
             RegexReplace,
             ArrayReserve,
+            ArrayVacate,
+            ArrayMove,
+            ArrayAppend,
             ArrayExtra,
             ArraySetExtra,
             WeakRefNew,
@@ -1095,7 +1248,7 @@ pub enum UnOp {
     BitNot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -1346,6 +1499,11 @@ pub enum ExprKind {
     ObjectLit {
         class: ClassId,
         fields: Vec<(u32, Expr)>,
+        /// The object's properties in their order: the fields, with
+        /// [`OWN_IF_DEFINED`] those that are properties only when their
+        /// value is not `undefined` (optional ones left out, or spread
+        /// from a value that may not have them).
+        own: Vec<u32>,
     },
     /// `s[index]`: the code unit at `index` of a `string`, as a string.
     /// `index` is an `i32` or a `number`; a non-integer or out-of-range
@@ -1375,6 +1533,11 @@ pub enum ExprKind {
         resume: Box<Expr>,
     },
 }
+
+/// What the names of the functions start with that only make the value of a
+/// constant of the prelude (`Object.prototype`), which the module's code
+/// calls: MIR drops the calls whose constant nothing reads.
+pub const LAZY_INIT: &str = "<init ";
 
 /// FNV-1a 64-bit hash of `s`, at compile time (fingerprints of the
 /// serialized program formats, see [`SCHEMA_HASH`]).

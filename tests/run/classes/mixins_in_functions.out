@@ -1,0 +1,12 @@
+console.log: 5 1 4 2 10 true
+console.log: a 5 3 2 undefined
+console.log: local52 local5 lit15 2 3
+console.log: deep 10
+console.log: expr 3 5
+console.log: 6 1 4 2 12 true
+console.log: a 6 3 2 undefined
+console.log: local62 local6 lit18 2 3
+console.log: deep 12
+console.log: 6
+console.log: 10
+console.log: x12 2

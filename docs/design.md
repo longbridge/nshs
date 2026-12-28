@@ -156,7 +156,6 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 | `arguments` | 现代 TS 已用剩余参数取代 | `...args: T[]` |
 | 稀疏数组（越过 `length` 写入、不可空元素类型的 `new Array(n)`） | 每次读取都要检查空洞 | `new Array(n).fill(x)`、`Array.from({ length: n }, f)`；稀疏数据用 `Map<number, T>` |
 | 交叉类型 `A & B`（TSL1012） | 值的形状必须是一个确定的布局，交叉类型只是“同时满足多个类型”的约束，没有对应的值表示 | `interface AB extends A, B {}`，或写出合并后的对象类型；合并值用展开 `{ ...a, ...b }` |
-| `Object.assign` | 结果类型是交叉类型，且原地修改目标的形状 | 展开 `{ ...a, ...b }`，或逐字段赋值 / `for...in` |
 | 以 `symbol` 为键的属性 | 很少使用（内置的 `Symbol.iterator` 等由编译器直接识别，仍然支持） | 字符串键或 `Map` |
 | 隐式 `any`（函数参数未标注类型） | 会在不知不觉中产生大量动态代码 | 标注类型；确实需要动态值时显式写 `any` |
 | `with` | 严格模式下本来就不合法 | — |
@@ -305,6 +304,7 @@ ts-lite/
 │   ├── tsl-bytecode    # 字节码格式，MIR → 寄存器字节码
 │   ├── tsl-interp      # 字节码解释器
 │   ├── tsl-jit         # MIR → Cranelift IR → 机器码
+│   ├── tsl-mem         # 向操作系统申请与归还内存、机器码写入后的指令缓存同步
 │   ├── tsl-gc          # 页分配器、span、标记 / 清扫、写屏障、pacer
 │   ├── tsl-runtime     # 对象模型、TypeDesc、字符串、数组、Dict、Value / DynObject、IC、异常、语言内建
 │   ├── tsl-abi         # 稳定的 C ABI：repr(C) 描述符与函数表，零依赖（6.8）
@@ -714,6 +714,7 @@ overflow: *[Value]   ← 超出内联容量后的扩展槽位
 参照 Go 的 `GOGC` + `GOMEMLIMIT` + mark assist：
 
 - **`gc_percent`**（默认 100）：上一轮存活堆为 H 时，下一轮目标堆是 H ×（1 + gc_percent/100）。pacer 根据上一轮的标记速度和分配速度，**提前**启动标记，使标记恰好在堆达到目标时完成。
+- **`min_heap` 与 `burst_heap`**（默认都是 4 MiB）：堆小于 `min_heap` 时不回收。`min_heap` 比 `burst_heap` 小时，如果两次回收相隔不到 50 ms，下一次的门槛加倍，直到 `burst_heap`；分配慢下来就回到 `min_heap`。界面程序平时产生的垃圾不多但一直有，nsh 用 512 KiB 起步，这样不会为它常驻几兆内存，大量计算时又不会频繁回收。
 - **`memory_limit`**（软上限）：堆接近上限时，无论 `gc_percent` 是多少都提前回收、更积极地归还内存。为避免在上限附近反复 GC 导致卡死，GC 占用的 CPU 有上限（同 Go 的 50% 限制），超过就让堆暂时越过软上限。硬上限（6.7）超出时抛 `RangeError` 或中断执行。
 - **分配时辅助（mark assist）**：标记进行中时，如果 VM 线程分配得比后台标记快，就按分配的字节数“欠债”，在分配慢路径上先替 GC 做一份相应的标记工作再继续。这样堆的超出量有上界，代价是分配密集的代码在标记期间会变慢一些，而不是出现长暂停。
 - 嵌入 API 可以读取 GC 统计（暂停时间分布、堆大小、标记 CPU 占用），也可以在宿主空闲时主动调用 `vm.gc_hint_idle()`，让 GC 利用空闲时间完成标记。
@@ -754,12 +755,24 @@ Go 不分代也能有很好的表现，很大程度上是因为大量短命对�
 ### 4.11 演进路线
 
 1. **v1（M1）**：最终的堆布局和分配器（span、size class、scan/noscan、侧位图）+ STW 标记-清除。**已完成（M1.1，`tsl-gc`）**：
-   - arena 为 1 MiB，按自身大小对齐，第一页存放“页 → span”表，由对象地址经一次掩码和两次读取即可找到 span；回收后完全空闲的 arena 按回收阈值保留，多余释放，且保留 arena 内大片连续空闲页按需归还操作系统（`VirtualAlloc(MEM_RESET)` / `madvise(MADV_DONTNEED)`）。
+   - arena 为 512 KiB（页 4 KiB：程序多是许多种大小的对象各有几个，页大则半空的多），按自身大小对齐，第一页存放“页 → span”表，由对象地址经一次掩码和两次读取即可找到 span；回收后完全空闲的 arena 按回收阈值保留，多余释放，且保留 arena 内大片连续空闲页按需归还操作系统（`VirtualAlloc(MEM_RESET)` / `madvise(MADV_DONTNEED)`）。
    - 小对象按“run”分配（M5.2），原生代码内联指针碰撞快路径（`VmCtx::alloc_runs`）；32 个 size class（16 B ~ 8 KiB），8 KiB 以上为大对象。
    - 调试构建中，被回收的对象填充为 `0xdd`，配合 `gc_stress` 暴露漏根。
 2. **v2（M6 增量 + 分代粘滞标记 GC）**：**已完成**。增量三色标记 + 混合写屏障 + 动态 pacer + 超大指针数组分片扫描（`mark_chunks`）+ 按需归还 OS 页（scavenger）；在此基础上引入**非移动式粘滞标记分代 GC**（`ArenaHeader::dirty_page` 页级记忆集 + minor/major 自动决策 + span 快速回收），保留不移动对象对 Rust 互操作的零开销优势，同时大幅降低短命对象密集型负载（如 `binary_trees`）的 GC 耗时；同步实现 `WeakRef`/`WeakMap`/`WeakSet` ephemeron 追踪、`gc_verify` 与 `HeapDump`。
 3. **v3（后台并发标记线程）**：按需求暂不做（单线程增量 + 分代粘滞标记已满足延迟与吞吐目标）。
 4. **v4（可选，指针压缩）**：曾在 M6.4e 实现（`compressed-ptrs` feature），后已移除，原因见 4.4。
+
+### 4.12 已编译程序占用的内存
+
+一个大程序有几万个函数，一次运行只用到其中很少一部分，所以已编译的程序按“不用就不占”的方式存放：
+
+- **表按字节存放，用到才解码**（`tsl-mir/src/table.rs`、`codec.rs`、`loc.rs`、`packed.rs`）：函数体、MIR、源码位置、名字等编码成紧凑的字节，外加每项的起点。解释或编译某个函数时才解码它；多处引用的同一份解码结果共享（`decode_shared`），没人用时释放。
+- **解码结果放在表自己的内存里**（`tsl-mir/src/items.rs`）：函数的代码、类的字段名等长度不定的部分（`Items<T>`、`Name`）和表项本身一起，从表的 `Room` 中依次划出，`forget` 时整块归还。如果每个切片都向系统分配器单独要一小块，启动时会有近一万个小块夹在长期存活的小块之间，释放后留下的空洞还不回去（nsh 的 hopper 约多占 0.5 MB）。
+- **从文件映射**（`ts_lite::map_file`，`Vm::compile_cached` 与 nsh 的包都用它）：这些字节直接是文件的内存映射，不读进堆。系统按页读入用到的部分，内存紧张时可以直接丢弃，不计入进程的脏内存。前提是文件在使用期间不被改写，所以更新时总是写新文件再改名。
+- **编译器用过的内存要还**：编译后丢掉源码文本（`Vm::forget_sources`，保留报错需要的名字）、检查器和 HIR；刚编译好的模块写入缓存后改用映射的那一份。
+- **归还空闲内存**：`Vm::trim_memory` 丢掉已解码的表项（大多数函数只在启动时运行一次，常用的已是机器码；再用到时重新解码），归还 GC arena 中空闲的页与分配器攒着的块。它让接下来的代码慢一小会儿，所以由宿主在空闲时、`collect_gc` 之后调用；nsh 在启动后几秒（即使有动画在播放）和每次空闲回收后调用。编译线程退出时也归还一次。
+- **大块内存单独映射**（`tsl-mem`）：没写过的页不占内存，释放时立即离开进程；全零的大表（`Zeroed`）不用逐字节清零。
+- **机器码**（`tsl-jit/src/memory.rs`）：每次只编译几个函数，新代码接在上一批后面，不各占一页。写入后的指令缓存同步是 `tsl-mem/src/code.rs` 里自己的实现（Cranelift 的 `cranelift-jit` 仍间接依赖 `wasmtime-internal-jit-icache-coherence`）。
 
 ---
 
@@ -801,7 +814,8 @@ MIR（类型化，非 SSA，已完成单态化与优化）
 **当前实现（M2，`tsl-jit`）**：
 
 - 输入是 MIR（`tsl_driver::Compiled::mir`），用 Cranelift 0.138 编译，`opt_level = speed`。
-- **编译时机（M2.3b）**：默认 `Lazy`——函数第一次被调用时，连同它直接调用（传递闭包）且尚未编译的函数作为一批一起编译，批内与对已编译函数的调用都是直接调用；虚方法 / 接口方法 / 闭包调用经辅助函数分派时按同样方式编译目标。`VmConfig::jit_lazy = false` 时加载模块就把所有函数作为一批编译（`Eager`）。编译器（`tsl_jit::Jit`，实现 `tsl_runtime::native::Compiler`）随 `NativeCode` 一直存在，所有函数预先声明、按需定义；某一批编译失败时这些函数解释执行并停止后续编译。`Tiered`（按调用次数）与磁盘代码缓存尚未实现。编译开销约每个函数 0.1~0.3 ms（含蹦床），前端（解析、检查、生成字节码与 MIR）对小程序不到 1 ms。
+- **编译时机（M2.3b）**：默认 `Lazy`——函数第一次被调用时，连同它直接调用（传递闭包）且尚未编译的函数作为一批一起编译，批内与对已编译函数的调用都是直接调用；虚方法 / 接口方法 / 闭包调用经辅助函数分派时按同样方式编译目标。`VmConfig::jit_lazy = false` 时加载模块就把所有函数作为一批编译（`Eager`）。编译器（`tsl_jit::Jit`，实现 `tsl_runtime::native::Compiler`）随 `NativeCode` 一直存在，所有函数预先声明、按需定义；某一批编译失败时这些函数解释执行并停止后续编译。`VmConfig::jit_tier_calls` 大于 0 时函数先解释执行，调用满这么多次才编译。机器码没有磁盘缓存。编译开销约每个函数 0.1~0.3 ms（含蹦床），前端（解析、检查、生成字节码与 MIR）对小程序不到 1 ms。
+- **后台编译**（`VmConfig::jit_background`，默认开；只在 `jit_lazy` 且 `jit_tier_calls > 0` 时有效）：函数调用满次数后，主线程只把 MIR 翻译成 Cranelift IR，生成机器码交给进程唯一的工作线程 `ts-lite-jit`（`tsl-jit/src/worker.rs`，空闲 2 秒后退出），期间函数继续解释执行。做好的代码由主线程在下一次请求编译时装入。工作线程按请求的次序交还，所以一批代码直接调用的函数总是已经装好的。正在循环中的函数换成原生代码（OSR）走同一条路。
 - 可编译的范围：所有函数（M2.3a 起）。`VmConfig::jit_select` 可按函数号与名字只编译一部分，其余解释执行，用于测试原生代码与解释器之间的调用。
 - 调用约定：原生函数用平台调用约定，第一个参数是 `VmCtx` 指针（`tsl_runtime::native`，`repr(C)`：`pending`、`globals`、`stack_limit`、`trace`、`strings`、`roots`、`env`，偏移量有编译期断言），其后是类型化参数；原生函数之间直接调用。每个函数另有一个蹦床 `(ctx, *const u64) -> u64`，解释器的 `Call` 与宿主调用 `Machine::call` 遇到已编译的函数时经蹦床进入原生代码。
 - 错误按本节 5.5 的返回值传播实现：整数除零 / 取余零、栈溢出写入 `VmCtx::pending` 后返回；每个调用之后检查 `pending`，非零则立即返回。返回途中每个原生帧把自己的函数号记入 `trace`（最多 64 个），解释器据此创建错误对象并补全 `stack`，因此错误信息、调用栈与解释执行完全一致，也能被外层解释执行的 `catch` 捕获。
@@ -923,6 +937,7 @@ pub enum ExecMode {
 
 - `async` 函数与生成器一样，在类型检查阶段只检查一遍、在 HIR 上改写为状态机（C7b），帧数据在堆上的状态对象中；任意位置的 `await` 都支持。
 - `Promise<T>` 是前导库中的类，微任务队列由 VM 维护（`Vm::run_microtasks`）。
+- `Promise<T>` 的状态、拒绝原因与等待者在非泛型的基类 `__AnyPromise` 中，各实例共用一份代码；`Promise<any>` 与 `Promise<unknown>` 可能是任何实例，对它们的 `then` 等经 `Promise.valueOf` / `thenOf` 走一条通用路径，不为每个实例各生成一个分支（`tsl-types/src/views.rs`；nsh 的 gallery 有 366 个实例）。
 - VM 不内置事件循环；宿主异步函数返回 Rust `Future`，由 `Vm::run_until_idle`（在宿主的 `tokio` 运行时中 `.await`）或 `Vm::block_on_idle`（自建 `tokio` 运行时阻塞等待）驱动。C6a 起 `tokio`（`rt` + `time`）是 `ts-lite` 的必需依赖，定时器依赖它。
 
 ---
@@ -1481,7 +1496,9 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **访问器与方法值（M7.5）**：语法层把 `get x()` / `set x(v)` 表示为名为 `get#x` / `set#x` 的普通方法（因此占虚表槽位、可被覆盖、可被内联），接口中的 `get` / `set` 签名表示为属性（只有 `get` 时只读）。检查器在类没有同名字段时把读 `o.x` 改为调用 `get#x`；赋值、复合赋值与 `++` / `--` 把接收者与新值存入临时变量后调用 `set#x`，表达式的值是赋的值（后缀形式为旧值）；接收者不是简单路径时先求值到临时变量，只有属性名与某个访问器同名时才这样做，普通字段赋值不受影响。只有 getter 的属性不可赋值。读一个方法而不调用时生成绑定闭包：适配函数捕获接收者，按方法是否被覆盖选择直接调用或虚调用，同一类同一方法共用一个适配函数；静态方法当作值与普通函数相同。`accessor x = v` 就是普通字段。静态块按与静态字段的声明顺序在模块初始化中执行。全部是编译期改写，访问器调用与普通方法调用一样可内联，没有额外运行时开销。
 
-**枚举、命名空间与局部类（M7.6）**：枚举成员在声明时求值（数字字面量、字符串、对本枚举或其他枚举成员的引用，以及一元、算术、移位、按位运算，按 JS 语义计算），`E.A` 直接替换为常量，枚举类型就是 `number` 或 `string`，运行时不存在枚举对象，`const enum` 与普通枚举相同。命名空间由语法层展开：内部的声明成为名为 `N.x` 的模块项，内部的顶层语句按原位置执行；检查器记录当前代码所在的命名空间（由声明名推出，语句另有记录），按名字查找时从最内层命名空间向外逐层尝试，`N.x`、`A.B.f(...)` 这样以命名空间开头的成员访问在检查前改写为限定名，`new N.C`、`N.T` 在语法层就写成限定名。块内、函数内的类与 `const X = class { ... }` 提升为模块项，放在该函数体专属的命名空间 `#localK` 中（因此能互相引用和引用自身），在声明处把短名字登记到当前函数的局部类型表；提升的类放在模块开头（来自函数声明）或所在顶层语句之前，静态成员只初始化一次。对象字面量实现接口方法时，函数值存放在隐藏字段 `m#fn` 中，形状类生成同名方法调用它，于是可以照常进入接口的 itable。`o["key"]` 在语法层就是 `o.key`。全部是编译期处理，没有运行时开销。
+**枚举、命名空间与局部类（M7.6）**：枚举成员在声明时求值（数字字面量、字符串、对本枚举或其他枚举成员的引用，以及一元、算术、移位、按位运算，按 JS 语义计算），`E.A` 直接替换为常量，枚举类型就是 `number` 或 `string`，运行时没有枚举对象（把枚举当作值时例外：`Checker::enum_value` 在模块变量中放一个含反向映射名字的对象，程序开头生成一次，类型是各成员的对象类型 `typeof E`），`const enum` 与普通枚举相同。命名空间由语法层展开：内部的声明成为名为 `N.x` 的模块项，内部的顶层语句按原位置执行；检查器记录当前代码所在的命名空间（由声明名推出，语句另有记录），按名字查找时从最内层命名空间向外逐层尝试，`N.x`、`A.B.f(...)` 这样以命名空间开头的成员访问在检查前改写为限定名，`new N.C`、`N.T` 在语法层就写成限定名。块内、函数内的类与 `const X = class { ... }` 提升为模块项，放在该函数体专属的命名空间 `#localK` 中（因此能互相引用和引用自身），在声明处把短名字登记到当前函数的局部类型表；提升的类放在模块开头（来自函数声明）或所在顶层语句之前，静态成员只初始化一次。对象字面量实现接口方法时，函数值存放在隐藏字段 `m#fn` 中，形状类生成同名方法调用它，于是可以照常进入接口的 itable。`o["key"]` 在语法层就是 `o.key`。全部是编译期处理，没有运行时开销。
+
+**多态 `this` 类型**（`tsl-types/src/thistype.rs`）：语法层把类与接口中的 `this` 类型写成声明自身的类型，位置记作声明名处，检查器据此认出它。类的方法只编译一次，返回声明类的类型；在子类的对象上调用时，结果按接收者的类型（引用不变，只检查一次）；子类继承的字段记为按本类收窄（`FieldInfo::narrowed`），接口继承成员时直接换成本接口的类型（`Members::seen_from`）。
 
 **类型运算（M7.7）**：所有类型运算都在解析类型时完成（泛型已单态化，操作数都是已知类型）。字面量类型最初擦除为基础类型，2c-1 起真正检查（见 11.13）；对象类型、接口与类中以字面量类型声明的属性会记下其字面量值，作为判别值；`x.kind === 字面量或枚举成员`（及 `!==`）把联合类型的 `x` 收窄为判别值可能相等（或不等）的成员，`switch (x.kind)` 的每个子句收窄为能进入它的 `case` 对应的成员（前一子句不会贯穿时只算自己的 `case`）；所有成员都是对象时可以读取它们共有的同类型字段（经由公共字段组成的对象类型的 itable）。因为接口值与联合值都是普通对象指针，收窄只改变静态类型，没有运行时操作。元组 `[A, B]` 是字段名为 `"0"`、`"1"` 的对象类型：期望元组类型的数组字面量构造对象，`t[0]` 读字段，数组模式按下标解构。`keyof T` 是 `string`；`T["k"]`、`T[keyof T]`、`T[number]` 取字段 / 元素类型；映射类型按 `keyof T` 或字面量键逐个展开（`T[K]` 中的 `K` 绑定为当前键）；条件类型按可赋值关系选择分支，检查类型是类型参数时对联合分配；交叉类型合并对象类型的字段；常用工具类型内置实现（可被同名声明覆盖）。
 
@@ -1580,6 +1597,8 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **C5b**（已完成）：对象与类相关的兼容性。对象字面量方法中的 `this`（`objthis.rs`）：方法（非箭头函数的属性值）的函数体用到 `this` 时，把其中的 `this`（不进入嵌套的普通函数与类，进入箭头函数）改写为隐藏变量 `#selfN`；`object_literal` 声明这个装箱变量，结果为 `Seq { let #selfN = 零值; #selfN = 对象 }`，方法作为闭包捕获它。变量的类型：有结构化的目标类型时即目标类型；否则由探测求出——第一遍的猜测是非方法属性的类型加上方法的声明签名（未写返回类型的按 `never`，`self_guess`），每遍以上一遍得出的对象类型重查，直到不再变化（至多四遍）。对象字面量中的 getter / setter：语法层记为属性 `get#x` / `set#x`，检查器把访问器函数存入隐藏字段 `get#x#fn` / `set#x#fn`，`shape_class` 照常为 `#fn` 字段生成调用它的方法 `get#x` / `set#x`，于是读写 `o.x` 走类访问器的既有路径（`accessor.rs`）；这类对象的类型是该匿名类而不是结构化类型（setter 未写参数类型时取 getter 的返回类型）。目标类型为接口 / 对象类型时报“不支持”（与类的 getter 不能实现接口字段一致）。函数内的类使用外层变量（`localclass.rs`）：语法层用 `oxc_ast_visit` 求出类体引用而未在类内声明的名字（`ClassDecl::captures`，同时记在 `LocalClass` 语句上，供装箱分析把它们当作嵌套函数的引用）；解析类时，其中不是模块名与全局名的成为隐藏实例字段 `name#cap`，排在本类字段的最前面（初始化最早）；检查到类声明语句时（`bind_class_captures`）把这些字段绑定到外层的局部变量或闭包捕获，为每个字段建一个暂存全局变量，字段的初始化式读它，并在此时（而不是模块开始时）检查该类的字段初始化式、刷新子类复制的字段类型；`new C(...)` 先把 `C` 及其各基类捕获的变量的当前值写入暂存全局变量（`stage_captures`）。类中找不到的名字若是 `this` 所在类的捕获字段，即读 `this.name#cap`（箭头函数中经词法 `this` 同样可用）。被重新赋值的外层变量（装箱分析判为装箱）不能使用（报错），因为实例保存的是创建时的值。标签模板：``tag`a${x}b` `` 在语法层变为 `tag(["a", "b"], x)`，`TemplateStringsArray` 即 `string[]`（没有 `raw`）；``String.raw`...` `` 变为以原始字符串为片段的模板字符串（换行规范化为 `\n`）。数字枚举的反向映射（`enums.rs` 的 `enum_index`）：`E[n]` 改写为按值排列的成员名数组字面量的下标读（相同值取后声明的成员，空缺处为 `undefined` 并在非“可能缺失”的上下文中断言非空，越界的语义同数组读），`E["A"]` 即 `E.A`；成员值须为小的非负整数。编译器添加的隐藏字段（`m#fn`、`x#cap`）与私有字段统一由 `tsl_bytecode::is_hidden_field`（检查器中为 `hidden_field`）判定，`Object.keys`、`JSON.stringify`、`console.log` 与 `for...in` 都跳过它们（此前 `for...in` 会列出类型化对象字面量方法的 `m#fn`）。审计探针一致数 48 → 53（`obj_method_this`、`obj_getter`、`local_class_capture`、`tagged_template`、`enum_reverse`）。性能：没有运行时改动，基准与 C5a 持平。测试：`c5b_objects.ts`、`c5b_misc.ts`（输出与 tsc + node 逐字节相同），诊断测试 `local_classes.ts` 改为被重新赋值的外层变量。
 
+**局部类与对象字面量的后续**：上文 C5b 的限制（被重新赋值的外层变量、静态成员）已不存在。被重新赋值的外层变量经共享堆单元读写；局部类的静态成员在一个每次执行到声明时新建的对象里（`localclass.rs` 的 `inherit_into_statics`），继承来的静态方法的 `this` 是它；类体用到的函数由 `LocalClass.uses` 记录，类与同一块中后声明的变量、函数互相引用时按 `evolve.rs` 的先行声明处理。函数内调用的 mixin 由语法层就地写出它给的类，实参成为常量（`lower/localmixins.rs`）；函数内用来命名成员的常量提升到模块（`lower/localkeys.rs`）。写出 `this` 参数的函数从 `Module::receivers` 取调用给出的对象，在对象字面量中没有给出时为该对象；生成器在调用时而不是开始执行时取。名字是运行时的值的访问器，或这样的字面量中用到 `this` 的方法（`expr/ordered.rs`）：先建对象，再按顺序放入各属性；没有期望类型时对象为 `any`，字典只存值，不能有访问器。
+
 **C6a**（已完成）：标准库兼容性一。定时器：tokio 成为 `ts-lite` 的必需依赖（`rt` + `time`）。`tsl_driver::builtin_hosts()` 定义每个 VM 都有的内建宿主函数 `__timerStart(ms, id, f)` / `__timerCancel(id)`，`Vm::with_config` 把它们注册在宿主函数表的最前面（`host_declarations` 不输出它们，`tsl_driver::check` 在调用者未提供时自动补上）；prelude 中的 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 只是包装（`setInterval` 在每次回调前重新启动同一 `id` 的定时器，延迟不足 1 ms 按 1 ms）。定时器是一种宿主 future（`asyncs.rs`）：`async { tokio::time::sleep_until(deadline).await }`，`deadline` 在调用时确定、`Sleep` 在首次轮询时才创建（调用时不需要运行时）；回调被钉住，结束时以 `undefined` 调用，抛出的错误成为未捕获错误。`poll_pending` 每轮先运行微任务，再轮询全部宿主 future：完成的普通 future 按启动顺序在前，定时器按 `(deadline, 创建序号)` 在后，逐个结算，每个之后运行其微任务（与 JS 的宏任务语义一致）；结算期间被 `clearTimeout` 的定时器跳过。`block_on_idle` 自建 current_thread 运行时（`enable_time`）运行 `run_until_idle`，已在 tokio 运行时中调用时报错（应 `await vm.run_until_idle()`）；`tsl run` 与语言测试在 `load` 之后调用它。`globalThis`（`stdlib.rs` 的 `strip_global_this`）：`globalThis.x` 改写为模块中可见的全局名字 `x`，`typeof globalThis` 为 `"object"`。prelude 增加 `SyntaxError` / `ReferenceError` / `EvalError` / `URIError`，运行时的 `SyntaxError`（`JSON.parse`）使用 prelude 的类（`ErrorClasses` / `ErrorInfo` 的 `syntax_error`）。`Array` 成为内建对象（未被遮蔽时）：`isArray`（编译期按静态类型求值，对联合 / `unknown` 在运行时检查，并在条件中收窄）、`from`（类数组 `{ length }` 加映射函数、可迭代对象、字符串、`Set`）、`of`、`new Array(n)`（数值 / 布尔元素填零值，prelude `__array_new`，非法长度抛 `RangeError`）、`new Array(a, b)`，`new Array<T>(n).fill(v)` 直接改写为 `__array_new(n, v)`。展开（`[...x]`、实参展开）经 `generator.rs` 的 `iter_elem` 支持字符串、生成器、有 `[Symbol.iterator]` 的类与 `next()` 迭代器（`Map` 的 `keys()` / `values()` / `entries()`）。`Object.values` / `entries` 支持静态已知的对象（元素为属性类型的联合，`entries` 为元组数组），`Object.freeze` / `seal` / `preventExtensions` 原样返回参数。转字符串（`expr.rs` 的 `stringify`，用于 `+`、模板与 `String(x)`）：有 `toString()` 的类调用它，元组在编译期逐元素拼接，数组与其他对象作为联合值经 `Convert` 在运行时格式化（`array_to_string`：以 `,` 连接，`null` / `undefined` 为空，防循环；对象为 `"[object Object]"`）。元组类型显示为 `[A, B]`，运行时 JSON 与 `console.log` 把名字以 `[` 开头的元组类按数组输出。`Promise.resolve()` 改写为 `Promise.resolve(undefined)`（`Promise<void>`）。初始化式中的闭包引用正在声明的变量（`const t = setInterval(() => clearInterval(t))`，`closure::refers_in_closure`）：先探测初始化式求出类型（`self_referring_type`），模块变量先定下类型；局部变量被装箱分析视为被赋值，先以零值声明、再赋值。`fewer_params` 也适配多出的、接受 `undefined` 的尾部参数。审计探针一致数 53 → 61（`set_timeout`、`async_sleep`、`global_this`、`catch_instanceof`、`concat_array`、`map_iter`、`array_static`、`object_fns`）。性能：基准与 C5b 持平。测试：`c6a_strings.ts`、`c6a_arrays.ts`、`c6a_objects.ts`、`c6a_timers.ts`（输出与 tsc + node 逐字节相同）。
 
 **C6a2**（已完成）：落实“类型如实描述值”的原则（见开头的兼容原则）。C3 起，元素读 `xs[i]` / `s[i]` 在“可能缺失”的位置（`??` 左侧、与 `undefined` 比较、`typeof`、条件、目标类型含 `undefined` 处等，`check_maybe_missing`）越界时得到 `undefined`，类型却是 `T`，即一个 `T` 的值可能是 `undefined`。现在 `check_maybe_missing` 只处理可选链的短路，元素读在任何位置都按 `T` 检查，越界抛 `RangeError`（删去 `index_in_bounds`）；数字枚举的反向映射 `E[n]` 遇到没有成员的值总是断言非空（`enum_index` 去掉 `maybe_missing` 参数）。可能缺失的读改用 `at(i)`（`T | undefined`）。数组解构的默认值原先依赖越界读得到 `undefined`，现在带默认值的元素按 `src.at(i)` 读（`destructure.rs`）。测试 `compat_undefined.ts`、`c5b_misc.ts` 改用 `at` 并增加越界抛错的用例。审计探针 `arr_oob` 由一致变为有意的不一致（61 → 60）。性能：基准持平。
@@ -1657,7 +1676,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | ~~前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`）~~ | **基本完成**：`__dateNow`、`__regex*`、`__hash`（2a-7），`__weakRef*` / `__ephemeron*`、`__arrayReserve`、`__toExecArray` / `__toMatchArray` / `__toIndicesArray`（2a-8，前导库用 `declare module "native:*"` 写出泛型签名）均改为 `native:*` 原语绑定。`__jsonStringify` 已改为 `native:json` 原语（11.14 D4），`__jsonParse` 已删除（见下面 `JSON.parse<T>` 一行） |
 | ~~字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里~~ | **基本完成（2b-1）**：前导库 `string.ts` 以 `String.prototype.m = function (this: string, ...) { ... }` 定义，绑定 `native:string` 原语；数字的 `toString` / `toFixed` / `valueOf`、布尔的 `toString` / `valueOf` 同样（`number.ts`）。剩余接受正则的 `match` / `matchAll` / `search` / `replace` / `replaceAll` / `split`（`string_pattern_call`，待重载 / 联合参数在前导库中表达） |
 | ~~`Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理~~ | **已完成**：`Number`、`Boolean`、全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat`、`performance.now`（2a-4c）；`String()`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console`（2a-6，前导库 `string.ts` / `console.ts`，原语模块 `native:string` / `native:console`） |
-| ~~`Object.assign`、`Array.from` / `of` / `isArray` 按名字特殊处理~~ | **已完成（11.14 D4 之后）**：`Object.assign` 与交叉类型一并删除（用展开代替）；`Array.of` / `isArray` / `from` 写在前导库的 `namespace Array`，`isArray` 是类型谓词 `x is __ArrayPart<T>`，`from` 接受 `Iterable<T>` 或 `{ length }`；删除检查器中的 `builtin_object` / `array_static` |
+| ~~`Object.assign`、`Array.from` / `of` / `isArray` 按名字特殊处理~~ | **已完成（11.14 D4 之后）**：`Object.assign` 与交叉类型一并删除（用展开代替；两者之后都已重新支持，`Object.assign` 是前导库 `namespace Object` 的重载函数）；`Array.of` / `isArray` / `from` 写在前导库的 `namespace Array`，`isArray` 是类型谓词 `x is __ArrayPart<T>`，`from` 接受 `Iterable<T>` 或 `{ length }`；删除检查器中的 `builtin_object` / `array_static` |
 | ~~`JSON.parse<T>` 由编译器按目标类型生成代码~~ | **已完成（11.14 D4 之后）**：编译产物带一张运行时类型表（`Program::types`，`TypeDesc`：原始类型、字符串、可空、数组、对象（指向形状类，字段为表中下标，递归类型自然成环）、`unknown`，其余为 `Other` 并附原因）。通用原语 `typeOf<T>()`（`hir::Prim::TypeOf`，前导库在 `native:reflect` 中声明）在每个实例中是 `T` 在表中的下标常量。前导库 `JSON.parse<T>(text)` 写作 `parse<T>(text, typeOf<T>())`，`parse` 是 `native:json` 的普通内建原语，解析与报错在运行时库中按类型表完成，解释器与 JIT 走同一条通用内建调用路径。删除 `hir::JsonType`、HIR `JsonParse` 节点、MIR `Inst::JsonParse`、字节码 `ExtOp::JsonParse`、JIT `Helper::JsonParse` 与检查器中的 `json_parse` / `__jsonParse`。不能解析的目标类型改为调用时抛 `TypeError`（原为编译错误，同 Go 的 `json.Unmarshal`） |
 | ~~`Promise.all` 等为数组字面量参数单独推断元组类型~~ | **已完成（11.14 D0 / D4）**：前导库按 TS 的声明写签名，结果用映射表达式构造 |
 | ~~数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)`~~ | **基本完成（2b-3）**：前导库 `array.ts` 以 `Array.prototype.m = function <T>(this: T[], ...)` 定义；`concat` 也已移入前导库（11.14 D4，剩余参数元组加映射表达式） |
@@ -1729,7 +1748,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **`as` 零指令**：`as` 不生成任何指令，即不改表示、不会失败。允许恒等、类的向上转型、结构对象到接口、引用联合的扩宽、字面量到其基础类型、`as const`、`satisfies`。禁止：向下转型（联合转成员、父类转子类、接口转类、`unknown as T`）改用收窄；数组转元组、对象转更窄的对象；改表示的转换（`i32` → `number`、装箱为 `T | null`、`x as unknown`），这些由赋值或类型注解的隐式扩宽完成；字面量类型之间的不检查断言（`"x" as "up" | "down"`）改为报错。P2005 随之成为错误。
 - **保留非空断言 `x!`**：显式写出的 null 检查。
 - **字段与全局变量的收窄同 tsc**：用户写法不变。tsc 对 `this.x` 的收窄跨函数调用仍成立，并不可靠（`if (this.name !== null) { this.log(); this.name.length }` 在 node 中抛 `TypeError`）；ts-lite 在收窄后的读取处保留一次保底检查，检查到读取之间没有调用、`await`、`yield` 与赋值时由编译器省掉（优化，对用户不可见）。
-- **只能抛 `Error` 及其子类**：抛其他值编译期报错，提示 `throw new Error(String(x))`；`catch (e)` 的 `e` 与 `Promise` 的拒绝原因仍为 `Error`，无需收窄、不装箱。删除经 `any` 包装的 `ToError` 路径。
+- **只能抛 `Error` 及其子类**：抛其他值编译期报错，提示 `throw new Error(String(x))`；`catch (e)` 的 `e` 与 `Promise` 的拒绝原因仍为 `Error`，无需收窄、不装箱；注解 `catch (e: any)` / `catch (e: unknown)` 决定 `e` 的静态类型。删除经 `any` 包装的 `ToError` 路径。
 
 **值层面的映射表达式**（新语法，替代 `as`）
 
@@ -1739,7 +1758,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **标准库**
 
-- 删除：`Object.assign` / `Object.keys` / `Object.hasOwn` 对 `any` 的动态回退，不带类型的 `JSON.parse` 与 reviver。不实现：`Function.prototype.bind` / `call` / `apply`（用箭头函数与闭包）、`flat` 的深度参数（只留一层）。`Object.assign` 已删除（`{...a, ...b}` 代替）。
+- 删除：`Object.assign` / `Object.keys` / `Object.hasOwn` 对 `any` 的动态回退，不带类型的 `JSON.parse` 与 reviver。`Function.prototype.bind` / `call` / `apply` 已支持（按类型在编译期展开，见 `expr/fn_methods.rs`）；不实现：`flat` 的深度参数（只留一层）。`Object.assign` 已删除（`{...a, ...b}` 代替；动态区（11.17）实现后重新加入）。
 - 反射保留：`JSON.stringify`、`console.*`、`inspect`、`deepEqual` 改写到 `reflect` 模块上，参数为 `unknown`。
 - 前导库与扩展中的 `any`：`json.ts`（约 30 处）、`object.ts`、`collections.ts`（`native:weak`）、`regexp.ts`（替换回调的参数）、`console.ts`、`string.ts`（`String.raw`），以及宿主原语中的 `Ty::Any`（`inspect`、`hash`、`native:weak`、`array.reserve`、`regexp.*Array`），改为泛型或 `unknown`。标准扩展库用得更多：`stream` 36、`assert` 32、`util` 28、`console` 18，`events`、`fs`、`http` / `http2`、`dns`、`fetch`、`child_process` 等也有。
 

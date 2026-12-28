@@ -1,0 +1,42 @@
+console.log: open 2
+console.log: hi 3
+console.log: closed
+console.log: 3 3 1
+console.log: [ 'a', 'c' ]
+console.log: idle -
+console.log: loading -
+console.log: done 2
+console.log: error -
+console.log: e
+console.log: 5 undefined
+console.log: STR
+console.log: 3 2024 05
+console.log: 15 2023 11
+console.log: on 05/2024 and 11/2023 on 05.2024 and 11.2023 [ 'on', '2024-05', 'and', '2023-11' ]
+console.log: 12
+console.log: a <1> b <q> \n \d1
+console.log: a,z,b [ 'x', 'y', 'x' ] [ 'x', 'y' ] a b 2 true 3
+console.log: z { a: 3, t: [ 'x' ] }
+console.log: 7 2.33 1,234,567.891 12 1500 ff 0.30000000000000004
+console.log: b 1
+console.log: a 2
+console.log: false true { aa: 4 }
+console.log: 4 10 -1 1024 3 -6 Infinity [ 1, 10, 9 ]
+console.log: [
+  { text: 'a2', tags: [ 'x' ], id: 'id1' },
+  { text: 'b', tags: [], id: 'id2' }
+] undefined none
+console.log: zz
+console.log: { text: 'a', tags: [ 'x' ] }
+console.log: nil undefined
+console.log: 2 1 { a: 1, b: 'x' }
+console.log: a
+console.log: b
+console.log: [ 'dbl6', 'neg-3' ]
+console.log: ok2
+console.log: HttpError: nope 404
+console.log: gave up HTTP 500
+console.log: 4
+console.log: fast
+console.log: 3
+console.log: 1 AggregateError

@@ -1,0 +1,23 @@
+error[TSL2001]: expected `number`, found `string`
+ --> local_types.ts:7:21
+  |
+7 |   const w: P = { x: "s" };
+  |                     ^^^
+
+error[TSL2001]: expected `A`, found `P`
+  --> local_types.ts:11:16
+   |
+11 |   const q: A = p;
+   |                ^
+
+error[TSL2002]: cannot find type `P`
+  --> local_types.ts:19:10
+   |
+19 | const z: P = 1;
+   |          ^
+
+error[TSL3003]: `Twice` is declared more than once
+  --> local_types.ts:22:9
+   |
+22 |   class Twice {}
+   |         ^^^^^

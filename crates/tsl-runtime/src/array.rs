@@ -354,6 +354,44 @@ pub unsafe fn array_truncate(arr: Raw, len: u32) {
     }
 }
 
+/// Lets go of element `i`, which is not read again before it is written
+/// (as the slots past the length; nothing for `i` past it).
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_vacate(arr: Raw, i: u32) {
+    // SAFETY: guaranteed by the caller, `i` checked.
+    unsafe {
+        if i < array_len(arr) {
+            write(slot(arr, i), (*obj(arr)).elem_size, 0);
+        }
+    }
+}
+
+/// Moves the `count` elements from `from` on to `to` on (which may
+/// overlap); false (nothing is done) when they are not all in the array.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_move(arr: Raw, to: u32, from: u32, count: u32) -> bool {
+    // SAFETY: guaranteed by the caller; the ranges are checked. (No write
+    // barrier: the array has held the elements all along.)
+    unsafe {
+        let len = u64::from(array_len(arr));
+        let end = u64::from(to.max(from)) + u64::from(count);
+        if end > len {
+            return false;
+        }
+        if count > 0 {
+            let bytes = count as usize * (*obj(arr)).elem_size as usize;
+            std::ptr::copy(slot(arr, from), slot(arr, to), bytes);
+        }
+        true
+    }
+}
+
 /// Reads one element at `p`.
 ///
 /// # Safety
@@ -587,6 +625,54 @@ impl Heap {
         }
     }
 
+    /// Appends the elements `from..end` of `other`; false (nothing is done)
+    /// when it has no such elements or they are stored in another way.
+    ///
+    /// # Safety
+    ///
+    /// `arr` and `other` must be live arrays of this heap, the elements of
+    /// `other` such as `arr` may hold.
+    pub unsafe fn array_append(
+        &mut self,
+        arr: Raw,
+        other: Raw,
+        from: u32,
+        end: u32,
+    ) -> Result<bool, RuntimeError> {
+        // SAFETY: guaranteed by the caller; the range is checked, and the
+        // slots written are within the capacity.
+        unsafe {
+            let layout = layout_of(arr);
+            if layout != layout_of(other) || end > array_len(other) {
+                return Ok(false);
+            }
+            let count = end.saturating_sub(from);
+            if count == 0 {
+                return Ok(true);
+            }
+            let len = array_len(arr);
+            let total = len + count;
+            if total > MAX_ARRAY_LENGTH {
+                return Err(invalid_length());
+            }
+            let cap = (*obj(arr)).cap;
+            if total > cap {
+                // (Exactly for a new array: a copy is seldom added to.)
+                let grown = if len == 0 { 0 } else { cap.saturating_mul(2) };
+                self.array_reserve(arr, grown.clamp(total, MAX_ARRAY_LENGTH));
+            }
+            let at = slot(arr, len);
+            let bytes = count as usize * layout.size as usize;
+            std::ptr::copy_nonoverlapping(slot(other, from), at, bytes);
+            (*obj(arr)).header.aux = total;
+            if layout.is_ref {
+                let added = std::slice::from_raw_parts(at as *const u64, count as usize);
+                self.gc.write_barrier_all((*obj(arr)).buffer, added);
+            }
+            Ok(true)
+        }
+    }
+
     /// The extra reference of an array (0 if none).
     ///
     /// # Safety
@@ -707,7 +793,9 @@ impl Heap {
                 }
                 // (Capacity never exceeds the maximum length, so code that
                 // stores in place while `len < cap` stays within it.)
-                let new_cap = cap.saturating_mul(2).clamp(4, MAX_ARRAY_LENGTH);
+                // (Two at first: most arrays that start empty stay that
+                // short, and those that do not soon are longer.)
+                let new_cap = cap.saturating_mul(2).clamp(2, MAX_ARRAY_LENGTH);
                 let buffer = self.alloc_buffer_grow(layout, new_cap);
                 let a = &mut *obj(arr);
                 if a.buffer != 0 {
@@ -772,6 +860,7 @@ mod tests {
         let mut heap = Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            burst_heap: 0,
             incremental: true,
             memory_limit: 0,
             verify: false,
@@ -798,9 +887,9 @@ mod tests {
         }
         let _ = popped;
         // Exactly 999 strings (16-byte slots), the array object (32-byte
-        // slot) and its buffer (1024 8-byte slots plus the header: two 8 KiB
+        // slot) and its buffer (1024 8-byte slots plus the header: three
         // pages) remain besides the shared strings; the garbage is gone.
-        let buf_bytes = 2 * 8192;
+        let buf_bytes = 3 * tsl_gc::PAGE_SIZE;
         assert_eq!(
             heap.stats().bytes_in_use,
             999 * 16 + 32 + buf_bytes + crate::string::SHARED_BYTES

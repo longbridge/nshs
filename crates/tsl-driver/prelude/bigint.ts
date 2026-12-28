@@ -567,11 +567,14 @@ function __bigintLit(s: string): __bigint {
  * console.log(unsigned8.toString()); // "255"
  * ```
  */
-function BigInt(x: number | string): __bigint {
+function BigInt(x: number | string | boolean | __bigint): __bigint {
   if (typeof x === "string") {
     return __bigintLit(x);
   }
-  let n = x;
+  if (typeof x === "bigint") {
+    return x;
+  }
+  let n = Number(x);
   // Not an integer, NaN or infinite.
   if (n % 1 !== 0 || n - n !== 0) {
     throw new RangeError("The number " + n + " cannot be converted to a BigInt because it is not an integer");
@@ -587,6 +590,16 @@ function BigInt(x: number | string): __bigint {
     n = (n - d) / __BI_BASE;
   }
   return new __bigint(sign, digits);
+}
+
+/** The order of `a` and `b` as numbers: below, above or `0` (`NaN`: none). */
+function __bigintCompare(a: __bigint, b: number): number {
+  if (b - b !== 0) {
+    return b > 0 ? -1 : b < 0 ? 1 : NaN;
+  }
+  const whole = Math.trunc(b);
+  const order = a.cmp(BigInt(whole));
+  return order !== 0 ? order : whole - b;
 }
 
 /** The static functions of {@link BigInt}. */

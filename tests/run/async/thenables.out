@@ -1,0 +1,4 @@
+console.log: 8
+console.log: 3
+console.log: no
+console.log: { then: 5 }

@@ -3,6 +3,8 @@
 //! checked once more in another context, and the accessors of the object
 //! literals among them).
 
+use tsl_diagnostics::map::{HashMap, HashSet};
+
 use crate::{
     Block, ClassKind, DynRet, DynSig, FuncId, Function, Inst, Program, SourceLoc, Terminator,
     TypeDesc,
@@ -21,6 +23,19 @@ use crate::{
 /// lookup (see `devirtualize_interfaces`).
 pub fn drop_unreachable_functions(prog: &mut Program, roots: &mut [FuncId]) -> usize {
     let (reached, live) = reached(prog, roots);
+    // The prelude's constants nothing reads are not made.
+    let init = prog.init.0 as usize;
+    for b in 0..prog.funcs[init].blocks.len() {
+        let block = &prog.funcs[init].blocks[b];
+        let made: Vec<bool> = (block.insts.iter())
+            .map(|i| !matches!(i, Inst::Call { func, .. } if !reached[func.0 as usize]))
+            .collect();
+        let block = &mut prog.funcs[init].blocks[b];
+        let mut kept = made.iter();
+        block.insts.retain(|_| *kept.next().expect("one each"));
+        let mut kept = made.iter();
+        block.locs.retain(|_| *kept.next().expect("one each"));
+    }
     prog.itables
         .retain(|t| live.get(t.class as usize).is_none_or(|l| *l));
     let mut keep = reached.clone();
@@ -65,7 +80,9 @@ pub fn drop_unreachable_functions(prog: &mut Program, roots: &mut [FuncId]) -> u
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                entry: None,
                 types: Vec::new(),
+                closure: Default::default(),
             },
             source: SourceLoc::NONE,
             non_null: Vec::new(),
@@ -107,6 +124,11 @@ pub fn drop_unreachable_functions(prog: &mut Program, roots: &mut [FuncId]) -> u
             to_new(func);
         }
     }
+    for f in &mut prog.funcs {
+        if let Some(entry) = &mut f.dyn_sig.entry {
+            *entry = places[*entry as usize];
+        }
+    }
     dropped
 }
 
@@ -127,6 +149,23 @@ fn drop_body(f: &mut Function) {
     }];
 }
 
+/// The constant `func` makes, where it only does that
+/// ([`tsl_hir::LAZY_INIT`]).
+fn constant_made(prog: &Program, func: FuncId) -> Option<u32> {
+    let f = &prog.funcs[func.0 as usize];
+    if !f.name.starts_with(tsl_hir::LAZY_INIT) {
+        return None;
+    }
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    // (Not the variable telling that it ran, which it reads.)
+    let read =
+        |g: u32| insts().any(|i| matches!(i, Inst::GlobalGet { global, .. } if *global == g));
+    insts().find_map(|i| match i {
+        Inst::GlobalSet { global, .. } if !read(*global) => Some(*global),
+        _ => None,
+    })
+}
+
 /// By function, whether a call can reach it, and by class, whether it has
 /// objects (see [`drop_unreachable_functions`]).
 fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
@@ -137,6 +176,9 @@ fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
     let mut live = vec![false; n_classes];
     let mut work: Vec<FuncId> = Vec::new();
     let mut classes: Vec<usize> = Vec::new();
+    // The globals read, and what makes the constants not read yet.
+    let mut read: HashSet<u32> = HashSet::default();
+    let mut constants: HashMap<u32, Vec<FuncId>> = HashMap::default();
     for (i, t) in prog.itables.iter().enumerate() {
         match itables.get_mut(t.class as usize) {
             Some(list) => list.push(i),
@@ -156,8 +198,10 @@ fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
         );
     }
     for (c, layout) in prog.classes.iter().enumerate() {
-        // (The others the runtime makes, too: tuples of arrays, say.)
-        if !matches!(layout.kind, ClassKind::ObjectLiteral | ClassKind::Plain) {
+        // (The others the runtime makes, too: tuples of arrays, say. Typed
+        // arrays only their constructors make.)
+        let made = |kind: ClassKind| !kind.is_plain() && !matches!(kind, ClassKind::TypedArray(_));
+        if made(layout.kind) {
             classes.push(c);
         }
     }
@@ -169,6 +213,9 @@ fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
             classes.push(*class as usize);
         }
     }
+    // (What calls through `any` call for functions, when there are such
+    // calls.)
+    let (mut dynamic, mut entries) = (false, Vec::new());
     loop {
         while let Some(c) = classes.pop() {
             if c >= n_classes || std::mem::replace(&mut live[c], true) {
@@ -186,11 +233,31 @@ fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
             Some(r) if !*r => *r = true,
             _ => continue,
         }
+        match prog.funcs[f.0 as usize].dyn_sig.entry {
+            Some(entry) if dynamic => work.push(FuncId(entry)),
+            Some(entry) => entries.push(FuncId(entry)),
+            None => {}
+        }
+        let in_init = f == prog.init;
         for b in &prog.funcs[f.0 as usize].blocks {
             for inst in &b.insts {
                 match inst {
+                    Inst::Call { func, .. } if in_init => match constant_made(prog, *func) {
+                        Some(global) if !read.contains(&global) => {
+                            constants.entry(global).or_default().push(*func);
+                        }
+                        _ => work.push(*func),
+                    },
+                    Inst::GlobalGet { global, .. } => {
+                        read.insert(*global);
+                        work.extend(constants.remove(global).into_iter().flatten());
+                    }
                     Inst::Call { func, .. } | Inst::NewClosure { func, .. } => work.push(*func),
                     Inst::NewObject { class, .. } => classes.push(*class as usize),
+                    Inst::DynCall { args, .. } if !args.is_empty() => {
+                        dynamic = true;
+                        work.append(&mut entries);
+                    }
                     _ => {}
                 }
             }

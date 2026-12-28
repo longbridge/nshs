@@ -1,0 +1,9 @@
+console.log: a a
+console.log: b b
+console.log: a b no
+console.log: 3 5
+console.log: 1:1k settrue arr 1:x1
+console.log: [ 1 ] promise other
+console.log: Empty { items: [ 1 ] }
+console.log: k1 true
+console.log: true false true

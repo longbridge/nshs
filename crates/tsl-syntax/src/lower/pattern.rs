@@ -2,6 +2,7 @@
 
 use oxc_ast::ast as o;
 use oxc_span::GetSpan;
+use tsl_diagnostics::names::written_name;
 
 use super::Lowerer;
 use crate::ast::*;
@@ -121,6 +122,7 @@ impl Lowerer {
                                 kind: ExprKind::Ident(key.clone()),
                                 span: key.span,
                             };
+                            let key = self.ident(written_name(&key.name), i.binding.span);
                             props.push((
                                 key,
                                 PatElem {
@@ -144,6 +146,11 @@ impl Lowerer {
                     rest,
                     span: self.span(o.span),
                 }
+            }
+            // (What `a! = v` asserts only matters to an operator reading
+            // `a`, see `lower_assign`.)
+            o::AssignmentTarget::TSNonNullExpression(n) => {
+                Pattern::Target(self.expr(&n.expression)?)
             }
             other => {
                 self.not_implemented("this assignment target", other.span());
@@ -187,6 +194,20 @@ impl Lowerer {
             o::BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
             _ => None,
         };
+        // (A pattern or a default: `const [p = d] = [value]`.)
+        let destructured = |elem: PatElem, value: Expr| Stmt {
+            kind: StmtKind::LetPattern {
+                kind,
+                pattern: Pattern::Array {
+                    elems: vec![Some(elem)],
+                    rest: None,
+                    span,
+                },
+                ty: None,
+                init: ex(ExprKind::Array(vec![value])),
+            },
+            span,
+        };
         let Some(init) = self.expr(init) else {
             return;
         };
@@ -222,9 +243,17 @@ impl Lowerer {
         };
         let mut keys = Vec::new();
         for p in &op.properties {
-            let Some(name) = name_of(&p.value) else {
-                self.not_implemented("computed member names with this pattern", p.span);
-                return;
+            let name = name_of(&p.value);
+            let elem = match &name {
+                Some(_) => None,
+                None => match self.binding_elem(&p.value) {
+                    Some(elem) => Some(elem),
+                    None => return,
+                },
+            };
+            let bind = |value: Expr| match (name, elem) {
+                (Some(name), _) => decl(name, value),
+                (None, elem) => destructured(elem.expect("no name"), value),
             };
             let key = if self.static_property_key(&p.key).is_none() {
                 {
@@ -247,14 +276,11 @@ impl Lowerer {
                     });
                     let key = ex(ExprKind::Ident(Ident { name: kname, span }));
                     keys.push(key.clone());
-                    stmts.push(decl(
-                        name,
-                        ex(ExprKind::Index {
-                            object: Box::new(src_ref()),
-                            index: Box::new(key),
-                            optional: false,
-                        }),
-                    ));
+                    stmts.push(bind(ex(ExprKind::Index {
+                        object: Box::new(src_ref()),
+                        index: Box::new(key),
+                        optional: false,
+                    })));
                     continue;
                 }
             } else {
@@ -264,14 +290,11 @@ impl Lowerer {
                 k
             };
             keys.push(ex(ExprKind::Str(key.name.clone())));
-            stmts.push(decl(
-                name,
-                ex(ExprKind::Member {
-                    object: Box::new(src_ref()),
-                    property: key,
-                    optional: false,
-                }),
-            ));
+            stmts.push(bind(ex(ExprKind::Member {
+                object: Box::new(src_ref()),
+                property: key,
+                optional: false,
+            })));
         }
         if let Some(r) = &op.rest {
             let Some(rest) = name_of(&r.argument) else {

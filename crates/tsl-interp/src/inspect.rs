@@ -4,14 +4,18 @@
 //! `Point { x: 1 }`, `Map(1) { 'a' => 1 }`, long arrays grouped in columns.
 
 use tsl_bytecode::Program;
-use tsl_diagnostics::names::{is_hidden_field, MemberName};
+use tsl_diagnostics::names::{is_hidden_field, is_symbol, symbol_of, MemberName};
 use tsl_mir::{ClassKind, ElemKind, TypedArrayKind};
 use tsl_runtime::{
-    array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, DynProp, Heap, Raw,
-    StrBuilder, Units, ValueKind, PRIM_REF,
+    array_get, array_index, array_len, array_prim, dict_get, is_nullish, num, sort_index_names,
+    str_ref, DynProp, Heap, Raw, StrBuilder, Units, ValueKind, PRIM_REF,
 };
 
-use crate::fields::field;
+use crate::{
+    fields::field,
+    functions::{self, class_value_name, function_info},
+    own::{each_own_field, property_of},
+};
 
 const DEPTH: usize = 2;
 const BREAK_LENGTH: usize = 80;
@@ -125,7 +129,7 @@ fn elem_val(elem: ElemKind, raw: Raw) -> Val {
 }
 
 /// The class name shown before an instance (`Stack<number>` is `Stack`).
-fn display_name(name: &str) -> &str {
+pub(crate) fn display_name(name: &str) -> &str {
     let base = name.split('<').next().unwrap_or(name);
     base.rsplit('.').next().unwrap_or(base)
 }
@@ -163,51 +167,44 @@ impl<'a> Inspector<'a> {
         self.prog.class_of_type(t, self.first_class)
     }
 
-    /// The fields of a class instance: name and value (private and hidden
-    /// fields skipped).
+    /// The fields of a class instance that are properties: name and value
+    /// (private and hidden fields skipped).
     unsafe fn class_fields(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
         let mut out = Vec::new();
-        for (name, off, elem, _) in &class.fields {
-            if is_hidden_field(name) {
-                continue;
-            }
-            let off = *off as u16;
-            // SAFETY: the class layout has this field.
-            let v = unsafe {
-                if elem.is_ref() {
-                    tsl_runtime::read_ref_field(raw, off)
-                } else {
-                    match elem.size() {
-                        1 => field::<u8>(raw, off) as Raw,
-                        4 => field::<u32>(raw, off) as Raw,
-                        _ => field::<u64>(raw, off),
-                    }
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            each_own_field(self.heap, class, raw, &mut |(name, _, elem, _), v| {
+                if !is_hidden_field(name) {
+                    out.push((name.to_string(), elem_val(*elem, v)));
                 }
-            };
-            out.push((name.clone(), elem_val(*elem, v)));
+            });
         }
         out
     }
 
-    /// The accessor properties of an object literal of `class` (fields
-    /// `get#x#fn` and `set#x#fn`).
-    unsafe fn literal_accessors(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
+    /// The properties of an object literal of `class`: its methods (fields
+    /// `m#fn`) and accessors (`get#x#fn`, `set#x#fn`) too.
+    unsafe fn literal_props(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
         let mut out = Props::new();
-        for (field, off, ..) in &class.fields {
-            let Some(name) = field.method_of() else {
-                continue;
-            };
-            // SAFETY: the class layout has this field, a function.
-            let f = unsafe { tsl_runtime::read_ref_field(raw, *off as u16) };
-            let (name, get, set) = match (name.getter_of(), name.setter_of()) {
-                (Some(n), _) => (n, f, 0),
-                (_, Some(n)) => (n, 0, f),
-                _ => continue,
-            };
-            match out.iter_mut().find(|(n, _)| n == name) {
-                Some((_, Val::Accessor(g, s))) => (*g, *s) = (*g | get, *s | set),
-                _ => out.push((name.to_string(), Val::Accessor(get, set))),
-            }
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            each_own_field(self.heap, class, raw, &mut |(field, _, elem, _), v| {
+                let Some(name) = property_of(field) else {
+                    return;
+                };
+                let accessor = field.method_of().map(|m| (m.is_getter(), m.is_setter()));
+                let value = match accessor {
+                    Some((true, _)) => Val::Accessor(v, 0),
+                    Some((_, true)) => Val::Accessor(0, v),
+                    _ => elem_val(*elem, v),
+                };
+                match (out.iter_mut().find(|(n, _)| n == name), value) {
+                    (Some((_, Val::Accessor(g, s))), Val::Accessor(get, set)) => {
+                        (*g, *s) = (*g | get, *s | set);
+                    }
+                    _ => out.push((name.to_string(), value)),
+                }
+            });
         }
         out
     }
@@ -244,7 +241,7 @@ impl<'a> Inspector<'a> {
     unsafe fn dict_props(&mut self, raw: Raw) -> Props {
         // SAFETY: `raw` is a live dictionary.
         unsafe {
-            let keys = self.heap.dict_keys(raw);
+            let keys = self.heap.dict_keys(raw, true);
             let prim = tsl_runtime::dict_value_prim(raw);
             let entry = |i| {
                 let k = array_get(keys, i).unwrap_or(0);
@@ -264,22 +261,25 @@ impl<'a> Inspector<'a> {
     unsafe fn instance_props(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            let mut props = self.class_fields(raw, class);
-            if class.kind == ClassKind::ObjectLiteral {
-                props.extend(self.literal_accessors(raw, class));
-            }
+            let mut props = match class.kind {
+                ClassKind::ObjectLiteral => self.literal_props(raw, class),
+                _ => self.class_fields(raw, class),
+            };
             props.extend(self.added_props(raw));
+            sort_index_names(&mut props, |(name, _)| array_index(name));
             props
         }
     }
 
     /// `key: value` for each property.
     unsafe fn prop_texts(&mut self, props: Props, recurse: usize, out: &mut Vec<String>) {
-        for (k, v) in props {
-            let key = if is_identifier(&k) {
-                k
-            } else {
-                quote(StrBuilder::from(k.as_str()).units())
+        // (Those whose keys are symbols last.)
+        let (symbols, named): (Props, Props) = props.into_iter().partition(|p| is_symbol(&p.0));
+        for (k, v) in named.into_iter().chain(symbols) {
+            let key = match symbol_of(&k) {
+                Some(symbol) => symbol,
+                None if is_identifier(&k) => k,
+                None => quote(StrBuilder::from(k.as_str()).units()),
             };
             // SAFETY: the values were read from a live object.
             let v = unsafe { self.value(v, recurse) };
@@ -418,6 +418,8 @@ impl<'a> Inspector<'a> {
             }
             // `index`, `input` and `groups` of a regular expression match.
             let mut extras: Props = Vec::new();
+            // How the function of one with properties is shown.
+            let mut function = None;
             let (prefix, shape, constructor) = match kind {
                 ValueKind::Array => {
                     extras = self.match_extras(raw);
@@ -483,25 +485,26 @@ impl<'a> Inspector<'a> {
                                 .map(|(_, v)| v)
                                 .collect();
                             (String::new(), Shape::Array(items), "Array")
-                        } else if let Some(short) = class
-                            .name
-                            .strip_prefix("#class:")
-                            .filter(|_| class.kind == ClassKind::ClassValue)
-                        {
+                        } else if let Some(short) = class_value_name(class) {
+                            let short = match short.starts_with('#') {
+                                true => "(anonymous)",
+                                false => short,
+                            };
                             return format!("[class {short}]");
                         } else if class.kind == ClassKind::ObjectLiteral {
                             // An object literal's layout.
-                            (
-                                String::new(),
-                                Shape::Props(self.instance_props(raw, class)),
-                                "Object",
-                            )
+                            let props = Shape::Props(self.instance_props(raw, class));
+                            function = function_info(self.heap, self.prog, self.first_class, raw)
+                                .map(functions::shown);
+                            let prefix = function.as_ref().map(|f| format!("{f} "));
+                            (prefix.unwrap_or_default(), props, "Object")
                         } else {
                             let props = self.instance_props(raw, class);
                             (format!("{name} "), Shape::Props(props), name)
                         }
                     } else {
-                        return "[Function (anonymous)]".into();
+                        let info = function_info(self.heap, self.prog, self.first_class, raw);
+                        return info.map_or_else(String::new, functions::shown);
                     }
                 }
                 _ => unreachable!("an array or object"),
@@ -524,9 +527,12 @@ impl<'a> Inspector<'a> {
                 Shape::Set(_) => (format!("Set({len}) {{"), "}"),
             };
             if len + added.len() == 0 {
-                return format!("{open}{close}");
+                return function.unwrap_or_else(|| format!("{open}{close}"));
             }
             if recurse > DEPTH {
+                if let Some(function) = function {
+                    return function;
+                }
                 return match shape {
                     Shape::Array(_) => "[Array]".into(),
                     _ => format!("[{constructor}]"),
@@ -658,7 +664,7 @@ impl<'a> Inspector<'a> {
                 Some(Val::Ref(r)) if !is_nullish(r) => r,
                 _ => 0,
             };
-            let name = class.name.as_str();
+            let name: &str = &class.name;
             // `Buffer` of module `buffer` (a `Uint8Array`, so with its
             // view fields): `<Buffer 68 69>`, at most `INSPECT_MAX_BYTES`
             // (50) bytes.

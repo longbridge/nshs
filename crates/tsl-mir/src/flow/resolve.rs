@@ -14,9 +14,9 @@ use super::{
     Cell, Flow, Origin, Set,
 };
 use crate::{
-    devirt::elem_matches_mty, CastTarget, ClassKind, Const, ConvOp, DynParam, DynRet, ElemKind,
-    FuncId, Function, Inst, MTy, NullKey, NullOp, PrimKind, Program, Terminator, TypeOfTag,
-    TypeTest, Var, ABSENT_FIELD, BUILTIN_ROWS, NO_CLASS, STR_ROW,
+    devirt::elem_matches_mty, CastTarget, Const, ConvOp, DynParam, DynRet, ElemKind, FuncId,
+    Function, Inst, MTy, NullKey, NullOp, PrimKind, Program, Terminator, TypeOfTag, TypeTest, Var,
+    ABSENT_FIELD, BUILTIN_ROWS, NO_CLASS, STR_ROW,
 };
 
 /// What becomes of the code of a function.
@@ -256,8 +256,7 @@ impl Flow<'_> {
     /// `undefined`, unless reflection adds it, to an object it gets.)
     pub(super) fn lacking(&self, o: Origin, name: &str) -> Option<u32> {
         let Origin::Class(k) = o else { return None };
-        let kind = &self.prog.classes[k as usize].kind;
-        let plain = matches!(kind, ClassKind::Plain | ClassKind::ObjectLiteral);
+        let plain = self.prog.classes[k as usize].kind.is_plain();
         // (`toString` and the others every object has.)
         (plain && !self.members[k as usize].contains(name) && !OBJECT_MEMBERS.contains(&name))
             .then_some(k)
@@ -356,6 +355,15 @@ impl Flow<'_> {
         match self.gets[func as usize] {
             Some((off, elem)) => How::Field(off, elem),
             None => How::Call(self.same_code[func as usize]),
+        }
+    }
+
+    /// As [`Flow::how`], for a call that converts the arguments as one
+    /// through `any` does.
+    fn how_called(&self, func: u32) -> How {
+        match self.how(func) {
+            How::Call(_) => How::Call(self.same_called[func as usize]),
+            how => how,
         }
     }
 
@@ -600,9 +608,12 @@ impl<'a, 'p> Site<'a, 'p> {
                 let (off, elem) =
                     named_field(flow.prog, k, CALL_MEMBER).filter(|_| flow.types.plain(k))?;
                 let func = self.function_in(k, off)?;
-                Some(How::Held(off, elem, flow.same_code[func as usize]))
+                Some(How::Held(off, elem, flow.same_called[func as usize]))
             }
-            (Origin::Func(func), None) => Some(How::Call(flow.same_code[func as usize])),
+            // (Not an adapter, but what it stands for is what is called.)
+            (Origin::Func(func), None) if !flow.prog.funcs[func as usize].stands_for_captured() => {
+                Some(How::Call(flow.same_called[func as usize]))
+            }
             _ => None,
         })?;
         let access = Access {
@@ -775,13 +786,13 @@ impl<'a, 'p> Site<'a, 'p> {
         }
         if let Some(&(_, slot)) = class.methods.iter().find(|m| m.0 == name) {
             let func = class.vtable.get(slot as usize)?.0;
-            return Some((flow.how(func), func));
+            return Some((flow.how_called(func), func));
         }
         // (A function in a field, a method of an object literal among them.)
         let named = |n: &String| n.method_of().unwrap_or(n) == name;
         let (off, elem) = class.fields[class.field_names.iter().position(named)?];
         let func = self.function_in(k, off).filter(|_| elem.is_ref())?;
-        let how = How::Held(off, elem, flow.same_code[func as usize]);
+        let how = How::Held(off, elem, flow.same_called[func as usize]);
         Some((how, func))
     }
 
@@ -1067,7 +1078,8 @@ pub(super) fn same_code(prog: &Program, flow: &mut Flow) -> Vec<u32> {
                 None
             } else {
                 // (An accessor's: any of the same name.)
-                let name = f.name.rsplit('.').next().filter(|n| n.is_getter());
+                let name =
+                    Some(tsl_diagnostics::names::own_part(&f.name)).filter(|n| n.is_getter());
                 Some((name.map_or(Some(f.source), |_| None), name, &block.locs))
             };
             let code = (
@@ -1079,6 +1091,31 @@ pub(super) fn same_code(prog: &Program, flow: &mut Flow) -> Vec<u32> {
                 &block.term,
             );
             *first.entry(format!("{place:?} {code:?}")).or_insert(i)
+        })
+        .collect()
+}
+
+/// By function, the first one of the same code (`same`, [`same_code`]) that
+/// a call through `any` converts the arguments of and the result alike:
+/// `(v: string) => void` and `(v: number) => void` may run the same code.
+pub(super) fn same_called(prog: &Program, same: &[u32]) -> Vec<u32> {
+    let mut first: HashMap<(u32, String), u32> = HashMap::default();
+    let mut shared = vec![0u32; same.len()];
+    for &s in same {
+        shared[s as usize] += 1;
+    }
+    (prog.funcs.iter().zip(same).enumerate())
+        .map(|(i, (f, &s))| {
+            if let Some(entry) = f.dyn_sig.entry {
+                return entry;
+            }
+            if shared[s as usize] == 1 {
+                return i as u32;
+            }
+            let sig = &f.dyn_sig;
+            let (params, ret) = (sig.params.get(1..), &sig.ret);
+            let called = format!("{params:?} {ret:?} {}", sig.rest);
+            *first.entry((s, called)).or_insert(i as u32)
         })
         .collect()
 }

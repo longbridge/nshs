@@ -1,0 +1,5 @@
+console.log: done
+console.log: undefined
+console.log: undefined
+console.log: number,string,boolean,object,object,object,bigint work,finally,work,then undefined,work,finally,work,then undefined,no,end
+console.log: undefined s

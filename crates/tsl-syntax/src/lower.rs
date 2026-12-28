@@ -9,12 +9,20 @@ mod declarations;
 mod expr;
 mod function;
 mod jsx;
+mod localkeys;
+mod localmixins;
+mod locals;
 mod module;
 mod names;
 mod pattern;
 mod proto;
+mod shadows;
+pub(crate) mod statics;
 mod stmt;
 mod types;
+mod vars;
+
+use std::collections::HashMap;
 
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 
@@ -30,25 +38,54 @@ pub(crate) struct Lowerer {
     namespaces: Vec<String>,
     stmt_ns: Vec<(usize, String)>,
     ns_exports: Vec<String>,
-    /// Classes declared inside functions and blocks, hoisted to module
-    /// items in a namespace of their own per function body.
+    name_aliases: Vec<NameAlias>,
+    /// Classes and types declared inside functions and blocks, hoisted to
+    /// module items.
     hoisted: Vec<Item>,
-    local_ns: Option<String>,
+    /// The classes of the generic functions declared by statements (see
+    /// `function::hoist_capturing`).
+    early: std::collections::HashSet<String>,
     local_count: usize,
+    /// The static members of the local classes, by the variables with them.
+    static_sets: HashMap<String, statics::StaticSet>,
     default_exports: Vec<(String, String)>,
     /// Overload signatures waiting for their implementation, by name.
     overloads: Vec<(String, OverloadSig)>,
+    /// The declared types of the parameters whose signature is being
+    /// lowered, by name (`(a: T, b: typeof a) => ...`).
+    param_types: Vec<(String, TypeExpr)>,
     /// Lowering the body of a prototype method (`FnDecl::proto`): `this`
     /// (also in arrow functions inside) reads its parameter `this`.
     this_param: bool,
+    /// Lowering the body of a function that is no declaration at the top
+    /// level: the type of its `this` parameter, and whether it uses it.
+    fn_this: Option<(TypeExpr, bool)>,
+    /// In a constructor (and arrow functions there), where `new.target` is a
+    /// class: the name of its own.
+    in_ctor: Option<String>,
+    /// The same for the function body lowered next.
+    ctor_body: Option<String>,
+    /// See `Module::receivers`.
+    receivers: bool,
+    /// See `Module::calls_values`.
+    calls_values: bool,
+    /// Lowering a function that is a property of an object literal, whose
+    /// `this` is the object.
+    of_object: bool,
+    /// Lowering a function declared inside a function.
+    local_fn: bool,
+    /// In static members of a class, where `this` is the class.
+    static_this: bool,
+    /// Whether there was such a `this`.
+    static_this_used: bool,
     /// `X.prototype.m = f;` at the top level: `f`, `X`, `m` and the span.
     proto_aliases: Vec<(String, String, String, oxc_span::Span)>,
     /// Offsets of the `void` that stands for `keyof` in a value-level
     /// mapped expression (see `mapped_rewrites`).
     pub(crate) mapped_keyof: Vec<u32>,
-    /// The variables of enclosing functions each local class uses, by the
-    /// class's start offset (see `local_class_captures`).
-    class_captures: std::collections::HashMap<u32, Vec<String>>,
+    /// What the declarations inside functions and blocks are called.
+    locals: locals::Locals,
+    vars: vars::Vars,
     /// Lowering a declaration file (`.d.ts`): every declaration is ambient.
     pub(crate) ambient_file: bool,
     /// The module's `file:` URL (`import.meta.url`).
@@ -63,12 +100,21 @@ pub(crate) struct Lowerer {
     ambient_fns: Vec<(Ident, bool, OverloadSig)>,
     /// See `Module::ambient_modules`.
     ambient_modules: Vec<(String, String)>,
+    /// See `Module::generic_ctors`.
+    generic_ctors: bool,
+    /// See `Module::mixed_bases`.
+    mixed_bases: Vec<MixedBase>,
+    /// See `Module::global`.
+    global: GlobalDecls,
     /// See `Module::augmentations`.
     augmentations: Vec<(String, String)>,
     /// Import types (`import("m").T`) are references through a hidden
     /// namespace import of the module: the module namespace importing,
     /// the specifier, the alias and the span of the first use.
     import_types: Vec<(String, String, String, Span)>,
+    /// The names of those a value uses, whose module runs, and whether only
+    /// `import("m")` does.
+    import_values: HashMap<String, bool>,
     /// The type `this` denotes in the class or interface being lowered:
     /// the class or interface itself (`this` types are not polymorphic).
     this_type: Option<TypeExpr>,
@@ -90,23 +136,40 @@ impl Lowerer {
             namespaces: Vec::new(),
             stmt_ns: Vec::new(),
             ns_exports: Vec::new(),
+            name_aliases: Vec::new(),
             hoisted: Vec::new(),
-            local_ns: None,
+            early: Default::default(),
             local_count: 0,
+            static_sets: HashMap::new(),
             default_exports: Vec::new(),
             overloads: Vec::new(),
+            param_types: Vec::new(),
             this_param: false,
+            fn_this: None,
+            in_ctor: None,
+            ctor_body: None,
+            receivers: false,
+            calls_values: false,
+            of_object: false,
+            local_fn: false,
+            static_this: false,
+            static_this_used: false,
             proto_aliases: Vec::new(),
             mapped_keyof: Vec::new(),
-            class_captures: std::collections::HashMap::new(),
+            locals: locals::Locals::default(),
+            vars: vars::Vars::default(),
             ambient_file: false,
             module_url: String::new(),
             declare_depth: 0,
             ambient_class: false,
             ambient_fns: Vec::new(),
             ambient_modules: Vec::new(),
+            generic_ctors: false,
+            mixed_bases: Vec::new(),
+            global: GlobalDecls::default(),
             augmentations: Vec::new(),
             import_types: Vec::new(),
+            import_values: HashMap::new(),
             this_type: None,
             jsx_import_source: None,
             module_file: false,
@@ -150,6 +213,16 @@ impl Lowerer {
             name: name.to_string(),
             span: self.span(s),
         }
+    }
+
+    /// A name that refers to something, or a dotted one starting with such:
+    /// of a local class or type, with its namespace (see `locals`).
+    fn reference(&self, name: &str, s: oxc_span::Span) -> Ident {
+        let mut ident = self.ident(name, s);
+        if let Some(ns) = self.locals.namespace_at(s.start) {
+            ident.name = format!("{ns}.{name}");
+        }
+        ident
     }
 }
 

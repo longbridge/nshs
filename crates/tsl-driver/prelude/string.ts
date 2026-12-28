@@ -241,14 +241,6 @@ String.prototype.concat = function (this: string, ...strings: string[]): string 
   return s;
 };
 
-/**
- * Negative, zero or positive as the string sorts before, with or after
- * `that` (by UTF-16 code units; no locales).
- */
-String.prototype.localeCompare = function (this: string, that: string): number {
-  return __string_compare(this, that);
-};
-
 /** The string itself. */
 String.prototype.toString = function (this: string): string {
   return this;

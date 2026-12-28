@@ -3182,6 +3182,7 @@ dependencies = [
  "encoding_rs",
  "idna",
  "libloading",
+ "memmap2",
  "serde",
  "tokio",
  "tsl-abi",
@@ -3193,6 +3194,7 @@ dependencies = [
  "tsl-jit",
  "tsl-js",
  "tsl-macros",
+ "tsl-mem",
  "tsl-mir",
  "tsl-native-example",
  "tsl-runtime",
@@ -3262,6 +3264,9 @@ dependencies = [
 [[package]]
 name = "tsl-gc"
 version = "0.1.0"
+dependencies = [
+ "tsl-mem",
+]
 
 [[package]]
 name = "tsl-hir"
@@ -3278,6 +3283,7 @@ dependencies = [
  "stacker",
  "tsl-bytecode",
  "tsl-diagnostics",
+ "tsl-mem",
  "tsl-mir",
  "tsl-runtime",
 ]
@@ -3286,13 +3292,16 @@ dependencies = [
 name = "tsl-jit"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "region",
  "tsl-diagnostics",
  "tsl-gc",
+ "tsl-mem",
  "tsl-mir",
  "tsl-runtime",
 ]
@@ -3325,12 +3334,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsl-mem"
+version = "0.1.0"
+
+[[package]]
 name = "tsl-mir"
 version = "0.1.0"
 dependencies = [
  "serde",
  "tsl-diagnostics",
  "tsl-hir",
+ "tsl-mem",
 ]
 
 [[package]]
@@ -3363,9 +3377,13 @@ dependencies = [
 name = "tsl-runtime"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
+ "libc",
  "ryu-js",
+ "tsl-diagnostics",
  "tsl-gc",
  "tsl-hir",
+ "tsl-mem",
  "tsl-regex",
 ]
 
@@ -3501,6 +3519,7 @@ dependencies = [
  "oxc_ast_visit",
  "oxc_diagnostics",
  "oxc_parser",
+ "oxc_semantic",
  "oxc_span",
  "oxc_syntax",
  "tsl-diagnostics",

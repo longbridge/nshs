@@ -123,6 +123,78 @@ unsafe fn declarations(module: &TslModuleDesc) -> (String, usize) {
     }
 }
 
+/// The signatures of `module`'s functions when their types are simple enough
+/// to do without the declaration-file parser, as most are: programs compiled
+/// before start without it.
+///
+/// # Safety
+///
+/// As [`members`].
+unsafe fn simple_signatures(module: &TslModuleDesc) -> Option<Vec<HostSig>> {
+    use tsl_driver::simple_host_type;
+    if module.n_classes > 0 {
+        return None;
+    }
+    let is_name = |s: &str| {
+        let mut chars = s.chars();
+        let start = |c: char| c.is_ascii_alphabetic() || c == '_' || c == '$';
+        chars.next().is_some_and(start) && chars.all(|c| start(c) || c.is_ascii_digit())
+    };
+    unsafe {
+        let name = module.name.as_str();
+        let functions = slice(module.funcs, module.n_funcs).iter();
+        let signature = |f: &TslFnDesc| {
+            let ret = f.ret.as_str();
+            let settled = (ret.strip_prefix("Promise<")).and_then(|r| r.strip_suffix('>'));
+            let params = slice(f.params, f.n_params).iter();
+            Some(HostSig {
+                module: Some(name.to_string()),
+                name: Some(f.name.as_str()).filter(|n| is_name(n))?.to_string(),
+                kind: match settled {
+                    Some(_) => tsl_hir::HostKind::AsyncFunction,
+                    None => tsl_hir::HostKind::Function,
+                },
+                params: params
+                    .map(|t| simple_host_type(t.as_str()))
+                    .collect::<Option<_>>()?,
+                ret: simple_host_type(settled.unwrap_or(ret))?,
+                allowed_importers: None,
+                prim: None,
+            })
+        };
+        functions.map(signature).collect()
+    }
+}
+
+/// The signatures of what `module` has, in the order of [`declarations`], or
+/// what is wrong with them.
+///
+/// # Safety
+///
+/// As [`members`].
+unsafe fn signatures(
+    module: &TslModuleDesc,
+    origin: &str,
+) -> std::result::Result<Vec<HostSig>, String> {
+    // SAFETY: guaranteed by the caller.
+    let simple = unsafe { simple_signatures(module) };
+    // (Debug builds compare.)
+    let simple = match simple {
+        Some(sigs) if !cfg!(debug_assertions) => return Ok(sigs),
+        simple => simple,
+    };
+    // SAFETY: as above.
+    let (text, count) = unsafe { declarations(module) };
+    let mut sources = SourceMap::new();
+    let file = sources.add(origin.to_string(), text);
+    let (sigs, diags) = tsl_driver::host_declarations(&sources, file);
+    if diags.has_errors() || sigs.len() != count {
+        return Err(sources.render_all(&diags));
+    }
+    debug_assert!(simple.is_none_or(|simple| simple == sigs), "{sigs:?}");
+    Ok(sigs)
+}
+
 /// The function `f` describes, of signature `sig`, which takes `this` more
 /// raw arguments than `f` declares.
 ///
@@ -331,16 +403,8 @@ impl Vm {
                 continue;
             }
             // SAFETY: as above.
-            let (text, count) = unsafe { declarations(desc) };
-            let mut sources = SourceMap::new();
-            let file = sources.add(origin.to_string(), text);
-            let (sigs, diags) = tsl_driver::host_declarations(&sources, file);
-            if diags.has_errors() || sigs.len() != count {
-                return Err(fail(format!(
-                    "invalid signatures in `{module_name}`:\n{}",
-                    sources.render_all(&diags)
-                )));
-            }
+            let sigs = unsafe { signatures(desc, origin) }
+                .map_err(|e| fail(format!("invalid signatures in `{module_name}`:\n{e}")))?;
             // SAFETY: as above.
             let mut module = unsafe { module(desc, sigs) };
             if desc.flags & module_flags::PRIVATE != 0 {

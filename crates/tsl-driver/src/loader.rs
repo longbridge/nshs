@@ -1,12 +1,14 @@
 //! Finds and parses the modules of a program: the files it imports, the
 //! modules the embedder registered, global declaration files and the prelude.
 
-use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, SourceMap};
-use tsl_syntax::ast::{Item, Module};
+use std::collections::{HashMap, HashSet};
+
+use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, SourceMap, Span};
+use tsl_syntax::ast::{Ident, Item, Module, Stmt, StmtKind};
 
 use crate::{
     prelude::PRELUDES,
-    project::{Input, Inputs, Project},
+    project::{Input, Project},
 };
 
 /// Parses `file` with the prelude's declarations in front.
@@ -14,7 +16,7 @@ pub(crate) fn parse_with_prelude(
     sources: &mut SourceMap,
     file: FileId,
     project: &Project,
-) -> (Module, Vec<Link>, Diagnostics) {
+) -> (Module, Vec<Link>, Vec<(String, u32)>, Diagnostics) {
     let mut diags = Diagnostics::new();
     let root = sources.file(file).name.clone();
     let jsx = project.jsx_import_source.as_deref();
@@ -30,14 +32,16 @@ pub(crate) fn parse_with_prelude(
     // Imported TS files, dependencies first.
     let mut loader = Loader {
         loaded: Vec::new(),
+        numbers: Vec::new(),
         modules: Vec::new(),
         files: vec![file],
         virtual_files: Vec::new(),
         virtual_modules: Vec::new(),
-
+        waiting: Vec::new(),
         ambient: module.ambient_modules.clone(),
         project,
         links: Vec::new(),
+        edges: Vec::new(),
     };
     // The global files first: their ambient modules may be imported.
     let mut globals = loader.load_globals(sources, &project.global_files, &mut diags);
@@ -46,11 +50,28 @@ pub(crate) fn parse_with_prelude(
         let path = sources.file(m.file).name.clone();
         loader.resolve_imports(sources, m, &path, &mut diags);
     }
+    let run = loader.modules.len();
+    while !loader.waiting.is_empty() {
+        let next = loader.waiting.remove(0);
+        loader.load(sources, next, &mut diags);
+    }
+
+    let globals_paths: Vec<&str> = (globals.iter())
+        .map(|m| sources.file(m.file).name.as_str())
+        .collect();
+    let (run_order, lazy_modules) = loader.run_order(&root, &globals_paths);
+    let types_only = (loader.modules[run..].iter())
+        .filter_map(|m| {
+            let path = &sources.file(m.file).name;
+            let (_, ns) = loader.loaded.iter().find(|(p, _)| p == path)?;
+            Some(ns.clone())
+        })
+        .collect();
 
     let mut prelude_files = Vec::new();
     let mut prelude_mods = Vec::new();
     for part in PRELUDES {
-        let texts = loader.files.iter().map(|f| sources.file(*f).text.as_str());
+        let texts = loader.files.iter().map(|f| sources.file(*f).text.as_ref());
         if !part.used_by(texts) {
             continue;
         }
@@ -61,10 +82,22 @@ pub(crate) fn parse_with_prelude(
         prelude_mods.push(m);
     }
 
+    let in_prelude: HashSet<String> = (prelude_mods.iter().flat_map(|m| &m.items))
+        .filter_map(|item| match item {
+            Item::Class(c) => Some(c.name.name.clone()),
+            Item::Interface(i) => Some(i.name.name.clone()),
+            Item::TypeAlias { name, .. } => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let is_module = module.is_module;
     let mut mods = prelude_mods.into_iter();
     let mut merged = mods.next().expect("the prelude");
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
+    merged.types_only = types_only;
+    merged.run_order = run_order;
+    merged.lazy_modules = lazy_modules;
     merged.virtual_modules = loader.virtual_modules;
     merged.global_files = globals.iter().map(|m| m.file).collect();
     for m in mods.chain(loader.modules).chain(globals).chain([module]) {
@@ -72,14 +105,59 @@ pub(crate) fn parse_with_prelude(
         merged
             .stmt_ns
             .extend(m.stmt_ns.into_iter().map(|(k, ns)| (k + offset, ns)));
-        merged.items.extend(m.items);
-        merged.namespaces.extend(m.namespaces);
+        // (What the prelude has, `declare global` cannot add to.)
+        let global = m.global;
+        let added =
+            |name: &Ident| !(global.types.contains(&name.span) && in_prelude.contains(&name.name));
+        merged
+            .items
+            .extend(m.items.into_iter().map(|item| match item {
+                Item::Interface(d) if !added(&d.name) => nothing(d.name.span),
+                Item::TypeAlias { name, .. } if !added(&name) => nothing(name.span),
+                item => item,
+            }));
+        merged.global.vars.extend(global.vars);
+        merged.mixed_bases.extend(m.mixed_bases);
+        merged.generic_ctors |= m.generic_ctors;
+        let own = !merged.prelude_files.contains(&m.file);
+        merged.receivers |= m.receivers && own;
+        merged.calls_values |= m.calls_values && own;
+        // (`namespace Object` in two parts of the prelude is one.)
+        for ns in m.namespaces {
+            if !merged.namespaces.contains(&ns) {
+                merged.namespaces.push(ns);
+            }
+        }
         merged.ns_exports.extend(m.ns_exports);
+        merged.name_aliases.extend(m.name_aliases);
         merged.default_exports.extend(m.default_exports);
         merged.narrowing_fns.extend(m.narrowing_fns);
     }
     merged.file = file;
-    (merged, loader.links, diags)
+    merged.is_module = is_module;
+    crate::mixins::expand(&mut merged);
+    crate::statics::expand(&mut merged);
+    for span in merged.unknown_bases.drain(..) {
+        diags.push(
+            Diagnostic::error(
+                codes::NOT_IMPLEMENTED,
+                "this base class expression is not implemented yet",
+            )
+            .with_span(span)
+            .with_help(
+                "call a function that only returns `class extends Base { ... }`, with a class",
+            ),
+        );
+    }
+    let paths = loader.loaded.into_iter().map(|(path, _)| path);
+    let modules = paths.zip(loader.numbers).collect();
+    (merged, loader.links, modules, diags)
+}
+
+/// A statement in place of an item at `span`.
+fn nothing(span: Span) -> Item {
+    let kind = StmtKind::Empty;
+    Item::Stmt(Stmt { kind, span })
 }
 
 /// What an import (or `export ... from`) names.
@@ -95,13 +173,26 @@ pub struct Link {
     pub registered: bool,
 }
 
+/// A module that is only imported for its types so far.
+struct Waiting {
+    path: String,
+    file: FileId,
+    ns: String,
+}
+
 /// Loads the TS files imported (transitively) by a module.
 struct Loader<'p> {
     project: &'p Project,
     /// Resolved paths and the namespaces their declarations are in.
     loaded: Vec<(String, String)>,
-    /// Parsed modules in dependency order.
+    /// Their numbers.
+    numbers: Vec<u32>,
+    /// Parsed modules in the order they run: dependencies first, where an
+    /// import of types alone is none.
     modules: Vec<Module>,
+    /// The modules found that no import runs yet: parsed when one does, or
+    /// after the others.
+    waiting: Vec<Waiting>,
     /// The files of the program (the root first).
     files: Vec<FileId>,
     /// Virtual standard-library modules loaded via bare specifiers (treated as
@@ -114,6 +205,9 @@ struct Loader<'p> {
     ambient: Vec<(String, String)>,
     /// The imports resolved so far.
     links: Vec<Link>,
+    /// Which module (by its path) has which run (by its namespace), in the
+    /// order of their imports, and whether `import()` does.
+    edges: Vec<(String, String, bool)>,
 }
 
 impl Loader<'_> {
@@ -160,10 +254,10 @@ impl Loader<'_> {
         diags: &mut Diagnostics,
     ) {
         for item in &mut module.items {
-            let (source, module_ns) = match item {
-                Item::Import(d) => (d.source.as_str(), &mut d.module_ns),
+            let (source, module_ns, type_only, dynamic) = match item {
+                Item::Import(d) => (d.source.as_str(), &mut d.module_ns, d.type_only, d.dynamic),
                 Item::Export(d) => match d.source.as_deref() {
-                    Some(s) => (s, &mut d.module_ns),
+                    Some(s) => (s, &mut d.module_ns, d.type_only, false),
                     None => continue,
                 },
                 _ => continue,
@@ -172,11 +266,12 @@ impl Loader<'_> {
                 || source.starts_with("../")
                 || source == "."
                 || source == "..";
-            let file_target = if relative {
-                Some(existing_module(
-                    &resolve_path(path, source),
-                    &self.project.inputs,
-                ))
+            let resolver = self.project.resolver.0.as_ref();
+            let given = resolver.and_then(|r| r.resolve(path, source));
+            let file_target = if given.is_some() {
+                Some(given)
+            } else if relative {
+                Some(existing_module(&resolve_path(path, source), self.project))
             } else if source.starts_with("host:") || source.starts_with("native:") {
                 continue;
             } else if let Some(ns) = self.ambient_module(source, false) {
@@ -193,7 +288,7 @@ impl Loader<'_> {
                     continue;
                 }
             }
-            let (target, is_virtual) = if let Some(found) = file_target {
+            let (mut target, is_virtual) = if let Some(found) = file_target {
                 (found.unwrap_or_else(|| resolve_path(path, source)), false)
             } else {
                 if sources.find(source).is_none() {
@@ -201,6 +296,10 @@ impl Loader<'_> {
                 }
                 (source.to_owned(), true)
             };
+            let link = self.project.link.as_ref();
+            if let Some(version) = link.and_then(|l| l.version(path, &target)) {
+                target = version.clone();
+            }
             self.links.push(Link {
                 from: path.to_owned(),
                 specifier: source.to_owned(),
@@ -209,6 +308,14 @@ impl Loader<'_> {
             });
             if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
                 *module_ns = Some(ns.clone());
+                if !type_only {
+                    self.edges.push((path.to_owned(), ns.clone(), dynamic));
+                }
+                let waits = self.waiting.iter().position(|w| w.path == target);
+                if let Some(i) = waits.filter(|_| !type_only) {
+                    let module = self.waiting.remove(i);
+                    self.load(sources, module, diags);
+                }
                 continue;
             }
             let existing = sources.find(&target);
@@ -230,40 +337,112 @@ impl Loader<'_> {
                 },
             };
             self.files.push(file);
-            let ns = format!("#m{}", self.loaded.len() + 1);
+            let number = match link {
+                Some(link) => link.number(&target, &self.numbers),
+                None => self.loaded.len() as u32 + 1,
+            };
+            self.numbers.push(number);
+            let ns = format!("#m{number}");
             if is_virtual {
                 self.virtual_files.push(file);
                 self.virtual_modules.push((ns.clone(), target.clone()));
             }
             self.loaded.push((target.clone(), ns.clone()));
             *module_ns = Some(ns.clone());
-            let mut text = sources.file(file).text.clone();
-            // A JSON file is a module whose default export is its value
-            // (tsc's `resolveJsonModule`).
-            if target.ends_with(".json") {
-                text = format!(
-                    "export default {};
-",
-                    text.trim_end()
-                );
+            if !type_only {
+                self.edges.push((path.to_owned(), ns.clone(), dynamic));
             }
-            let (mut m, more) = tsl_syntax::parse_file_with(
+            let module = Waiting {
+                path: target,
                 file,
-                &target,
-                &text,
-                &ns,
-                self.project.jsx_import_source.as_deref(),
-                &self.project.transforms.0,
-            );
-            self.ambient.extend(m.ambient_modules.iter().cloned());
-            diags.extend(more);
-            self.resolve_imports(sources, &mut m, &target, diags);
-            self.modules.push(m);
+                ns,
+            };
+            if type_only {
+                self.waiting.push(module);
+            } else {
+                self.load(sources, module, diags);
+            }
         }
+    }
+
+    /// Parses a module and those it imports, which run before it.
+    fn load(&mut self, sources: &mut SourceMap, module: Waiting, diags: &mut Diagnostics) {
+        let Waiting { path, file, ns } = module;
+        let mut text = sources.file(file).text.to_string();
+        // A JSON file is a module whose default export is its value (tsc's
+        // `resolveJsonModule`).
+        if path.ends_with(".json") {
+            text = format!("export default {};\n", text.trim_end());
+        }
+        let (mut m, more) = tsl_syntax::parse_file_with(
+            file,
+            &path,
+            &text,
+            &ns,
+            self.project.jsx_import_source.as_deref(),
+            &self.project.transforms.0,
+        );
+        self.ambient.extend(m.ambient_modules.iter().cloned());
+        diags.extend(more);
+        self.resolve_imports(sources, &mut m, &path, diags);
+        self.modules.push(m);
     }
 }
 
 impl Loader<'_> {
+    /// The order in which the modules run at the start, dependencies first:
+    /// those the modules `root` and `globals` reach but by `import()`. And
+    /// those only an `import()` reaches, each with the modules to run for
+    /// it, itself last.
+    fn run_order(&self, root: &str, globals: &[&str]) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+        let mut imports: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+        for (from, to, dynamic) in &self.edges {
+            imports.entry(from).or_default().push((to, *dynamic));
+        }
+        let paths: HashMap<&str, &str> = (self.loaded.iter())
+            .map(|(path, ns)| (ns.as_str(), path.as_str()))
+            .collect();
+        // (Not recursive: a chain of imports may be long.)
+        let run = |path: &str, order: &mut Vec<String>, seen: &mut HashSet<String>| {
+            let of = |path: &str| imports.get(path).map_or(&[][..], Vec::as_slice);
+            let mut stack = vec![(None, of(path).iter())];
+            while let Some((ns, next)) = stack.last_mut() {
+                match next.next() {
+                    Some((_, true)) => {}
+                    Some((to, false)) => {
+                        if seen.insert((*to).to_owned()) {
+                            let imports = paths.get(to).map_or(&[][..], |path| of(path));
+                            stack.push((Some(*to), imports.iter()));
+                        }
+                    }
+                    None => {
+                        order.extend(ns.map(str::to_owned));
+                        stack.pop();
+                    }
+                }
+            }
+        };
+        let (mut order, mut seen) = (Vec::new(), HashSet::new());
+        for path in globals.iter().chain([&root]) {
+            run(path, &mut order, &mut seen);
+        }
+        let mut lazy: Vec<(String, Vec<String>)> = Vec::new();
+        for (_, to, dynamic) in &self.edges {
+            if !dynamic || seen.contains(to) || lazy.iter().any(|(ns, _)| ns == to) {
+                continue;
+            }
+            let mut before = seen.clone();
+            before.insert(to.clone());
+            let mut runs = Vec::new();
+            if let Some(path) = paths.get(to.as_str()) {
+                run(path, &mut runs, &mut before);
+            }
+            runs.push(to.clone());
+            lazy.push((to.clone(), runs));
+        }
+        (order, lazy)
+    }
+
     /// The file a bare module name maps to by the project's `paths`, if
     /// one exists: an exact pattern first, else the longest prefix.
     fn mapped(&self, spec: &str) -> Option<String> {
@@ -283,7 +462,7 @@ impl Loader<'_> {
         matches.into_iter().find_map(|(_, sub, targets)| {
             targets
                 .iter()
-                .find_map(|t| existing_module(&t.replacen('*', sub, 1), &self.project.inputs))
+                .find_map(|t| existing_module(&t.replacen('*', sub, 1), self.project))
         })
     }
 
@@ -309,7 +488,7 @@ impl Loader<'_> {
             // by its name: its text.)
             let registered = sources.find(&path);
             let text = match registered
-                .map(|f| Ok(sources.file(f).text.clone()))
+                .map(|f| Ok(sources.file(f).text.to_string()))
                 .unwrap_or_else(|| std::fs::read_to_string(&path))
             {
                 Ok(t) => t,
@@ -334,7 +513,7 @@ impl Loader<'_> {
                 }
             };
             self.files.push(id);
-            let text = sources.file(id).text.clone();
+            let text = sources.file(id).text.to_string();
             let (m, more) = tsl_syntax::parse_file(
                 id,
                 &path,
@@ -413,8 +592,8 @@ fn resolve_file(from: &str, spec: &str) -> String {
 /// The module file `path` names, as tsc looks for it: itself (a TS or JSON
 /// file), or with the extension `.ts` (as [`resolve_path`] adds) replaced
 /// by `.tsx` or `.d.ts`, or the `index` file of the directory of that name.
-fn existing_module(path: &str, inputs: &Inputs) -> Option<String> {
-    let is_file = |p: &str| inputs.is_file(p);
+fn existing_module(path: &str, project: &Project) -> Option<String> {
+    let is_file = |p: &str| project.inputs.is_file(p, &project.resolver);
     // Other files (assets) are modules only by ambient declarations.
     if [".ts", ".tsx", ".mts", ".cts", ".json"]
         .iter()

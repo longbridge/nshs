@@ -1,0 +1,15 @@
+console.log: models:base USERS:user USERS:user!
+console.log: bob true false 2
+console.log: false true true
+console.log: [ 'USERS', 'user' ] [ 'models', 'base' ]
+console.log: USERS
+console.log: USERS
+console.log: aUSERS amodels
+console.log: 2
+console.log: 2 3
+console.log: true
+console.log: 4
+console.log: L1 DL0 1 [ 'a' ] [ 'a', 'a' ] { x: 1, id: 0 } { x: 2, id: 1 }
+console.log: 3
+console.log: 1 g2 q
+console.log: user

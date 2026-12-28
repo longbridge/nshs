@@ -2,7 +2,7 @@
 
 use tsl_diagnostics::{
     codes,
-    names::{getter, MemberName},
+    names::{array_index, getter},
     Diagnostic, Span,
 };
 use tsl_hir as hir;
@@ -14,6 +14,7 @@ use crate::{
     class::StaticMember,
     hir_build::{error_expr, mk, seq},
     narrow::NKey,
+    prelude::PreludeFn,
     Binding, Checker, FnCtx,
 };
 
@@ -37,6 +38,15 @@ impl Checker<'_> {
             return mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span);
         }
         let missing_ok = std::mem::take(&mut self.dict_missing_ok);
+        if matches!(object.kind, ast::ExprKind::Super) {
+            return self.super_property(ctx, property, span);
+        }
+        if let Some(e) = self.class_prototype(ctx, object, property, span) {
+            return e;
+        }
+        if let Some(e) = self.prototype_method(ctx, object, property, span) {
+            return e;
+        }
         if let Some(e) = self.static_member(ctx, object, property, span) {
             return e;
         }
@@ -71,7 +81,7 @@ impl Checker<'_> {
     }
 
     /// `obj.name` of an `any` value: read at run time (P2001).
-    pub(crate) fn any_member(&mut self, obj: hir::Expr, name: &str, span: Span) -> hir::Expr {
+    fn any_member(&mut self, ctx: &mut FnCtx, obj: hir::Expr, name: &str, span: Span) -> hir::Expr {
         self.perf(
             codes::PERF_ANY_ACCESS,
             format!("property `{name}` of an `any` value read at run time"),
@@ -79,7 +89,19 @@ impl Checker<'_> {
             "give the value a type",
         );
         let key = Self::str_const(name, span);
-        self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span)
+        if !self.accessors.is_class_method(name) {
+            return self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
+        }
+        // (Maybe a method, bound to the object.)
+        self.any_called.insert(name.to_string());
+        let mut stmts = Vec::new();
+        let obj = self.bind_temp(ctx, obj, &mut stmts);
+        let obj = self.check_expr(ctx, &obj, None);
+        let args = vec![obj.clone(), key.clone()];
+        let read = self.any_prim(hir::InstPrim::ReflectProp, args, span);
+        let args = vec![read, obj, key];
+        let value = self.call_prelude_fn_hir(PreludeFn::MethodOr, &[], args, span);
+        seq(stmts, value, Ty::Any, span)
     }
 
     /// Checks `inner!`.
@@ -111,6 +133,18 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let obj = str_literal_as_string(obj);
+        if let Some(e) = self.constructor_of(&obj, property, span) {
+            return e;
+        }
+        let obj = if property.name == "length" {
+            let access = |c: &mut Self, ctx: &mut FnCtx, m| c.member_access(ctx, m, property, span);
+            match self.of_each_kind(ctx, obj, span, access) {
+                Ok(e) => return e,
+                Err(obj) => obj,
+            }
+        } else {
+            obj
+        };
         // Any property of `never` (unreachable code) is `never`, as in
         // TypeScript.
         if obj.ty == Ty::Never {
@@ -125,7 +159,7 @@ impl Checker<'_> {
             );
         }
         if obj.ty == Ty::Any {
-            return self.any_member(obj, &property.name, span);
+            return self.any_member(ctx, obj, &property.name, span);
         }
         if obj.ty.is_dynamic() {
             self.diags.push(
@@ -163,6 +197,12 @@ impl Checker<'_> {
                         .with_help("check it first, or use `?.` or `!`"),
                     );
                     return error_expr(span);
+                }
+                if let Some(e) = self.function_property(&obj, &property.name, span) {
+                    return e;
+                }
+                if let Some(e) = self.function_method_value(ctx, &obj, property, span) {
+                    return e;
                 }
                 if let Some(class) = self.class_index(obj.ty) {
                     return self.field_read(ctx, obj, class, property, span);
@@ -225,9 +265,13 @@ impl Checker<'_> {
                 };
                 // A property of every member of a union of interfaces and
                 // object types, of different types (`Finish | {
-                // backgroundColor: string }`): read by name, as an object
-                // with that property of their union (P2005).
+                // backgroundColor: string }`): of an object with that property
+                // of their union, read by name if need be (P2005).
                 let obj = match self.union_prop_view(obj.ty, &property.name) {
+                    Some(view) if self.retypes_to(obj.ty, view) => {
+                        let o = self.coerce(obj, view);
+                        return self.member_access(ctx, o, property, span);
+                    }
                     Some(view) => match self.implicit_open(obj, view) {
                         Ok(o) => return self.member_access(ctx, o, property, span),
                         Err(obj) => obj,
@@ -241,6 +285,9 @@ impl Checker<'_> {
                         mk(ExprKind::ArrayLen(Box::new(obj)), Ty::I32, span)
                     }
                     (t, name) => {
+                        if let Some(value) = self.builtin_method_value(ctx, &obj, property, span) {
+                            return value;
+                        }
                         self.error(
                             codes::NO_PROPERTY,
                             format!("type `{t}` has no property `{name}`"),
@@ -262,10 +309,25 @@ impl Checker<'_> {
         index: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        let element =
+            |c: &mut Self, ctx: &mut FnCtx, m| c.index_expr(ctx, m, object_span, index, span);
+        let obj = match self.of_each_kind(ctx, obj, span, element) {
+            Ok(e) => return e,
+            Err(obj) => obj,
+        };
         let obj = match self.index_op_read(ctx, obj, index, span) {
             Ok(e) => return e,
             Err(obj) => obj,
         };
+        // The name of a member of an enum used through another name.
+        if self.enum_types.contains(&obj.ty) {
+            let (of, _) = self.speculate(|c| c.check_expr(ctx, index, None).ty);
+            if of.repr().is_numeric() {
+                let obj = self.coerce(obj, Ty::Any);
+                let name = self.index_expr(ctx, obj, object_span, index, span);
+                return self.cast_dynamic(name, Ty::Str);
+            }
+        }
         if let Some(v) = obj.ty.dict_value() {
             // `d[k]` with `k` the key of `for (const k in d)`: present
             // (unless deleted meanwhile, then a `TypeError` as for `!`).
@@ -289,6 +351,7 @@ impl Checker<'_> {
         if obj.ty == Ty::Any {
             // `x[k]` of an `any` value: read at run time (P2001).
             let key = self.check_expr(ctx, index, None);
+            let key = self.runtime_key(key);
             self.perf(
                 codes::PERF_ANY_ACCESS,
                 "element or property of an `any` value read at run time".into(),
@@ -310,6 +373,60 @@ impl Checker<'_> {
             return error_expr(span);
         }
         self.index_access(ctx, obj, index, object_span, span)
+    }
+
+    /// `access` to what the members of union type of `obj` have in common,
+    /// `length` and elements, when they are of different kinds (`string |
+    /// Uint8Array`): that of the one it is. `Err` gives `obj` back.
+    fn of_each_kind(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        span: Span,
+        access: impl Fn(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
+    ) -> Result<hir::Expr, hir::Expr> {
+        if !obj.ty.is_union() || obj.ty.is_nullable() {
+            return Err(obj);
+        }
+        let (strings, others): (Vec<Ty>, Vec<Ty>) =
+            (obj.ty.members().into_iter()).partition(|m| m.repr() == Ty::Str);
+        let (arrays, classes): (Vec<Ty>, Vec<Ty>) = others.iter().partition(|m| m.elem().is_some());
+        // (Classes alone, and arrays of different elements: elsewhere.)
+        let classes_only = strings.is_empty() && arrays.is_empty();
+        let known = classes.iter().all(|m| self.class_index(*m).is_some());
+        if classes_only || arrays.len() > 1 || !known {
+            return Err(obj);
+        }
+        let (test, these, others) = match strings.is_empty() {
+            false => (hir::TypeTest::Str, strings, others),
+            true => (hir::TypeTest::Array, arrays, classes),
+        };
+        if others.is_empty() {
+            return Err(obj);
+        }
+        let value = ctx.add_local("<one of>", obj.ty);
+        let load = mk(ExprKind::Load(Place::Local(value)), obj.ty, obj.span);
+        let is_one = ExprKind::TypeTest {
+            expr: Box::new(load.clone()),
+            test,
+        };
+        let mut of = |members: Vec<Ty>| {
+            let one = self.narrow_expr(load.clone(), Ty::union(members));
+            access(self, ctx, one)
+        };
+        let (then, else_) = (of(these), of(others));
+        let number = |t: Ty| if t.is_numeric() { Ty::F64 } else { t };
+        let ty = Ty::union([number(then.ty), number(else_.ty)]);
+        let chosen = ExprKind::Cond {
+            cond: Box::new(mk(is_one, Ty::Bool, span)),
+            then: Box::new(self.coerce(then, ty)),
+            else_: Box::new(self.coerce(else_, ty)),
+        };
+        let init = hir::Stmt::Let {
+            local: value,
+            init: obj,
+        };
+        Ok(seq(vec![init], mk(chosen, ty, span), ty, span))
     }
 
     /// Checks `e` where `undefined` is an expected result (`e ?? x`,
@@ -376,9 +493,22 @@ impl Checker<'_> {
         )
     }
 
+    /// What module variable `g` is declared as.
+    pub(crate) fn global_init(&self, g: hir::GlobalId) -> Option<&ast::Expr> {
+        let module = self.module;
+        let (&item, _) = self.let_globals.iter().find(|(_, &id)| id == g)?;
+        match &module.items[item] {
+            ast::Item::Stmt(ast::Stmt {
+                kind: ast::StmtKind::Let { init, .. },
+                ..
+            }) => init.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Resolves a computed property key expression to a compile-time property
     /// name when possible: `const` string/number, enum member, or `const`
-    /// `symbol` variable (`@@symL#id` / `@@symG#id`).
+    /// `symbol` variable (see `symkeys`).
     pub(crate) fn static_prop_key(&mut self, ctx: &mut FnCtx, key: &ast::Expr) -> Option<String> {
         if let Some(c) = self.const_of(ctx, key) {
             return match c {
@@ -387,33 +517,155 @@ impl Checker<'_> {
                 _ => None,
             };
         }
+        if let Some(key) = crate::symkeys::registered(key) {
+            return Some(tsl_diagnostics::names::registered_symbol_name(key));
+        }
+        // (`N.key` of a namespace or a module.)
+        if let ast::ExprKind::Member { .. } = &key.kind {
+            if let Some(named) = self.ns_rewrite(ctx, key) {
+                return self.static_prop_key(ctx, &named);
+            }
+        }
         if let ast::ExprKind::Ident(id) = &key.kind {
-            let sym_ty = self
-                .prelude_get("__symbol")
-                .as_ref()
-                .and_then(|b| match *b {
-                    Binding::Class(c) => Some(self.classes[c].ty),
-                    _ => None,
-                });
-            if let Some(sty) = sym_ty {
-                match self.resolve_name(ctx, &id.name) {
-                    Some(Binding::Local {
-                        id: l,
-                        mutable: false,
-                    }) if ctx.locals[l.0 as usize].ty == sty => {
-                        return Some(format!("@@symL#{}", l.0));
+            if let Some(sty) = self.symbol_ty() {
+                // (One of a function that names a member is the module's: see
+                // `tsl_syntax`'s `localkeys`.)
+                if let Some(Binding::Global {
+                    id: g,
+                    mutable: false,
+                }) = self.resolve_name(ctx, &id.name)
+                {
+                    if self.globals[g.0 as usize].ty == Some(sty) {
+                        let name = self.globals[g.0 as usize].name.clone();
+                        return Some(crate::symkeys::symbol_key(&name, self.global_init(g)));
                     }
-                    Some(Binding::Global {
-                        id: g,
-                        mutable: false,
-                    }) if self.globals[g.0 as usize].ty == Some(sty) => {
-                        return Some(format!("@@symG#{}", g.0));
-                    }
-                    _ => {}
                 }
             }
         }
-        None
+        // A variable of a literal type (`k: K` where `K` is `"a"`).
+        let (path, declared) = self.path_of(ctx, key)?;
+        let ty = ctx.narrow.get(&path).copied().unwrap_or(declared);
+        match ty.literals()?.1.as_slice() {
+            [Lit::Str(s)] if ty.is_literal() => Some(s.clone()),
+            [Lit::Num(bits)] if ty.is_literal() => {
+                let n = f64::from_bits(*bits);
+                (n.fract() == 0.0 && n.abs() < 1e21).then(|| (n as i64).to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// `o[k]` with `k` a union of literals naming properties of `o`
+    /// (`variants[props.variant]`, `{ 0: "zero", 1: "one" }[bit]`): the
+    /// property `k` names (a union of their types). `obj` when it is not.
+    fn read_by_key_union(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        index: &ast::Expr,
+        span: Span,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let object = obj.ty.is_structural() || self.class_index(obj.ty).is_some();
+        if !object
+            || obj.ty.elem().is_some()
+            || obj.ty.dict_value().is_some()
+            || crate::typeops::tuple_elems(obj.ty).is_some()
+        {
+            return Err(obj);
+        }
+        let names = self.key_literals(obj.ty);
+        let numbers: Vec<Lit> = (names.iter())
+            .filter_map(|n| Some(Lit::Num(f64::from(array_index(n)?).to_bits())))
+            .collect();
+        let strings = names.into_iter().map(Lit::Str).collect();
+        // (Checked against the union of its property names, or of those
+        // that are numbers.)
+        for (base, names) in [(Ty::Str, strings), (Ty::F64, numbers)] {
+            if names.len() < 2 {
+                continue;
+            }
+            let key_ty = Ty::literal(base, names);
+            let (t, d) = self.speculate(|c| {
+                let x = c.check_expr(ctx, index, Some(key_ty));
+                // (The key's own literals when narrower: `f[k]` with `k:
+                // "a" | "b"` reads those two.)
+                let own = x.ty;
+                let t = c.coerce(x, key_ty).ty;
+                if own.lit_within(key_ty) {
+                    own
+                } else {
+                    t
+                }
+            });
+            let keys = (t.literals())
+                .filter(|(b, keys)| !d.has_errors() && *b == base && keys.len() > 1)
+                .map(|(_, keys)| keys);
+            if let Some(keys) = keys {
+                return Ok(self.read_one_of(ctx, obj, index, key_ty, &keys, span));
+            }
+        }
+        Err(obj)
+    }
+
+    /// The names of the properties of an object of type `ty`.
+    fn key_literals(&mut self, ty: Ty) -> Vec<String> {
+        self.property_names(ty).unwrap_or_default()
+    }
+
+    /// The property of `obj` that `index`, one of `keys` (of type
+    /// `key_ty`), names.
+    fn read_one_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        index: &ast::Expr,
+        key_ty: Ty,
+        keys: &[Lit],
+        span: Span,
+    ) -> hir::Expr {
+        let idx = self.check_expr_coerce(ctx, index, key_ty);
+        let mut stmts = Vec::new();
+        let o = self.bind_temp(ctx, obj, &mut stmts);
+        let i = self.bind_temp(ctx, idx, &mut stmts);
+        let ex = |kind| ast::Expr { kind, span };
+        let prop = |k: &Lit| {
+            let name = match k {
+                Lit::Str(s) => s.clone(),
+                Lit::Num(bits) => f64::from_bits(*bits).to_string(),
+                Lit::Bool(b) => b.to_string(),
+            };
+            ex(ast::ExprKind::Member {
+                object: Box::new(o.clone()),
+                property: ast::Ident { name, span },
+                optional: false,
+            })
+        };
+        let is_key = |k: &Lit| {
+            let key = match k {
+                Lit::Str(s) => ast::ExprKind::Str(s.clone()),
+                Lit::Num(bits) => ast::ExprKind::Number {
+                    value: f64::from_bits(*bits),
+                    is_int: true,
+                },
+                Lit::Bool(b) => ast::ExprKind::Bool(*b),
+            };
+            Box::new(ex(ast::ExprKind::Binary {
+                op: ast::BinaryOp::Eq,
+                lhs: Box::new(i.clone()),
+                rhs: Box::new(ex(key)),
+            }))
+        };
+        let (last, rest) = keys.split_last().expect("several keys");
+        let chain = rest.iter().rev().fold(prop(last), |chain, k| {
+            ex(ast::ExprKind::Cond {
+                cond: is_key(k),
+                then: Box::new(prop(k)),
+                else_: Box::new(chain),
+            })
+        });
+        let value = self.check_expr(ctx, &chain, None);
+        let ty = value.ty;
+        seq(stmts, value, ty, span)
     }
 
     /// `obj[index]` for a checked, non-null object.
@@ -462,94 +714,14 @@ impl Checker<'_> {
                 return self.member_access(ctx, obj, &name, span);
             }
         }
-        // `o[k]` with `k` a union of string literals naming properties of
-        // `o` (`variants[props.variant]`): the property `k` names (a union
-        // of their types).
-        if (obj.ty.is_structural() || self.class_index(obj.ty).is_some())
-            && obj.ty.elem().is_none()
-            && obj.ty.dict_value().is_none()
-            && crate::typeops::tuple_elems(obj.ty).is_none()
-        {
-            // (Checked against the union of its property names.)
-            let mut names: Vec<String> = Vec::new();
-            if let Some(m) = self.members_of(obj.ty) {
-                names.extend(m.fields.iter().map(|f| f.0.clone()));
-                names.extend(
-                    m.methods
-                        .iter()
-                        .filter_map(|f| f.0.getter_of().map(str::to_string)),
-                );
-            } else if let Some(c) = self.class_index(obj.ty) {
-                names.extend(self.classes[c].fields.iter().map(|f| f.name.clone()));
-            }
-            names.retain(|n| !n.starts_with('#'));
-            let key_ty = (names.len() > 1)
-                .then(|| Ty::literal(Ty::Str, names.iter().map(|n| Lit::Str(n.clone())).collect()));
-            let probe = key_ty.map(|kt| {
-                self.speculate(|c| {
-                    let x = c.check_expr(ctx, index, Some(kt));
-                    // (The key's own literals when narrower: `f[k]` with
-                    // `k: "a" | "b"` reads those two.)
-                    let own = x.ty;
-                    let t = c.coerce(x, kt).ty;
-                    if own.lit_within(kt) {
-                        own
-                    } else {
-                        t
-                    }
-                })
-            });
-            let keys: Option<Vec<String>> = probe
-                .filter(|(_, diags)| !diags.has_errors())
-                .and_then(|(t, _)| t.literals())
-                .and_then(|(base, values)| {
-                    (base == Ty::Str)
-                        .then(|| {
-                            values
-                                .into_iter()
-                                .map(|v| match v {
-                                    Lit::Str(s) => Some(s),
-                                    _ => None,
-                                })
-                                .collect::<Option<Vec<String>>>()
-                        })
-                        .flatten()
-                });
-            if let (Some(keys), Some(kt)) = (keys.filter(|ks| ks.len() > 1), key_ty) {
-                {
-                    let idx = self.check_expr_coerce(ctx, index, kt);
-                    let mut stmts = Vec::new();
-                    let o = self.bind_temp(ctx, obj, &mut stmts);
-                    let i = self.bind_temp(ctx, idx, &mut stmts);
-                    let ex = |kind| ast::Expr { kind, span };
-                    let prop = |k: &str| {
-                        ex(ast::ExprKind::Member {
-                            object: Box::new(o.clone()),
-                            property: ast::Ident {
-                                name: k.to_string(),
-                                span,
-                            },
-                            optional: false,
-                        })
-                    };
-                    let (last, rest) = keys.split_last().expect("several keys");
-                    let mut chain = prop(last);
-                    for k in rest.iter().rev() {
-                        chain = ex(ast::ExprKind::Cond {
-                            cond: Box::new(ex(ast::ExprKind::Binary {
-                                op: ast::BinaryOp::Eq,
-                                lhs: Box::new(i.clone()),
-                                rhs: Box::new(ex(ast::ExprKind::Str(k.clone()))),
-                            })),
-                            then: Box::new(prop(k)),
-                            else_: Box::new(chain),
-                        });
-                    }
-                    let value = self.check_expr(ctx, &chain, None);
-                    let ty = value.ty;
-                    return seq(stmts, value, ty, span);
-                }
-            }
+        let obj = match self.read_by_key_union(ctx, obj, index, span) {
+            Ok(value) => return value,
+            Err(obj) => obj,
+        };
+        if let Some(value) = self.index_type(obj.ty) {
+            let missing_ok = std::mem::take(&mut self.dict_missing_ok);
+            let key = self.check_dict_key(ctx, index);
+            return self.index_read(obj, key, value, missing_ok, span);
         }
         // `t[i]` on a tuple with an index known only at run time: the
         // element at `i` (a union of the element types), a `RangeError`
@@ -673,11 +845,55 @@ impl Checker<'_> {
         }
     }
 
+    /// The type `symbol`.
+    pub(crate) fn symbol_ty(&self) -> Option<Ty> {
+        match *self.prelude_get("__symbol").as_ref()? {
+            Binding::Class(c) => Some(self.classes[c].ty),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_symbol(&self, ty: Ty) -> bool {
+        self.symbol_ty() == Some(ty)
+    }
+
+    /// Key `k` of a property looked up at run time: its name when it is, or
+    /// may be, a symbol.
+    pub(super) fn runtime_key(&mut self, k: hir::Expr) -> hir::Expr {
+        let span = k.span;
+        if self.symbol_ty().is_none() {
+            return k;
+        }
+        if self.is_symbol(k.ty) {
+            return self.call_prelude_fn_hir(
+                crate::prelude::PreludeFn::SymbolName,
+                &[],
+                vec![k],
+                span,
+            );
+        }
+        let dynamic = k.ty.is_dynamic() && k.ty != Ty::AnyObject;
+        if dynamic || k.ty.members().iter().any(|m| self.is_symbol(*m)) {
+            let k = self.coerce(k, Ty::Any);
+            return self.call_prelude_fn_hir(
+                crate::prelude::PreludeFn::PropertyKey,
+                &[],
+                vec![k],
+                span,
+            );
+        }
+        k
+    }
+
     /// Checks a dictionary key (`string` or numeric key coerced to `string`).
     pub(crate) fn check_dict_key(&mut self, ctx: &mut FnCtx, key: &ast::Expr) -> hir::Expr {
         let k = self.check_expr(ctx, key, None);
+        let k = self.runtime_key(k);
         if k.ty == Ty::Error || k.ty == Ty::Str {
             return k;
+        }
+        if k.ty.is_dynamic() {
+            return self.stringify(ctx, k);
         }
         if k.ty.is_numeric() {
             return self.stringify(ctx, k);
@@ -792,6 +1008,19 @@ impl Checker<'_> {
         Some((u, Ty::readonly_array(u)))
     }
 
+    /// Field value `read` as the type `narrowed` a subclass declares the
+    /// field again with. (Functions stay as they are when an adapter was
+    /// stored, or would be needed.)
+    fn read_narrowed(&mut self, read: hir::Expr, narrowed: Ty) -> hir::Expr {
+        let span = read.span;
+        let (cast, diags) = self.speculate(|c| c.as_cast(read.clone(), narrowed, span));
+        if diags.has_errors() || cast.ty != narrowed {
+            read
+        } else {
+            cast
+        }
+    }
+
     pub(crate) fn field_read(
         &mut self,
         ctx: &mut FnCtx,
@@ -802,8 +1031,9 @@ impl Checker<'_> {
     ) -> hir::Expr {
         if let Some((fi, f)) = self.classes[class].field(&property.name) {
             let (ty, access, owner) = (f.ty, f.access, f.owner);
+            let narrowed = f.narrowed.filter(|&t| t != ty);
             self.check_access(ctx, access, owner, &property.name, property.span);
-            return mk(
+            let read = mk(
                 ExprKind::Load(Place::Field {
                     object: Box::new(obj),
                     class: hir::ClassId(class as u32),
@@ -812,13 +1042,17 @@ impl Checker<'_> {
                 ty,
                 span,
             );
+            return match narrowed {
+                Some(t) => self.read_narrowed(read, t),
+                None => read,
+            };
         }
         if self.has_accessor(class, &property.name) {
             return self.getter_read(ctx, obj, class, property, span);
         }
         if let Some(m) = self.classes[class].method(&property.name).cloned() {
             self.check_access(ctx, m.access, m.owner, &property.name, property.span);
-            return self.bound_method(obj, class, &m, span);
+            return self.bound_method(obj, class, m.as_ref(), span);
         }
         // A property of `C & { p?: T }` the class does not declare.
         if let Some((_, extra)) = obj.ty.ext_parts() {
@@ -826,23 +1060,20 @@ impl Checker<'_> {
                 return self.ext_read(obj, &property.name, t, span);
             }
         }
-        if self.classes[class]
-            .generic_methods
-            .iter()
-            .any(|g| g.name == property.name)
-        {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "using a generic method as a value is not implemented yet",
-                property.span,
-            );
-        } else {
-            self.error(
-                codes::NO_PROPERTY,
-                format!("type `{}` has no property `{}`", obj.ty, property.name),
-                property.span,
-            );
+        let mut generic = self.classes[class].generic_methods.iter();
+        if let Some(g) = generic.find(|g| g.name == property.name).cloned() {
+            return self.generic_method_value(ctx, obj, class, &g, span);
         }
+        if let Some(value) = self.classes[class].index {
+            let missing_ok = std::mem::take(&mut self.dict_missing_ok);
+            let key = Self::str_const(&property.name, property.span);
+            return self.index_read(obj, key, value, missing_ok, span);
+        }
+        self.error(
+            codes::NO_PROPERTY,
+            format!("type `{}` has no property `{}`", obj.ty, property.name),
+            property.span,
+        );
         error_expr(span)
     }
 
@@ -898,7 +1129,13 @@ impl Checker<'_> {
                     (t != Ty::Error).then_some(t)
                 });
                 match ty {
-                    Some(ty) => mk(ExprKind::Load(Place::Global(global)), ty, span),
+                    Some(ty) => {
+                        let read = mk(ExprKind::Load(Place::Global(global)), ty, span);
+                        match self.globals[global.0 as usize].maybe_unset {
+                            true => mk(ExprKind::NonNull(Box::new(read)), ty, span),
+                            false => read,
+                        }
+                    }
                     None => {
                         self.error(
                             codes::NEEDS_RETURN_TYPE,
@@ -990,7 +1227,7 @@ impl Checker<'_> {
             let mut seen: Vec<hir::Const> = Vec::new();
             let mut ok = true;
             for &m in &members {
-                let Some(vs) = self.discriminants.get(&(m, disc_name.clone())) else {
+                let Some(vs) = self.discriminant(m, disc_name) else {
                     ok = false;
                     break;
                 };
@@ -999,7 +1236,7 @@ impl Checker<'_> {
                     break;
                 }
                 seen.extend(vs.iter().cloned());
-                per_member.push((m, vs.clone()));
+                per_member.push((m, vs));
             }
             if ok {
                 let result_ty = Ty::union(field_tys);

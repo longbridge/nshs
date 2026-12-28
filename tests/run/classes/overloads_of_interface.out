@@ -1,0 +1,8 @@
+console.log: a! 2
+console.log: on a
+console.log: 2
+console.log: on b
+console.log: 3
+console.log: q 2 -2
+console.log: q 2
+console.log: 1 x

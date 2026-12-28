@@ -1,0 +1,36 @@
+console.log: 3
+console.log: 3
+console.log: 3
+console.log: [ 'v', 'p' ]
+console.log: [ 'ro', 'p', 'm', 'g' ]
+console.log: 3 3
+console.log: 3
+console.log: [ 'a', 'm' ]
+console.log: 3 2
+console.log: 4 1 2
+console.log: 5 undefined undefined
+console.log: 8
+console.log: 12 undefined
+console.log: t 4
+console.log: sq 20
+console.log: area
+console.log: 12
+console.log: 3
+console.log: 2 [ 's', 'x' ] [ 1, 'x' ] [ [ 'q', true ] ]
+console.log: true false
+console.log: 3 2 function
+console.log: function
+console.log: 1
+console.log: 2
+console.log: 5 2
+console.log: 5
+console.log: function undefined
+console.log: function 3 5
+console.log: 1
+console.log: 6 true 7
+console.log: 4 3
+console.log: 2
+console.log: [ 4 ]
+console.log: 3
+console.log: 3
+console.log: 9

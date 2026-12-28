@@ -283,7 +283,7 @@ pub fn walk_jsx<V: VisitMut + ?Sized>(v: &mut V, el: &mut JsxElement) {
     for c in &mut el.children {
         match c {
             JsxChild::Text { .. } => {}
-            JsxChild::Expr(e) | JsxChild::Spread(e) => v.visit_expr(e),
+            JsxChild::Expr(e) | JsxChild::Element(e) | JsxChild::Spread(e) => v.visit_expr(e),
         }
     }
 }
@@ -294,7 +294,7 @@ pub fn walk_expr<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
             v.visit_pattern(pattern);
             v.visit_expr(value);
         }
-        ExprKind::Comma(es) | ExprKind::Array(es) => {
+        ExprKind::Comma(es) | ExprKind::Array(es) | ExprKind::Later(es) => {
             for x in es {
                 v.visit_expr(x);
             }
@@ -305,6 +305,7 @@ pub fn walk_expr<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
             }
         }
         ExprKind::Spread(x)
+        | ExprKind::IfDefined(x)
         | ExprKind::ConstAssert(x)
         | ExprKind::Await(x)
         | ExprKind::NonNull(x)
@@ -360,7 +361,7 @@ pub fn walk_expr<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
             for entry in entries {
                 match entry {
                     ObjEntry::Named(_, x) | ObjEntry::Spread(x) => v.visit_expr(x),
-                    ObjEntry::Computed(k, x) => {
+                    ObjEntry::Computed(k, x, _) => {
                         v.visit_expr(k);
                         v.visit_expr(x);
                     }
@@ -383,6 +384,7 @@ pub fn walk_expr<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
         | ExprKind::Null
+        | ExprKind::ImportMeta(_)
         | ExprKind::This
         | ExprKind::Super => {}
     }

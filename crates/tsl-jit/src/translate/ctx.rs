@@ -29,7 +29,7 @@ pub(super) struct Ctx<'a, 'b> {
     pub(super) b: FunctionBuilder<'b>,
     pub(super) m: &'a mut JITModule,
     pub(super) h: &'a Helpers,
-    pub(super) ids: &'a Callable<'a>,
+    pub(super) ids: &'a Callable,
     pub(super) f: &'a mir::Function,
     pub(super) vars: Vec<Variable>,
     pub(super) blocks: Vec<ir::Block>,
@@ -236,7 +236,7 @@ impl Ctx<'_, '_> {
             let n = self.i32c(captures.len() as i64);
             return self.rt1(Helper::NewClosure, &[ctx, k, addr, n]);
         };
-        let scan = self.h.closure_scan[func.0 as usize];
+        let scan = self.h.prog.captures_refs(func.0);
         let slot_size = tsl_gc::CLASS_SIZES[class] as i64;
         let off = (tsl_gc::run_index(class, scan) * size_of::<tsl_gc::Run>()) as i32;
         let runs = self
@@ -369,7 +369,7 @@ impl Ctx<'_, '_> {
     /// completely overwritten before any read or safepoint.
     pub(crate) fn new_object(&mut self, class: u32, skip_zero: u32) -> Value {
         let ctx = self.ctx;
-        let (size, scan) = self.h.classes[class as usize];
+        let (size, scan) = self.h.prog.class(class);
         let size_class = tsl_gc::class_of(size as usize);
         let Some(sc) = size_class.filter(|_| self.h.inline_alloc && size <= 256) else {
             let k = self.i32c(class as i64);
@@ -411,12 +411,9 @@ impl Ctx<'_, '_> {
             if k < 32 && (skip_zero & (1u32 << k)) != 0 {
                 continue;
             }
-            let init = self.h.class_init[class as usize]
-                .iter()
-                .find(|(o, _)| *o == at)
-                .map(|&(_, w)| w);
+            let init = self.h.prog.class_init(class).find(|(o, _)| *o == at);
             let v = match init {
-                Some(w) => self.b.ins().iconst(types::I64, w as i64),
+                Some((_, w)) => self.b.ins().iconst(types::I64, w as i64),
                 None => *zero.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0)),
             };
             self.b.ins().store(mem(), v, next, at as i32);
@@ -491,7 +488,7 @@ impl Ctx<'_, '_> {
             ],
             TypeTest::Class(k) => {
                 let mut out: Vec<TypeIds> = Vec::new();
-                for &class in self.h.instances.get(k as usize)? {
+                for &class in self.h.prog.instances.get(k as usize)? {
                     match out.last_mut() {
                         Some(r) if r.first + r.n == class => r.n += 1,
                         _ => out.push(ids(Some(ctx_offset::FIRST_CLASS), class, 1)),
@@ -554,10 +551,11 @@ impl Ctx<'_, '_> {
             .ins()
             .load(types::I32, fixed(), ctx, ctx_offset::FIRST_CLASS);
         let class = self.b.ins().isub(tid, first);
-        let ok = self
-            .b
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedLessThan, class, self.h.n_classes as i64);
+        let ok = self.b.ins().icmp_imm_u(
+            IntCC::UnsignedLessThan,
+            class,
+            self.h.prog.n_classes() as i64,
+        );
         let zero = self.i32c(0);
         let class = self.b.ins().select(ok, class, zero);
         (class, ok)
@@ -609,7 +607,11 @@ impl Ctx<'_, '_> {
     ) -> Value {
         let elem = field_elem(t);
         let (place, ok) = self.itable(obj, iface);
-        let i = place_at(self, place, self.h.iface_methods[iface as usize] + member);
+        let i = place_at(
+            self,
+            place,
+            self.h.prog.iface_methods[iface as usize] + member,
+        );
         let code = self.table_entry(ctx_offset::ITABLES, i);
         // (The offset, when the kind is the expected one.)
         let kind = tsl_runtime::native::field_kind(elem.size(), elem.is_ref());
@@ -836,7 +838,7 @@ impl Ctx<'_, '_> {
             .iconst(types::I64, !(tsl_gc::ARENA_SIZE as i64 - 1));
         let arena = self.b.ins().band(container, mask);
         let off = self.b.ins().isub(container, arena);
-        let page = self.b.ins().ushr_imm_u(off, 13); // PAGE_SIZE == 8192
+        let page = self.b.ins().ushr_imm_u(off, i64::from(tsl_gc::PAGE_SHIFT));
         let dirty_addr = self.b.ins().iadd(arena, page);
         let one = self.b.ins().iconst(types::I8, 1);
         self.b

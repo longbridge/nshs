@@ -1,0 +1,8 @@
+console.log: got t
+console.log: x undefined
+console.log: t undefined { type: 't', detail: { id: 1 }, stop: [Function: stop] }
+console.log: none
+console.log: got p
+console.log: x undefined
+console.log: p undefined { type: 'p', unread: 5 }
+console.log: none

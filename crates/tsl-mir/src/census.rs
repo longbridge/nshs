@@ -14,6 +14,7 @@ fn dynamic(prog: &Program, inst: &Inst) -> Option<&'static str> {
             crate::DYN_GET_NAME => "any: property by name",
             crate::DYN_SET_NAME => "any: assignment",
             crate::DYN_METHOD_NAME => "any: method by name",
+            crate::DYN_SPREAD_NAME => "any: call with spread arguments",
             _ => "any: method",
         },
         Inst::DynCall { name: None, .. } => "any: call",
@@ -106,7 +107,8 @@ fn place(prog: &Program, mut loc: SourceLoc) -> (u32, u32) {
             None => break,
         }
     }
-    (loc.file, loc.line)
+    loc.position(&prog.positions)
+        .map_or((0, 0), |p| (p.file, p.line))
 }
 
 /// How many operations, and how many come from each file and line.

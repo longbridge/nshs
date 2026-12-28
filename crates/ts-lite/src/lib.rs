@@ -44,6 +44,7 @@ use std::{collections::HashMap, marker::PhantomData};
 pub use asyncs::IntoAsyncHostFn;
 pub use binary::{CompiledModule, ExportSig};
 pub use bindgen::generate_rust_bindings;
+pub use cache::map_file;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use error::{Error, Result};
@@ -55,7 +56,9 @@ pub use send_vm::SendVm;
 pub use tsl_abi;
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use tsl_driver::ExportInfo;
-pub use tsl_driver::{FileModules, Input, Inputs, Project, Transforms};
+pub use tsl_driver::{
+    FileModules, Input, Inputs, Linking, Project, Resolve, Resolver, Transforms, Versions,
+};
 use tsl_hir::HostSig;
 pub use tsl_hir::Ty as Type;
 use tsl_interp::Machine;
@@ -63,7 +66,8 @@ pub use tsl_interp::{
     ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig, ValueRef, ValueView,
 };
 pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module, TsValue};
-pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
+pub use tsl_mir::table::Bytes;
+pub use tsl_runtime::{Clock, ErrorKind, GcConfig, GcStats, Intl, Raw, RuntimeError};
 /// The ts-lite AST and parsing, for [`Project::transforms`]
 /// ([`syntax::SyntaxTransform`]).
 pub use tsl_syntax as syntax;
@@ -86,6 +90,12 @@ pub struct Vm {
     /// Parameter names and documentation of each host function.
     host_docs: Vec<(Vec<String>, Option<String>)>,
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The host's check of running code, until a module is loaded.
+    watch: Option<Box<dyn FnMut() -> Option<String>>>,
+    /// The host's clock, until the machine takes it.
+    clock: Option<Box<dyn Clock>>,
+    /// The host's languages, until the machine takes them.
+    intl: Option<Box<dyn Intl>>,
     machine: Option<Machine>,
     /// Identifies the loaded module (unique in the process), so that a
     /// [`TypedFunc`] is only called on the module it was looked up in.
@@ -188,6 +198,9 @@ impl Vm {
             ext_requires: Vec::new(),
             host_docs,
             interrupt: Default::default(),
+            watch: None,
+            clock: None,
+            intl: None,
             machine: None,
             module_id: 0,
             exports: HashMap::new(),
@@ -234,6 +247,15 @@ impl Vm {
         }
     }
 
+    /// Gives the memory that is free back to the system. Code that runs next
+    /// is slower for a moment: call it when the program is idle, after
+    /// [`Vm::collect_gc`].
+    pub fn trim_memory(&mut self) {
+        if let Some(m) = self.machine.as_mut() {
+            m.trim();
+        }
+    }
+
     fn is_loaded(&self) -> bool {
         self.machine.is_some()
     }
@@ -251,14 +273,14 @@ impl Vm {
     ) -> Result<CheckResult> {
         let mut hosts = self.host_sigs.clone();
         for (decl_name, text) in declarations {
-            let file = self.sources.add(*decl_name, *text);
+            let file = self.sources.add(*decl_name, text.to_string());
             let (sigs, diags) = tsl_driver::host_declarations(&self.sources, file);
             if diags.has_errors() {
                 return Err(Error::compile(&self.sources, diags));
             }
             hosts.extend(sigs);
         }
-        let file = self.sources.add(name, source);
+        let file = self.sources.add(name, source.to_owned());
         let diagnostics = tsl_driver::check_project(&mut self.sources, file, &hosts, &self.project);
         let perf_report = tsl_driver::perf_report(&self.sources, file, &diagnostics);
         Ok(CheckResult {
@@ -283,6 +305,44 @@ impl Vm {
     /// `Interrupted` error; later calls run normally.
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(self.interrupt.clone())
+    }
+
+    /// Has `watch` asked now and then while TypeScript code runs, on the
+    /// VM's thread (requires `VmConfig::interruptible`): when it returns
+    /// `Some(why)`, the running call ends with an `Interrupted` error `why`
+    /// that the code cannot catch, and so does what is called later while it
+    /// still does. For a time budget, or a stop flag of the host's.
+    pub fn set_watch(&mut self, watch: impl FnMut() -> Option<String> + 'static) {
+        let watch = Box::new(watch);
+        match &mut self.machine {
+            Some(m) => m.set_watch(watch),
+            None => self.watch = Some(watch),
+        }
+    }
+
+    /// Has TypeScript code read `clock` instead of the system's:
+    /// `Date.now()`, `new Date()`, `performance.now()` (which counts from
+    /// now, or from [`Vm::load`]) and the deadlines of timers
+    /// ([`Vm::next_timer`]). A program driven by
+    /// [`Vm::poll_pending`] still sleeps in real time.
+    pub fn set_clock(&mut self, clock: impl Clock + 'static) {
+        let clock = Box::new(clock);
+        match &mut self.machine {
+            Some(m) => m.heap().set_clock(clock),
+            None => self.clock = Some(clock),
+        }
+    }
+
+    /// Has TypeScript code write numbers, dates and lists for people and
+    /// compare strings as `intl` does: `Intl`, `toLocaleString` and
+    /// `localeCompare`. Without one, numbers and dates are written as
+    /// `en-US` does.
+    pub fn set_intl(&mut self, intl: impl Intl + 'static) {
+        let intl = Box::new(intl);
+        match &mut self.machine {
+            Some(m) => m.heap().set_intl(intl),
+            None => self.intl = Some(intl),
+        }
     }
 
     /// Sets the remaining fuel (requires `VmConfig::fuel`).
@@ -354,12 +414,45 @@ impl Vm {
     /// code; call it after calling into TypeScript (e.g. an `async`
     /// function) or settling promises from the host.
     pub fn run_microtasks(&mut self) -> Result<()> {
-        let Some(func) = self.exports.get("__runMicrotasks").map(|e| e.func) else {
+        self.call_prelude("__runMicrotasks")
+    }
+
+    /// Runs the callbacks of settled promises (and those they queue) until
+    /// none are left or one throws (the others then wait for the next
+    /// call): [`Vm::run_microtasks`] without its check for unhandled
+    /// rejections ([`Vm::unhandled_rejection`]).
+    pub fn run_jobs(&mut self) -> Result<()> {
+        self.call_prelude("__runJobs")
+    }
+
+    /// The next promise rejected while no handler was on it (and still
+    /// none is), as the error it was rejected with; `None` when there is
+    /// none. Each is given once.
+    pub fn unhandled_rejection(&mut self) -> Option<Error> {
+        let mut error = self.call_prelude("__throwUnhandled").err()?;
+        if let Error::Runtime(e) = &mut error {
+            // (One of the host's has no stack but that of throwing it here.)
+            e.stack
+                .retain(|frame| !frame.starts_with("__throwUnhandled"));
+        }
+        Some(error)
+    }
+
+    /// Calls the prelude's function `name` (none before a module is loaded).
+    fn call_prelude(&mut self, name: &str) -> Result<()> {
+        let Some(func) = self.exports.get(name).map(|e| e.func) else {
             return Ok(());
         };
-        let machine = self.machine_mut()?;
-        machine.call(func, &[])?;
+        self.machine_mut()?.call(func, &[])?;
         Ok(())
+    }
+
+    /// Runs `f` with what host functions get, outside any call: to make
+    /// values, call functions kept in [`Root`]s with them and read what
+    /// they return ([`AnyValue`]). (Microtasks queued meanwhile run with
+    /// [`Vm::run_microtasks`].)
+    pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCx<'_>) -> R) -> Result<R> {
+        Ok(self.machine_mut()?.enter(f))
     }
 
     /// How long the phases of the last [`Vm::load`] took.
@@ -387,6 +480,14 @@ impl Vm {
     /// Warnings produced while compiling the loaded module.
     pub fn warnings(&self) -> &Diagnostics {
         &self.warnings
+    }
+
+    /// Frees the texts of the modules registered: for a VM that compiles
+    /// nothing more (modules it imports would be empty).
+    pub fn forget_sources(&mut self) {
+        for file in 0..self.sources.len() as u32 {
+            self.sources.replace(FileId(file), "");
+        }
     }
 
     /// The source files known to the VM, for rendering diagnostics.

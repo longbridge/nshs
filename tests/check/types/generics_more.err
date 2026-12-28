@@ -4,14 +4,6 @@ error[TSL2006]: `Box` takes 1 to 2 type arguments but 3 were given
 4 | const x = new Box<number, number, number>(1, 2, 3);
   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2012]: cannot infer the type argument `T` of `id`
- --> generics_more.ts:8:11
-  |
-8 | const f = id;
-  |           ^^
-  |
-  = help: write the type arguments explicitly: `id<...>`, or give the value a function type
-
 error[TSL2001]: class `NoMap` does not implement interface `Mapper`
   --> generics_more.ts:12:24
    |

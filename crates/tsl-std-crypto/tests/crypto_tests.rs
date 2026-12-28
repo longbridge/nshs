@@ -475,3 +475,24 @@ fn serde_json_literal(s: &str) -> String {
     out.push('"');
     out
 }
+
+/// Web Crypto (`crypto/web`): what it prints is what Node's `subtle` does,
+/// but for the order of a JWK's members and the error for a key that may
+/// not be exported.
+#[test]
+fn web_crypto() {
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut vm = Vm::new();
+    vm.register_extension(tsl_std_crypto::entry).unwrap();
+    let out = Rc::new(RefCell::new(String::new()));
+    let sink = out.clone();
+    vm.set_console(move |_, line| {
+        sink.borrow_mut().push_str(line);
+        sink.borrow_mut().push('\n');
+    });
+    vm.load("web.ts", include_str!("web.ts"))
+        .and_then(|()| vm.block_on_idle())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(*out.borrow(), include_str!("web.out"));
+}

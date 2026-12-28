@@ -7,6 +7,8 @@ use std::{
     collections::HashMap,
 };
 
+use tsl_mem::Zeroed;
+
 /// Packs a function index and packed [`SourceLoc`] bits into one `u64`
 /// trace/fstack entry.
 pub const fn pack_frame(func: u32, loc: u32) -> u64 {
@@ -165,6 +167,17 @@ pub fn field_code(offset: u16, size: u8, is_ref: bool) -> u32 {
     match size {
         0 => u32::MAX,
         _ => field_kind(size, is_ref) << 16 | offset as u32,
+    }
+}
+
+/// What [`field_code`] is the code of: offset, size and whether it is a
+/// reference.
+#[inline]
+pub fn field_of(code: u32) -> (u16, u8, bool) {
+    match code >> 16 {
+        9 => (code as u16, 8, true),
+        size @ ..9 => (code as u16, size as u8, false),
+        _ => (0, 0, false),
     }
 }
 
@@ -454,6 +467,7 @@ pub mod type_test {
     pub const REF_ARRAY: u32 = 9;
     pub const FN_TYPE: u32 = 10;
     pub const TYPE_OF: u32 = 11;
+    pub const PRIM_ARRAY: u32 = 12;
 }
 
 /// Addresses of the runtime helpers, indexed by [`Helper`].
@@ -497,17 +511,28 @@ pub struct StackMap {
     pub offsets: Vec<u32>,
 }
 
-/// Generates native code on demand.
+/// Generates native code on demand: at once, or while the program goes on.
 pub trait Compiler {
-    /// Compiles `func` (and the functions it calls directly that are not
-    /// compiled yet); returns the newly compiled functions. Returns nothing
-    /// when `func` is not compiled.
-    fn compile(&mut self, func: u32) -> Vec<Compiled>;
+    /// Has `func` compiled (and the functions it calls directly that are not
+    /// compiled yet).
+    fn compile(&mut self, func: u32);
 
-    /// Compiles the rest of `func` from the start of its MIR block `block`,
-    /// a function of the variables `live` ([`tsl_mir::osr`]); `None` when it
-    /// stays interpreted.
-    fn compile_from(&mut self, func: u32, block: u32, live: &[u32]) -> Option<Compiled>;
+    /// Has the rest of `func` compiled from the start of its MIR block
+    /// `block`, a function of the variables `live` ([`tsl_mir::osr`]).
+    fn compile_from(&mut self, func: u32, block: u32, live: &[u32]);
+
+    /// The answers there are since the last call: one for each request.
+    fn finished(&mut self) -> Vec<Finished>;
+}
+
+/// The answer to a request to a [`Compiler`]: to compile `func`, or the rest
+/// of it from `block`.
+#[derive(Debug)]
+pub struct Finished {
+    pub func: u32,
+    pub block: Option<u32>,
+    /// The new code; none when it stays interpreted.
+    pub codes: Vec<Compiled>,
 }
 
 /// A piece of compiled code: a function, or the rest of one from a loop on.
@@ -535,24 +560,26 @@ pub struct NativeFrame {
 /// Natively compiled functions of a program, compiled ahead of time or on
 /// first use.
 pub struct NativeCode {
-    entries: Box<[Cell<Option<NativeFn>>]>,
-    direct: Box<[Cell<[usize; 2]>]>,
+    entries: Zeroed<Cell<Option<NativeFn>>>,
+    direct: Zeroed<Cell<[usize; 2]>>,
     codes: RefCell<Vec<Code>>,
     /// Address ranges of `codes`: `(start, end, index)`, sorted by address.
     ranges: RefCell<Vec<(usize, usize, u32)>>,
     /// The code entered at loops, by function and MIR block (`None`: it
-    /// could not be compiled).
+    /// is not compiled yet, or could not be).
     loops: RefCell<HashMap<(u32, u32), Option<NativeFn>>>,
     /// How often interpreted code has gone round loops of each function.
-    rounds: Box<[Cell<u32>]>,
+    rounds: Zeroed<Cell<u32>>,
     /// The rounds after which its loops are entered in native code.
     hot: u32,
-    /// Whether compiling the function was attempted.
-    tried: Box<[Cell<bool>]>,
+    /// Whether the function is or was to be compiled.
+    tried: Zeroed<Cell<bool>>,
+    /// Requests to the compiler without an answer.
+    waiting: Cell<u32>,
     /// Calls from interpreted code or the host so far, and how many such
     /// calls a function waits before it is compiled (tiered compilation;
     /// 0: on the first call).
-    calls: Box<[Cell<u32>]>,
+    calls: Zeroed<Cell<u32>>,
     tier: u32,
     /// Also owns the executable memory.
     compiler: RefCell<Box<dyn Compiler>>,
@@ -574,18 +601,22 @@ impl NativeCode {
         hot: u32,
     ) -> Self {
         let code = Self {
-            entries: (0..n).map(|_| Cell::new(None)).collect(),
-            direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
+            entries: Zeroed::new(n),
+            direct: Zeroed::new(n),
             codes: RefCell::new(Vec::new()),
             ranges: RefCell::new(Vec::new()),
             loops: RefCell::new(HashMap::new()),
-            rounds: (0..n).map(|_| Cell::new(0)).collect(),
+            rounds: Zeroed::new(n),
             hot,
-            tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
-            calls: (0..n).map(|_| Cell::new(0)).collect(),
+            tried: Zeroed::new(n),
+            waiting: Cell::new(0),
+            calls: Zeroed::new(n),
             tier,
             compiler: RefCell::new(compiler),
         };
+        if !lazy {
+            code.tried.iter().for_each(|t| t.set(true));
+        }
         code.install(ready);
         code
     }
@@ -598,6 +629,36 @@ impl NativeCode {
             self.tried[i].set(true);
             self.record(c);
         }
+    }
+
+    /// Puts to use what the compiler has finished (else done when something
+    /// is called that waits for it).
+    pub fn take_finished(&self) {
+        // (Not from within the compiler.)
+        let Ok(mut compiler) = self.compiler.try_borrow_mut() else {
+            return;
+        };
+        for Finished { func, block, codes } in compiler.finished() {
+            self.waiting.set(self.waiting.get() - 1);
+            let Some(block) = block else {
+                self.install(codes);
+                continue;
+            };
+            for code in codes {
+                let entry = Some(code.entry);
+                self.loops.borrow_mut().insert((func, block), entry);
+                self.record(code);
+            }
+        }
+    }
+
+    /// Asks the compiler for something, and takes what is there.
+    fn request(&self, ask: impl FnOnce(&mut dyn Compiler)) {
+        if let Ok(mut compiler) = self.compiler.try_borrow_mut() {
+            self.waiting.set(self.waiting.get() + 1);
+            ask(&mut **compiler);
+        }
+        self.take_finished();
     }
 
     /// Records where the code of `c` is and what its frames hold.
@@ -640,22 +701,18 @@ impl NativeCode {
         if sum < self.hot {
             return None;
         }
-        if let Some(e) = self.loops.borrow().get(&(func, block)) {
-            return *e;
+        let known = || self.loops.borrow().get(&(func, block)).copied();
+        match known() {
+            Some(None) if self.waiting.get() > 0 => self.take_finished(),
+            Some(entry) => return entry,
+            None => {
+                // (The next call compiles all of it.)
+                self.calls[i].set(u32::MAX);
+                self.loops.borrow_mut().insert((func, block), None);
+                self.request(|c| c.compile_from(func, block, &live()));
+            }
         }
-        // (The next call compiles all of it.)
-        self.calls[i].set(u32::MAX);
-        let code = self
-            .compiler
-            .try_borrow_mut()
-            .ok()?
-            .compile_from(func, block, &live());
-        let entry = code.as_ref().map(|c| c.entry);
-        if let Some(c) = code {
-            self.record(c);
-        }
-        self.loops.borrow_mut().insert((func, block), entry);
-        entry
+        known().flatten()
     }
 
     /// The direct code addresses and signature codes (for
@@ -664,25 +721,27 @@ impl NativeCode {
         self.direct.as_ptr() as *const [usize; 2]
     }
 
-    /// The entry point of `func`, compiling it first if needed. `None` when
-    /// the function is interpreted.
+    /// The entry point of `func`, which is compiled if it is not yet. `None`
+    /// when the function is interpreted (for now, if it is compiled while
+    /// the program goes on).
     pub fn entry(&self, func: u32) -> Option<NativeFn> {
         let i = func as usize;
         if let Some(e) = self.entries.get(i)?.get() {
             return Some(e);
         }
-        if self.tried[i].replace(true) {
-            return None;
+        if !self.tried[i].replace(true) {
+            self.request(|c| c.compile(func));
+        } else if self.waiting.get() > 0 {
+            self.take_finished();
         }
-        let ready = self.compiler.try_borrow_mut().ok()?.compile(func);
-        self.install(ready);
         self.entries[i].get()
     }
 
     /// The entry of `func` for a call from interpreted code or the host
     /// (tiered compilation): a function is compiled only once it has been
     /// called this way `tier` times; until then it is interpreted.
-    /// Calls from native code use [`NativeCode::entry`] (compiled at once).
+    /// Calls from native code use [`NativeCode::entry`] (compiled on the
+    /// first call).
     pub fn entry_tiered(&self, func: u32) -> Option<NativeFn> {
         let i = func as usize;
         if let Some(e) = self.entries.get(i)?.get() {

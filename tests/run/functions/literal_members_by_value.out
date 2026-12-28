@@ -1,0 +1,19 @@
+console.log: 3 [ 'a', 's' ]
+console.log: 3 3
+console.log: 5 { a: 5, z: [Getter/Setter] }
+console.log: 4 [ 'a', 'z1' ]
+console.log: 3
+console.log: 9 9 { a: 9, z1: [Getter/Setter], b: 4 } [ 'a', 'z1', 'b' ] {"a":9,"z1":9,"b":4}
+console.log: 3 3 { a: 3, z1: 1, z1g: [Getter], q: 5 } true 5
+console.log: { a: 3, z1: 1, z1g: 3, q: 5 }
+console.log: 6 10 3
+console.log: 12 10 5
+console.log: { a: 5, b: 2 } [ 'a', 'b' ]
+console.log: [ 'a', 'b' ] 5
+console.log: [ 'a', 'b' ] 6
+console.log: 4 8 { g: [Getter/Setter] }
+console.log: 3 [ 3 ] 3 1 [ 'a', 'm1', 'm11', 'm12', 'm13' ]
+console.log: 2
+console.log: 5 { a: 1, x: 5 }
+console.log: { a: 1, x: 5, y: 7 }
+console.log: 1 [ 4 ]

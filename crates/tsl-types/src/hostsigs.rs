@@ -7,6 +7,66 @@ use tsl_syntax::ast;
 
 use super::Checker;
 
+/// The types with a name of their own that host functions can use.
+fn named(name: &str) -> Option<Ty> {
+    Some(match name {
+        "number" | "f64" => Ty::F64,
+        "f32" => Ty::F32,
+        "i32" => Ty::I32,
+        "i64" => Ty::I64,
+        "u8" => Ty::U8,
+        "boolean" => Ty::Bool,
+        "string" => Ty::Str,
+        "void" => Ty::Void,
+        "null" => Ty::Null,
+        "undefined" => Ty::Undefined,
+        _ => return None,
+    })
+}
+
+/// The type `text` of a host function's parameter or result, when it is one
+/// of the named ones, or made of them with `[]`, `|` and parentheses. It is
+/// what [`host_sigs`] makes of it, without the parser.
+pub fn simple_host_type(text: &str) -> Option<Ty> {
+    fn union(text: &str) -> Option<(Ty, &str)> {
+        let (first, mut rest) = array(text)?;
+        let mut members = vec![first];
+        while let Some(more) = rest.strip_prefix('|') {
+            let (member, after) = array(more)?;
+            members.push(member);
+            rest = after;
+        }
+        let ty = if members.len() == 1 {
+            first
+        } else {
+            Ty::union(members)
+        };
+        Some((ty, rest))
+    }
+    fn array(text: &str) -> Option<(Ty, &str)> {
+        let text = text.trim_start();
+        let (mut ty, mut rest) = match text.strip_prefix('(') {
+            Some(inner) => {
+                let (ty, rest) = union(inner)?;
+                (ty, rest.strip_prefix(')')?)
+            }
+            None => {
+                let end = text
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                    .unwrap_or(text.len());
+                (named(&text[..end])?, &text[end..])
+            }
+        };
+        while let Some(after) = rest.strip_prefix("[]") {
+            ty = Ty::array(ty);
+            rest = after;
+        }
+        Some((ty, rest.trim_start()))
+    }
+    let (ty, rest) = union(text)?;
+    rest.is_empty().then_some(ty)
+}
+
 /// Host function signatures from a declaration file. Only types that host
 /// functions can use are accepted: primitives, `string`, `void`, arrays and
 /// unions with `null`.
@@ -20,16 +80,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
     ) -> Option<Ty> {
         Some(match t {
             ast::TypeExpr::Named(n) => match n.name.as_str() {
-                "number" | "f64" => Ty::F64,
-                "f32" => Ty::F32,
-                "i32" => Ty::I32,
-                "i64" => Ty::I64,
-                "u8" => Ty::U8,
-                "boolean" => Ty::Bool,
-                "string" => Ty::Str,
-                "void" => Ty::Void,
-                "null" => Ty::Null,
-                "undefined" => Ty::Undefined,
+                name if named(name).is_some() => named(name)?,
                 other if classes.contains_key(&(module.clone(), other.to_string())) => {
                     classes[&(module.clone(), other.to_string())]
                 }

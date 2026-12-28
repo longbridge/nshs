@@ -1,0 +1,9 @@
+console.log: 3 4 C
+console.log: 4 1 2 Z W
+console.log: 9
+console.log: a-b ac
+console.log: 1 x a-b
+console.log: 3
+console.log: ababcd ab
+console.log: 4
+console.log: 4 { '2': 'P', '4': 'R', P: 2, R: 4 } ababcd 4 { '4': 'X', X: 4 }

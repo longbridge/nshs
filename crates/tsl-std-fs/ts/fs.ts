@@ -16,7 +16,7 @@
  */
 
 import * as _fs from "native:fs";
-import { Buffer } from "buffer";
+import { Buffer, _bytesOf } from "buffer";
 import { EventEmitter } from "events";
 import { Readable, Writable } from "stream";
 
@@ -367,7 +367,7 @@ export class FileHandle {
    * ```
    */
   async write(
-    data: Buffer | string,
+    data: string | ArrayBufferView,
     offset?: number,
     length?: number,
     position?: number | null
@@ -380,11 +380,11 @@ export class FileHandle {
     }
     const off = offset !== undefined ? Math.trunc(offset) : 0;
     const len =
-      length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
+      length !== undefined ? Math.trunc(length) : Math.max(0, data.byteLength - off);
     const pos = position !== undefined && position !== null ? position : -1;
-    const slice = data.subarray(off, off + len);
-    const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), slice._raw(), pos);
-    return { bytesWritten: f64(n), buffer: data };
+    const all = _bytesOf(data);
+    const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), all.slice(off, off + len), pos);
+    return { bytesWritten: f64(n), buffer: data instanceof Buffer ? data : new Buffer(all) };
   }
 
   /**
@@ -642,11 +642,8 @@ function resolveEncoding(options?: string | EncodingOptions | null): string | nu
   return null;
 }
 
-function toBytes(data: string | Buffer, encoding?: string): u8[] {
-  if (data instanceof Buffer) {
-    return data._raw();
-  }
-  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._raw();
+function toBytes(data: string | ArrayBufferView, encoding?: string): u8[] {
+  return _bytesOf(data, encoding);
 }
 
 function timeToSec(t: number | Date): number {
@@ -728,7 +725,7 @@ export function readBytesSync(path: string): Buffer {
  */
 export function writeFileSync(
   path: string,
-  data: string | Buffer,
+  data: string | ArrayBufferView,
   options?: string | EncodingOptions
 ): void {
   const enc = resolveEncoding(options);
@@ -751,7 +748,7 @@ export function writeFileSync(
  */
 export function appendFileSync(
   path: string,
-  data: string | Buffer,
+  data: string | ArrayBufferView,
   options?: string | EncodingOptions
 ): void {
   const enc = resolveEncoding(options);
@@ -1181,21 +1178,21 @@ export function readSync(
  */
 export function writeSync(
   fd: number,
-  data: Buffer | string,
+  data: string | ArrayBufferView,
   offset?: number,
   length?: number,
   position?: number | null
 ): number {
   if (typeof data === "string") {
     const pos = offset !== undefined ? offset : -1;
-    const bytes = Buffer.from(data, "utf8")._raw();
+    const bytes = _bytesOf(data);
     return f64(_fs.writeSync(f64(Math.trunc(fd)), bytes, pos));
   }
   const off = offset !== undefined ? Math.trunc(offset) : 0;
   const len =
-    length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
+    length !== undefined ? Math.trunc(length) : Math.max(0, data.byteLength - off);
   const pos = position !== undefined && position !== null ? position : -1;
-  const slice = data.subarray(off, off + len)._raw();
+  const slice = _bytesOf(data).slice(off, off + len);
   return f64(_fs.writeSync(f64(Math.trunc(fd)), slice, pos));
 }
 
@@ -1315,7 +1312,7 @@ async function _readTextAsync(path: string, enc: string): Promise<string> {
 /** @internal Backing async helper for {@link FsPromises.writeFile}. */
 export async function _writeFileAsync(
   path: string,
-  data: string | Buffer,
+  data: string | ArrayBufferView,
   options?: string | EncodingOptions
 ): Promise<void> {
   const enc = resolveEncoding(options);
@@ -1325,7 +1322,7 @@ export async function _writeFileAsync(
 /** @internal Backing async helper for {@link FsPromises.appendFile}. */
 export async function _appendFileAsync(
   path: string,
-  data: string | Buffer,
+  data: string | ArrayBufferView,
   options?: string | EncodingOptions
 ): Promise<void> {
   const enc = resolveEncoding(options);
@@ -1512,7 +1509,7 @@ export class FsPromises {
    * await fs.writeFile("out.txt", "hello\n", "utf8");
    * ```
    */
-  writeFile(path: string, data: string | Buffer, options?: string | EncodingOptions): Promise<void> {
+  writeFile(path: string, data: string | ArrayBufferView, options?: string | EncodingOptions): Promise<void> {
     return _writeFileAsync(path, data, options);
   }
   /**
@@ -1522,7 +1519,7 @@ export class FsPromises {
    * @param data - String or `Buffer` data to append.
    * @param options - Optional encoding (defaults to `"utf8"` for strings).
    */
-  appendFile(path: string, data: string | Buffer, options?: string | EncodingOptions): Promise<void> {
+  appendFile(path: string, data: string | ArrayBufferView, options?: string | EncodingOptions): Promise<void> {
     return _appendFileAsync(path, data, options);
   }
   /**
@@ -1754,10 +1751,10 @@ class FsDefault {
   readBytesSync(path: string): Buffer {
     return readBytesSync(path);
   }
-  writeFileSync(path: string, data: string | Buffer, options?: string | EncodingOptions): void {
+  writeFileSync(path: string, data: string | ArrayBufferView, options?: string | EncodingOptions): void {
     writeFileSync(path, data, options);
   }
-  appendFileSync(path: string, data: string | Buffer, options?: string | EncodingOptions): void {
+  appendFileSync(path: string, data: string | ArrayBufferView, options?: string | EncodingOptions): void {
     appendFileSync(path, data, options);
   }
   existsSync(path: string): boolean {
@@ -1829,7 +1826,7 @@ class FsDefault {
   readSync(fd: number, buffer: Buffer, offset?: number, length?: number, position?: number | null): number {
     return readSync(fd, buffer, offset, length, position);
   }
-  writeSync(fd: number, data: Buffer | string, offset?: number, length?: number, position?: number | null): number {
+  writeSync(fd: number, data: string | ArrayBufferView, offset?: number, length?: number, position?: number | null): number {
     return writeSync(fd, data, offset, length, position);
   }
   fstatSync(fd: number): Stats {

@@ -3,14 +3,15 @@
 use tsl_diagnostics::{
     codes,
     map::HashSet,
-    names::{getter, MemberName},
+    names::{getter, MemberName, NEW_MEMBER},
     Diagnostic, Span,
 };
 use tsl_hir as hir;
 use tsl_hir::{ExprKind, Ty};
+use tsl_syntax::ast;
 
-use super::Members;
-use crate::{prof, Binding, Checker};
+use super::{CtorSig, Members};
+use crate::{class::MethodInfo, prof, signature::Signature, Binding, Checker};
 
 /// Whether an interface field of type `t` may be missing from a class
 /// (an optional property, as [`required_names`] has it).
@@ -72,9 +73,6 @@ pub(super) enum Slot {
 pub(crate) enum FieldUse {
     /// The interface's field.
     Field,
-    /// The result of a method of it, `have` that of the class's (see
-    /// `retypes_to`).
-    Result,
     /// Its getter.
     Get,
     /// Its setter.
@@ -89,6 +87,19 @@ pub(crate) fn fn_like(t: Ty) -> bool {
         .filter(|m| !m.is_nullish())
         .collect();
     !fns.is_empty() && fns.iter().all(|m| m.signature().is_some())
+}
+
+/// What [`Checker::signature_fits`] finds out: whether the first signature
+/// stands for the second, of the method of a class when it has default
+/// values.
+/// The last: also with a narrower result (`Checker::narrowed_ifaces`).
+pub(crate) type FitKey = (Signature, Signature, Option<(usize, hir::FuncId)>, bool);
+
+/// The signature of the functions of type `t`.
+fn signature_of(t: Ty) -> Option<Signature> {
+    let (params, ret) = t.signature()?;
+    let rest = t.has_rest();
+    Some(Signature { params, rest, ret })
 }
 
 impl Checker<'_> {
@@ -107,7 +118,56 @@ impl Checker<'_> {
         !d.has_errors() && y.ty == to && crate::expr::coerce::same_value(&x, &y)
     }
 
-    /// Whether class `class` has a method or accessor named `name`.
+    /// Whether the values of a property of type `have` are ones of `want` as
+    /// they are (a class of an interface: properties are covariant). What is
+    /// written to one is then checked.
+    pub(super) fn field_retypes(&mut self, have: Ty, want: Ty) -> bool {
+        if !have.is_reference() || !want.is_reference() {
+            return false;
+        }
+        // (A type with a property of itself.)
+        if self.by_name_stack.contains(&(have, want)) {
+            return true;
+        }
+        self.by_name_stack.push((have, want));
+        let saved = std::mem::replace(&mut self.no_implicit_open, true);
+        let fits = have.members().into_iter().all(|m| {
+            self.elem_upcasts(m, want, &mut Vec::new())
+                || (self.array_view(m, want)).is_some_and(|(_, opened)| opened.is_empty())
+        });
+        self.no_implicit_open = saved;
+        self.by_name_stack.pop();
+        fits
+    }
+
+    /// [`Checker::field_retypes`] for a class matched with an interface
+    /// already (`Checker::itable_classes`), so with optional properties
+    /// absent.
+    pub(super) fn matched_field_retypes(&mut self, have: Ty, want: Ty) -> bool {
+        let saved = std::mem::replace(&mut self.absent_ok, true);
+        let retypes = self.field_retypes(have, want);
+        self.absent_ok = saved;
+        retypes
+    }
+
+    /// Whether a field of class `class`, which matches an interface of
+    /// `members`, holds functions of another signature than the
+    /// interface's: read by name and adapted (`hir::Iface::field_adapters`),
+    /// so the interface has to be open.
+    pub(super) fn adapts_fn_field(&mut self, class: usize, members: &Members) -> bool {
+        members.fields.iter().any(|(name, want, _)| {
+            let have = self.classes[class].field(name).map(|(_, f)| f.ty);
+            have.is_some_and(|have| {
+                have != *want
+                    && fn_like(have)
+                    && fn_like(*want)
+                    && !have.within(*want)
+                    && !self.field_retypes(have, *want)
+                    && !by_name_fits(have, *want)
+            })
+        })
+    }
+
     /// [`by_name_fits`], and also with members of other representations
     /// read by name as values of `want`: objects that convert to one of its
     /// object types (`{ duration: 800 }` for `Motion | undefined`, checked
@@ -166,6 +226,7 @@ impl Checker<'_> {
         ok
     }
 
+    /// Whether class `class` has a method or accessor named `name`.
     pub(super) fn has_member_named(&self, class: usize, name: &str) -> bool {
         self.classes[class]
             .methods
@@ -194,7 +255,7 @@ impl Checker<'_> {
             };
         }
         if let Some(wc) = &members.ctor {
-            if !wc.is_abstract && self.classes[class].method("#new").is_none() {
+            if !wc.is_abstract && self.classes[class].method(NEW_MEMBER).is_none() {
                 return Some(
                     "cannot assign an abstract class to a concrete constructor type".into(),
                 );
@@ -216,8 +277,9 @@ impl Checker<'_> {
                 Slot::Method(i) => i,
                 Slot::Field(i) => {
                     let (name, ty, _) = &members.fields[i];
-                    match self.classes[class].field(name).map(|(_, f)| f.ty) {
+                    match self.classes[class].field(name).map(|(_, f)| f.seen_ty()) {
                         Some(fty) if self.field_type_fits(fty, *ty, FieldUse::Field) => {}
+                        Some(fty) if self.fn_field_narrows(fty, *ty) => {}
                         Some(fty) => {
                             return why!("field `{name}` has type `{fty}`, but `{ty}` is required")
                         }
@@ -229,6 +291,16 @@ impl Checker<'_> {
                         None if self.absent_ok
                             && optional_field(*ty)
                             && !self.has_member_named(class, name) => {}
+                        // (An accessor of the class: read and written by
+                        // name, as the itable has no field for it.)
+                        None if self
+                            .class_getter_type(class, name)
+                            .is_some_and(|t| self.field_type_fits(t, *ty, FieldUse::Get)) => {}
+                        // (A method for an optional function property, read by
+                        // name too.)
+                        None if self.absent_ok
+                            && optional_field(*ty)
+                            && self.class_method_for(class, name, *ty) => {}
                         None => return why!("field `{name}` is missing"),
                     }
                     continue;
@@ -236,30 +308,7 @@ impl Checker<'_> {
             };
             let (name, params, ret) = &members.methods[i];
             if let Some(m) = self.classes[class].method(name).cloned() {
-                let have_params = self.funcs[m.func.0 as usize].params.clone();
-                let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
-                    self.ensure_checked(m.func, None);
-                    self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
-                } else {
-                    self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
-                };
-                let ret_ok = if name == "#new" {
-                    self.covariant_ctor_ret(have_ret, *ret)
-                } else {
-                    have_ret == *ret
-                        || self.same_repr_subtype(have_ret, *ret)
-                        || self.field_type_fits(have_ret, *ret, FieldUse::Result)
-                };
-                // As in TypeScript, a method may take fewer parameters (the
-                // itable entry drops the rest, see `fewer_params_thunk`),
-                // and supertypes of the expected ones with the same
-                // representation (`unknown` for `Record<string, unknown>`).
-                let params_ok = have_params.len() <= params.len()
-                    && have_params
-                        .iter()
-                        .zip(params.iter())
-                        .all(|(&h, &w)| h == w || (name != "#new" && self.same_repr_subtype(w, h)));
-                if !params_ok || !ret_ok {
+                if !self.method_fits(class, &m, &members.signature(i)) {
                     return why!("method `{name}` has a different signature");
                 }
                 continue;
@@ -269,28 +318,24 @@ impl Checker<'_> {
                     let fty = f.ty;
                     // (A function of another signature: converted as it is
                     // read, see `converting_field_thunk`.)
-                    if self.field_type_fits(fty, *ret, FieldUse::Get) {
+                    if self.field_type_fits(fty, *ret, FieldUse::Get)
+                        || self.fn_field_narrows(fty, *ret)
+                    {
                         continue;
                     }
                     return why!("field `{prop}` has type `{fty}`, but `{ret}` is required");
                 }
-                // Optional interface method `f?(...): R`: satisfied by a real
-                // class method `f` with matching signature, or omitted.
-                if ret.is_nullable() {
-                    if let Some((fps, fret)) = ret.non_null().signature() {
-                        if let Some(m) = self.classes[class].method(prop).cloned() {
-                            let have_params = self.funcs[m.func.0 as usize].params.clone();
-                            let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
-                                self.ensure_checked(m.func, None);
-                                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
-                            } else {
-                                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
-                            };
-                            if have_params == fps && have_ret == fret {
-                                continue;
-                            }
-                            return why!("method `{prop}` has a different signature");
+                // A property whose value is a function, `f: (...) => R`, or an
+                // optional method, `f?(...): R`: a method `f` of the class
+                // with matching signature, or omitted when optional.
+                if let Some(want) = signature_of(ret.non_null()) {
+                    if let Some(m) = self.classes[class].method(prop).cloned() {
+                        if self.method_fits(class, &m, &want) {
+                            continue;
                         }
+                        return why!("method `{prop}` has a different signature");
+                    }
+                    if ret.is_nullable() {
                         continue;
                     }
                 }
@@ -321,7 +366,8 @@ impl Checker<'_> {
                 // A getter without a setter (as TypeScript allows): writes
                 // through the interface throw a `TypeError`, as in
                 // JavaScript's strict mode.
-                if self.classes[class].method(&getter(prop)).is_some() {
+                // (Or a method for a property whose value is a function.)
+                if self.has_member_named(class, prop) {
                     continue;
                 }
                 // (An optional property it does not have: written by name,
@@ -334,7 +380,7 @@ impl Checker<'_> {
                 }
                 return why!("property `{prop}` is read-only or missing a setter");
             }
-            if name == "#new" {
+            if name == NEW_MEMBER {
                 return Some(
                     "cannot assign an abstract class to a concrete constructor type".into(),
                 );
@@ -348,7 +394,8 @@ impl Checker<'_> {
                     if let Some((fps, fret)) = fty.signature() {
                         let ret_ok = fret == *ret
                             || self.same_repr_subtype(fret, *ret)
-                            || self.retypes_to(fret, *ret);
+                            || self.retypes_to(fret, *ret)
+                            || self.narrow_results && self.result_narrows(fret, *ret);
                         let params_ok =
                             fps.len() <= params.len() && self.params_accept(&fps, params);
                         if ret_ok && params_ok {
@@ -361,20 +408,105 @@ impl Checker<'_> {
             }
             return why!("method `{name}` is missing");
         }
-        for (name, _, _, n) in &members.generic {
-            let Some(g) = self.classes[class]
-                .generic_methods
-                .iter()
-                .find(|g| &g.name == name && !g.is_static)
-                .cloned()
-            else {
-                return why!("generic method `{name}` is missing");
-            };
-            if self.class_decl(g.owner).methods[g.mi].type_params.len() != *n {
-                return why!("generic method `{name}` has a different number of type parameters");
+        for (name, decl, si, _) in &members.generic {
+            if let Some(why) = self.generic_mismatch(class, name, (*decl, *si)) {
+                return why!("{why}");
             }
         }
         None
+    }
+
+    /// Whether a function property of type `have` is used as one of type
+    /// `want` with a narrower result (`Checker::narrowed_ifaces`).
+    fn fn_field_narrows(&mut self, have: Ty, want: Ty) -> bool {
+        if !self.narrow_results || !fn_like(have) || !fn_like(want) {
+            return false;
+        }
+        self.narrow_results = false;
+        let narrows = self.result_narrows(have, want);
+        self.narrow_results = true;
+        narrows
+    }
+
+    /// The type of `class`'s getter `name`.
+    fn class_getter_type(&mut self, class: usize, name: &str) -> Option<Ty> {
+        let func = self.classes[class].method(&getter(name))?.func;
+        Some(self.method_ret(func, Span::default()))
+    }
+
+    /// Whether method `m` of `class` stands for an interface's of signature
+    /// `want`, as TypeScript allows: called as it is, or through a function
+    /// converting its arguments and result (`Checker::method_thunk`).
+    fn method_fits(&mut self, class: usize, m: &MethodInfo, want: &Signature) -> bool {
+        let mut have = self.func_signature(m.func);
+        if m.name == NEW_MEMBER {
+            if !self.covariant_ctor_ret(have.ret, want.ret) {
+                return false;
+            }
+            have.ret = want.ret;
+        }
+        have.ret = self.method_ret_of(class, m, have.ret);
+        let defaulted = self.defaulted(m.func).contains(&true);
+        self.signature_fits(&have, want, defaulted.then_some((class, m)))
+    }
+
+    /// Whether a method of signature `have` stands for one of signature
+    /// `want`: the one of a class, or any without default values.
+    pub(super) fn signature_fits(
+        &mut self,
+        have: &Signature,
+        want: &Signature,
+        method: Option<(usize, &MethodInfo)>,
+    ) -> bool {
+        if have == want {
+            return true;
+        }
+        // (Not those of the types in the signatures.)
+        let narrow = std::mem::take(&mut self.narrow_results);
+        let fits = self.signature_fits_(have, want, method, narrow);
+        self.narrow_results = narrow;
+        fits
+    }
+
+    fn signature_fits_(
+        &mut self,
+        have: &Signature,
+        want: &Signature,
+        method: Option<(usize, &MethodInfo)>,
+        narrow: bool,
+    ) -> bool {
+        let key = (
+            have.clone(),
+            want.clone(),
+            method.map(|(c, m)| (c, m.func)),
+            narrow,
+        );
+        if let Some(fits) = self.signature_fits.get(&key) {
+            // (Matching classes to an interface uses none.)
+            let fits = fits.clone();
+            if let Some(read) = fits.as_ref().filter(|_| !self.quiet_mismatch) {
+                self.open_ifaces_of(read);
+            }
+            return fits.is_some();
+        }
+        // (A signature naming the interface or class being matched.)
+        if self.fit_trials.contains(&key) {
+            return true;
+        }
+        self.fit_trials.push(key);
+        let opened = self.opened_ifaces.len();
+        let fits = self.signature_converts(have, want, method, narrow);
+        // (The object types the conversions read by name.)
+        let read = self.opened_ifaces[opened..].to_vec();
+        if self.quiet_mismatch || !fits {
+            self.opened_ifaces.truncate(opened);
+        }
+        let key = self.fit_trials.pop().expect("the trial");
+        // (Inside another trial it may assume a pair to fit.)
+        if !fits || self.fit_trials.is_empty() {
+            self.signature_fits.insert(key, fits.then_some(read));
+        }
+        fits
     }
 
     /// Whether a class field of type `have` is the interface member of type
@@ -388,16 +520,21 @@ impl Checker<'_> {
             return fits;
         }
         let fits = match used {
-            FieldUse::Result => self.retypes_to(have, want),
             // (Of another representation, `number` for `number |
-            // undefined`: read by name too.)
+            // undefined`: read by name too. So is a function of another
+            // signature, and adapted, see `adapts_fn_field`.)
             FieldUse::Field => {
-                have.within(want) || self.absent_ok && self.by_name_fits_deep(have, want)
+                have.within(want)
+                    || self.field_retypes(have, want)
+                    || self.absent_ok
+                        && (self.by_name_fits_deep(have, want)
+                            || self.fn_field_converts(have, want))
             }
             // (A function of another signature: converted as it is read, see
             // `converting_field_thunk`.)
             FieldUse::Get => {
                 self.fn_field_converts(have, want)
+                    || self.field_retypes(have, want)
                     || self.absent_ok && self.by_name_fits_deep(have, want)
             }
             // (Of a wider type, `number | undefined` for `number`: a write
@@ -406,7 +543,8 @@ impl Checker<'_> {
             // throws a `TypeError` when it cannot; TypeScript does not check
             // writes.)
             FieldUse::Set => {
-                self.absent_ok && self.by_name_fits_deep(have, want)
+                self.field_retypes(have, want)
+                    || self.absent_ok && self.by_name_fits_deep(have, want)
                     || fn_like(have) && fn_like(want)
             }
         };
@@ -429,65 +567,105 @@ impl Checker<'_> {
                     "cannot assign an abstract class to a concrete constructor type".into(),
                 );
             }
-            if hc.params != wc.params
-                || hc.rest != wc.rest
-                || !self.covariant_ctor_ret(hc.ret, wc.ret)
+            let signature = |c: &CtorSig| Signature {
+                params: c.params.clone(),
+                rest: c.rest,
+                ret: wc.ret,
+            };
+            if !self.covariant_ctor_ret(hc.ret, wc.ret)
+                || !self.signature_fits(&signature(hc), &signature(wc), None)
             {
                 return Some("construct signature does not match".into());
             }
         }
         for (name, ty, _) in &want.fields {
-            match have.fields.iter().find(|f| &f.0 == name) {
-                Some(f) if f.1.within(*ty) => {}
+            match have.property(name) {
+                Some(t) if t.within(*ty) => {}
                 // (An object type, array or function for `object`: the same
                 // reference.)
-                Some(f) if *ty == Ty::AnyObject && self.is_non_primitive(f.1) => {}
-                Some(f) => {
+                Some(t) if *ty == Ty::AnyObject && self.is_non_primitive(t) => {}
+                Some(t) if self.field_retypes(t, *ty) => {}
+                Some(t) => {
                     return Some(format!(
-                        "property `{name}` has type `{}`, but `{ty}` is required",
-                        f.1
+                        "property `{name}` has type `{t}`, but `{ty}` is required"
                     ))
                 }
+                None if self.has_method_for(have, name, *ty) => {}
                 None => return Some(format!("property `{name}` is missing")),
             }
         }
-        for (name, params, ret) in &want.methods {
-            match have.methods.iter().find(|m| &m.0 == name) {
-                // (Parameters may be supertypes of the expected ones with
-                // the same representation, and the result a subtype.)
-                Some(m)
-                    if &m.1 == params
-                        || (name != "#new"
-                            && m.1.len() == params.len()
-                            && m.1
-                                .iter()
-                                .zip(params)
-                                .all(|(&h, &w)| h == w || self.same_repr_subtype(w, h))) =>
-                {
-                    let ret_ok = if name == "#new" {
-                        self.covariant_ctor_ret(m.2, *ret)
-                    } else {
-                        m.2 == *ret
-                            || self.same_repr_subtype(m.2, *ret)
-                            // A function-valued property of another
-                            // signature (see `class_mismatch`).
-                            || (name.is_getter()
-                                && params.is_empty()
-                                && self.fn_field_converts(m.2, *ret))
-                    };
-                    if !ret_ok {
+        // (The other properties are those of the index signature.)
+        if let Some(value) = want.index {
+            let declared =
+                |n: &str| want.property(n).is_some() || want.methods.iter().any(|m| m.0 == n);
+            let others = (have.fields.iter())
+                .filter(|f| !declared(&f.0))
+                .map(|f| (f.0.as_str(), f.1))
+                .chain(have.index.map(|t| ("[key: string]", t)));
+            for (name, t) in others {
+                if !self.can_coerce_to(t, value) {
+                    return Some(format!(
+                        "property `{name}` has type `{t}`, but `{value}` is required by the index signature"
+                    ));
+                }
+            }
+        }
+        for (i, (name, params, ret)) in want.methods.iter().enumerate() {
+            let k = have.methods.iter().position(|m| &m.0 == name);
+            // An accessor's: a field too.
+            let property = name.accessor_of().and_then(|p| match k {
+                Some(k) => Some((have.methods[k].1.first().copied(), have.methods[k].2)),
+                None => {
+                    let t = have.fields.iter().find(|f| f.0 == p)?.1;
+                    Some((params.first().map(|_| t), t))
+                }
+            });
+            if let Some((have_param, have_ret)) = property {
+                // (A function-valued property of another signature
+                // converts, see `class_mismatch`.)
+                let fits = match (have_param, params.first()) {
+                    (None, None) => {
+                        have_ret == *ret
+                            || self.same_repr_subtype(have_ret, *ret)
+                            || self.field_retypes(have_ret, *ret)
+                            || self.fn_field_converts(have_ret, *ret)
+                    }
+                    (Some(h), Some(&w)) => {
+                        h == w
+                            || self.same_repr_subtype(w, h)
+                            || self.field_retypes(h, w)
+                            || fn_like(h) && fn_like(w)
+                    }
+                    _ => false,
+                };
+                if !fits {
+                    return Some(format!("method `{name}` has a different signature"));
+                }
+                continue;
+            }
+            // (A function property a method of its name stands for.)
+            if let Some(p) = name.accessor_of() {
+                let ty = if name.is_getter() {
+                    Some(*ret)
+                } else {
+                    params.first().copied()
+                };
+                if ty.is_some_and(|t| self.has_method_for(have, p, t)) {
+                    continue;
+                }
+                // (Only a getter: a write throws, as in `class_mismatch`.)
+                if name.is_setter() && have.property(p).is_some() {
+                    continue;
+                }
+            }
+            match k {
+                // (Matched above.)
+                Some(_) if name == NEW_MEMBER => {}
+                Some(k) => {
+                    if !self.signature_fits(&have.signature(k), &want.signature(i), None) {
                         return Some(format!("method `{name}` has a different signature"));
                     }
                 }
-                // A function-valued property of another signature, written
-                // (see `class_mismatch`).
-                Some(m)
-                    if name.is_setter()
-                        && m.1.len() == 1
-                        && params.len() == 1
-                        && fn_like(m.1[0])
-                        && fn_like(params[0]) => {}
-                Some(_) => return Some(format!("method `{name}` has a different signature")),
                 None => {
                     // A function-valued property for a method (`{ set: (v:
                     // T) => void }` as `{ set(v: T): void }`), as TypeScript
@@ -534,6 +712,24 @@ impl Checker<'_> {
         None
     }
 
+    /// Whether `class` has a method `name` for a property of the function type
+    /// `want`.
+    fn class_method_for(&mut self, class: usize, name: &str, want: Ty) -> bool {
+        let method = self.classes[class].method(name).cloned();
+        method
+            .zip(signature_of(want.non_null()))
+            .is_some_and(|(m, want)| self.method_fits(class, &m, &want))
+    }
+
+    /// Whether `have` has a method `name` for a property of the function
+    /// type `want`.
+    fn has_method_for(&mut self, have: &Members, name: &str, want: Ty) -> bool {
+        let method = have.methods.iter().position(|m| m.0 == name);
+        method
+            .zip(signature_of(want.non_null()))
+            .is_some_and(|(i, want)| self.signature_fits(&have.signature(i), &want, None))
+    }
+
     /// [`Checker::structural_mismatch`] for a conversion: optional
     /// properties of `to` that `from`'s objects lack, or have in another
     /// representation, are read and written by name (their itables have
@@ -555,14 +751,31 @@ impl Checker<'_> {
 
     fn structural_mismatch_(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
         let want = self.members_of(to)?;
+        match (from.tuple_fields(), to.tuple_fields()) {
+            (None, Some(_)) => return Some(Some(format!("`{from}` is not a tuple"))),
+            // (One stored as an array is an array for its methods.)
+            (Some(_), None) => {
+                if let Some(array) = from.tuple_array() {
+                    return self.builtin_mismatch(array, &want);
+                }
+            }
+            _ => {}
+        }
         if let Some(class) = self.class_index(from) {
-            return Some(self.class_mismatch(class, &want));
+            let mismatch = self.class_mismatch(class, &want);
+            if self.absent_ok
+                && mismatch.is_none()
+                && (!self.classes[class].anonymous || self.adapts_fn_field(class, &want))
+            {
+                self.partial_uses.insert((class, to));
+            }
+            return Some(mismatch);
         }
         if let Some(have) = self.members_of(from) {
             // An object type (an object literal's) without optional
             // properties of `to`: they are read by name (as in
             // `class_mismatch`, its objects' itables have no field for them).
-            if self.absent_ok && matches!(from.kind_ref(), hir::TyKind::Object(_)) {
+            if self.absent_ok && matches!(from.kind_ref(), hir::TyKind::Object(..)) {
                 let mut read_by_name = HashSet::default();
                 for f in &want.fields {
                     let fits = match have.fields.iter().find(|h| h.0 == f.0) {
@@ -661,21 +874,17 @@ impl Checker<'_> {
             return Some(Some(format!("generic method `{name}` is missing")));
         }
         for (name, params, ret) in &members.methods {
-            let Some(f) = self.proto_method_for(from, name) else {
-                if let Some(prop) = name.accessor_of() {
-                    return Some(Some(format!("property `{prop}` is missing")));
-                }
-                return Some(Some(format!("method `{name}` is missing")));
-            };
-            if self.funcs[f.0 as usize].ret.is_none() {
-                self.ensure_checked(f, None);
+            if self.builtin_entry(from, name, params, *ret).is_some() {
+                continue;
             }
-            let have_ret = self.funcs[f.0 as usize].ret.unwrap_or(Ty::Error);
-            // The first parameter is `this`.
-            let have = &self.funcs[f.0 as usize].params;
-            if have.len() != params.len() + 1 || have[1..] != params[..] || have_ret != *ret {
-                return Some(Some(format!("method `{name}` has a different signature")));
-            }
+            let named = name.accessor_of().unwrap_or(name);
+            return Some(Some(if self.has_builtin_method(from, named) {
+                format!("method `{named}` has a different signature")
+            } else if name.is_accessor() {
+                format!("property `{named}` is missing")
+            } else {
+                format!("method `{name}` is missing")
+            }));
         }
         Some(None)
     }
@@ -684,7 +893,7 @@ impl Checker<'_> {
     /// one of functions, or of values and one function type (`boolean | (()
     /// => boolean)`): read by name from an object that may hold another
     /// type of value, it is adapted (see `hir::Iface::field_adapters`).
-    pub(super) fn read_by_adapter(&self, t: Ty) -> bool {
+    pub(crate) fn read_by_adapter(&self, t: Ty) -> bool {
         !self.castable(t) && (fn_like(t) || self.value_or_fn(t))
     }
 
@@ -738,7 +947,28 @@ impl Checker<'_> {
             let decl = self.class_decl(idx);
             let env = self.classes[idx].type_args.clone();
             for (i, args) in &decl.implements {
-                let ty = match self.module_get(&i.name) {
+                let ty = match self.type_get(&i.name) {
+                    // (`then` alone: the prelude's is `Promise`.)
+                    Some(Binding::Alias(a))
+                        if i.name == "PromiseLike"
+                            && a < self.module.items.len()
+                            && self.prelude_get("PromiseLike") == Some(Binding::Alias(a)) =>
+                    {
+                        let class = &self.classes[idx];
+                        let generic = class.generic_methods.iter().any(|m| m.name == "then");
+                        if class.method("then").is_none() && !generic {
+                            let name = crate::classval::short_class_name(&self.classes[idx].name)
+                                .to_string();
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!(
+                                    "class `{name}` does not implement interface `PromiseLike`"
+                                ),
+                                i.span,
+                            );
+                        }
+                        continue;
+                    }
                     Some(Binding::Interface(k)) if self.ifaces[k].type_params.is_empty() => {
                         self.ifaces[k].ty
                     }
@@ -756,17 +986,39 @@ impl Checker<'_> {
                         }
                         ty
                     }
+                    // Another object type: an alias, `Partial<T>`.
                     _ => {
-                        self.error(
-                            codes::NOT_A_CLASS,
-                            format!("`{}` is not an interface", i.name),
-                            i.span,
-                        );
-                        continue;
+                        let named = if args.is_empty() {
+                            ast::TypeExpr::Named(i.clone())
+                        } else {
+                            ast::TypeExpr::Generic {
+                                name: i.clone(),
+                                args: args.clone(),
+                                span: i.span,
+                            }
+                        };
+                        let ty = self.with_type_env(&env, |this| this.resolve_type(&named));
+                        if ty == Ty::Error {
+                            continue;
+                        }
+                        ty
                     }
                 };
-                let members = self.members_of(ty).unwrap_or_default();
-                if let Some(reason) = self.class_mismatch(idx, &members) {
+                let members = self.members_of(ty);
+                let members = members.or_else(|| self.class_members(ty).map(std::rc::Rc::new));
+                let Some(members) = members else {
+                    self.error(
+                        codes::NOT_A_CLASS,
+                        format!("`{}` is not an interface", i.name),
+                        i.span,
+                    );
+                    continue;
+                };
+                // (Its optional properties may be left out.)
+                let saved = std::mem::replace(&mut self.absent_ok, true);
+                let mismatch = self.class_mismatch(idx, &members);
+                self.absent_ok = saved;
+                if let Some(reason) = mismatch {
                     self.diags.push(
                         Diagnostic::error(
                             codes::TYPE_MISMATCH,

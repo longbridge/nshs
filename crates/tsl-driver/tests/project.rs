@@ -19,7 +19,7 @@ fn tree(name: &str, files: &[(&str, &str)]) -> String {
 fn check(dir: &str, main: &str, project: &Project) -> Vec<String> {
     let path = format!("{dir}/main.ts");
     let mut sources = SourceMap::new();
-    let file = sources.add(path, main);
+    let file = sources.add(path, main.to_owned());
     let diags =
         tsl_driver::check_project(&mut sources, file, &tsl_driver::builtin_hosts(), project);
     diags.iter().map(|d| d.message.clone()).collect()

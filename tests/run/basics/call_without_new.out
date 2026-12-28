@@ -1,0 +1,9 @@
+console.log: a Error true
+console.log: b TypeError true false
+console.log: c RangeError true
+console.log: plain SyntaxError: s ReferenceError: r EvalError: ev URIError: u
+console.log: plain true
+console.log: string true
+console.log: 3 [ 0, 0, 0 ] [ 'x', 'x' ] [ 1, 2, 3 ]
+console.log: [ 0, 1, 4, 9 ]
+console.log: [ 0, 1, 2 ] [ 0, 1, 2 ] [ 0, 1, 2 ]

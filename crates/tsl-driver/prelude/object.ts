@@ -1,6 +1,12 @@
 // The `Object` functions (S5, C7f, design doc 11.14 D4).
 
-import { define as __objectDefine, ownKeys as __ownKeys } from "native:object";
+import {
+  classNames as __classNames,
+  define as __objectDefine,
+  hasOwn as __hasOwn,
+  symbolNames as __symbolNames,
+} from "native:object";
+import { fieldNames as __fieldNames } from "reflect";
 
 /**
  * `{ ...src }` for a value of a type without known properties (`object`,
@@ -14,7 +20,12 @@ function __spreadInto(target: any, src: unknown, skip: string[]): void {
     return;
   }
   const from: any = src;
-  for (const key of __ownKeys(src)) {
+  for (const key of __fieldNames(src)) {
+    if (!skip.includes(key)) {
+      target[key] = from[key];
+    }
+  }
+  for (const key of __symbolNames(src)) {
     if (!skip.includes(key)) {
       target[key] = from[key];
     }
@@ -50,43 +61,298 @@ type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
  * area (design doc 11.17).
  */
 interface __HasOwnProperty {
-  call(o: unknown, key: string | number): boolean;
-  apply(o: unknown, args: [string | number]): boolean;
+  call(o: unknown, key: string | number | symbol): boolean;
+  apply(o: unknown, args: [string | number | symbol]): boolean;
 }
 
-/** `Object.prototype`: only `hasOwnProperty` (see the differences document). */
+/** `Object.prototype.toString`, used through `call`. */
+interface __ObjectToString {
+  call(o: unknown): string;
+}
+
+/** `Object.prototype.isPrototypeOf`, used through `call`. */
+interface __IsPrototypeOf {
+  call(prototype: any, o: any): boolean;
+}
+
+/** `Object.prototype.valueOf`, used through `call`. */
+interface __ObjectValueOf {
+  call(o: any): any;
+}
+
+/**
+ * `Object.prototype`: these methods only (see the differences document).
+ */
 interface __ObjectPrototype {
   readonly hasOwnProperty: __HasOwnProperty;
+  readonly propertyIsEnumerable: __HasOwnProperty;
+  readonly isPrototypeOf: __IsPrototypeOf;
+  readonly valueOf: __ObjectValueOf;
+  readonly toString: __ObjectToString;
 }
 
-function __hasOwnProperty(o: unknown, key: string | number): boolean {
+/**
+ * A class as `x.constructor` gives it, with its prototype: one object per
+ * class (`__classAt`), so that both can be compared.
+ */
+class __ClassObject {
+  readonly prototype: object;
+
+  constructor(
+    readonly name: string,
+    readonly base: __ClassObject | null,
+  ) {
+    this.prototype = base === null ? Object.prototype : new __Prototype(this);
+  }
+}
+
+/** The prototype of the instances of a class. */
+class __Prototype {
+  constructor(readonly of: __ClassObject) {}
+}
+
+/** The classes asked for, by the names in the program. */
+const __classObjects: Record<string, __ClassObject> = {};
+
+/**
+ * The class called `names[from]`, followed by its base classes. Those of the
+ * prelude only (`__TypedArray` ...) are not seen by programs.
+ */
+function __classAt(names: string[], from: number): __ClassObject {
+  const key = names[from];
+  const known = __classObjects[key];
+  if (known !== undefined) {
+    return known;
+  }
+  const last = key.slice(key.lastIndexOf(".") + 1);
+  const hidden = last === "__ArrayBufferView" || last === "__AnyPromise";
+  const base = from + 1 < names.length ? __classAt(names, from + 1) : null;
+  if (hidden && base !== null) {
+    return base;
+  }
+  const name = last === "__bigint" ? "BigInt"
+    : last === "__symbol" ? "Symbol"
+    : last === "__TypedArray" ? "TypedArray"
+    : last;
+  if (name !== last) {
+    return (__classObjects[name] ??= new __ClassObject(name, base));
+  }
+  const made = new __ClassObject(name, base);
+  __classObjects[key] = made;
+  return made;
+}
+
+/** The class called `names[0]` (`names`: it and its base classes). */
+function __classNamed(names: string[]): __ClassObject {
+  return __classAt(names, 0);
+}
+
+/** `o.constructor`. */
+function __constructorOf(o: unknown): __ClassObject {
+  if (o instanceof __Prototype) {
+    return o.of;
+  }
+  if (o === null || o === undefined) {
+    throw new TypeError(`Cannot read properties of ${o} (reading 'constructor')`);
+  }
+  return __classNamed(o === Object.prototype ? ["Object"] : __classNames(o));
+}
+
+/** `o.constructor` of an `any` value, which may have such a property. */
+function __anyConstructor(o: any): any {
+  const key: string = "constructor";
+  return o !== null && o !== undefined && __hasOwn(o, key) ? o[key] : __constructorOf(o);
+}
+
+/** Whether `value` is the class `object`, or `itself` (the class's value). */
+function __isClass(value: unknown, object: __ClassObject, itself: unknown): boolean {
+  return value === object || value === itself;
+}
+
+/** The built-in classes with a tag of their own, as in `[object Map]`. */
+const __TAGGED: string[] = [
+  "Array", "Function", "Error", "Boolean", "Number", "String", "Date", "RegExp",
+  "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Symbol", "BigInt",
+  "ArrayBuffer", "DataView", "Generator", "AsyncGenerator",
+];
+
+/** `Object.prototype.toString.call(o)`. */
+function __objectTag(o: unknown): string {
+  if (o === null || o === undefined) {
+    return o === null ? "[object Null]" : "[object Undefined]";
+  }
+  if (typeof o === "object") {
+    const tag: any = (o as any)[Symbol.toStringTag];
+    if (typeof tag === "string") return `[object ${tag}]`;
+  }
+  let of: __ClassObject | null = __constructorOf(o);
+  while (of !== null) {
+    if (of.base !== null && of.base.name === "TypedArray") {
+      break;
+    }
+    if (__TAGGED.includes(of.name)) {
+      break;
+    }
+    of = of.base;
+  }
+  return `[object ${of === null ? "Object" : of.name}]`;
+}
+
+/** The name of the property whose key is `sym` (`prelude/symbol.ts` sets
+ * it). */
+let __nameOfSymbol: (sym: unknown) => string = () => "";
+
+function __propertyName(key: string | number | symbol): string {
+  if (typeof key === "number") {
+    return String(key);
+  }
+  return typeof key === "string" ? key : __nameOfSymbol(key);
+}
+
+function __hasOwnProperty(o: unknown, key: string | number | symbol): boolean {
   if (o === null || o === undefined) {
     throw new TypeError("Cannot convert undefined or null to object");
   }
-  const k = typeof key === "number" ? String(key) : key;
-  return __ownKeys(o).includes(k);
+  return __hasOwn(o, __propertyName(key));
+}
+
+Object.prototype.hasOwnProperty = function (this: unknown, key: string | number | symbol): boolean {
+  return __hasOwnProperty(this, key);
+};
+Object.prototype.toString = function (this: unknown): string {
+  return String(this);
+};
+
+/** Gives `target` the getter `f`, or the setter, of the property `key` of an object literal. */
+function __putAccessor(target: any, key: any, f: any, setter: boolean): void {
+  __objectDefine(target, __propertyName(key), undefined, setter ? undefined : f, setter ? f : undefined, i32(3));
+}
+
+/** The properties programs add to `globalThis`. */
+const __globalObject: any = {};
+
+/** Sets the own properties of `source` on `target`. */
+function __assign(target: any, source: any): void {
+  for (const key of __fieldNames(source)) {
+    target[key] = source[key];
+  }
+  for (const key of __symbolNames(source)) {
+    target[key] = source[key];
+  }
 }
 
 namespace Object {
-  /** The prototype of objects: only `hasOwnProperty`, through `call` / `apply`. */
+  /** The prototype of objects: its methods through `call` / `apply`. */
   export const prototype: __ObjectPrototype = {
     hasOwnProperty: {
-      call(o: unknown, key: string | number): boolean {
+      call(o: unknown, key: string | number | symbol): boolean {
         return __hasOwnProperty(o, key);
       },
-      apply(o: unknown, args: [string | number]): boolean {
+      apply(o: unknown, args: [string | number | symbol]): boolean {
         return __hasOwnProperty(o, args[0]);
+      },
+    },
+    propertyIsEnumerable: {
+      call(o: unknown, key: string | number | symbol): boolean {
+        return __hasOwnProperty(o, key);
+      },
+      apply(o: unknown, args: [string | number | symbol]): boolean {
+        return __hasOwnProperty(o, args[0]);
+      },
+    },
+    isPrototypeOf: {
+      call(prototype: any, o: any): boolean {
+        if (o === null || (typeof o !== "object" && typeof o !== "function")) {
+          return false;
+        }
+        let of: any = Object.getPrototypeOf(o);
+        while (of !== null && of !== prototype) {
+          of = Object.getPrototypeOf(of);
+        }
+        return of !== null;
+      },
+    },
+    valueOf: {
+      call(o: any): any {
+        return o;
+      },
+    },
+    toString: {
+      call(o: unknown): string {
+        return __objectTag(o);
       },
     },
   };
 
+  /**
+   * The prototype of `o`'s class: `C.prototype` for an instance of `C`,
+   * `Object.prototype` for an object literal, of which it is `null`.
+   */
+  export function getPrototypeOf(o: any): any {
+    if (o === null || o === undefined) {
+      throw new TypeError("Cannot convert undefined or null to object");
+    }
+    if (o instanceof __Prototype) {
+      const base = o.of.base;
+      return base === null ? null : base.prototype;
+    }
+    return o === Object.prototype ? null : __constructorOf(o).prototype;
+  }
+
+  /**
+   * `target` with the properties of `source`. A function gets them as a new
+   * function value; an object itself, those it does not declare in its
+   * dynamic area (design doc 11.17).
+   */
+  export function assign<F extends (...args: never[]) => unknown, U extends object>(
+    target: F,
+    source: U,
+  ): F & U;
+  export function assign<T extends object, U extends object>(target: T, source: U): T & U;
+  export function assign<T extends object, U extends object, V extends object>(
+    target: T,
+    source1: U,
+    source2: V,
+  ): T & U & V;
+  export function assign<T extends object, U extends object, V extends object, W extends object>(
+    target: T,
+    source1: U,
+    source2: V,
+    source3: W,
+  ): T & U & V & W;
+  export function assign<
+    T extends object, U extends object, V extends object, W extends object, X extends object,
+  >(target: T, source1: U, source2: V, source3: W, source4: X): T & U & V & W & X;
+  export function assign<T, U, V = {}, W = {}, X = {}>(
+    target: T,
+    source: U,
+    more?: V,
+    third?: W,
+    last?: X,
+  ): T & U & V & W & X {
+    if (typeof target === "function") {
+      const made = { "#call": target, ...target, ...source, ...more, ...third, ...last };
+      return made as T & U & V & W & X;
+    }
+    __assign(target, source);
+    if (more !== undefined) {
+      __assign(target, more);
+    }
+    if (third !== undefined) {
+      __assign(target, third);
+    }
+    if (last !== undefined) {
+      __assign(target, last);
+    }
+    return target as T & U & V & W & X;
+  }
+
   /** The names of the own properties of `o`, in order. */
   export function keys<O>(o: O): string[] {
-    const out: string[] = [];
-    for (const k in o) {
-      out.push(k);
+    if (o === null || o === undefined) {
+      throw new TypeError("Cannot convert undefined or null to object");
     }
-    return out;
+    return __fieldNames(o);
   }
 
   /** The values of the own properties of `o`, in order. */
@@ -109,16 +375,15 @@ namespace Object {
   }
 
   /** Whether `o` has an own property named `key`. */
-  export function hasOwn<O>(o: O, key: string | number): boolean {
-    const k = typeof key === "number" ? String(key) : key;
-    return k in o;
+  export function hasOwn<O>(o: O, key: string | number | symbol): boolean {
+    return __hasOwnProperty(o, key);
   }
 
   /**
    * `SameValue`: like `===`, except that `NaN` equals itself and `0`
    * differs from `-0`.
    */
-  export function is<T>(a: T, b: T): boolean {
+  export function is(a: unknown, b: unknown): boolean {
     if (typeof a === "number" && typeof b === "number") {
       if (a === b) {
         return a !== 0 || 1 / a === 1 / b;
@@ -131,9 +396,16 @@ namespace Object {
   /** A dictionary of the `[key, value]` pairs. */
   export function fromEntries<V>(entries: [string, V][]): Record<string, V>;
   export function fromEntries<V>(entries: Map<string, V>): Record<string, V>;
-  export function fromEntries<V>(entries: [string, V][] | Map<string, V>): Record<string, V> {
+  export function fromEntries<V>(entries: Iterable<readonly [string, V]>): Record<string, V>;
+  export function fromEntries<V>(
+    entries: [string, V][] | Map<string, V> | Iterable<readonly [string, V]>,
+  ): Record<string, V> {
     const out: Record<string, V> = {};
     if (Array.isArray(entries)) {
+      for (const e of entries) {
+        out[e[0]] = e[1];
+      }
+    } else if (entries instanceof Map) {
       for (const e of entries) {
         out[e[0]] = e[1];
       }
@@ -151,12 +423,17 @@ namespace Object {
    * doc 11.17), read by name where a type without the property was given
    * to the object (`{} as T`).
    */
-  export function defineProperty<O>(o: O, key: string | number, desc: PropertyDescriptor): O {
+  export function defineProperty<O>(o: O, key: string | number | symbol, desc: PropertyDescriptor): O {
     const get = desc.get;
     const set = desc.set;
     const accessor = get !== undefined || set !== undefined;
-    const flags = (accessor ? 1 : 0) + (desc.enumerable === true ? 2 : 0);
-    __objectDefine(o, typeof key === "number" ? String(key) : key, desc.value, get, set, i32(flags));
+    const enumerable = desc.enumerable;
+    const flags = (accessor ? 1 : 0) + (enumerable === undefined ? 4 : enumerable ? 2 : 0);
+    const name = __propertyName(key);
+    if (!__objectDefine(o, name, desc.value, get, set, i32(flags))) {
+      const record: any = o;
+      record[name] = desc.value;
+    }
     return o;
   }
 
@@ -184,5 +461,13 @@ namespace Object {
   /** Returns `o`; objects stay extensible. */
   export function preventExtensions<O>(o: O): O {
     return o;
+  }
+}
+
+/** `Object.setPrototypeOf(this, C.prototype)` in the constructor of `C`:
+ *  `same` when the object is one of `C` itself, which keeps what it has. */
+function __keepsPrototype(same: boolean): void {
+  if (!same) {
+    throw new TypeError("the prototype of an object cannot change: use `new.target.prototype`");
   }
 }

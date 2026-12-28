@@ -34,3 +34,28 @@ fn registered_global_module() {
     .unwrap();
     assert_eq!(*out.borrow(), ["1 2", "one", "two"]);
 }
+
+/// A module registered under a built-in standard module's name takes its
+/// place; one registered twice is refused.
+#[test]
+fn a_registered_module_replaces_a_builtin_one() {
+    let mut vm = ts_lite::Vm::new();
+    vm.register_ts_module("console", "export default console;\n")
+        .unwrap();
+    vm.register_ts_module("mine", "export const n = 1;")
+        .unwrap();
+    assert!(vm
+        .register_ts_module("mine", "export const n = 2;")
+        .is_err());
+    vm.load(
+        "main.ts",
+        r#"
+import logger from "console";
+import { n } from "mine";
+export function same(): boolean { return logger === console && n === 1; }
+"#,
+    )
+    .unwrap();
+    let same = vm.get_func::<(), bool>("same").unwrap();
+    assert!(same.call(&mut vm, ()).unwrap());
+}

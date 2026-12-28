@@ -1,7 +1,8 @@
 //! Helpers for `any`: members, elements and calls by name.
 
 use tsl_bytecode::Program;
-use tsl_diagnostics::names::{MemberName, CALL_MEMBER};
+use tsl_diagnostics::names::{MemberName, CALL_MEMBER, NEW_MEMBER};
+use tsl_mir::items::Name;
 use tsl_runtime::{
     aux_of, is_nullish,
     native::{pending, VmCtx},
@@ -9,7 +10,11 @@ use tsl_runtime::{
 };
 
 use super::{calls::call_func, env, raise, safepoint};
-use crate::{errors::no_itable, value::is_closure_type};
+use crate::{
+    dynamic::{property_key, PropertyKey},
+    errors::no_itable,
+    value::is_closure_type,
+};
 
 pub(super) unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32, ic: u32) -> u64 {
     unsafe {
@@ -64,6 +69,20 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             rest.extend_from_slice(&args[2..]);
             return dyn_call(ctx, Some(&method), &rest);
         }
+        // `f(...args)`, `o.name(...args)`: see `tsl_mir::DYN_SPREAD_NAME`.
+        if let (Some(tsl_mir::DYN_SPREAD_NAME), [callee, method, fixed @ .., last]) = (name, args) {
+            let method = (!is_nullish(*method)).then(|| tsl_runtime::str_ref(*method).into_owned());
+            let mut all = vec![*callee];
+            all.extend_from_slice(fixed);
+            match crate::dynamic::array_items(env(ctx).heap, *last) {
+                Ok(items) => all.extend(items),
+                Err(err) => {
+                    raise(ctx, err);
+                    return 0;
+                }
+            }
+            return dyn_call(ctx, method.as_deref(), &all);
+        }
         if name == Some(tsl_mir::DYN_GET_NAME) && args.len() == 2 {
             return dyn_prop(ctx, args[0], args[1]);
         }
@@ -83,11 +102,8 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         let mut callee = callee;
         let mut kind = kind;
         // (Most calls: a method the class has.)
-        let own_method = name.and_then(|n| {
-            let class = prog.class_of_type(type_id_of_object(kind)?, e.vm.first_class)?;
-            let (_, slot) = class.methods.iter().find(|m| m.0 == n)?;
-            Some(class.vtable[*slot as usize])
-        });
+        let own_method =
+            name.and_then(|n| prog.method_of_type(type_id_of_object(kind)?, e.vm.first_class, n));
         if let (Some(n), ValueKind::Object(_) | ValueKind::Array, None) = (name, kind, own_method) {
             if !e.heap.is_dyn(callee) && !class_has_member(prog, e.vm.first_class, kind, n) {
                 if let Some(f) = crate::dynamic::ext_data(e.heap, callee, n) {
@@ -132,9 +148,11 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         let class = type_id_of_object(kind).and_then(|t| prog.class_of_type(t, e.vm.first_class));
         let func = match (name, class, kind) {
             _ if own_method.is_some() => own_method.expect("a method"),
-            (Some(n), Some(class), _) => {
-                match class.methods.iter().find(|m| m.0 == n) {
-                    Some((_, slot)) => class.vtable[*slot as usize],
+            (Some(n), Some(class), _)
+                if n != NEW_MEMBER || class.methods.iter().any(|m| m.0 == n) =>
+            {
+                match prog.method_of_type(type_id_of(callee), e.vm.first_class, n) {
+                    Some(method) => method,
                     None => {
                         // Also check closure-valued fields (e.g. object literal
                         // methods `n#fn` or function fields `n`).
@@ -208,6 +226,12 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                     }
                 }
             }
+            (Some(NEW_MEMBER), _, k) => {
+                return type_error(
+                    ctx,
+                    format!("{} is not a constructor", crate::dynamic::describe(k)),
+                )
+            }
             (Some(n), _, k @ (ValueKind::Null | ValueKind::Undefined)) => {
                 return type_error(
                     ctx,
@@ -224,6 +248,13 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 )
             }
             (None, _, ValueKind::Object(t)) if is_closure_type(e.vm.closure_range, t) => {
+                // (The function an adapter stands for: called as it is, not
+                // with arguments of the types it was once used with.)
+                let own = e.heap.function_of(callee);
+                if matches!(e.heap.kind_of(own), ValueKind::Object(t) if is_closure_type(e.vm.closure_range, t))
+                {
+                    callee = own;
+                }
                 aux_of(callee)
             }
             (None, _, k) => {
@@ -233,7 +264,8 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 )
             }
         };
-        let sig = &prog.funcs[func as usize].dyn_sig;
+        let func = prog.dyn_sigs[func as usize].entry.unwrap_or(func);
+        let sig = &prog.dyn_sigs[func as usize];
         let call_args = if orig_name == Some("toJSON") && sig.params.len() == 1 && args.len() == 2 {
             &args[..1]
         } else {
@@ -294,7 +326,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                         ctx,
                         format!(
                             "`{}` cannot be called by reflection (parameter type)",
-                            prog.funcs[func as usize].name
+                            prog.infos[func as usize].name
                         ),
                     )
                 }
@@ -348,45 +380,26 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
     unsafe {
         let e = env(ctx);
         let prog: &Program = &e.vm.prog;
-        if e.heap.kind_of(key) != ValueKind::Str {
-            return match crate::dynamic::dyn_index(e.heap, prog, e.vm.first_class, obj, key) {
-                Ok(v) => v,
-                Err(err) => {
-                    raise(ctx, err);
-                    0
-                }
-            };
-        }
-        let name = tsl_runtime::str_ref(key);
-        let field =
-            crate::dynamic::dyn_get_field(e.heap, prog, e.vm.first_class, obj, &name, u32::MAX);
-        if let Some(v) = field {
-            return v;
-        }
-        let name = name.into_owned();
-        // An array index written as a string (`for (const k in xs) xs[k]`).
-        if e.heap.kind_of(obj) == ValueKind::Array {
-            if let Ok(i) = name.parse::<u32>() {
-                if i.to_string() == name {
-                    let index = e
-                        .heap
-                        .alloc_prim(tsl_runtime::PRIM_F64, f64::from(i).to_bits());
-                    return match crate::dynamic::dyn_index(
-                        e.heap,
-                        prog,
-                        e.vm.first_class,
-                        obj,
-                        index,
-                    ) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            raise(ctx, err);
-                            0
-                        }
-                    };
-                }
+        if e.heap.kind_of(key) == ValueKind::Str {
+            let name = tsl_runtime::str_ref(key);
+            let first_class = e.vm.first_class;
+            let field =
+                crate::dynamic::dyn_get_field(e.heap, prog, first_class, obj, &name, u32::MAX);
+            if let Some(v) = field {
+                return v;
             }
         }
+        let name = match property_key(e.heap, key) {
+            PropertyKey::Index(i) => match crate::dynamic::dyn_element(e.heap, obj, i) {
+                Some(Ok(v)) => return v,
+                Some(Err(err)) => {
+                    raise(ctx, err);
+                    return 0;
+                }
+                None => i.to_string(),
+            },
+            PropertyKey::Name(name) => name,
+        };
         dyn_prop_named(ctx, obj, &name)
     }
 }
@@ -404,7 +417,7 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
         let class = type_id_of_object(kind).and_then(|t| prog.class_of_type(t, e.vm.first_class));
         if let Some(class) = class.filter(|_| !e.heap.is_dyn(obj)) {
             if !class.fields.iter().any(|f| f.0 == name) {
-                let getter = |m: &&(String, u32)| m.0.getter_of() == Some(name);
+                let getter = |m: &&(Name, u32)| m.0.getter_of() == Some(name);
                 if let Some(m) = class.methods.iter().find(getter) {
                     return dyn_call(ctx, Some(&m.0), &[obj]);
                 }
@@ -457,18 +470,22 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
 unsafe fn dyn_assign(ctx: *mut VmCtx, obj: u64, key: u64, value: u64) -> u64 {
     unsafe {
         let e = env(ctx);
-        if e.heap.kind_of(key) != ValueKind::Str {
-            raise(
-                ctx,
-                RuntimeError::new(
-                    ErrorKind::TypeError,
-                    "elements cannot be set through `any` (yet)",
-                ),
-            );
-            return 0;
+        let prog: &Program = &e.vm.prog;
+        let is_array = e.heap.kind_of(obj) == ValueKind::Array;
+        let done = match property_key(e.heap, key) {
+            PropertyKey::Index(i) if is_array => {
+                crate::dynamic::dyn_set_element(e.heap, prog, e.vm.first_class, obj, i, value)
+            }
+            PropertyKey::Index(i) => return dyn_assign_named(ctx, obj, &i.to_string(), value),
+            PropertyKey::Name(name) => return dyn_assign_named(ctx, obj, &name, value),
+        };
+        match done {
+            Ok(()) => value,
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
         }
-        let name = tsl_runtime::str_ref(key).into_owned();
-        dyn_assign_named(ctx, obj, &name, value)
     }
 }
 
@@ -477,7 +494,7 @@ unsafe fn dyn_assign(ctx: *mut VmCtx, obj: u64, key: u64, value: u64) -> u64 {
 /// # Safety
 ///
 /// As for [`dyn_call`].
-unsafe fn dyn_assign_named(ctx: *mut VmCtx, obj: u64, name: &str, value: u64) -> u64 {
+pub(crate) unsafe fn dyn_assign_named(ctx: *mut VmCtx, obj: u64, name: &str, value: u64) -> u64 {
     unsafe {
         let e = env(ctx);
         let prog: &Program = &e.vm.prog;
@@ -765,7 +782,7 @@ pub(super) unsafe extern "C" fn dyn_call_h(
     unsafe {
         let args = std::slice::from_raw_parts(args, n as usize);
         let prog: &Program = &env(ctx).vm.prog;
-        let name = (name != u32::MAX).then(|| prog.strings[name as usize].as_str());
+        let name = (name != u32::MAX).then(|| &prog.strings[name as usize]);
         dyn_call(ctx, name, args)
     }
 }

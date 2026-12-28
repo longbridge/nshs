@@ -64,7 +64,10 @@ impl Timings {
         // By declaration place: the copies and their instructions.
         let mut places: std::collections::HashMap<(u32, u32), (usize, usize)> = Default::default();
         for f in &mir.funcs {
-            let e = places.entry((f.source.file, f.source.line)).or_default();
+            let at = f.source.position(&mir.positions);
+            let e = places
+                .entry(at.map_or((0, 0), |p| (p.file, p.line)))
+                .or_default();
             e.0 += 1;
             e.1 += f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
         }
@@ -86,12 +89,11 @@ impl Timings {
             .filter(|_| when == "lowered")
         {
             let at = |f: &tsl_mir::Function| {
-                let name = mir
-                    .source_files
-                    .get(f.source.file as usize)
-                    .map_or("?", |s| s.as_str());
+                let at = f.source.position(&mir.positions);
+                let name = at.and_then(|p| mir.source_files.get(p.file as usize));
+                let name = name.map_or("?", |s| s.as_str());
                 let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-                format!("{name}:{}", f.source.line)
+                format!("{name}:{}", at.map_or(0, |p| p.line))
             };
             let targets: std::collections::HashSet<u32> = (0..mir.funcs.len() as u32)
                 .filter(|&i| at(&mir.funcs[i as usize]) == want)

@@ -1,0 +1,26 @@
+console.log: 3
+console.log: { Symbol(kk): 3 }
+console.log: [] true
+console.log: m reg m true true true
+console.log: { a: 1, Symbol(tag): 2, Symbol(app.x): 3, Symbol(Symbol.iterator): 4 } 2 3
+console.log: [ 0, 10, 20 ] 6 true
+console.log: a
+console.log: {"a":1} [ 'a' ] [ 1 ]
+console.log: 20 2
+console.log: false gone
+console.log: [ 1, 5, true, [ 'x' ] ] [ 1, 5, true, [ 'x' ] ]
+console.log: t x
+console.log: tag Symbol(tag) Symbol(app.x)
+console.log: 1
+console.log: m symbol
+console.log: [ [ 'z', 2 ] ] { '@@x': 1 }
+console.log: m 2 3 3
+console.log: reg t2
+console.log: t2
+console.log: reg
+console.log: 1 2 true 2
+console.log: q 1 [ 'a' ]
+console.log: undefined
+console.log: s n 2
+console.log: 2 { Symbol(a): 2 }
+console.log: 1

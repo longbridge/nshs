@@ -95,6 +95,7 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: info.type_args.clone(),
         });
+        self.same_receiver(spec, id);
         self.rest_arity.insert(spec, n);
         self.rest_specs.insert((id, n), Some(spec));
         // `id`'s body has been checked already: drop the diagnostics of

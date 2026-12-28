@@ -1,0 +1,7 @@
+console.log: 4 9
+console.log: s3
+console.log: 5 fast true
+console.log: 6 slow circle {"kind":"circle","r":2}
+console.log: [ 'a', 'b', 'c' ] { x: 3 } 2
+console.log: 3 4
+console.log: 2 bad

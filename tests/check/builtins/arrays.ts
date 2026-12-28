@@ -10,4 +10,3 @@ const k = 1;
 print("" + xs[k]);
 for (const c of 5) {
 }
-let v: void[] = [];

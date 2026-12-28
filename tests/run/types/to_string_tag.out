@@ -1,0 +1,3 @@
+console.log: [object Tee] [object Tee] [object Tee] [object Tee] [object Tee]
+console.log: Error: m [object Failure]
+console.log: [object Array] [object Null] [object Undefined] [object Map] [object Function] [object Object] [object String] [object Number]

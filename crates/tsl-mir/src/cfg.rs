@@ -11,24 +11,51 @@ use tsl_diagnostics::map::HashMap;
 
 use crate::{par, Block, BlockId, Const, Function, Inst, Program, SourceLoc, Terminator, Var};
 
-/// The predecessors of every block, each listed once. With
-/// `handlers`, a handler block is also entered from every block it guards
-/// (otherwise it looks unreachable, and so dominated by any block).
-pub(crate) fn preds(f: &Function, handlers: bool) -> Vec<Vec<usize>> {
-    let mut preds = vec![Vec::new(); f.blocks.len()];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for t in b.term.successors() {
-            if !preds[t].contains(&bi) {
-                preds[t].push(bi);
+/// By block, those that go to it, each once ([`preds`]).
+pub(crate) struct Preds {
+    /// Where those of each block start in `list`.
+    starts: Vec<u32>,
+    list: Vec<usize>,
+}
+
+impl std::ops::Index<usize> for Preds {
+    type Output = [usize];
+
+    fn index(&self, block: usize) -> &[usize] {
+        &self.list[self.starts[block] as usize..self.starts[block + 1] as usize]
+    }
+}
+
+/// The predecessors of every block. With `handlers`, a handler block is also
+/// entered from every block it guards (otherwise it looks unreachable, and
+/// so dominated by any block).
+pub(crate) fn preds(f: &Function, handlers: bool) -> Preds {
+    let targets = |b: &crate::Block| {
+        let mut to: [Option<usize>; 3] = [None; 3];
+        let handler = (b.handler.filter(|_| handlers)).map(|(h, _)| h.0 as usize);
+        for t in b.term.successors().chain(handler) {
+            if !to.contains(&Some(t)) {
+                *(to.iter_mut().find(|t| t.is_none())).expect("at most three targets") = Some(t);
             }
         }
-        if let (true, Some((h, _))) = (handlers, b.handler) {
-            if !preds[h.0 as usize].contains(&bi) {
-                preds[h.0 as usize].push(bi);
-            }
+        to.into_iter().flatten()
+    };
+    // (The start of the next block's, until the list is filled.)
+    let mut starts = vec![0u32; f.blocks.len() + 2];
+    for t in f.blocks.iter().flat_map(targets) {
+        starts[t + 2] += 1;
+    }
+    for i in 2..starts.len() {
+        starts[i] += starts[i - 1];
+    }
+    let mut list = vec![0; starts[starts.len() - 1] as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for t in targets(b) {
+            list[starts[t + 1] as usize] = bi;
+            starts[t + 1] += 1;
         }
     }
-    preds
+    Preds { starts, list }
 }
 
 /// Whether a jump of `f`, or the way to a handler, goes to an earlier block
@@ -41,7 +68,7 @@ pub(crate) fn goes_back(f: &Function) -> bool {
 }
 
 /// Block dominator sets (dense bitsets over `0..n`) of reachable blocks.
-pub(crate) fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
+pub(crate) fn dominators(n: usize, preds: &Preds) -> Vec<Vec<u64>> {
     let words = n.div_ceil(64).max(1);
     let mut all_ones = vec![u64::MAX; words];
     let rem = n % 64;

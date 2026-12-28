@@ -24,12 +24,6 @@ error[TSL2010]: type `string` has no method `nope`
   |
   = note: only the language built-ins are available; the standard library is planned for the next stage
 
-error[TSL2010]: type `number` has no method `toPrecision`
- --> strings_std.ts:5:15
-  |
-5 | const e = (1).toPrecision(2);
-  |               ^^^^^^^^^^^
-
 error[TSL2003]: cannot find function `console.nope` in this scope
  --> strings_std.ts:6:1
   |

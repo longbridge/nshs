@@ -4,6 +4,7 @@ fn test_heap() -> (Heap, TypeId, TypeId) {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 0,
+        burst_heap: 0,
         incremental: true,
         memory_limit: 0,
         verify: false,
@@ -111,6 +112,7 @@ fn threshold_follows_gc_percent() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 1024,
+        burst_heap: 0,
         incremental: true,
         memory_limit: 0,
         verify: false,
@@ -174,6 +176,7 @@ fn finalizers_run_for_unreachable_objects_and_on_drop() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 0,
+        burst_heap: 0,
         incremental: true,
         memory_limit: 0,
         verify: false,
@@ -198,6 +201,7 @@ fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 1 << 20,
+        burst_heap: 0,
         incremental: true,
         memory_limit: 0,
         verify: false,
@@ -253,6 +257,7 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 256 << 10,
+        burst_heap: 0,
         incremental: true,
         memory_limit: 0,
         verify: false,
@@ -320,6 +325,7 @@ fn sticky_mark_minor_gc_and_remembered_set() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 4096,
+        burst_heap: 0,
         incremental: true,
         memory_limit: 0,
         verify: false,
@@ -359,29 +365,91 @@ fn sticky_mark_minor_gc_and_remembered_set() {
 }
 
 #[test]
-fn inner_os_page_alignment_preserves_neighbors() {
-    // 4 KiB OS pages: 8 KiB GC page is already aligned.
-    assert_eq!(
-        crate::align_inner_page_range(0x10_2000, 8192, 4096),
-        Some((0x10_2000, 8192))
+fn trimming_gives_back_what_no_object_uses() {
+    let mut heap = Heap::new(Config::default());
+    let leaf = heap.register_type(Trace::Leaf);
+    let kept = heap.alloc(leaf, 16, 7);
+    for i in 0..100 {
+        heap.alloc(leaf, 100 << 10, i);
+    }
+    heap.alloc(leaf, 3 << 20, 1);
+    let roots = |m: &mut Marker<'_>| unsafe { m.mark(raw(kept)) };
+    heap.collect(roots);
+    heap.trim();
+    assert_eq!(heap.stats().arenas, 1);
+    // (All but the header and the page of the object.)
+    let free = heap.arenas[0].scavenged_pages.count_ones();
+    assert_eq!(free as usize, PAGES_PER_ARENA - 2);
+    // The memory is used again.
+    for i in 0..100 {
+        let obj = heap.alloc(leaf, 100 << 10, i);
+        unsafe {
+            obj.as_ptr().cast::<u8>().add(99 << 10).write(1);
+            assert_eq!(obj.as_ptr().read().aux, i);
+        }
+    }
+    unsafe { assert_eq!(kept.as_ptr().read().aux, 7) };
+    heap.collect(roots);
+    heap.trim();
+    assert_eq!(heap.stats().arenas, 1);
+}
+
+#[test]
+fn types_registered_together_are_traced_by_their_layouts() {
+    let (mut heap, leaf, node) = test_heap();
+    for _ in 0..2 {
+        let first = heap
+            .register_types([&[][..], &[8, 24], &[16]], &[1, 0, 2, 1])
+            .0;
+        assert_eq!((first, heap.n_types()), (2, 6));
+        let is_leaf = |t| heap.is_leaf(TypeId(first + t));
+        assert_eq!([0, 1, 2, 3].map(is_leaf), [false, true, false, false]);
+        // One child per slot: those the layout names are kept.
+        let kept = |heap: &mut Heap, t: u32| {
+            let obj = heap.alloc(TypeId(first + t), 32, 0);
+            for slot in 1..4 {
+                let child = heap.alloc(leaf, 32, 0);
+                set_field(obj, slot * 8, raw(child));
+            }
+            // SAFETY: the object is live.
+            heap.collect(|m| unsafe { m.mark(raw(obj)) });
+            heap.stats().bytes_in_use / 32 - 1
+        };
+        assert_eq!([0, 1, 2, 3].map(|t| kept(&mut heap, t)), [2, 0, 1, 2]);
+        heap.collect(|_| {});
+        heap.forget_types(2);
+        assert_eq!(heap.n_types(), 2);
+    }
+    assert!(!heap.is_leaf(node));
+}
+
+/// A small first heap grows while the program fills it again at once, and is
+/// small again after a pause.
+#[test]
+fn the_first_heap_grows_in_a_burst() {
+    let config = Config {
+        min_heap: 256 << 10,
+        ..Config::default()
+    };
+    let mut heap = Heap::new(config);
+    let leaf = heap.register_type(Trace::Leaf);
+    let fill = |heap: &mut Heap| {
+        while !heap.should_collect() {
+            heap.alloc(leaf, 1024, 0);
+        }
+        let used = heap.stats().bytes_in_use;
+        heap.collect(|_| {});
+        used
+    };
+    let sizes: Vec<usize> = (0..8).map(|_| fill(&mut heap)).collect();
+    assert!(sizes[0] < 512 << 10, "{sizes:?}");
+    // (A slow machine may pause in between.)
+    assert!(sizes.iter().any(|s| *s > 512 << 10), "{sizes:?}");
+    assert!(
+        sizes.iter().all(|s| *s < config.burst_heap * 2),
+        "{sizes:?}"
     );
-    // 16 KiB OS pages (Apple Silicon): a single 8 KiB GC page fits no whole OS
-    // page.
-    assert_eq!(crate::align_inner_page_range(0x10_0000, 8192, 16384), None);
-    assert_eq!(crate::align_inner_page_range(0x10_2000, 8192, 16384), None);
-    // 16 KiB OS pages: two 8 KiB GC pages starting at an odd 8 KiB boundary
-    // straddle one boundary and still contain no complete 16 KiB OS page.
-    assert_eq!(crate::align_inner_page_range(0x10_2000, 16384, 16384), None);
-    // 16 KiB OS pages: three 8 KiB GC pages from an odd 8 KiB boundary contain
-    // [0x10_4000, 0x10_8000).
-    assert_eq!(
-        crate::align_inner_page_range(0x10_2000, 24576, 16384),
-        Some((0x10_4000, 16384))
-    );
-    // 64 KiB OS pages (ARM64 Linux): 128 KiB run starting at +8 KiB yields one
-    // inner 64 KiB page.
-    assert_eq!(
-        crate::align_inner_page_range(0x10_2000, 131072, 65536),
-        Some((0x11_0000, 65536))
-    );
+    std::thread::sleep(BURST_INTERVAL * 2);
+    fill(&mut heap);
+    assert!(fill(&mut heap) < 1 << 20);
 }

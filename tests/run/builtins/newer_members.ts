@@ -1,0 +1,20 @@
+export {};
+const src = ["at","concat","copyWithin","entries","every","fill","filter","find","findIndex","findLast","findLastIndex","flat","flatMap","forEach","includes","indexOf","join","keys","lastIndexOf","map","pop","push","reduce","reduceRight","reverse","shift","slice","some","sort","splice","toReversed","toSorted","toSpliced","unshift","values","with"];
+console.log(src.length);
+const a = [3, 1, 2];
+console.log(a.at(-1), a.concat([4], 5), a.copyWithin(0, 1), [...a.entries()], a.every((x) => x > 0), a.findLast((x) => x < 3), a.findLastIndex((x) => x < 3));
+console.log([[1, 2], [3]].flat(), a.flatMap((x) => [x, x]), a.lastIndexOf(2), a.reduceRight((s, x) => s + x), a.toReversed(), a.toSorted(), a.toSpliced(0, 1, 9, 8), a.with(0, 7));
+const s = "héllo wörld";
+console.log(s.at(-1), s.codePointAt(1), s.normalize("NFD").length, s.padStart(13, "*"), s.padEnd(13, "-"), s.replaceAll("l", "L"), s.matchAll(/l/g).next().value?.index, s.search(/w/), s.localeCompare("z"), s.trimEnd(), s.isWellFormed(), s.toUpperCase(), s.substring(1, 3), s.substr(1, 2));
+console.log(Object.entries({ a: 1 }), Object.fromEntries([["a", 1]]), Object.keys({ b: 1 }), Object.freeze({ a: 1 }), Object.groupBy([1, 2, 3], (x) => (x % 2 ? "odd" : "even")), Map.groupBy([1, 2], (x) => x % 2).size);
+console.log(Number.parseFloat("1.5"), Number.isInteger(2), (255).toString(16), (1.005).toFixed(2), (1234.5).toPrecision(3), (12).toExponential(2), Number.EPSILON > 0, Math.hypot(3, 4), Math.clz32(1), Math.fround(1.1), Math.imul(3, 4), Math.log1p(0), Math.cbrt(27), Math.trunc(-1.5), Math.sign(-3));
+const m = new Set([1, 2, 3]); console.log(m.union(new Set([4])).size, m.intersection(new Set([1])).size, m.difference(new Set([1])).size, m.isSubsetOf(new Set([1, 2, 3, 4])), m.symmetricDifference(new Set([1, 9])).size);
+console.log(JSON.stringify({ a: 1, d: new Date(0) }, null, 1), [1, 2, 3].map(String), ["1", "2"].map(Number), ["a", "", "b"].filter(Boolean));
+console.log(encodeURIComponent("a b&"), decodeURIComponent("%20"), encodeURI("a b"), isNaN(NaN), parseInt("12px"), parseInt("ff", 16));
+const it = [1, 2, 3, 4].values(); console.log(it.map((x) => x * 2).filter((x) => x > 2).take(2).toArray());
+console.log(Promise.withResolvers<number>().promise instanceof Promise, await Promise.allSettled([Promise.resolve(1), Promise.reject(new Error("e"))]).then((r) => r.length), await Promise.any([Promise.resolve(3)]), await Promise.race([Promise.resolve(4)]));
+class A { static #n = 1; static get n() { return A.#n; } #p = 2; has(o: object) { return o instanceof A; } static { this.#n = 5; } } console.log(A.n, new A().has(new A()));
+label: for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { if (j === 1) continue label; if (i === 2) break label; }
+const w = new WeakMap<object, number>(); const key = {}; w.set(key, 1); console.log(w.get(key));
+console.log(new Intl.NumberFormat("en-US").format(12345.6), new Date(0).toISOString(), new Date(2020, 0, 31).getMonth());
+console.log(`${1n + 2n}`, 2n ** 64n, BigInt("12"), BigInt.asUintN(8, 257n), typeof 1n);

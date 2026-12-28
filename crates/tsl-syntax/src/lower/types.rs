@@ -56,46 +56,16 @@ impl Lowerer {
                         );
                         return None;
                     };
-                    let ty = self.type_expr(&t.type_annotation)?;
+                    let mut ty = self.type_expr(&t.type_annotation)?;
                     // `f: <T>(x: T) => T` inside an interface or object type is
                     // lowered to a generic method signature so monomorphized
                     // interface dispatch handles it natively.
-                    if !p.optional {
-                        if let TypeExpr::Func {
-                            type_params,
-                            params,
-                            rest,
-                            ret,
-                            span: fspan,
-                        } = &ty
-                        {
-                            if !type_params.is_empty() {
-                                let m_params: Vec<Param> = params
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, pt)| Param {
-                                        name: Ident {
-                                            name: format!("p{i}"),
-                                            span: pt.span(),
-                                        },
-                                        ty: Some(pt.clone()),
-                                        optional: false,
-                                        default: None,
-                                        rest: *rest && i + 1 == params.len(),
-                                        pattern: None,
-                                        span: pt.span(),
-                                    })
-                                    .collect();
-                                out.push(MemberSig::Method {
-                                    name,
-                                    type_params: type_params.clone(),
-                                    params: m_params,
-                                    ret: (**ret).clone(),
-                                });
-                                let _ = fspan;
-                                continue;
-                            }
+                    if let (false, Some(method)) = (p.optional, generic_call(&mut ty)) {
+                        if let MemberSig::Method { name: of, .. } = method {
+                            *of = name;
                         }
+                        out.push(method.clone());
+                        continue;
                     }
                     out.push(MemberSig::Property {
                         name,
@@ -162,11 +132,21 @@ impl Lowerer {
                         );
                         return None;
                     };
-                    let ret = self.type_expr(&ret.type_annotation)?;
+                    let ret = self.ret_type(&params, &ret.type_annotation)?;
                     let type_params = self.type_params(m.type_parameters.as_deref())?;
+                    if m.optional && !type_params.is_empty() {
+                        let ty = self.generic_function(type_params, params, ret, m.span);
+                        out.push(MemberSig::Property {
+                            name,
+                            ty,
+                            readonly: false,
+                            optional: true,
+                        });
+                        continue;
+                    }
                     if m.optional {
-                        // `f?<T>(x?: T, ...r: U[]): R`: an optional
-                        // property of type `<T>(x?: T, ...r: U[]) => R`
+                        // `f?(x?: T, ...r: U[]): R`: an optional
+                        // property of type `(x?: T, ...r: U[]) => R`
                         // (optional parameters as in function types).
                         let rest = params.last().is_some_and(|p| p.rest);
                         let mut types = Vec::new();
@@ -194,7 +174,6 @@ impl Lowerer {
                         out.push(MemberSig::Property {
                             name,
                             ty: TypeExpr::Func {
-                                type_params,
                                 params: types,
                                 rest,
                                 ret: Box::new(ret),
@@ -213,11 +192,21 @@ impl Lowerer {
                     });
                 }
                 o::TSSignature::TSConstructSignatureDeclaration(c) => {
-                    if c.type_parameters.is_some() {
-                        self.not_implemented("generic construct signatures", c.span);
-                        return None;
-                    }
                     let params = self.params(&c.params)?;
+                    if let Some(type_params) = &c.type_parameters {
+                        let Some(ret) = &c.return_type else {
+                            self.unsupported(
+                                codes::IMPLICIT_ANY,
+                                "a construct signature needs a return type",
+                                "write the return type, e.g. `: MyClass`",
+                                c.span,
+                            );
+                            return None;
+                        };
+                        let ret = &ret.type_annotation;
+                        out.push(self.generic_ctor(type_params, params, ret, c.span)?);
+                        continue;
+                    }
                     let Some(ret) = &c.return_type else {
                         self.unsupported(
                             codes::IMPLICIT_ANY,
@@ -227,31 +216,58 @@ impl Lowerer {
                         );
                         return None;
                     };
-                    let ret = self.type_expr(&ret.type_annotation)?;
+                    let ret = self.ret_type(&params, &ret.type_annotation)?;
                     out.push(MemberSig::Ctor {
                         params,
                         ret,
                         span: self.span(c.span),
                     });
                 }
-                // In declarations the host provides values of: left out
-                // (the type then accepts fewer values, never more).
-                o::TSSignature::TSIndexSignature(_) if self.is_ambient(false) => {}
+                // (Of a string and a number or symbol index signature, the
+                // string one covers all.)
                 o::TSSignature::TSIndexSignature(sig) => {
-                    self.not_implemented("index signatures together with other members", sig.span);
-                    return None;
+                    let of_strings = !matches!(
+                        sig.parameter.type_annotation.type_annotation,
+                        o::TSType::TSNumberKeyword(_) | o::TSType::TSSymbolKeyword(_)
+                    );
+                    let ty = self.type_expr(&sig.type_annotation.type_annotation)?;
+                    let is_index = |m: &MemberSig| matches!(m, MemberSig::Index(_));
+                    match out.iter().position(is_index) {
+                        Some(i) if of_strings => out[i] = MemberSig::Index(ty),
+                        Some(_) => {}
+                        None => out.push(MemberSig::Index(ty)),
+                    }
                 }
                 o::TSSignature::TSCallSignatureDeclaration(c) => {
                     // With other members: a function with properties, whose
-                    // function is the hidden property `#call`. (Several: an
-                    // overloaded function type.)
-                    if out.iter().any(
-                        |m| matches!(m, MemberSig::Property { name, .. } if name.name == CALL_MEMBER),
-                    ) {
-                        self.not_implemented("several call signatures", c.span);
-                        return None;
+                    // function is the hidden property `#call`.
+                    let known = out.iter_mut().find_map(|m| match m {
+                        MemberSig::Property { name, ty, .. } if name.name == CALL_MEMBER => {
+                            Some(ty)
+                        }
+                        _ => None,
+                    });
+                    if let Some(first) = known {
+                        let next = self.call_signature(c)?;
+                        match first {
+                            TypeExpr::Generic { name, args, .. } if name.name == OVERLOADS_TYPE => {
+                                args.push(next);
+                            }
+                            _ => {
+                                *first = TypeExpr::Generic {
+                                    name: self.ident(OVERLOADS_TYPE, c.span),
+                                    args: vec![first.clone(), next],
+                                    span: self.span(c.span),
+                                };
+                            }
+                        }
+                        continue;
                     }
-                    let ty = self.call_signature(c)?;
+                    let mut ty = self.call_signature(c)?;
+                    if let Some(method) = generic_call(&mut ty) {
+                        out.push(method.clone());
+                        continue;
+                    }
                     out.push(MemberSig::Property {
                         name: self.ident(CALL_MEMBER, c.span),
                         ty,
@@ -369,7 +385,7 @@ impl Lowerer {
     /// Lowers a type reference `N` / `N<A>`.
     fn type_reference(&mut self, r: &o::TSTypeReference<'_>) -> Option<TypeExpr> {
         let name = match dotted_type(&r.type_name) {
-            Some(n) => self.ident(&n, r.type_name.span()),
+            Some(n) => self.reference(&n, r.type_name.span()),
             None => {
                 self.not_implemented("this type name", r.type_name.span());
                 return None;
@@ -533,18 +549,37 @@ impl Lowerer {
 
     /// Lowers `typeof x` / `typeof f<A>` in a type.
     fn type_query(&mut self, q: &o::TSTypeQuery<'_>) -> Option<TypeExpr> {
+        if let Some(of_this) = q.expr_name.as_ts_type_name().and_then(|n| self.of_this(n)) {
+            return Some(of_this);
+        }
+        if let Some(ty) = q.expr_name.as_ts_type_name().and_then(|n| self.of_outer(n)) {
+            return Some(ty);
+        }
+        if let Some(o::TSTypeName::IdentifierReference(id)) = q.expr_name.as_ts_type_name() {
+            // (It is an object of a class: see `Self::capturing_fn`.)
+            if self.locals.is_capturing_fn(id.span.start) {
+                return Some(TypeExpr::Named(self.reference(&id.name, id.span)));
+            }
+        }
         let name = match &q.expr_name {
             o::TSTypeQueryExprName::TSImportType(i) => Some(self.import_type_name(i)?.name),
             other => other.as_ts_type_name().and_then(dotted_type),
         };
         match name {
+            Some(n) if q.type_arguments.is_none() && self.param_type(&n).is_some() => {
+                self.param_type_query(&n, q.span)
+            }
             Some(n) => {
+                let name = Ident {
+                    name: self.reference(&n, q.expr_name.span()).name,
+                    span: self.span(q.span),
+                };
                 let args = self.type_args(q.type_arguments.as_deref())?;
                 if args.is_empty() {
-                    Some(TypeExpr::TypeOf(self.ident(&n, q.span)))
+                    Some(TypeExpr::TypeOf(name))
                 } else {
                     Some(TypeExpr::TypeOfGeneric {
-                        name: self.ident(&n, q.span),
+                        name,
                         args,
                         span: self.span(q.span),
                     })
@@ -555,6 +590,68 @@ impl Lowerer {
                 None
             }
         }
+    }
+
+    /// The type of `x` or `x.a.b`, `name`, `x` a variable around a local
+    /// class or generic function (see `Locals::typeof_param`).
+    fn of_outer(&self, name: &o::TSTypeName<'_>) -> Option<TypeExpr> {
+        match name {
+            o::TSTypeName::IdentifierReference(id) => {
+                let param = self.locals.typeof_param(id.span.start)?;
+                Some(TypeExpr::Named(Ident {
+                    name: param.to_string(),
+                    span: self.span(id.span),
+                }))
+            }
+            o::TSTypeName::QualifiedName(q) => {
+                let object = self.of_outer(&q.left)?;
+                Some(self.property_type(object, &q.right))
+            }
+            o::TSTypeName::ThisExpression(_) => None,
+        }
+    }
+
+    /// `object["name"]`.
+    fn property_type(&self, object: TypeExpr, name: &o::IdentifierName<'_>) -> TypeExpr {
+        let span = self.span(name.span);
+        let property = LitType::Str(name.name.to_string());
+        TypeExpr::Index {
+            object: Box::new(object),
+            index: Box::new(TypeExpr::Literal(property, span)),
+            span,
+        }
+    }
+
+    /// The type of `this` or `this.a.b`, `name`, in a class.
+    fn of_this(&self, name: &o::TSTypeName<'_>) -> Option<TypeExpr> {
+        match name {
+            o::TSTypeName::ThisExpression(_) => self.this_type.clone(),
+            o::TSTypeName::QualifiedName(q) => {
+                let object = self.of_this(&q.left)?;
+                Some(self.property_type(object, &q.right))
+            }
+            o::TSTypeName::IdentifierReference(_) => None,
+        }
+    }
+
+    /// The declared type of the parameter the dotted name `path` starts with,
+    /// in a signature it is one of.
+    fn param_type(&self, path: &str) -> Option<&TypeExpr> {
+        let head = path.split('.').next()?;
+        let (_, ty) = self.param_types.iter().rev().find(|(n, _)| n == head)?;
+        Some(ty)
+    }
+
+    /// `typeof p.a.b` of a parameter `p`: `T["a"]["b"]`.
+    fn param_type_query(&self, path: &str, span: oxc_span::Span) -> Option<TypeExpr> {
+        let span = self.span(span);
+        let ty = self.param_type(path)?.clone();
+        let index = |object, name: &str| TypeExpr::Index {
+            object: Box::new(object),
+            index: Box::new(TypeExpr::Literal(LitType::Str(name.into()), span)),
+            span,
+        };
+        Some(path.split('.').skip(1).fold(ty, index))
     }
 
     /// Lowers `infer T [extends C]`.
@@ -598,9 +695,9 @@ impl Lowerer {
             Some(n) => Some(Box::new(self.type_expr(n)?)),
             None => None,
         };
-        let Some(value) = &m.type_annotation else {
-            self.not_implemented("mapped types without a value type", m.span);
-            return None;
+        let value = match &m.type_annotation {
+            Some(value) => self.type_expr(value)?,
+            None => super::class::named("any", self.span(m.span)),
         };
         let optional = match m.optional {
             None => None,
@@ -611,20 +708,39 @@ impl Lowerer {
             param: self.ident(m.key.name.as_str(), m.key.span),
             keys: Box::new(self.type_expr(&m.constraint)?),
             as_name,
-            value: Box::new(self.type_expr(value)?),
+            value: Box::new(value),
             optional,
             span: self.span(m.span),
         })
     }
 
+    /// `new <T>(a: A): R`: a generic method `#new`.
+    fn generic_ctor(
+        &mut self,
+        type_params: &o::TSTypeParameterDeclaration<'_>,
+        params: Vec<Param>,
+        ret: &o::TSType<'_>,
+        span: oxc_span::Span,
+    ) -> Option<MemberSig> {
+        self.generic_ctors = true;
+        Some(MemberSig::Method {
+            name: self.ident(tsl_diagnostics::names::NEW_MEMBER, span),
+            type_params: self.type_params(Some(type_params))?,
+            ret: self.ret_type(&params, ret)?,
+            params,
+        })
+    }
+
     /// Lowers a constructor type `new (a: A) => R`.
     fn ctor_type(&mut self, c: &o::TSConstructorType<'_>) -> Option<TypeExpr> {
-        if c.type_parameters.is_some() {
-            self.not_implemented("generic constructor types", c.span);
-            return None;
-        }
         let params = self.params(&c.params)?;
+        if let Some(type_params) = &c.type_parameters {
+            let ret = &c.return_type.type_annotation;
+            let sig = self.generic_ctor(type_params, params, ret, c.span)?;
+            return Some(TypeExpr::Object(vec![sig], self.span(c.span)));
+        }
         let rest = params.last().is_some_and(|p| p.rest);
+        let ret = self.ret_type(&params, &c.return_type.type_annotation)?;
         let mut tys = Vec::new();
         for p in params {
             match p.ty {
@@ -653,7 +769,6 @@ impl Lowerer {
                 }
             }
         }
-        let ret = self.type_expr(&c.return_type.type_annotation)?;
         Some(TypeExpr::Ctor {
             params: tys,
             rest,
@@ -696,6 +811,24 @@ impl Lowerer {
         )
     }
 
+    /// The type of generic functions `<T>(params) => ret`: an object type with
+    /// the generic method [`CALL_METHOD`].
+    fn generic_function(
+        &self,
+        type_params: Vec<TypeParam>,
+        params: Vec<Param>,
+        ret: TypeExpr,
+        span: oxc_span::Span,
+    ) -> TypeExpr {
+        let method = MemberSig::Method {
+            name: self.ident(CALL_METHOD, span),
+            type_params,
+            params,
+            ret,
+        };
+        TypeExpr::Object(vec![method], self.span(span))
+    }
+
     fn signature_type(
         &mut self,
         type_params: Option<&o::TSTypeParameterDeclaration<'_>>,
@@ -708,6 +841,11 @@ impl Lowerer {
         // params.
         let params = self.params(params)?;
         let rest = params.last().is_some_and(|p| p.rest);
+        let ret = self.ret_type(&params, ret)?;
+        let untyped = params.iter().find(|p| p.ty.is_none());
+        if untyped.is_none() && !type_params.is_empty() {
+            return Some(self.generic_function(type_params, params, ret, span));
+        }
         let mut tys = Vec::new();
         for p in params {
             match p.ty {
@@ -736,9 +874,7 @@ impl Lowerer {
                 }
             }
         }
-        let ret = self.type_expr(ret)?;
         Some(TypeExpr::Func {
-            type_params,
             params: tys,
             rest,
             ret: Box::new(ret),
@@ -763,7 +899,35 @@ impl Lowerer {
         if let [o::TSSignature::TSCallSignatureDeclaration(c)] = l.members.as_slice() {
             return self.call_signature(c);
         }
-        let members = self.member_sigs(&l.members)?;
+        let mut members = self.member_sigs(&l.members)?;
+        if let Some(ty) = only_calls(&mut members) {
+            return Some(ty);
+        }
         Some(TypeExpr::Object(members, self.span(l.span)))
+    }
+}
+
+/// The function type of members that are only call signatures.
+pub(super) fn only_calls(members: &mut Vec<MemberSig>) -> Option<TypeExpr> {
+    match members.as_slice() {
+        [MemberSig::Property { name, .. }] if name.name == CALL_MEMBER => match members.pop() {
+            Some(MemberSig::Property { ty, .. }) => Some(ty),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The generic method that a type of generic functions has.
+fn generic_call(ty: &mut TypeExpr) -> Option<&mut MemberSig> {
+    let TypeExpr::Object(members, _) = ty else {
+        return None;
+    };
+    match &mut members[..] {
+        [m @ MemberSig::Method { .. }] => {
+            let is_call = matches!(m, MemberSig::Method { name, .. } if name.name == CALL_METHOD);
+            is_call.then_some(m)
+        }
+        _ => None,
     }
 }

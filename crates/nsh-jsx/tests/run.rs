@@ -3,11 +3,27 @@
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use nsh_jsx::NshJsx;
+use nsh_jsx::{Global, Mentioned, Moved, NshJsx};
 use ts_lite::{Project, Transforms, Vm};
 
 /// Runs `app` (a `.tsx` module) and returns what it logs.
 fn run(app: &str) -> Result<String, String> {
+    run_in(app, None)
+}
+
+/// [`run`] in an app whose directory is `app_root`.
+fn run_in(app: &str, app_root: Option<&str>) -> Result<String, String> {
+    run_with(
+        app,
+        NshJsx {
+            app_root: app_root.map(str::to_owned),
+            ..Default::default()
+        },
+    )
+}
+
+/// [`run`] with what `jsx` adds to its modules.
+fn run_with(app: &str, jsx: NshJsx) -> Result<String, String> {
     let dir = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
     let mut vm = Vm::new();
     vm.set_project(Project {
@@ -15,10 +31,11 @@ fn run(app: &str) -> Result<String, String> {
             ("nsh".into(), vec![format!("{dir}/tests/nsh.ts")]),
             ("nsh-rt".into(), vec![format!("{dir}/tests/rt.ts")]),
             ("nsh/base".into(), vec![format!("{dir}/tests/base.ts")]),
+            ("web".into(), vec![format!("{dir}/tests/web.ts")]),
         ],
         transforms: Transforms(vec![Arc::new(NshJsx {
             runtime: "nsh-rt".into(),
-            ..Default::default()
+            ..jsx
         })]),
         ..Default::default()
     });
@@ -28,7 +45,8 @@ fn run(app: &str) -> Result<String, String> {
         sink.borrow_mut().push_str(line);
         sink.borrow_mut().push('\n');
     });
-    vm.load("app.tsx", app).map_err(|e| e.to_string())?;
+    vm.load("/app/src/app.tsx", app)
+        .map_err(|e| e.to_string())?;
     let s = out.borrow().clone();
     Ok(s)
 }
@@ -55,6 +73,21 @@ const root: Node = <View id="a" flag count={n} label={String(n)} onPress={() => 
 console.log(dump(root));
 "#,
         r#"<view id="a" flag=true count=0 label=bound:"0" onPress=fn:1><text>"hi "{0}</text></view>"#,
+    );
+}
+
+#[test]
+fn objects_made_each_time_are_not_kept() {
+    check(
+        r#"
+const c = { on: true };
+const kept = { flex: 1 };
+const all = { kept: kept };
+console.log(dump(<View style={{ flex: Number(c.on) }} />));
+console.log(dump(<View style={c.on ? { flex: 2 } : ({ flex: 3 })} />));
+console.log(dump(<View style={all.kept} />));
+"#,
+        "<view style=made:{\"flex\":1}></view>\n<view style=made:{\"flex\":2}></view>\n<view style=bound:{\"flex\":1}></view>",
     );
 }
 
@@ -104,6 +137,22 @@ const v: Node = <View><View style={{ flex: 1 }}><Text>hi</Text></View></View>;
 console.log(dump(v));
 "#,
         r#"template:["view",null,["view",{"style":{"flex":1}},["text",null,"hi"]]]"#,
+    );
+}
+
+/// A variable gets the node, a parameter's function is called with it.
+#[test]
+fn refs_are_assigned_or_called() {
+    check(
+        r#"
+let kept!: Node;
+const stop = (id: string, ref?: (n: Node) => void): Node => <View id={id} ref={ref} />;
+<View id="a" ref={kept} />;
+stop("b");
+stop("c", (n) => console.log("got", dump(n)));
+console.log("kept", dump(kept));
+"#,
+        "got <view id=\"c\"></view>\nkept <view id=\"a\"></view>",
     );
 }
 
@@ -161,6 +210,95 @@ console.log(Preview({ entry: { emoji: "x" } }), Preview({ entry: null }));
 "#,
         "x none",
     );
+}
+
+#[test]
+fn elements_in_braces_are_expressions() {
+    check(
+        r#"
+const plain: Node = <View><View id={String(1)} /></View>;
+const braces: Node = <View>{<View id={String(1)} />}</View>;
+console.log(dump(plain), dump(braces));
+let made = 0;
+function Slot(p: { icon: any; again: any }): Node {
+  const out = new Node("slot");
+  out.kids.push(p.icon, p.icon);
+  return out;
+}
+function Icon(p: { n: number }): Node { made++; return new Node("icon"); }
+const slot: Node = <Slot icon=<Icon n={1} /> again={<Icon n={2} />} />;
+console.log(dump(slot), made);
+const flow: any = <If when={false} else={<Icon n={3} />}>x</If>;
+console.log(dump(flow), made);
+"#,
+        "<view><view id=bound:\"1\"></view></view> <view>{fn:<view id=bound:\"1\"></view>}</view>\n\
+         <slot><icon></icon><icon></icon></slot> 2\n\
+         <icon></icon> 3",
+    );
+}
+
+#[test]
+fn import_meta_url_is_the_modules() {
+    let app = "const here = import.meta.url;\nconsole.log(here, typeof import.meta);";
+    assert_eq!(run(app).unwrap(), "file:///app/src/app.tsx object\n");
+    assert_eq!(
+        run_in(app, Some("/app/")).unwrap(),
+        "app:/src/app.tsx object\n"
+    );
+    assert_eq!(
+        run_in(app, Some("/other")).unwrap(),
+        "file:///app/src/app.tsx object\n"
+    );
+}
+
+/// Modules get the imports of the globals they use, unless they declare
+/// them; of what they mention; and exports from where they are.
+#[test]
+fn imports_are_added() {
+    let jsx = || NshJsx {
+        app_root: Some("/app".into()),
+        globals: vec![
+            Global::named("Blob", "web"),
+            Global {
+                name: "started".into(),
+                module: "web".into(),
+                export: "ready".into(),
+            },
+        ],
+        mentions: vec![Mentioned {
+            texts: vec!["nativeModule".into(), "web".into()],
+            module: "web".into(),
+        }],
+        moved: vec![Moved {
+            module: "nsh/base".into(),
+            names: vec!["Blob".into()],
+            to: "web".into(),
+        }],
+        ..Default::default()
+    };
+    let run = |app: &str| run_with(app, jsx()).unwrap();
+    let web = "web runs\n";
+    assert_eq!(
+        run("const b: Blob = new Blob(3);\nconsole.log(b.size, started, new globalThis.Blob(1).size);"),
+        format!("{web}3 true 1\n")
+    );
+    assert_eq!(
+        run("class Blob { size = 7; }\nconst started = 1;\nconsole.log(new Blob().size, started);"),
+        "7 1\n"
+    );
+    // (`nativeModule` and `web`.)
+    assert_eq!(
+        run("console.log(\"nativeModule\", \"web\");"),
+        format!("{web}nativeModule web\n")
+    );
+    assert_eq!(run("console.log(\"nativeModule\");"), "nativeModule\n");
+    assert_eq!(
+        run("import { Blob as B } from \"nsh/base\";\nconsole.log(new B(2).size);"),
+        format!("{web}2\n")
+    );
+    // (What declares the globals' types for modules outside of the app.)
+    let types = nsh_jsx::type_imports(&jsx().globals, "let b: Blob;");
+    assert_eq!(types, "import type { Blob as Blob } from \"web\";\n");
 }
 
 fn error(body: &str) -> String {

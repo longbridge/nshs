@@ -4,9 +4,9 @@
 //! the object it was created in. The checker declares a hidden variable
 //! holding the object (boxed, assigned once the object exists), and the
 //! methods' bodies refer to it instead of `this` (see
-//! `Checker::object_literal`). This differs from JavaScript only when a
-//! method is called with another receiver (`other.m = o.m; other.m()`),
-//! which cannot be expressed with fixed object layouts anyway.
+//! `Checker::object_literal`). A method that may be called on another
+//! object (`{ ...o }.m()`, `o.m.call(other)`; see `prescan::Borrowed`)
+//! takes the object its call gives, seen as one of the same type.
 
 use tsl_syntax::ast;
 
@@ -19,6 +19,39 @@ pub(crate) fn replace_this(stmts: &mut [ast::Stmt], name: &str) -> bool {
         stmt(s, name, &mut found);
     }
     found
+}
+
+/// The variable whose type is that of the objects the methods of the object
+/// `name` may be called on.
+pub(crate) fn view_of(name: &str) -> String {
+    format!("{name} view")
+}
+
+/// As [`replace_this`], with what the call gave as `this` (see
+/// `Module::receivers`), if anything, instead of the object `name`.
+pub(crate) fn take_receiver(stmts: &mut Vec<ast::Stmt>, name: &str) -> bool {
+    let given = format!("{name} given");
+    if !replace_this(stmts, &given) {
+        return false;
+    }
+    let span = stmts.first().map_or(Default::default(), |s| s.span);
+    let ident = |name: String| ast::Ident { name, span };
+    let expr = |kind| ast::Expr { kind, span };
+    let callee = ast::Ident::prelude("__receiverOr", span);
+    let call = ast::ExprKind::Call {
+        callee: Box::new(expr(ast::ExprKind::Ident(callee))),
+        type_args: vec![ast::TypeExpr::TypeOf(ident(view_of(name)))],
+        args: vec![expr(ast::ExprKind::Ident(ident(name.to_string())))],
+        optional: false,
+    };
+    let kind = ast::StmtKind::Let {
+        kind: ast::LetKind::Const,
+        name: ident(given),
+        ty: None,
+        init: Some(expr(call)),
+    };
+    stmts.insert(0, ast::Stmt { kind, span });
+    true
 }
 
 fn stmt(s: &mut ast::Stmt, name: &str, found: &mut bool) {
@@ -209,7 +242,7 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
             .iter_mut()
             .flat_map(|en| match en {
                 ast::ObjEntry::Named(_, v) | ast::ObjEntry::Spread(v) => vec![v],
-                ast::ObjEntry::Computed(k, v) => vec![k, v],
+                ast::ObjEntry::Computed(k, v, _) => vec![k, v],
             })
             .collect(),
         E::Mapped { source, value, .. } => vec![&mut **source, &mut **value],

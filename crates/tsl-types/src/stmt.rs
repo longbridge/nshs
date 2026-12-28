@@ -1,6 +1,6 @@
 //! Statements.
 
-use tsl_diagnostics::{codes, map::HashMap, Diagnostic, Span};
+use tsl_diagnostics::{codes, map::HashMap, names::LOCAL_NS, Diagnostic, Span};
 use tsl_hir as hir;
 use tsl_hir::{ExprKind, LabelId, LocalId, Ty};
 use tsl_syntax::ast;
@@ -33,6 +33,15 @@ fn leaves(stmts: &[hir::Stmt]) -> bool {
 }
 
 /// Whether control never falls off the end of `stmts`.
+/// Whether `body` ends on every path without a `return`.
+pub(crate) fn only_throws(body: &[hir::Stmt]) -> bool {
+    fn returns(s: &hir::Stmt) -> bool {
+        let within = crate::hirwalk::stmt_parts(s).0;
+        matches!(s, hir::Stmt::Return(_)) || within.into_iter().any(returns)
+    }
+    terminates(body) && !body.iter().any(returns)
+}
+
 fn terminates(stmts: &[hir::Stmt]) -> bool {
     stmts.iter().any(stmt_terminates)
 }
@@ -107,7 +116,7 @@ fn other_literal(v: &ast::Expr, t: Ty) -> bool {
             other_literal(then, t) || other_literal(else_, t)
         }
         ast::ExprKind::Object(props) => {
-            let hir::TyKind::Object(fields) = t.kind() else {
+            let hir::TyKind::Object(fields, _) = t.kind() else {
                 return false;
             };
             props
@@ -370,7 +379,9 @@ impl<'a> Checker<'a> {
         // `switch (x.kind)` on a discriminated union: clause k is entered
         // from one of the cases 0..=k, so `x` is narrowed to the members
         // matching them (not when a `default` is among them).
-        let disc_path = match &disc.kind {
+        // (`switch (kind)` of a `kind` destructured from one, too.)
+        let part = self.part_source(ctx, disc);
+        let disc_path = match &part.as_ref().unwrap_or(disc).kind {
             ast::ExprKind::Member {
                 object,
                 property,
@@ -461,12 +472,11 @@ impl<'a> Checker<'a> {
                 let members: Vec<Ty> = members.into_iter().filter(|t| *t != Ty::Never).collect();
                 Some((key.clone(), or_never(Ty::union(members))))
             });
-            let saved = narrowing
-                .as_ref()
-                .map(|(key, _)| (key.clone(), ctx.narrow.get(key).copied()));
-            if let Some((key, t)) = narrowing {
-                ctx.narrow.insert(key, t);
-            }
+            let narrowing =
+                narrowing.map_or_else(Vec::new, |(key, t)| self.clause_facts(ctx, key, t));
+            let saved: Vec<_> = (narrowing.into_iter())
+                .map(|(key, t)| (key.clone(), ctx.narrow.insert(key, t)))
+                .collect();
             let clause = ast::Stmt {
                 kind: ast::StmtKind::If {
                     cond: e(ast::ExprKind::Binary {
@@ -502,7 +512,7 @@ impl<'a> Checker<'a> {
             if then.is_some_and(|t| ends_clause(t, label)) {
                 entered.clear();
             }
-            if let Some((key, old)) = saved {
+            for (key, old) in saved.into_iter().rev() {
                 match old {
                     Some(t) => ctx.narrow.insert(key, t),
                     None => ctx.narrow.remove(&key),
@@ -520,8 +530,7 @@ impl<'a> Checker<'a> {
                 .collect();
             let exhaustive = match (&disc_path, &lit_path) {
                 (Some((_, ty, prop)), _) => ty.members().iter().all(|m| {
-                    self.discriminants
-                        .get(&(*m, prop.clone()))
+                    self.discriminant(*m, prop)
                         .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
                 }),
                 // (Or the discriminant's type, `switch (phase())`.)
@@ -576,28 +585,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn uninitialized(&mut self, name: &ast::Ident) {
-        self.diags.push(
-            Diagnostic::error(
-                codes::NOT_IMPLEMENTED,
-                format!(
-                    "declaring `{}` without an initializer is not implemented yet",
-                    name.name
-                ),
-            )
-            .with_span(name.span)
-            .with_help("give the variable an initial value"),
-        );
-    }
-
-    /// Variables cannot hold `void` / `never` values.
-    pub(super) fn check_storable(&mut self, e: &hir::Expr, span: Span) {
+    /// `e` as the value of a variable, a property or an element: that of a
+    /// `void` call is `undefined`.
+    pub(crate) fn storable(&mut self, e: hir::Expr) -> hir::Expr {
         if e.ty == Ty::Void {
-            self.error(
-                codes::TYPE_MISMATCH,
-                "a `void` value cannot be stored in a variable",
-                span,
-            );
+            self.coerce(e, Ty::Undefined)
+        } else {
+            e
         }
     }
 
@@ -644,6 +638,12 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => {
+                // (The object of a local class's static members.)
+                if let Some(ast::TypeExpr::Named(class)) = ty {
+                    if class.name.starts_with(LOCAL_NS) {
+                        self.note_local_type(ctx, class);
+                    }
+                }
                 self.check_let_stmt(ctx, stmt, kind, name, ty, init, out);
             }
             ast::StmtKind::Using {
@@ -721,26 +721,21 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => self.check_let_pattern(ctx, *kind, pattern, ty.as_ref(), init, out),
-            ast::StmtKind::LocalClass {
-                name, qualified, ..
-            } => {
-                if let Some(b) = self.module_scope.get(qualified).copied() {
-                    self.local_types.push((name.name.clone(), b));
-                    if let Binding::Class(c) = b {
-                        self.bind_class_captures(ctx, c);
-                    }
+            ast::StmtKind::LocalClass { qualified, .. } => {
+                if let Some(&Binding::Class(c)) = self.module_scope.get(qualified) {
+                    self.bind_class_captures(ctx, c);
                 }
             }
             ast::StmtKind::LocalGenericFn { name, qualified } => {
                 if let Some(b) = self.module_scope.get(qualified).copied() {
                     self.declare_local(ctx, name, b);
+                    if let Binding::Func(f) = b {
+                        let params = self.funcs[f.0 as usize].type_params.clone();
+                        self.note_typeof_params(ctx, &params);
+                    }
                 }
             }
-            ast::StmtKind::LocalType { name, qualified } => {
-                if let Some(b) = self.module_scope.get(qualified).copied() {
-                    self.local_types.push((name.name.clone(), b));
-                }
-            }
+            ast::StmtKind::LocalType { name, .. } => self.note_local_type(ctx, name),
             ast::StmtKind::Switch { disc, cases } => {
                 self.check_switch(ctx, disc, cases, labels, stmt.span, out);
             }
@@ -780,7 +775,12 @@ impl<'a> Checker<'a> {
             }
             ast::StmtKind::Function(f) => self.check_nested_fn(ctx, f, out),
             ast::StmtKind::Throw(e) => {
-                let x = self.check_expr(ctx, e, None);
+                let mut x = self.check_expr(ctx, e, None);
+                // (`throw e` for one caught as `any` or `unknown`: checked
+                // to be an `Error`.)
+                if let (true, Some(err)) = (x.ty.is_dynamic(), self.error_class()) {
+                    x = self.as_cast(x, self.classes[err].ty, e.span);
+                }
                 let is_error = match (self.error_class(), self.class_index(x.ty)) {
                     (Some(err), Some(c)) => self.is_subclass(c, err),
                     _ => x.ty == Ty::Error,
@@ -839,7 +839,8 @@ impl<'a> Checker<'a> {
                         let t = ctx.locals[id.0 as usize].ty;
                         let value = self.check_expr_coerce(ctx, init, t);
                         self.forget_local(ctx, id);
-                        ctx.narrow.remove(&narrow::NKey::Unassigned(id));
+                        ctx.narrow
+                            .remove(&narrow::NKey::Unassigned(evolve::Slot::Local(id)));
                         out.push(hir::Stmt::Expr(hir::Expr {
                             kind: ExprKind::Assign {
                                 place: hir::Place::Local(id),
@@ -861,17 +862,22 @@ impl<'a> Checker<'a> {
             };
             // (`let x!: T;`: `undefined` until assigned, read as `T`, as in
             // TypeScript.)
+            // (So is a `var` without a type.)
             let definite = matches!(ty, Some(ast::TypeExpr::Generic { name: d, .. })
-                if d.name == ast::DEFINITE_TYPE);
+                if d.name == ast::DEFINITE_TYPE)
+                || (*kind == ast::LetKind::Var && ty.is_none());
             let local = ctx.add_local(&name.name, t);
             if let (Some(at), true) = (evolving, ctx.probing) {
                 ctx.evolving.push((evolve::Slot::Local(local), at));
             }
             // (A type with `undefined` starts as `undefined`, as in
             // TypeScript: `let x: string | undefined; x ?? d`.)
-            if !t.has_member(Ty::Undefined) && !definite {
-                ctx.narrow
-                    .insert(narrow::NKey::Unassigned(local), Ty::Never);
+            // (Nor are `any` and `unknown` ones checked: they start so too.)
+            if !t.has_member(Ty::Undefined) && !t.is_dynamic() && !definite {
+                ctx.narrow.insert(
+                    narrow::NKey::Unassigned(evolve::Slot::Local(local)),
+                    Ty::Never,
+                );
             }
             self.declare_let(ctx, *kind, name, local);
             out.push(hir::Stmt::Let {
@@ -926,8 +932,8 @@ impl<'a> Checker<'a> {
                 // (Not for temporaries, e.g. of destructuring.)
                 self.keep_literals = *kind == ast::LetKind::Const && !name.name.starts_with('#');
                 let e = self.check_expr(ctx, init, None);
-                self.check_storable(&e, name.span);
-                e
+
+                self.storable(e)
             }
         };
         let local = ctx.add_local(&name.name, value.ty);
@@ -1091,33 +1097,10 @@ impl<'a> Checker<'a> {
             .as_ref()
             .map(|ast::CatchClause { param, body: block }| {
                 ctx.scopes.push(HashMap::default());
-                let local = param.as_ref().map(|(name, ty)| {
-                    let err_ty = self
-                        .error_class()
-                        .map(|c| self.classes[c].ty)
-                        .unwrap_or(Ty::Error);
-                    if let Some(t) = ty {
-                        let declared = self.resolve_type(t);
-                        if declared != err_ty && declared != Ty::Error {
-                            self.error(
-                                codes::TYPE_MISMATCH,
-                                "a catch variable has type `Error`",
-                                t.span(),
-                            );
-                        }
-                    }
-                    let local = ctx.add_local(&name.name, err_ty);
-                    self.declare_local(
-                        ctx,
-                        name,
-                        Binding::Local {
-                            id: local,
-                            mutable: true,
-                        },
-                    );
-                    local
-                });
-                let stmts = self.check_block(ctx, &block.stmts);
+                let mut stmts = Vec::new();
+                let local = (param.as_ref())
+                    .map(|(name, ty)| self.catch_variable(ctx, name, ty.as_ref(), &mut stmts));
+                stmts.extend(self.check_block(ctx, &block.stmts));
                 ctx.scopes.pop();
                 (local, stmts)
             });
@@ -1155,6 +1138,37 @@ impl<'a> Checker<'a> {
             catch,
             finally,
         });
+    }
+
+    /// Declares the variable of a `catch` clause: an `Error`, all that can
+    /// be thrown. One declared as `any` or `unknown` is a variable of that
+    /// type `out` sets to it. The variable the error is caught in.
+    fn catch_variable(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        ty: Option<&ast::TypeExpr>,
+        out: &mut Vec<hir::Stmt>,
+    ) -> hir::LocalId {
+        let err_ty = (self.error_class()).map_or(Ty::Error, |c| self.classes[c].ty);
+        let declared = ty.map_or(err_ty, |t| self.resolve_type(t));
+        let caught = ctx.add_local(&name.name, err_ty);
+        let mut id = caught;
+        if matches!(declared, Ty::Any | Ty::Unknown) {
+            id = ctx.add_local(&name.name, declared);
+            let error =
+                crate::hir_build::mk(ExprKind::Load(hir::Place::Local(caught)), err_ty, name.span);
+            let init = self.coerce(error, declared);
+            out.push(hir::Stmt::Let { local: id, init });
+        } else if declared != err_ty && declared != Ty::Error {
+            self.error(
+                codes::TYPE_MISMATCH,
+                "a catch variable has type `Error`",
+                ty.map_or(name.span, ast::TypeExpr::span),
+            );
+        }
+        self.declare_local(ctx, name, Binding::Local { id, mutable: true });
+        caught
     }
 
     /// The built-in `Error` class.
@@ -1198,7 +1212,11 @@ impl<'a> Checker<'a> {
             self.forget_global(ctx, g);
         }
         for f in &fields {
-            self.forget_field(ctx, f);
+            if f == narrow::ANY_ELEMENT {
+                self.forget_elements(ctx);
+            } else {
+                self.forget_field(ctx, f);
+            }
         }
     }
 
@@ -1241,14 +1259,11 @@ impl<'a> Checker<'a> {
             out.extend(setup);
             return;
         }
-        let params = self.funcs[parent_ctor.0 as usize].params.clone();
+        let (func, given) = self.finish_call(ctx, "super", parent_ctor, args, Vec::new(), span);
         let mut hargs = vec![this_expr];
-        hargs.extend(self.check_args(ctx, "super", &params, args, span));
+        hargs.extend(given);
         out.push(hir::Stmt::Expr(hir::Expr {
-            kind: hir::ExprKind::Call {
-                func: parent_ctor,
-                args: hargs,
-            },
+            kind: hir::ExprKind::Call { func, args: hargs },
             ty: Ty::Void,
             span,
         }));
@@ -1334,7 +1349,7 @@ impl<'a> Checker<'a> {
             self.error(codes::BAD_JUMP, "`return` outside of a function", span);
             return;
         }
-        // A promise returned from an async function: its value (as
+        // What may be a promise returned from an async function: its value (as
         // `return await p`; the function's promise follows it in JavaScript).
         let awaited;
         let value = match value {
@@ -1345,7 +1360,8 @@ impl<'a> Checker<'a> {
                     && !matches!(v.kind, ast::ExprKind::Await(_))
                     && {
                         let (t, _) = self.speculate(|c| c.check_expr(ctx, v, None).ty);
-                        self.promise_elem(t).is_some()
+                        let mut kinds = t.members().into_iter();
+                        kinds.any(|m| self.promise_elem(m).is_some())
                     } =>
             {
                 awaited = ast::Expr {

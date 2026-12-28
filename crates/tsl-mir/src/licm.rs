@@ -84,7 +84,7 @@ fn hoist_in_func(f: &mut Function) -> bool {
 
 /// The blocks of the loop with header `header` and back edges from
 /// `latches`: those that reach a latch without passing the header.
-fn loop_body(header: usize, latches: &[usize], preds: &[Vec<usize>]) -> HashSet<usize> {
+fn loop_body(header: usize, latches: &[usize], preds: &crate::cfg::Preds) -> HashSet<usize> {
     let mut body = HashSet::from_iter([header]);
     let mut work: Vec<usize> = latches.to_vec();
     while let Some(b) = work.pop() {

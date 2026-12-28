@@ -106,6 +106,18 @@ pub unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
     }
 }
 
+/// The half-precision number of these bits.
+fn half(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let fraction = f64::from(bits & 1023);
+    sign * match (bits >> 10) & 31 {
+        0 => fraction * 2f64.powi(-24),
+        31 if fraction == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        e => (1.0 + fraction / 1024.0) * 2f64.powi(i32::from(e) - 15),
+    }
+}
+
 /// The elements of a typed array of kind `kind`: `len` elements at byte
 /// `offset` of the `u8[]` `bytes`, as numbers (64-bit integers converted).
 ///
@@ -137,6 +149,7 @@ pub unsafe fn typed_array_values(
             K::Uint16 => u16::from_le_bytes([b[0], b[1]]) as f64,
             K::Int32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             K::Uint32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            K::Float16 => half(u16::from_le_bytes([b[0], b[1]])),
             K::Float32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             K::BigInt64 => i64::from_le_bytes(w) as f64,
             K::BigUint64 => u64::from_le_bytes(w) as f64,

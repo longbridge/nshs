@@ -118,7 +118,7 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
         };
         let prog = &e.vm.prog;
         let info = prog.errors.as_ref().expect("error classes");
-        let obj = make_error(e.heap, prog, &e.vm.class_types, info, &err);
+        let obj = make_error(e.heap, prog, e.vm.first_class, info, &err);
         // The frames that returned because of the error, then the rest of
         // the call stack.
         let trace = std::slice::from_raw_parts((*ctx).trace, (*ctx).trace_len as usize);
@@ -126,7 +126,7 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
             .iter()
             .flat_map(|&entry| {
                 let (f, packed_loc) = tsl_runtime::native::unpack_frame(entry);
-                prog.frames(f, tsl_bytecode::SourceLoc::unpack(packed_loc))
+                prog.frames(f, tsl_bytecode::SourceLoc::from_bits(packed_loc))
             })
             .collect();
         chain_names(ctx, loc, &mut names);

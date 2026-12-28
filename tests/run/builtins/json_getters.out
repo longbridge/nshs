@@ -1,0 +1,21 @@
+console.log: {"b":1,"a":2,"c":"x","d":[1]}
+console.log: {"z":1,"y":5,"x":2} [ 'z', 'y', 'x' ]
+console.log: {"v":1} [ 'v' ]
+console.log: 1
+console.log: 2 { x: 1, size: 2 }
+console.log: {"s":1,"n":2,"b":true,"o":{"z":1,"a":2},"a":"a","num":3}
+console.log: {"g":1,"a":2}
+console.log: [ 'c' ] {"c":1}
+console.log: c
+console.log: [ 'c', 'b' ] false true
+console.log: [ 'c', 'a' ] [ [ 'c', 1 ], [ 'a', 5 ] ]
+console.log: [ 'c', 'z' ] { c: 3, a: 1, z: 1 }
+console.log: [ 1, 5 ] [ [ 'c', 1 ] ]
+console.log: { c: 1, a: 5 }
+console.log: {
+ "x": {
+  "y": {
+   "z": 1
+  }
+ }
+}

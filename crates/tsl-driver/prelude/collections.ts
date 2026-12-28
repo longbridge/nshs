@@ -70,7 +70,7 @@ function __hash<T>(k: T): i32 {
   if (typeof k === "boolean") {
     return __hashNum(k ? 1 : 0);
   }
-  if ((typeof k === "object" || typeof k === "function") && k !== null) {
+  if (typeof k === "object" && k !== null) {
     return __hashRef(k);
   }
   return __hashValue(k);
@@ -78,6 +78,35 @@ function __hash<T>(k: T): i32 {
 
 function __sameKey<K>(a: K, b: K): boolean {
   return a === b || (a !== a && b !== b);
+}
+
+/** How a `Map`'s entries moved, for the iterations under way: those begun
+ * before each time its deleted entries were dropped. */
+class __MapMoves {
+  /** The places left out, ascending (`null`: all). */
+  removed: i32[] | null = null;
+  /** The moves after these, once there are. */
+  next: __MapMoves | null = null;
+
+  /** Where the entries from place `i` on are after all the moves. */
+  now(i: i32): i32 {
+    let at = i;
+    let moves: __MapMoves = this;
+    while (moves.next !== null) {
+      const removed = moves.removed;
+      if (removed === null) {
+        at = 0;
+      } else {
+        let before: i32 = 0;
+        while (before < removed.length && removed[before] < at) {
+          before++;
+        }
+        at -= before;
+      }
+      moves = moves.next;
+    }
+    return at;
+  }
 }
 
 /**
@@ -106,6 +135,22 @@ function __sameKey<K>(a: K, b: K): boolean {
  * ```
  */
 class Map<K, V> {
+  /** The `items` by the key `keySelector` gives for each. */
+  static groupBy<K, T>(items: Iterable<T>, keySelector: (item: T, index: number) => K): Map<K, T[]> {
+    const out = new Map<K, T[]>();
+    let i = 0;
+    for (const x of items) {
+      const key = keySelector(x, i++);
+      const group = out.get(key);
+      if (group === undefined) {
+        out.set(key, [x]);
+      } else {
+        group.push(x);
+      }
+    }
+    return out;
+  }
+
   private ks: K[] = [];
   private vs: V[] = [];
   private live: boolean[] = [];
@@ -113,6 +158,8 @@ class Map<K, V> {
   /** Entry index per slot; -1: empty, -2: deleted tombstone. */
   private slots: i32[] = [];
   private mask: i32 = -1;
+  /** The moves to come of the entries; `null` while nothing iterates. */
+  private moves: __MapMoves | null = null;
   /**
    * Creates a new `Map`, optionally populated from an initial array of
    * `[key, value]` entries.
@@ -184,6 +231,26 @@ class Map<K, V> {
     }
     slots[h] = e;
   }
+  /** The moves an iteration beginning now follows. */
+  private followed(): __MapMoves {
+    let moves = this.moves;
+    if (moves === null) {
+      moves = new __MapMoves();
+      this.moves = moves;
+    }
+    return moves;
+  }
+
+  /** The entries move, those at `removed` left out (`null`: all). */
+  private moved(removed: i32[] | null): void {
+    const moves = this.moves;
+    if (moves !== null) {
+      moves.removed = removed;
+      moves.next = new __MapMoves();
+      this.moves = moves.next;
+    }
+  }
+
   /** Drops deleted entries and rebuilds the table. */
   private rebuild(): void {
     const oldKs = this.ks;
@@ -192,13 +259,18 @@ class Map<K, V> {
     const ks: K[] = [];
     const vs: V[] = [];
     const live: boolean[] = [];
+    const followed = this.moves !== null;
+    const removed: i32[] = [];
     for (let i: i32 = 0; i < oldKs.length; i++) {
       if (oldLive[i]) {
         ks.push(oldKs[i]);
         vs.push(oldVs[i]);
         live.push(true);
+      } else if (followed) {
+        removed.push(i);
       }
     }
+    this.moved(removed);
     this.ks = ks;
     this.vs = vs;
     this.live = live;
@@ -331,6 +403,13 @@ class Map<K, V> {
         slots[h] = -2;
         this.live[e] = false;
         this.count--;
+        // Its key and value go now; its place, once most are deleted.
+        __arrayVacate(ks, e);
+        __arrayVacate(this.vs, e);
+        const deleted = ks.length - this.count;
+        if (deleted > 32 && deleted > this.count) {
+          this.rebuild();
+        }
         return true;
       }
       h = (h + 1) & mask;
@@ -351,6 +430,7 @@ class Map<K, V> {
     this.vs = [];
     this.live = [];
     this.count = 0;
+    this.moved(null);
     this.resetSlots(8);
   }
   /**
@@ -371,7 +451,15 @@ class Map<K, V> {
    * ```
    */
   forEach(f: (v: V, k: K, m: Map<K, V>) => void): void {
-    for (let i: i32 = 0; i < this.ks.length; i++) {
+    let moves = this.followed();
+    for (let i: i32 = 0; ; i++) {
+      if (moves.next !== null) {
+        i = moves.now(i);
+        moves = this.followed();
+      }
+      if (i >= this.ks.length) {
+        return;
+      }
       if (this.live[i]) {
         f(this.vs[i], this.ks[i], this);
       }
@@ -391,7 +479,15 @@ class Map<K, V> {
    * ```
    */
   *keys(): Generator<K> {
-    for (let i: i32 = 0; i < this.ks.length; i++) {
+    let moves = this.followed();
+    for (let i: i32 = 0; ; i++) {
+      if (moves.next !== null) {
+        i = moves.now(i);
+        moves = this.followed();
+      }
+      if (i >= this.ks.length) {
+        return;
+      }
       if (this.live[i]) {
         yield this.ks[i];
       }
@@ -413,7 +509,15 @@ class Map<K, V> {
    * ```
    */
   *values(): Generator<V> {
-    for (let i: i32 = 0; i < this.ks.length; i++) {
+    let moves = this.followed();
+    for (let i: i32 = 0; ; i++) {
+      if (moves.next !== null) {
+        i = moves.now(i);
+        moves = this.followed();
+      }
+      if (i >= this.ks.length) {
+        return;
+      }
       if (this.live[i]) {
         yield this.vs[i];
       }
@@ -433,7 +537,15 @@ class Map<K, V> {
    * ```
    */
   *entries(): Generator<[K, V]> {
-    for (let i: i32 = 0; i < this.ks.length; i++) {
+    let moves = this.followed();
+    for (let i: i32 = 0; ; i++) {
+      if (moves.next !== null) {
+        i = moves.now(i);
+        moves = this.followed();
+      }
+      if (i >= this.ks.length) {
+        return;
+      }
       if (this.live[i]) {
         const e: [K, V] = [this.ks[i], this.vs[i]];
         yield e;
@@ -861,6 +973,7 @@ class WeakMap<K, V> {
         const ek = __ephemeronKey<K>(eps[e]);
         if (ek !== undefined && ek === key) {
           live[e] = false;
+          eps[e] = undefined;
           slots[h] = -2;
           this.count--;
           return true;

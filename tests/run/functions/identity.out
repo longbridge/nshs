@@ -1,0 +1,13 @@
+console.log: 2 3
+console.log: true 1 2
+console.log: b1
+console.log: true true
+console.log: true true
+console.log: A B
+console.log: true onA
+console.log: [AsyncFunction: af] [GeneratorFunction: gf] [AsyncGeneratorFunction: agf] [ [Function: onA], [Function (anonymous)] ] { onB: [Function: onB], m: [Function: m], k: [Function: k] }
+console.log: [Function (anonymous)] { a: 1, b: 'x' } { fp: [Function (anonymous)] { a: 1, b: 'x' } } function  0
+console.log: 1 CC 0 C 1
+console.log: [Function: C] { displayName: 'CC', defaults: { x: 1 }, count: 2 } 2
+console.log: a
+console.log: make #p handler [AsyncFunction: am]

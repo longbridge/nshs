@@ -140,6 +140,39 @@ clearTimeout(gone);
     assert_eq!(vm.next_timer(), None);
 }
 
+/// A timer that throws leaves those after it due, and what a timer rejects
+/// is the host's to ask for.
+#[test]
+fn a_throwing_timer_leaves_the_others_due() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = vm_with_host(log.clone());
+    vm.load(
+        "timers.ts",
+        r#"
+        import { log } from "host:io";
+        setTimeout(() => { throw new Error("first"); }, 1);
+        const cleared = setTimeout(() => log("cleared"), 3);
+        setTimeout(() => {
+            log("second");
+            clearTimeout(cleared);
+            Promise.reject(new Error("nobody"));
+        }, 2);
+        setTimeout(() => log("third"), 4);
+        "#,
+    )
+    .unwrap();
+    let at = std::time::Instant::now() + std::time::Duration::from_millis(10);
+    let error = vm.run_timers(at).unwrap_err().to_string();
+    assert!(error.contains("first"), "{error}");
+    assert!(log.borrow().is_empty());
+    vm.run_timers(at).unwrap();
+    assert_eq!(*log.borrow(), ["second", "third"]);
+    assert_eq!(vm.next_timer(), None);
+    let rejected = vm.unhandled_rejection().expect("a rejection").to_string();
+    assert!(rejected.starts_with("Error: nobody"), "{rejected}");
+    assert!(vm.unhandled_rejection().is_none());
+}
+
 #[test]
 fn run_until_idle_is_a_future() {
     let log = Rc::new(RefCell::new(Vec::new()));

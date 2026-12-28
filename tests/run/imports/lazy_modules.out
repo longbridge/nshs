@@ -1,0 +1,15 @@
+console.log: eager runs
+console.log: shared runs
+console.log: main 10
+console.log: helper runs
+console.log: a runs
+console.log: got 33 a-default 1 33 66
+console.log: again 33 2
+console.log: waits starts
+console.log: waits ends
+console.log: after runs 15
+console.log: both 30 5
+console.log: bad runs
+console.log: failed no module
+console.log: failed no module
+console.log: end

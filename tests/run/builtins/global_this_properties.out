@@ -1,0 +1,5 @@
+console.log: function undefined object
+console.log: 2 6 true false
+console.log: undefined
+console.log: called true
+console.log: has setTimeout

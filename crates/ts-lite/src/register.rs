@@ -49,10 +49,12 @@ impl Vm {
     /// Registers a virtual TypeScript module (such as `"buffer"` or
     /// `"fs"`) that scripts can import by bare specifier. Unimported modules
     /// are never parsed or compiled.
+    /// One of the name of a built-in standard module (see
+    /// [`Vm::is_builtin_std_module`]) takes its place.
     pub fn register_ts_module(
         &mut self,
         name: impl Into<String>,
-        source: impl Into<String>,
+        source: impl Into<std::borrow::Cow<'static, str>>,
     ) -> Result<()> {
         if self.machine.is_some() {
             return Err(Error::State(
@@ -60,13 +62,19 @@ impl Vm {
             ));
         }
         let name = name.into();
-        if self.has_ts_module(&name) {
-            return Err(Error::State(format!(
+        match self.sources.find(&name) {
+            None => {
+                self.sources.add(name, source);
+                Ok(())
+            }
+            Some(builtin) if Self::is_builtin_std_module(&name) => {
+                self.sources.replace(builtin, source);
+                Ok(())
+            }
+            Some(_) => Err(Error::State(format!(
                 "TypeScript module `{name}` is already registered"
-            )));
+            ))),
         }
-        self.sources.add(name, source);
-        Ok(())
     }
 
     /// Returns whether `name` is a pure-computation standard library module
@@ -79,7 +87,7 @@ impl Vm {
     /// including built-in standard library modules and extension TS wrappers.
     pub fn ts_modules(&self) -> Vec<(&str, &str)> {
         (self.sources.iter())
-            .map(|(_, f)| (f.name.as_str(), f.text.as_str()))
+            .map(|(_, f)| (f.name.as_str(), &*f.text))
             .collect()
     }
 
@@ -167,6 +175,6 @@ impl Vm {
     /// Like [`Vm::register_ts_module`], it fails after a module was loaded
     /// or when a source with that name was already added.
     pub fn add_source(&mut self, name: &str, source: &str) -> Result<()> {
-        self.register_ts_module(name, source)
+        self.register_ts_module(name, source.to_owned())
     }
 }

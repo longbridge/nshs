@@ -1,0 +1,17 @@
+console.log: allSettled:2
+all:2
+catch:2
+finally:4
+thenRetProm:4
+asyncRet:1
+race:2
+any:2
+console.log: late resolveProm:3
+console.log: 8
+console.log: inner
+console.log: true
+console.log: f
+console.log: orig
+console.log: 4
+console.log: u
+console.log: 3

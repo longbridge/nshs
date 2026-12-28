@@ -102,7 +102,7 @@ export class URLSearchParams {
    *
    * Accepts four initializer forms:
    * - `string`: query string (with or without a leading `?`), decoded as `application/x-www-form-urlencoded` (`+` becomes space).
-   * - `[string, string][]`: list of `[name, value]` pairs preserving order and duplicates.
+   * - `Iterable<[string, string]>`: `[name, value]` pairs (an array, a `Map`), preserving order and duplicates.
    * - `Record<string, string>`: plain object whose own enumerable keys become parameters.
    * - `URLSearchParams`: creates a shallow copy of another instance's pairs.
    *
@@ -120,7 +120,7 @@ export class URLSearchParams {
    * ```
    */
   constructor(
-    init?: string | [string, string][] | Record<string, string> | URLSearchParams
+    init?: string | Iterable<[string, string]> | Record<string, string> | URLSearchParams
   ) {
     this._pairs = [];
     this._onChange = null;
@@ -131,14 +131,18 @@ export class URLSearchParams {
       for (let i = 0; i < init._pairs.length; i++) {
         this._pairs.push([init._pairs[i][0], init._pairs[i][1]]);
       }
-    } else if (Array.isArray(init)) {
-      for (let i = 0; i < init.length; i++) {
-        const pair = init[i];
-        this._pairs.push([String(pair[0]), String(pair[1])]);
-      }
     } else {
-      for (const k in init) {
-        this._pairs.push([k, init[k]!]);
+      const given: any = init;
+      if (typeof given[Symbol.iterator] === "function") {
+        for (const item of given) {
+          const pair: any[] = [...item];
+          if (pair.length !== 2) {
+            throw new TypeError("Each query pair must be an iterable [name, value] tuple");
+          }
+          this._pairs.push([String(pair[0]), String(pair[1])]);
+        }
+      } else {
+        for (const k of Object.keys(given)) this._pairs.push([k, String(given[k])]);
       }
     }
   }
@@ -389,34 +393,34 @@ export class URLSearchParams {
   /**
    * Returns all parameter names in insertion order.
    *
-   * @returns An array of parameter names.
+   * @returns An iterator of the parameter names.
    */
-  keys(): string[] {
+  keys(): IterableIterator<string> {
     const out: string[] = [];
     for (let i = 0; i < this._pairs.length; i++) {
       out.push(this._pairs[i][0]);
     }
-    return out;
+    return out.values();
   }
 
   /**
    * Returns all parameter values in insertion order.
    *
-   * @returns An array of parameter values.
+   * @returns An iterator of the parameter values.
    */
-  values(): string[] {
+  values(): IterableIterator<string> {
     const out: string[] = [];
     for (let i = 0; i < this._pairs.length; i++) {
       out.push(this._pairs[i][1]);
     }
-    return out;
+    return out.values();
   }
 
   /**
-   * Returns a snapshot array of all `[name, value]` pairs in insertion order
-   * (including duplicate keys).
+   * Returns all `[name, value]` pairs in insertion order (including
+   * duplicate keys), as they are now.
    *
-   * @returns An array of `[name, value]` tuples.
+   * @returns An iterator of `[name, value]` tuples.
    *
    * @example
    * ```ts
@@ -428,12 +432,17 @@ export class URLSearchParams {
    * }
    * ```
    */
-  entries(): [string, string][] {
+  entries(): IterableIterator<[string, string]> {
     const out: [string, string][] = [];
     for (let i = 0; i < this._pairs.length; i++) {
       out.push([this._pairs[i][0], this._pairs[i][1]]);
     }
-    return out;
+    return out.values();
+  }
+
+  /** {@link entries}: `for (const [name, value] of params)`. */
+  [Symbol.iterator](): IterableIterator<[string, string]> {
+    return this.entries();
   }
 
   /**
@@ -454,7 +463,10 @@ export class URLSearchParams {
    * });
    * ```
    */
-  forEach(cb: (value: string, key: string, parent: URLSearchParams) => void): void {
+  forEach(
+    cb: (value: string, key: string, parent: URLSearchParams) => void,
+    thisArg?: unknown
+  ): void {
     for (let i = 0; i < this._pairs.length; i++) {
       cb(this._pairs[i][1], this._pairs[i][0], this);
     }
@@ -486,70 +498,6 @@ export class URLSearchParams {
     }
     return out.join("&");
   }
-}
-
-function defaultPort(protocol: string): string {
-  if (protocol === "http:" || protocol === "ws:") return "80";
-  if (protocol === "https:" || protocol === "wss:") return "443";
-  if (protocol === "ftp:") return "21";
-  return "";
-}
-
-function isSpecialScheme(protocol: string): boolean {
-  return (
-    protocol === "http:" ||
-    protocol === "https:" ||
-    protocol === "ws:" ||
-    protocol === "wss:" ||
-    protocol === "ftp:" ||
-    protocol === "file:"
-  );
-}
-
-function normalizePath(path: string): string {
-  const leadingSlash = path.startsWith("/");
-  const trailingSlash = path.endsWith("/") && path.length > 1;
-  const segments = path.split("/");
-  const stack: string[] = [];
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (seg === "" || seg === ".") {
-      continue;
-    }
-    if (seg === "..") {
-      if (stack.length > 0) {
-        stack.pop();
-      }
-    } else {
-      stack.push(seg);
-    }
-  }
-  let res = (leadingSlash ? "/" : "") + stack.join("/");
-  if (trailingSlash && !res.endsWith("/")) {
-    res += "/";
-  }
-  if (res === "" && leadingSlash) return "/";
-  return res;
-}
-
-function findSchemeEnd(s: string): number {
-  if (s.length === 0) return -1;
-  const c0 = s.charCodeAt(0);
-  const isAlpha0 = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122);
-  if (!isAlpha0) return -1;
-  for (let i = 1; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c === 58) return i; // ':'
-    const ok =
-      (c >= 65 && c <= 90) ||
-      (c >= 97 && c <= 122) ||
-      (c >= 48 && c <= 57) ||
-      c === 43 ||
-      c === 45 ||
-      c === 46;
-    if (!ok) return -1;
-  }
-  return -1;
 }
 
 /**
@@ -602,13 +550,14 @@ export class URL {
    * rel.href; // "https://example.com/api/items?page=2"
    * ```
    */
-  constructor(input: string, base?: string | URL) {
+  constructor(input: string | URL, base?: string | URL) {
     this.searchParams = new URLSearchParams();
     this.searchParams._onChange = () => {
       const q = this.searchParams.toString();
       this._search = q.length > 0 ? `?${q}` : "";
     };
-    this._parseUrl(input, base);
+    this._parseUrl(typeof input === "string" ? input : input.href, base);
+    this.searchParams._parse(this._search);
   }
 
   /**
@@ -628,7 +577,7 @@ export class URL {
    * URL.canParse("not a url");                   // false
    * ```
    */
-  static canParse(input: string, base?: string | URL): boolean {
+  static canParse(input: string | URL, base?: string | URL): boolean {
     try {
       new URL(input, base);
       return true;
@@ -653,7 +602,7 @@ export class URL {
    * const bad = URL.parse("://invalid"); // null
    * ```
    */
-  static parse(input: string, base?: string | URL): URL | null {
+  static parse(input: string | URL, base?: string | URL): URL | null {
     try {
       return new URL(input, base);
     } catch {
@@ -664,7 +613,11 @@ export class URL {
   private _parseUrl(rawInput: string, base?: string | URL): void {
     const baseStr =
       base === undefined ? "" : base instanceof URL ? base.href : base;
-    const parts = _core.parseUrl(rawInput.trim(), baseStr);
+    this._take(_core.parseUrl(rawInput.trim(), baseStr));
+  }
+
+  /** Takes the parts of a parsed URL (`native:core`'s `parseUrl`). */
+  private _take(parts: string[]): void {
     this._protocol = parts[0];
     this._username = parts[1];
     this._password = parts[2];
@@ -674,126 +627,11 @@ export class URL {
     this._search = parts[6];
     this._hash = parts[7];
     this._hasAuthority = parts[8] === "1";
-    this.searchParams._parse(this._search);
   }
 
-  private _parseAuthority(authority: string): void {
-    this._username = "";
-    this._password = "";
-    let hostport = authority;
-    const atIdx = authority.lastIndexOf("@");
-    if (atIdx !== -1) {
-      const userinfo = authority.slice(0, atIdx);
-      hostport = authority.slice(atIdx + 1);
-      const colonIdx = userinfo.indexOf(":");
-      if (colonIdx === -1) {
-        this._username = userinfo;
-      } else {
-        this._username = userinfo.slice(0, colonIdx);
-        this._password = userinfo.slice(colonIdx + 1);
-      }
-    }
-    if (hostport.startsWith("[")) {
-      const close = hostport.indexOf("]");
-      if (close === -1) {
-        throw new TypeError(`Invalid URL authority: ${authority}`);
-      }
-      this._hostname = hostport.slice(0, close + 1).toLowerCase();
-      const after = hostport.slice(close + 1);
-      if (after.startsWith(":")) {
-        this._setPortRaw(after.slice(1));
-      } else if (after.length > 0) {
-        throw new TypeError(`Invalid URL authority: ${authority}`);
-      } else {
-        this._port = "";
-      }
-    } else {
-      const colonIdx = hostport.lastIndexOf(":");
-      if (colonIdx !== -1) {
-        this._hostname = hostport.slice(0, colonIdx).toLowerCase();
-        this._setPortRaw(hostport.slice(colonIdx + 1));
-      } else {
-        this._hostname = hostport.toLowerCase();
-        this._port = "";
-      }
-    }
-  }
-
-  private _setPortRaw(p: string): void {
-    if (p === "") {
-      this._port = "";
-      return;
-    }
-    for (let i = 0; i < p.length; i++) {
-      const c = p.charCodeAt(i);
-      if (c < 48 || c > 57) {
-        throw new TypeError(`Invalid URL port: ${p}`);
-      }
-    }
-    const n = Number(p);
-    if (n > 65535) {
-      throw new TypeError(`Invalid URL port: ${p}`);
-    }
-    const clean = String(n);
-    this._port = clean === defaultPort(this._protocol) ? "" : clean;
-  }
-
-  private _resolveRelative(input: string, base: URL): void {
-    this._protocol = base._protocol;
-    this._hasAuthority = base._hasAuthority;
-    this._username = base._username;
-    this._password = base._password;
-    this._hostname = base._hostname;
-    this._port = base._port;
-
-    if (input === "") {
-      this._pathname = base._pathname;
-      this._search = base._search;
-      this._hash = "";
-      return;
-    }
-    if (input.startsWith("//")) {
-      this._parseUrl(`${base._protocol}${input}`);
-      return;
-    }
-    if (input.startsWith("#")) {
-      this._pathname = base._pathname;
-      this._search = base._search;
-      this._hash = input === "#" ? "" : input;
-      return;
-    }
-
-    let rest = input;
-    const hashIdx = rest.indexOf("#");
-    if (hashIdx !== -1) {
-      const h = rest.slice(hashIdx);
-      this._hash = h === "#" ? "" : h;
-      rest = rest.slice(0, hashIdx);
-    } else {
-      this._hash = "";
-    }
-
-    const queryIdx = rest.indexOf("?");
-    if (queryIdx !== -1) {
-      const q = rest.slice(queryIdx);
-      this._search = q === "?" ? "" : q;
-      rest = rest.slice(0, queryIdx);
-    } else {
-      this._search = "";
-    }
-
-    if (rest === "") {
-      this._pathname = base._pathname;
-      return;
-    }
-    if (rest.startsWith("/")) {
-      this._pathname = normalizePath(rest);
-    } else {
-      const lastSlash = base._pathname.lastIndexOf("/");
-      const baseDir =
-        lastSlash === -1 ? "/" : base._pathname.slice(0, lastSlash + 1);
-      this._pathname = normalizePath(baseDir + rest);
-    }
+  /** Sets property `name` as its WHATWG setter does. */
+  private _set(name: string, value: string): void {
+    this._take(_core.setUrl(this.href, name, value));
   }
 
   /**
@@ -806,11 +644,7 @@ export class URL {
     return this._protocol;
   }
   set protocol(v: string) {
-    const clean = v.endsWith(":") ? v.toLowerCase() : `${v.toLowerCase()}:`;
-    this._protocol = clean;
-    if (this._port === defaultPort(this._protocol)) {
-      this._port = "";
-    }
+    this._set("protocol", v);
   }
 
   /** Username component of the URL authority, or `""` if none is present. */
@@ -818,7 +652,7 @@ export class URL {
     return this._username;
   }
   set username(v: string) {
-    this._username = v;
+    this._set("username", v);
   }
 
   /** Password component of the URL authority, or `""` if none is present. */
@@ -826,7 +660,7 @@ export class URL {
     return this._password;
   }
   set password(v: string) {
-    this._password = v;
+    this._set("password", v);
   }
 
   /** Lowercased host name without port (e.g. `"example.com"` or `"[::1]"`). */
@@ -834,22 +668,21 @@ export class URL {
     return this._hostname;
   }
   set hostname(v: string) {
-    this._hostname = v.toLowerCase();
+    this._set("hostname", v);
   }
 
   /**
    * Explicit port number as a decimal string (`"0"`–`"65535"`), or `""` when
    * using the protocol's default port.
    *
-   * Setting `port` validates digits and range (`0`–`65535`), throwing a
-   * {@link TypeError} on invalid values, and normalizes the scheme's default
-   * port to `""`.
+   * Setting `port` ignores invalid values and those out of range
+   * (`0`–`65535`), and normalizes the scheme's default port to `""`.
    */
   get port(): string {
     return this._port;
   }
   set port(v: string) {
-    this._setPortRaw(v);
+    this._set("port", v);
   }
 
   /** Host name combined with `:port` when an explicit port is set. */
@@ -859,14 +692,7 @@ export class URL {
       : this._hostname;
   }
   set host(v: string) {
-    const colon = v.lastIndexOf(":");
-    if (colon !== -1 && !v.endsWith("]")) {
-      this._hostname = v.slice(0, colon).toLowerCase();
-      this._setPortRaw(v.slice(colon + 1));
-    } else {
-      this._hostname = v.toLowerCase();
-      this._port = "";
-    }
+    this._set("host", v);
   }
 
   /**
@@ -891,11 +717,7 @@ export class URL {
     return this._pathname;
   }
   set pathname(v: string) {
-    if (isSpecialScheme(this._protocol)) {
-      this._pathname = v.startsWith("/") ? normalizePath(v) : normalizePath("/" + v);
-    } else {
-      this._pathname = v;
-    }
+    this._set("pathname", v);
   }
 
   /**
@@ -908,13 +730,8 @@ export class URL {
     return this._search;
   }
   set search(v: string) {
-    if (v === "" || v === "?") {
-      this._search = "";
-      this.searchParams._parse("");
-    } else {
-      this._search = v.startsWith("?") ? v : `?${v}`;
-      this.searchParams._parse(this._search);
-    }
+    this._set("search", v);
+    this.searchParams._parse(this._search);
   }
 
   /**
@@ -926,11 +743,7 @@ export class URL {
     return this._hash;
   }
   set hash(v: string) {
-    if (v === "" || v === "#") {
-      this._hash = "";
-    } else {
-      this._hash = v.startsWith("#") ? v : `#${v}`;
-    }
+    this._set("hash", v);
   }
 
   /**
@@ -960,6 +773,7 @@ export class URL {
   }
   set href(v: string) {
     this._parseUrl(v);
+    this.searchParams._parse(this._search);
   }
 
   /**

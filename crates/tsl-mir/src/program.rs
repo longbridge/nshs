@@ -4,7 +4,7 @@ use tsl_hir::ClassKind;
 
 use super::{
     inst::{Inst, Terminator},
-    loc::{InlineLoc, SourceLoc},
+    loc::{InlineLoc, Position, SourceLoc},
     types::{
         BlockId, CastTarget, DynParam, DynRet, DynSig, ElemKind, FuncId, MTy, StrId, TypeDesc, Var,
     },
@@ -142,6 +142,13 @@ impl Function {
         Var(self.vars.len() as u32 - 1)
     }
 
+    /// Whether it is an adapter: it stands for the function that is its
+    /// first capture, which calls through `any` call.
+    pub fn stands_for_captured(&self) -> bool {
+        self.captures.as_ref().is_some_and(|c| !c.is_empty())
+            && self.dyn_sig.closure.identity == tsl_hir::FnIdentity::Captured
+    }
+
     /// Whether variable `v` is known never to hold `null` / `undefined`.
     pub fn is_non_null(&self, v: Var) -> bool {
         self.non_null.get(v.0 as usize).copied().unwrap_or(false)
@@ -172,6 +179,8 @@ pub struct ArrayType {
     /// index (`check` beyond them).
     #[serde(default)]
     pub index_checks: Vec<Option<u32>>,
+    /// As [`ClassLayout::key`].
+    pub key: u64,
 }
 
 /// Rows of the itable index after those of the classes, before one row per
@@ -274,6 +283,9 @@ pub struct ClassLayout {
     /// Method names and their vtable slots, for dynamic calls.
     pub methods: Vec<(String, u32)>,
     pub vtable: Vec<FuncId>,
+    /// What it is, in a program that others can go on from (`hir::Class::
+    /// key`); else 0.
+    pub key: u64,
 }
 
 impl ClassLayout {
@@ -364,6 +376,8 @@ pub struct Program {
     #[serde(default)]
     pub array_types: Vec<ArrayType>,
     pub globals: Vec<MTy>,
+    /// As [`ClassLayout::key`], by global (empty: they have none).
+    pub global_keys: Vec<u64>,
     pub strings: Vec<String>,
     pub init: FuncId,
     pub hosts: Vec<HostSig>,
@@ -376,9 +390,17 @@ pub struct Program {
     pub n_ics: u32,
     /// Key lists of dictionary literals (`DictNew`).
     pub key_lists: Vec<Vec<StrId>>,
-    /// Source file names indexed by [`SourceLoc::file`].
+    /// The own properties of object literals that do not have all fields of
+    /// their class in its order: field numbers, with
+    /// [`tsl_hir::OWN_IF_DEFINED`] (see `tsl_runtime::OwnLists`).
+    #[serde(default)]
+    pub own_lists: Vec<Vec<u32>>,
+    /// Source file names indexed by [`Position::file`].
     #[serde(default)]
     pub source_files: Vec<String>,
+    /// The places of the instructions ([`SourceLoc::at`]).
+    #[serde(default)]
+    pub positions: Vec<Position>,
     /// The origins of inlined locations ([`SourceLoc::inlined`]).
     #[serde(default)]
     pub inline_locs: Vec<InlineLoc>,

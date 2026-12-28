@@ -1,0 +1,11 @@
+console.log: 1
+console.log: 5 2 [ 1 ]
+console.log: 4
+console.log: [ 1, undefined, 3 ]
+console.log: 1 2 3 [object T]
+console.log: [ 1 ] [ 's' ]
+console.log: 1 true
+console.log: 5
+console.log: 5 [ 1 ]
+console.log: 3
+console.log: 1

@@ -25,6 +25,9 @@ pub struct Module {
     /// The global declaration files (a project's `files`): a module's own
     /// top-level declarations hide theirs.
     pub global_files: Vec<FileId>,
+    /// The root file is a module (it imports or exports something): its
+    /// top-level names are its own, not every file's.
+    pub is_module: bool,
     /// Virtual TypeScript modules loaded by the driver: `(internal_ns,
     /// logical_name)`. Used by the type checker to enforce private native
     /// module visibility.
@@ -43,7 +46,79 @@ pub struct Module {
     /// narrowing of the code around them (`c.icon ? <Icon name={c.icon} />
     /// : null` narrows `c.icon` in the getter, as tsc reads the source).
     pub narrowing_fns: Vec<Span>,
+    /// Namespaces of the imported modules that do not run: imported for
+    /// their types alone (set by the driver).
+    pub types_only: Vec<String>,
+    /// Namespaces of the imported modules that run at the start, in their
+    /// order: those an `import` declaration or `export ... from` reaches
+    /// (set by the driver).
+    pub run_order: Vec<String>,
+    /// The modules only `import()` reaches, by their namespaces: each with
+    /// what runs for it the first time, in order, itself last (set by the
+    /// driver).
+    pub lazy_modules: Vec<(String, Vec<String>)>,
+    /// What `declare global { ... }` declares.
+    pub global: GlobalDecls,
+    /// The base classes written as calls (`extends Mixin(Base)`), which the
+    /// driver finds (see its `mixins`).
+    pub mixed_bases: Vec<MixedBase>,
+    /// Whether it has a type with a generic construct signature (`new <T>(x:
+    /// T) => Box<T>`): the driver then gives each generic class what makes
+    /// its instances for one (see its `mixins`).
+    pub generic_ctors: bool,
+    /// Where one is no class known when the program is compiled (set by the
+    /// driver).
+    pub unknown_bases: Vec<Span>,
+    /// Whether a function that is no declaration at the top level uses its
+    /// `this` parameter: calls of functions with a receiver leave it where
+    /// that function finds it (`__takeReceiver` of the prelude).
+    pub receivers: bool,
+    /// Whether variables with functions are called by `call`, `apply` or
+    /// `bind`: the function may be a method of a built-in value
+    /// (`const { slice } = ""; slice.call(x)`), which takes the receiver too.
+    pub calls_values: bool,
+    /// `import B = A.B` of namespaces' members.
+    pub name_aliases: Vec<NameAlias>,
 }
+
+/// `import B = A.B`: another name for what a namespace has (or for the
+/// namespace).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NameAlias {
+    /// The name declared, qualified.
+    pub name: Ident,
+    /// The namespace it is written in.
+    pub ns: String,
+    /// What it stands for, as written.
+    pub target: Ident,
+}
+
+/// A base class written as a call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixedBase {
+    /// The name that stands for it as the base of the class.
+    pub name: String,
+    pub call: Expr,
+}
+
+/// What the program declares of the global scope, in `declare global`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlobalDecls {
+    /// The variables and functions, properties of `globalThis`: with their
+    /// types, and the namespace these are written in.
+    pub vars: Vec<(String, TypeExpr, String)>,
+    /// The places of the names of the types, items of the module as others.
+    pub types: Vec<Span>,
+}
+
+/// What follows the name of a function declared with a `this` parameter in
+/// that of the one that is its value: without the parameter, `this` is what
+/// its call leaves (`Module::receivers`).
+pub const THIS_VALUE: &str = "#value";
+
+/// The prefix of a name that stands for the function running a module that
+/// `import()` names, before the hidden import's name.
+pub const RUN_MODULE: &str = "#run:";
 
 impl Module {
     /// A module of `file` without declarations.
@@ -82,6 +157,7 @@ impl Module {
             }
         }
         self.ns_exports.extend(other.ns_exports);
+        self.name_aliases.extend(other.name_aliases);
     }
 }
 
@@ -161,6 +237,10 @@ pub struct ImportDecl {
     /// For an imported TS file: the namespace its declarations were
     /// placed in (set by the driver, which loads the file).
     pub module_ns: Option<String>,
+    /// It names types alone (`import type`): the module is not run for it.
+    pub type_only: bool,
+    /// It is of an `import()`: the module runs when that does.
+    pub dynamic: bool,
     pub span: Span,
 }
 
@@ -189,6 +269,8 @@ pub struct ExportDecl {
     /// For a re-export from a TS file: the target file's namespace (set by
     /// the driver).
     pub module_ns: Option<String>,
+    /// It names types alone (`export type`): the module is not run for it.
+    pub type_only: bool,
     pub span: Span,
 }
 
@@ -203,12 +285,42 @@ pub struct ExportName {
 /// prelude declaration whatever user code declares (see [`Ident::prelude`]).
 pub const PRELUDE_REF: &str = "#prelude.";
 
+/// As [`PRELUDE_REF`], for a top-level declaration of the root module.
+pub const ROOT_REF: &str = "#root.";
+
 pub use tsl_diagnostics::names::CALL_MEMBER;
+
+/// The name of a generic function that is a value without one.
+pub const GENERIC_VALUE: &str = "#generic";
+
+/// The method that a generic function capturing variables is, of the object
+/// its name is of.
+pub const CALL_METHOD: &str = "#call";
+
+/// What follows a local class's name in that of the class of the object with
+/// its static members (see [`Statics`]).
+pub const STATICS_CLASS: &str = "#static";
+
+/// How the implicit type parameter of a local class or generic function
+/// starts that is the type of a variable around it: its name and place
+/// follow (`typeof x#12`).
+pub const TYPEOF: &str = "typeof ";
+
+/// The constant holding `this` in the methods of a local class which have
+/// functions with their own `this` (that read what the class captures).
+pub const CLASS_THIS: &str = "#class this";
+
+/// Before the name of a constant: the member it names (`[key]: 1`).
+pub const COMPUTED_KEY: &str = "@@key:";
 
 /// The type of `let x!: T;` (a definite assignment assertion): `#definite<T>`,
 /// `T` (a local variable holds `T | undefined`, checked when read before an
 /// assignment is known).
 pub const DEFINITE_TYPE: &str = "#definite";
+
+/// A function type of several call signatures (`{ (a: A): B; (c: C): D }`)
+/// is `#overloads<(a: A) => B, (c: C) => D>`.
+pub const OVERLOADS_TYPE: &str = "#overloads";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
@@ -280,10 +392,6 @@ pub struct InterfaceDecl {
     /// Base interfaces and their type arguments.
     pub extends: Vec<(Ident, Vec<TypeExpr>)>,
     pub members: Vec<MemberSig>,
-    /// The value type of a string index signature declared with other
-    /// members in a declaration file (`[key: string]: unknown`): the type
-    /// of the properties it does not declare, read by name.
-    pub index: Option<TypeExpr>,
     pub span: Span,
 }
 
@@ -309,6 +417,9 @@ pub enum MemberSig {
         ret: TypeExpr,
         span: Span,
     },
+    /// `[key: string]: T` with other members: the type of the properties
+    /// the type does not declare, read by name.
+    Index(TypeExpr),
 }
 
 /// A type parameter `T` or `T extends Constraint`.
@@ -318,6 +429,10 @@ pub struct TypeParam {
     pub constraint: Option<TypeExpr>,
     /// `T = Default`
     pub default: Option<TypeExpr>,
+    /// Not written: the type parameter of this name of the generic function
+    /// or class around a local declaration. Its default is that parameter,
+    /// and it is neither given nor inferred.
+    pub implicit: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +453,9 @@ pub struct ClassDecl {
     pub is_abstract: bool,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
+    /// The type of its index signature (`[key: string]: T`). (That of the
+    /// static members is the field [`STATIC_INDEX`].)
+    pub index: Option<TypeExpr>,
     pub ctor: Option<CtorDecl>,
     /// `static { ... }` blocks, each with the number of fields declared
     /// before it (static initialization runs in declaration order).
@@ -346,7 +464,29 @@ pub struct ClassDecl {
     /// For a class declared inside a function: the names it refers to that
     /// it does not declare itself (variables it may capture).
     pub captures: Vec<String>,
+    /// Those of them that are assigned somewhere (or have the name of such a
+    /// variable): what the class captures is then the variable, not its value.
+    pub reassigned: Vec<String>,
+    /// The object with its static members, for one with some that is
+    /// declared inside a function.
+    pub statics: Option<Statics>,
     pub span: Span,
+}
+
+/// The hidden static field with the properties a static index signature
+/// covers, a dictionary.
+pub const STATIC_INDEX: &str = "#index";
+
+/// The object with the static members of a class declared in a function: each
+/// run of that has its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statics {
+    /// The variable that has it, declared next to the class.
+    pub object: String,
+    /// The class of the object, as names that refer to it are written.
+    pub class: Ident,
+    /// The members that are not public.
+    pub hidden: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -360,9 +500,23 @@ pub struct FieldDecl {
     pub optional: bool,
     /// `x!: T` (or `declare x: T`): not checked for initialization.
     pub definite: bool,
+    /// `declare x: T`, or of an interface merged with the class: objects
+    /// have the property once it is set.
+    pub declared: bool,
     pub access: Access,
     pub span: Span,
 }
+
+/// The function that counts what runs, calls of which `nsh-jsx` adds for
+/// coverage: as statements, and before the value of an arrow function.
+pub const COUNTER: &str = "__nsh_hit";
+
+/// The name of `this` in the static members of a class: the class (that
+/// they are called on, for an inherited method).
+pub const STATIC_THIS: &str = "#static this";
+
+/// The name of the class a member is of (`#p in o`: whether `o` is one).
+pub const ENCLOSING_CLASS: &str = "#enclosing class";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDecl {
@@ -381,6 +535,8 @@ pub struct MethodDecl {
     pub generator: bool,
     /// `async m()`: `ret` is `Promise<T>`.
     pub is_async: bool,
+    /// A static method using `this` ([`STATIC_THIS`]).
+    pub static_this: bool,
     /// The decorator expressions (`@d(...)`), in source order. Only the
     /// prelude's `@operator(...)` is accepted (checked by the checker).
     pub decorators: Vec<Expr>,
@@ -441,10 +597,10 @@ pub enum TypeExpr {
     Union(Vec<TypeExpr>, Span),
     /// `A & B`.
     Intersection(Vec<TypeExpr>, Span),
-    /// `(a: A, b: B) => R` or `<T>(a: T) => R` (optional parameters have type
-    /// `T | undefined`; with `rest`, the last parameter is a rest parameter).
+    /// `(a: A, b: B) => R` (optional parameters have type `T | undefined`;
+    /// with `rest`, the last parameter is a rest parameter). `<T>(a: T) =>
+    /// R` is an object type with the generic method [`CALL_METHOD`].
     Func {
-        type_params: Vec<TypeParam>,
         params: Vec<TypeExpr>,
         rest: bool,
         ret: Box<TypeExpr>,
@@ -664,6 +820,27 @@ pub enum Pattern {
     },
 }
 
+impl Pattern {
+    /// Every name the pattern of a declaration declares, to `f`.
+    pub fn each_name(&self, f: &mut dyn FnMut(&Ident)) {
+        let (parts, rest): (Vec<&PatElem>, _) = match self {
+            Pattern::Target(Expr {
+                kind: ExprKind::Ident(name),
+                ..
+            }) => return f(name),
+            Pattern::Target(_) => return,
+            Pattern::Array { elems, rest, .. } => (elems.iter().flatten().collect(), rest),
+            Pattern::Object { props, rest, .. } => (props.iter().map(|p| &p.1).collect(), rest),
+        };
+        for part in parts {
+            part.pattern.each_name(f);
+        }
+        if let Some(rest) = rest {
+            rest.each_name(f);
+        }
+    }
+}
+
 /// An element of a pattern and its default value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatElem {
@@ -723,12 +900,15 @@ pub enum StmtKind {
     /// A function declared inside a block or function.
     Function(FnDecl),
     /// A class declared inside a block or function: it is a module item
-    /// named `qualified`, visible here as `name`.
+    /// named `qualified`; what refers to it here is written `name`.
     LocalClass {
         name: Ident,
         qualified: String,
-        /// The names the class refers to (see `ClassDecl::captures`).
+        /// What the class uses of the code around it: the variables it
+        /// captures (see `ClassDecl::captures`) and other local classes.
         uses: Vec<String>,
+        /// The class it extends, as a name that refers to it.
+        extends: Option<String>,
         /// Outer names assigned inside the class (boxed in the enclosing fn).
         assigns: Vec<String>,
     },
@@ -739,8 +919,8 @@ pub enum StmtKind {
         name: Ident,
         qualified: String,
     },
-    /// A type alias declared inside a block or function: hoisted to a module
-    /// item named `qualified`, visible here as `name`.
+    /// A type or enum declared inside a block or function: hoisted to a
+    /// module item named `qualified`; what refers to it is written `name`.
     LocalType {
         name: Ident,
         qualified: String,
@@ -799,8 +979,17 @@ pub struct Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObjEntry {
     Named(Ident, Expr),
-    Computed(Expr, Expr),
+    Computed(Expr, Expr, EntryKind),
     Spread(Expr),
+}
+
+/// What the value of a computed entry is of its property (named ones are
+/// `get#x` and `set#x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Value,
+    Getter,
+    Setter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -916,6 +1105,8 @@ impl BinaryOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignOp {
     Binary(BinaryOp),
+    /// `target! += value`: `target` is read as not `null` / `undefined`.
+    Asserted(BinaryOp),
     /// `target ||= value` where reading `target` has effects (a call in it),
     /// so it is not `target = target || value`.
     Logical(LogicalOp),
@@ -945,6 +1136,13 @@ pub enum ExprKind {
     },
     /// `a, b, c`: evaluates all, the value of the last.
     Comma(Vec<Expr>),
+    /// The value of a property of an expando function assigned later (see
+    /// `expando`): `undefined`, typed as what is assigned.
+    Later(Vec<Expr>),
+    /// The value of a property an object literal takes from a spread one
+    /// which may not have it: no property when `undefined` (made by the
+    /// checker).
+    IfDefined(Box<Expr>),
     /// `...expr` in arguments (and array literals).
     Spread(Box<Expr>),
     /// `f<T>`: a generic function with explicit type arguments, as a value.
@@ -968,6 +1166,8 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    /// `import.meta`, of a module whose `url` this is.
+    ImportMeta(String),
     /// `expr as const`
     ConstAssert(Box<Expr>),
     /// A JSX element or fragment: the call of the component with its props
@@ -1025,6 +1225,8 @@ pub enum ExprKind {
     Update {
         op: UpdateOp,
         prefix: bool,
+        /// `target!++`: read as not `null` / `undefined`.
+        asserted: bool,
         target: Box<Expr>,
     },
     Call {
@@ -1142,6 +1344,9 @@ pub enum JsxAttr {
     Named {
         name: Ident,
         value: Option<Expr>,
+        /// Whether the value is written in braces: `a={<E />}`, not `a=<E
+        /// />`.
+        braces: bool,
         span: Span,
     },
     /// `{...props}`
@@ -1154,9 +1359,10 @@ pub enum JsxChild {
     /// Text as written (entities not decoded, whitespace kept; see
     /// [`crate::jsx_text`] for its value).
     Text { raw: String, span: Span },
-    /// `{expr}` (empty ones are left out), or a nested element or
-    /// fragment ([`ExprKind::JsxElement`]).
+    /// `{expr}` (empty ones are left out).
     Expr(Expr),
+    /// A nested element or fragment ([`ExprKind::JsxElement`]).
+    Element(Expr),
     /// `{...items}`
     Spread(Expr),
 }
@@ -1173,6 +1379,8 @@ pub struct CatchClause {
 pub struct Lambda {
     /// The name of a named function expression (usable for recursion).
     pub name: Option<Ident>,
+    /// Its `name` property without a name of its own (see `fn_names`).
+    pub inferred_name: Option<String>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: LambdaBody,

@@ -15,4 +15,4 @@ mixed string big
 arr 4 tags number string object 
 non-null 1
 uncaught TypeError: Cannot read properties of null (reading 'length')
-    at <module> (unions.ts:141)
+    at <module> (unions.ts:141:26)

@@ -6,14 +6,18 @@
 //! Values stay plain object references; member access goes through the
 //! itable of the object's class for that interface.
 
-use tsl_diagnostics::names::{getter, setter};
-
 pub(crate) mod conform;
+pub(crate) mod generic;
 pub(crate) mod itable;
 pub(crate) mod object;
 pub(crate) mod thunk;
 
-use tsl_diagnostics::{codes, map::HashMap, Diagnostic, Span};
+use tsl_diagnostics::{
+    codes,
+    map::{HashMap, HashSet},
+    names::{getter, setter, MemberName, NEW_MEMBER},
+    Diagnostic, Span,
+};
 use tsl_hir as hir;
 use tsl_hir::{ExprKind, FuncId, Place, Ty, TyKind};
 use tsl_syntax::ast;
@@ -21,8 +25,30 @@ use tsl_syntax::ast;
 use crate::{
     class::ResolveState,
     hir_build::{error_expr, mk},
-    prof, Binding, Checker, FnCtx,
+    overload::MethodSig,
+    prof,
+    signature::Signature,
+    synth::{return_call, Params},
+    Binding, Checker, FnCtx,
 };
+
+/// The methods with several signatures in `sigs`, one of them generic.
+fn generic_overloads(sigs: &[ast::MemberSig]) -> HashSet<String> {
+    let mut seen: HashMap<&str, (usize, bool)> = HashMap::default();
+    for s in sigs {
+        if let ast::MemberSig::Method {
+            name, type_params, ..
+        } = s
+        {
+            let of = seen.entry(&name.name).or_default();
+            *of = (of.0 + 1, of.1 || !type_params.is_empty());
+        }
+    }
+    let several = seen
+        .into_iter()
+        .filter(|(_, (n, generic))| *n > 1 && *generic);
+    several.map(|(name, _)| name.to_string()).collect()
+}
 
 /// Construct signature of a constructor / class-value interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,15 +72,131 @@ pub(crate) struct Members {
     /// Generic methods: name, the interface declaring it, the index of its
     /// signature there, and its number of type parameters.
     pub generic: Vec<(String, usize, usize, usize)>,
+    /// The members whose types are `this` (see [`crate::thistype`]).
+    pub of_this: tsl_diagnostics::map::HashSet<String>,
     /// Construct signature (`new (...) => Ret`), when this interface
     /// describes a class / constructor value.
     pub ctor: Option<CtorSig>,
     /// Overloaded methods (several signatures of one name): their
-    /// signatures (parameter types, return type), in order. The method in
-    /// `methods` then has the dispatch signature: each parameter the union
-    /// of the signatures' (`undefined` where one has fewer), the result the
-    /// union of theirs.
-    pub overloads: HashMap<String, Vec<(Vec<Ty>, Ty)>>,
+    /// signatures, in order. The method in `methods` then has the dispatch
+    /// signature (see `overload::dispatch_sig`).
+    pub overloads: HashMap<String, Vec<MethodSig>>,
+    /// Those with a generic signature, with the interface declaring them:
+    /// `overloads` has their type parameters as `any` (or as the
+    /// constraints), a call finds the types.
+    pub generic_overloads: HashMap<String, usize>,
+    /// The value type of its index signature (`[key: string]: T` next to
+    /// other members): that of the properties it does not declare, read by
+    /// name. (Its values are open: some have other members.)
+    pub index: Option<Ty>,
+}
+
+impl Members {
+    /// The signature of method `i`.
+    pub fn signature(&self, i: usize) -> Signature {
+        let (name, params, ret) = &self.methods[i];
+        Signature {
+            params: params.clone(),
+            rest: self.rest_methods.contains(name),
+            ret: *ret,
+        }
+    }
+
+    /// Adds property `name` as accessors, `get#name` and, unless
+    /// `readonly`, `set#name`.
+    fn add_accessors(&mut self, name: &str, ty: Ty, readonly: bool) {
+        let get = (getter(name), Vec::new(), ty);
+        let set = (setter(name), vec![ty], Ty::Void);
+        for m in std::iter::once(get).chain((!readonly).then_some(set)) {
+            if !self.methods.iter().any(|x| x.0 == m.0) {
+                self.methods.push(m);
+            }
+        }
+    }
+
+    /// Takes the properties out, name, type and readonly; `accessors` gets
+    /// the names of those that are accessors.
+    fn take_properties(&mut self, accessors: &mut HashSet<String>) -> Vec<(String, Ty, bool)> {
+        let mut properties = std::mem::take(&mut self.fields);
+        let setters: HashSet<String> = (self.methods.iter())
+            .filter_map(|m| m.0.setter_of().map(str::to_string))
+            .collect();
+        self.methods.retain(|m| {
+            if let Some(name) = m.0.getter_of() {
+                properties.push((name.to_string(), m.2, !setters.contains(name)));
+                accessors.insert(name.to_string());
+            }
+            !m.0.is_accessor()
+        });
+        properties
+    }
+
+    /// The properties, fields and accessors; `None` when there are other
+    /// members too.
+    pub(crate) fn only_properties(&self) -> Option<Vec<(String, Ty)>> {
+        if self.ctor.is_some() || !self.generic.is_empty() {
+            return None;
+        }
+        let mut properties: Vec<(String, Ty)> =
+            self.fields.iter().map(|f| (f.0.clone(), f.1)).collect();
+        for (name, _, ty) in &self.methods {
+            if let Some(name) = name.getter_of() {
+                properties.push((name.to_string(), *ty));
+            } else if !name.is_accessor() {
+                return None;
+            }
+        }
+        Some(properties)
+    }
+
+    /// The type of property `name`, a field's or a getter's.
+    pub(crate) fn property(&self, name: &str) -> Option<Ty> {
+        let field = self.fields.iter().find(|f| f.0 == name).map(|f| f.1);
+        field.or_else(|| {
+            let get = |m: &&(String, Vec<Ty>, Ty)| m.0.getter_of() == Some(name);
+            self.methods.iter().find(get).map(|m| m.2)
+        })
+    }
+
+    /// Adds the members of a base that these do not declare.
+    fn inherit(&mut self, base: Members) {
+        let declared: HashSet<String> = self
+            .fields
+            .iter()
+            .map(|f| &f.0)
+            .chain(self.methods.iter().map(|m| &m.0))
+            .map(|n| n.accessor_of().unwrap_or(n).to_string())
+            .collect();
+        for f in base.fields {
+            if !declared.contains(&f.0) {
+                self.fields.push(f);
+            }
+        }
+        let own = |n: &String| declared.contains(n.accessor_of().unwrap_or(n));
+        let of_this = base.of_this.into_iter().filter(|n| !own(n));
+        self.of_this.extend(of_this);
+        for m in base.methods {
+            if declared.contains(m.0.accessor_of().unwrap_or(&m.0)) {
+                continue;
+            }
+            if base.rest_methods.contains(&m.0) {
+                self.rest_methods.insert(m.0.clone());
+            }
+            if let Some(o) = base.overloads.get(&m.0) {
+                self.overloads.insert(m.0.clone(), o.clone());
+            }
+            if let Some(i) = base.generic_overloads.get(&m.0) {
+                self.generic_overloads.insert(m.0.clone(), *i);
+            }
+            self.methods.push(m);
+        }
+        for g in base.generic {
+            if !self.generic.iter().any(|x| x.0 == g.0) {
+                self.generic.push(g);
+            }
+        }
+        self.index = self.index.or(base.index);
+    }
 }
 
 pub(crate) struct IfaceInfo {
@@ -78,14 +220,11 @@ pub(crate) struct IfaceInfo {
     /// Buffer extends Uint8Array`): its values are taken as instances of
     /// it, checked when converted to it (see `coerce`).
     pub class_base: Option<usize>,
-    /// The value type of its string index signature (see
-    /// `ast::InterfaceDecl::index`), as declared and as resolved.
-    pub index: Option<ast::TypeExpr>,
-    pub index_ty: Option<Ty>,
 }
 
 impl Checker<'_> {
     pub(crate) fn declare_interface(&mut self, d: &ast::InterfaceDecl) {
+        self.self_names.insert(d.name.span);
         // Declaration merging: another declaration of an interface of this
         // name in the same scope adds its members (as in TypeScript; also
         // `declare module "x" { interface I { ... } }` in a module, which
@@ -108,9 +247,6 @@ impl Checker<'_> {
             {
                 self.ifaces[i].sigs.extend(d.members.iter().cloned());
                 self.ifaces[i].extends.extend(d.extends.iter().cloned());
-                if self.ifaces[i].index.is_none() {
-                    self.ifaces[i].index = d.index.clone();
-                }
                 return;
             }
         }
@@ -133,8 +269,6 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
-            index: d.index.clone(),
-            index_ty: None,
         });
         self.declare_module_name(&d.name, Binding::Interface(idx));
     }
@@ -148,7 +282,7 @@ impl Checker<'_> {
                 readonly,
                 optional,
             } => {
-                (*readonly && self.accessor_names.contains(&name.name))
+                (*readonly && self.accessors.any(&name.name))
                     || (*optional && matches!(ty, ast::TypeExpr::Func { .. }))
             }
             _ => true,
@@ -181,7 +315,21 @@ impl Checker<'_> {
             self.record_sig_discriminants(ty, sigs);
             return ty;
         }
-        // With methods: an anonymous interface.
+        // With methods: an anonymous interface, of the type parameters in
+        // scope (what its generic methods are is known when they are called).
+        let is_generic = sigs.iter().any(
+            |s| matches!(s, ast::MemberSig::Method { type_params, .. } if !type_params.is_empty()),
+        );
+        let type_args = match is_generic {
+            true => self.type_params_in_scope(),
+            false => Vec::new(),
+        };
+        let key = (span, self.ns.clone(), type_args.clone());
+        // (Code the compiler writes may be all in one place.)
+        let known = self.generic_objects.get(&key).into_iter().flatten();
+        if let Some((_, ty)) = known.into_iter().find(|k| k.0 == sigs) {
+            return *ty;
+        }
         let idx = self.ifaces.len();
         let ty = Ty::new_interface("{ ... }");
         self.ifaces.push(IfaceInfo {
@@ -192,18 +340,19 @@ impl Checker<'_> {
             members: Default::default(),
             state: ResolveState::Pending,
             type_params: Vec::new(),
-            type_args: Vec::new(),
+            type_args,
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
-            index: None,
-            index_ty: None,
         });
-        let _ = span;
+        if is_generic {
+            let known = self.generic_objects.entry(key).or_default();
+            known.push((sigs.to_vec(), ty));
+        }
         // (Its member types resolve where it is written.)
         self.anon_iface_ns.insert(idx, self.ns.clone());
         self.resolve_interface(idx);
-        ty
+        self.same_indexed(ty)
     }
 
     /// `A & B`: the type with the members of all of them. Object types and
@@ -224,10 +373,26 @@ impl Checker<'_> {
         if tys.len() == 1 {
             return tys[0];
         }
+        // A dictionary with objects all of whose properties it covers: a
+        // dictionary.
+        let dict = tys.iter().copied().find(|t| t.dict_value().is_some());
+        if let Some((dict, value)) = dict.and_then(|t| Some((t, t.dict_value()?))) {
+            let covered = |c: &mut Self, t: Ty| {
+                let members = t.is_structural().then(|| c.members_of(t)).flatten();
+                members.is_some_and(|m| {
+                    m.methods.is_empty()
+                        && m.index.is_none()
+                        && m.fields.iter().all(|f| c.extends_ty(f.1, value))
+                })
+            };
+            if tys.iter().all(|&t| t == dict || covered(self, t)) {
+                return dict;
+            }
+        }
         // Over a union, of each member (as TypeScript: `A & (B | C)` is
         // `(A & B) | (A & C)`); `null` / `undefined` with object types have
         // no common value.
-        if let Some(i) = tys.iter().position(|t| t.is_union()) {
+        if let Some(i) = (tys.iter()).position(|t| t.is_union() || t.members().len() > 1) {
             let rest: Vec<Ty> = tys
                 .iter()
                 .enumerate()
@@ -286,9 +451,9 @@ impl Checker<'_> {
         if !other.is_empty() {
             // Distinct primitives have no common value; classes and unions
             // are not merged.
-            let all_prims = other
-                .iter()
-                .all(|t| !t.is_reference() || t.repr() == Ty::Str);
+            let all_prims = other.iter().all(|t| {
+                !t.is_reference() || t.repr() == Ty::Str || matches!(*t, Ty::Null | Ty::Undefined)
+            });
             if all_prims {
                 // The values in all of them (`keyof P & string`: the string
                 // keys); distinct primitives have none.
@@ -330,10 +495,18 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
+        if let Some(t) = self.late_intersection(&structural) {
+            return t;
+        }
         let mut merged = Members::default();
         let mut has_methods = false;
+        let mut parts = Vec::new();
         for &t in &structural {
-            let Some(m) = self.members_of(t).map(|m| (*m).clone()) else {
+            let members = match t.dict_value() {
+                Some(v) => Some(Members::of_dictionary(v)),
+                None => self.members_of(t).map(|m| (*m).clone()),
+            };
+            let Some(m) = members else {
                 self.error(
                     codes::INTERSECTION,
                     format!("an intersection with `{t}` is not supported yet"),
@@ -349,7 +522,12 @@ impl Checker<'_> {
                 );
                 return Ty::Error;
             }
-            for (name, ty, ro) in m.fields {
+            parts.push(m);
+        }
+        // The properties read through accessors in one of them.
+        let mut accessors: HashSet<String> = HashSet::default();
+        for mut m in parts {
+            for (name, ty, ro) in m.take_properties(&mut accessors) {
                 match merged.fields.iter_mut().find(|f| f.0 == name) {
                     None => merged.fields.push((name, ty, ro)),
                     Some(f) if f.1 == ty || self.same_repr_subtype(f.1, ty) => {}
@@ -358,9 +536,11 @@ impl Checker<'_> {
                         let (a, b) = (f.1, ty);
                         if a.is_structural() && b.is_structural() {
                             f.1 = self.intersection_type(vec![a, b], span);
-                        } else {
-                            // (No value has both types.)
-                            f.1 = Ty::Never;
+                        } else if !(conform::fn_like(a) && conform::fn_like(b)) {
+                            // (`number | undefined` with `number`; `never`
+                            // when no value has both types.)
+                            let (t, d) = self.speculate(|c| c.intersection_type(vec![a, b], span));
+                            f.1 = if d.has_errors() { Ty::Never } else { t };
                         }
                     }
                 }
@@ -370,6 +550,9 @@ impl Checker<'_> {
                 if !merged.methods.iter().any(|x| x.0 == name) {
                     if let Some(o) = m.overloads.get(&name) {
                         merged.overloads.insert(name.clone(), o.clone());
+                    }
+                    if let Some(i) = m.generic_overloads.get(&name) {
+                        merged.generic_overloads.insert(name.clone(), *i);
                     }
                     merged.methods.push((name, ps, r));
                 }
@@ -382,11 +565,30 @@ impl Checker<'_> {
                 }
             }
             merged.rest_methods.extend(m.rest_methods);
+            merged.index = match (merged.index, m.index) {
+                (Some(a), Some(b)) if a != b => Some(self.intersection_type(vec![a, b], span)),
+                (a, b) => a.or(b),
+            };
         }
+        // (Optional methods, `f?(): R`, are an interface's.)
+        has_methods |= (merged.fields.iter()).any(|f| {
+            accessors.contains(&f.0) && conform::optional_field(f.1) && conform::fn_like(f.1)
+        });
         if !has_methods {
-            let ty = Ty::object(merged.fields.into_iter().map(|(n, t, _)| (n, t)).collect());
+            let fields = merged.fields.into_iter().map(|(n, t, _)| (n, t)).collect();
+            let ty = match merged.index {
+                Some(index) => self.indexed_object(fields, index),
+                None => Ty::object(fields),
+            };
             self.inherit_discriminants(ty, &structural);
             return ty;
+        }
+        for (name, ty, readonly) in std::mem::take(&mut merged.fields) {
+            if accessors.contains(&name) {
+                merged.add_accessors(&name, ty, readonly);
+            } else {
+                merged.fields.push((name, ty, readonly));
+            }
         }
         let name = structural
             .iter()
@@ -406,11 +608,55 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
-            index: None,
-            index_ty: None,
         });
         self.inherit_discriminants(ty, &structural);
         ty
+    }
+
+    /// `A & B` where the members of one are being resolved (`interface Code
+    /// { inner?: Block[] }` with `type Block = { type: "code" } & Code`): an
+    /// interface that takes them when it is first asked for its own.
+    fn late_intersection(&mut self, parts: &[Ty]) -> Option<Ty> {
+        let late = (self.late_intersections.iter()).find(|(_, p)| p[..] == *parts);
+        if let Some((&i, _)) = late {
+            return (self.ifaces[i].state != ResolveState::InProgress).then(|| self.ifaces[i].ty);
+        }
+        if !self.being_resolved(parts) {
+            return None;
+        }
+        let names: Vec<String> = parts.iter().map(Ty::to_string).collect();
+        let name = names.join(" & ");
+        let ty = Ty::new_interface(&name);
+        let idx = self.ifaces.len();
+        self.ifaces.push(IfaceInfo {
+            name,
+            ty,
+            sigs: Vec::new(),
+            extends: Vec::new(),
+            members: Default::default(),
+            state: ResolveState::Pending,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+            template: None,
+            generic_instances: Vec::new(),
+            class_base: None,
+        });
+        self.late_intersections.insert(idx, parts.to_vec());
+        self.inherit_discriminants(ty, parts);
+        Some(ty)
+    }
+
+    /// Whether the members of one of `parts` are not known yet.
+    fn being_resolved(&self, parts: &[Ty]) -> bool {
+        parts.iter().any(|t| {
+            self.iface_index(*t).is_some_and(|i| {
+                let info = &self.ifaces[i];
+                let late = self.late_intersections.get(&i);
+                info.state == ResolveState::InProgress
+                    || info.state == ResolveState::Pending
+                        && late.is_some_and(|p| self.being_resolved(p))
+            })
+        })
     }
 
     /// The discriminants (literal-typed properties) of `parts` are those of
@@ -472,6 +718,46 @@ impl Checker<'_> {
         Some(Ty::ext(base, extra))
     }
 
+    /// The interface alias `item` is, an object type that refers to itself:
+    /// the instance `shown` of it with these type arguments. `None` for
+    /// another type.
+    pub(crate) fn recursive_object(
+        &mut self,
+        item: usize,
+        shown: &str,
+        type_args: Vec<(String, Ty)>,
+    ) -> Option<Ty> {
+        let module = self.module;
+        let ast::Item::TypeAlias { ty, .. } = &module.items[item] else {
+            return None;
+        };
+        let (sigs, extends) = object_parts(ty)?;
+        let key = (item, type_args.iter().map(|(_, t)| *t).collect());
+        if let Some(&idx) = self.recursive_aliases.get(&key) {
+            return Some(self.ifaces[idx].ty);
+        }
+        let idx = self.ifaces.len();
+        let ty = Ty::new_interface(shown);
+        self.ifaces.push(IfaceInfo {
+            name: shown.to_string(),
+            ty,
+            sigs,
+            extends,
+            members: Default::default(),
+            state: ResolveState::Pending,
+            type_params: Vec::new(),
+            type_args,
+            template: None,
+            generic_instances: Vec::new(),
+            class_base: None,
+        });
+        self.recursive_aliases.insert(key, idx);
+        // (Its code is the alias's module's, whatever names it.)
+        let ns = self.item_ns(item);
+        self.anon_iface_ns.insert(idx, ns);
+        Some(ty)
+    }
+
     pub(crate) fn resolve_alias(&mut self, name: &ast::Ident, item: usize) -> Ty {
         if let Some(&t) = self.aliases.get(&item) {
             return t;
@@ -480,37 +766,8 @@ impl Checker<'_> {
             // An object type that refers to itself (`type Tree = { kids:
             // Tree[] }`): an interface of that name, as TypeScript's object
             // types are structural either way.
-            let module = self.module;
-            if let ast::Item::TypeAlias {
-                ty: ast::TypeExpr::Object(sigs, _),
-                ..
-            } = &module.items[item]
-            {
-                if let Some(&idx) = self.recursive_aliases.get(&item) {
-                    return self.ifaces[idx].ty;
-                }
-                let idx = self.ifaces.len();
-                let ty = Ty::new_interface(&name.name);
-                self.ifaces.push(IfaceInfo {
-                    name: name.name.clone(),
-                    ty,
-                    sigs: sigs.clone(),
-                    extends: Vec::new(),
-                    members: Default::default(),
-                    state: ResolveState::Pending,
-                    type_params: Vec::new(),
-                    type_args: Vec::new(),
-                    template: None,
-                    generic_instances: Vec::new(),
-                    class_base: None,
-                    index: None,
-                    index_ty: None,
-                });
-                self.recursive_aliases.insert(item, idx);
-                // (Its code is the alias's module's, whatever names it.)
-                let ns = self.item_ns(item);
-                self.anon_iface_ns.insert(idx, ns);
-                return ty;
+            if let Some(t) = self.recursive_object(item, &name.name, Vec::new()) {
+                return t;
             }
             // A union that refers to itself (`type Json = ... | Json[]`):
             // a recursive type, defined once the body is resolved.
@@ -537,32 +794,14 @@ impl Checker<'_> {
             return self.needs_type_args(name);
         }
         let ns = self.item_ns(item);
-        // (A type declared in a function, hoisted as `#type#N#Name`: its own
-        // name, in its body, is itself.)
-        let own = match &module.items[item] {
-            ast::Item::TypeAlias { name: n, .. } if n.name.contains("#type#") => {
-                n.name.rsplit('#').next().map(str::to_string)
-            }
-            _ => None,
-        };
-        let pushed = own.is_some();
-        if let Some(n) = own {
-            self.local_types.push((n, Binding::Alias(item)));
-        }
         let waits = self.typeof_waits.as_ref().map(Vec::len);
         let later = self.typeof_later;
         let t = self.with_ns(ns.clone(), |this| this.resolve_type(ty));
         // (Not known yet while a signature waits for a `typeof`, see
         // `late_sigs`: resolved again then, not kept.)
         if self.typeof_waits.as_ref().map(Vec::len) != waits || self.typeof_later != later {
-            if pushed {
-                self.local_types.pop();
-            }
             self.resolving_aliases.pop();
             return t;
-        }
-        if pushed {
-            self.local_types.pop();
         }
         self.resolving_aliases.pop();
         if let Some(&r) = self.recursive_unions.get(&item) {
@@ -581,7 +820,7 @@ impl Checker<'_> {
             self.aliases.insert(item, t);
             return t;
         }
-        if let Some(&idx) = self.recursive_aliases.get(&item) {
+        if let Some(&idx) = self.recursive_aliases.get(&(item, Vec::new())) {
             let t = self.ifaces[idx].ty;
             self.aliases.insert(item, t);
             self.with_ns(ns, |this| this.resolve_interface(idx));
@@ -614,31 +853,9 @@ impl Checker<'_> {
         }
         let env = self.ifaces[idx].type_args.clone();
         let ns = self.iface_ns(idx);
-        // (The object type of a recursive type declared in a function: its
-        // name is itself, as in `resolve_alias`.)
-        let module = self.module;
-        let own = self
-            .recursive_aliases
-            .iter()
-            .find(|(_, &i)| i == idx)
-            .and_then(|(&item, _)| match &module.items[item] {
-                ast::Item::TypeAlias { name, .. } if name.name.contains("#type#") => name
-                    .name
-                    .rsplit('#')
-                    .next()
-                    .map(|n| (n.to_string(), Binding::Alias(item))),
-                _ => None,
-            });
-        let pushed = own.is_some();
-        if let Some(b) = own {
-            self.local_types.push(b);
-        }
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
         });
-        if pushed {
-            self.local_types.pop();
-        }
     }
 
     fn resolve_interface_inner(&mut self, idx: usize) {
@@ -648,6 +865,18 @@ impl Checker<'_> {
             ResolveState::InProgress => return,
             ResolveState::Pending => {}
         }
+        if let Some(parts) = self.late_intersections.get(&idx).cloned() {
+            if self.being_resolved(&parts) {
+                return;
+            }
+            self.ifaces[idx].state = ResolveState::InProgress;
+            let whole = self.intersection_type(parts, Span::default());
+            if let Some(members) = self.members_of(whole) {
+                self.ifaces[idx].members = members;
+            }
+            self.ifaces[idx].state = ResolveState::Done;
+            return;
+        }
         self.ifaces[idx].state = ResolveState::InProgress;
         let mut members = Members::default();
         let sigs_list = self.ifaces[idx].sigs.clone();
@@ -655,6 +884,7 @@ impl Checker<'_> {
             || sigs_list
                 .iter()
                 .any(|s| matches!(s, ast::MemberSig::Ctor { .. }));
+        let generic_overloads = generic_overloads(&sigs_list);
         for (si, sig) in sigs_list.into_iter().enumerate() {
             match sig {
                 ast::MemberSig::Property {
@@ -670,22 +900,10 @@ impl Checker<'_> {
                         t
                     };
                     let is_opt_method = optional && matches!(ty, ast::TypeExpr::Func { .. });
-                    if has_ctor || is_opt_method || self.accessor_names.contains(&name.name) {
-                        // Accessor-backed property (constructor static,
-                        // optional method, or property with a getter/setter
-                        // somewhere in the program): dispatched via
-                        // `get#`/`set#`.
-                        self.accessor_names.insert(name.name.clone());
-                        let g = getter(&name.name);
-                        if !members.methods.iter().any(|m| m.0 == g) {
-                            members.methods.push((g, Vec::new(), t));
-                        }
-                        if !readonly && !is_opt_method {
-                            let s = setter(&name.name);
-                            if !members.methods.iter().any(|m| m.0 == s) {
-                                members.methods.push((s, vec![t], Ty::Void));
-                            }
-                        }
+                    if has_ctor || is_opt_method {
+                        // Accessor-backed property (constructor static or
+                        // optional method): dispatched via `get#`/`set#`.
+                        members.add_accessors(&name.name, t, readonly || is_opt_method);
                     } else {
                         self.add_member_field(&mut members, &name, t, readonly);
                     }
@@ -700,8 +918,8 @@ impl Checker<'_> {
                         rest,
                         is_abstract: false,
                     });
-                    if !members.methods.iter().any(|m| m.0 == "#new") {
-                        members.methods.push(("#new".to_string(), ps, r));
+                    if !members.methods.iter().any(|m| m.0 == NEW_MEMBER) {
+                        members.methods.push((NEW_MEMBER.to_string(), ps, r));
                     }
                     if !members.methods.iter().any(|m| m.0 == "#hasInstance") {
                         members.methods.push((
@@ -711,13 +929,18 @@ impl Checker<'_> {
                         ));
                     }
                 }
+                ast::MemberSig::Index(ty) => members.index = Some(self.resolve_type(&ty)),
                 ast::MemberSig::Method {
                     name,
                     type_params,
                     params,
                     ret,
                 } => {
-                    if !type_params.is_empty() {
+                    let overloaded = generic_overloads.contains(&name.name);
+                    if overloaded {
+                        members.generic_overloads.insert(name.name.clone(), idx);
+                    }
+                    if !type_params.is_empty() && !overloaded {
                         if members.methods.iter().any(|m| m.0 == name.name)
                             || members.fields.iter().any(|f| f.0 == name.name)
                         {
@@ -732,10 +955,19 @@ impl Checker<'_> {
                     }
                     let mut ps = Vec::new();
                     let has_rest = params.last().is_some_and(|p| p.rest);
+                    let mut erased: Vec<(String, Ty)> = Vec::new();
+                    for p in &type_params {
+                        let t = match &p.constraint {
+                            Some(c) => self.with_type_env(&erased, |this| this.resolve_type(c)),
+                            None => Ty::Any,
+                        };
+                        erased.push((p.name.name.clone(), t));
+                    }
                     for p in &params {
                         match &p.ty {
                             Some(t) => {
-                                let mut ty = self.param_type_of(p, t);
+                                let mut ty =
+                                    self.with_type_env(&erased, |this| this.param_type_of(p, t));
                                 if p.default.is_some() && ty != Ty::Error {
                                     ty = Ty::union([ty, Ty::Undefined]);
                                 }
@@ -747,41 +979,37 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    let r = self.resolve_type(&ret);
+                    let r = self.with_type_env(&erased, |this| this.resolve_type(&ret));
                     if members.fields.iter().any(|f| f.0 == name.name) {
                         self.duplicate_member(&name);
                         continue;
                     }
                     match members.methods.iter_mut().find(|m| m.0 == name.name) {
                         Some(m) if m.1 == ps && m.2 == r => {}
-                        // Another signature: an overload (rest parameters
-                        // excepted).
-                        Some(m) if !has_rest && !members.rest_methods.contains(&name.name) => {
+                        // Another signature: an overload.
+                        Some(m) => {
+                            let first = MethodSig {
+                                params: m.1.clone(),
+                                ret: m.2,
+                                has_rest: members.rest_methods.contains(&name.name),
+                            };
                             let sigs = members
                                 .overloads
                                 .entry(name.name.clone())
-                                .or_insert_with(|| vec![(m.1.clone(), m.2)]);
-                            sigs.push((ps, r));
-                            let (dp, mut dr) = dispatch_sig(sigs);
-                            // (Promises of different values,
-                            // `Promise<Dirent[]>` and `Promise<string[]>`: a
-                            // `Promise<unknown>`, retyped as each overload's
-                            // promise, as a union of promises is no promise.)
-                            let rets: Vec<Ty> = sigs.iter().map(|s| s.1).collect();
-                            if dr.is_union() && rets.iter().all(|&r| self.promise_elem(r).is_some())
-                            {
-                                dr = self.promise_of(Ty::Unknown, name.span);
-                            } else if dr.is_union() && rets.contains(&Ty::Void) {
-                                // (`void` for one, a value for another:
-                                // `unknown`, converted to each overload's
-                                // result, as a union with `void` holds no
-                                // value.)
-                                dr = Ty::Unknown;
+                                .or_insert_with(|| vec![first]);
+                            sigs.push(MethodSig {
+                                params: ps,
+                                ret: r,
+                                has_rest,
+                            });
+                            let sigs = sigs.clone();
+                            let all = self.dispatch_sig(&sigs, name.span);
+                            m.1 = all.params;
+                            m.2 = all.ret;
+                            if all.has_rest {
+                                members.rest_methods.insert(name.name.clone());
                             }
-                            m.1 = dp;
-                            m.2 = dr;
                         }
-                        Some(_) => self.duplicate_member(&name),
                         None => {
                             if has_rest {
                                 members.rest_methods.insert(name.name.clone());
@@ -792,17 +1020,15 @@ impl Checker<'_> {
                 }
             }
         }
+        self.note_this_members(&self.ifaces[idx].sigs, &mut members);
+        self.split_accessors(&mut members);
         // The interface's own members first, visible while its bases
         // resolve (a base may refer to them: `interface P extends
         // Host {}` with `type Host = { [K in "a"]?: P[K] }`); bases add the
         // members it does not declare.
         self.ifaces[idx].members = std::rc::Rc::new(members.clone());
-        if let Some(t) = self.ifaces[idx].index.clone() {
-            let ty = self.resolve_type(&t);
-            self.ifaces[idx].index_ty = Some(ty);
-        }
         for (base, args) in self.ifaces[idx].extends.clone() {
-            match self.module_get(&base.name) {
+            match self.type_get(&base.name) {
                 Some(Binding::Interface(b)) => {
                     // A generic base: its instance for the type arguments
                     // (resolved with this interface's type parameters).
@@ -847,33 +1073,12 @@ impl Checker<'_> {
                     if let Some(c) = self.ifaces[b].class_base {
                         self.ifaces[idx].class_base.get_or_insert(c);
                     }
-                    if let Some(t) = self.ifaces[b].index_ty {
-                        self.ifaces[idx].index_ty.get_or_insert(t);
-                    }
-                    let bm = (*self.ifaces[b].members).clone();
-                    for f in bm.fields {
-                        if !members.fields.iter().any(|g| g.0 == f.0) {
-                            members.fields.push(f);
-                        }
-                    }
-                    for m in bm.methods {
-                        if !members.methods.iter().any(|g| g.0 == m.0) {
-                            if bm.rest_methods.contains(&m.0) {
-                                members.rest_methods.insert(m.0.clone());
-                            }
-                            if let Some(o) = bm.overloads.get(&m.0) {
-                                members.overloads.insert(m.0.clone(), o.clone());
-                            }
-                            members.methods.push(m);
-                        }
-                    }
-                    for g in bm.generic {
-                        if !members.generic.iter().any(|x| x.0 == g.0) {
-                            members.generic.push(g);
-                        }
-                    }
+                    let mut bm = (*self.ifaces[b].members).clone();
+                    bm.seen_from(self.ifaces[b].ty, self.ifaces[idx].ty);
+                    let ctor = bm.ctor.clone();
+                    members.inherit(bm);
                     if members.ctor.is_none() {
-                        members.ctor = bm.ctor;
+                        members.ctor = ctor;
                     }
                 }
                 // Another type with members (a type alias of an object
@@ -907,33 +1112,47 @@ impl Checker<'_> {
                         );
                         continue;
                     };
-                    for f in bm.fields {
-                        if !members.fields.iter().any(|g| g.0 == f.0) {
-                            members.fields.push(f);
-                        }
-                    }
-                    for m in bm.methods {
-                        if !members.methods.iter().any(|g| g.0 == m.0) {
-                            if bm.rest_methods.contains(&m.0) {
-                                members.rest_methods.insert(m.0.clone());
-                            }
-                            if let Some(o) = bm.overloads.get(&m.0) {
-                                members.overloads.insert(m.0.clone(), o.clone());
-                            }
-                            members.methods.push(m);
-                        }
-                    }
-                    for g in bm.generic {
-                        if !members.generic.iter().any(|x| x.0 == g.0) {
-                            members.generic.push(g);
-                        }
-                    }
+                    members.inherit(bm);
                 }
             }
         }
         let info = &mut self.ifaces[idx];
         info.members = std::rc::Rc::new(members);
         info.state = ResolveState::Done;
+    }
+
+    /// Makes the properties of `members` that an object with an accessor may
+    /// be read through (see [`crate::prescan`]) accessors.
+    fn split_accessors(&self, members: &mut Members) {
+        if !members.fields.iter().any(|f| self.accessors.any(&f.0)) {
+            return;
+        }
+        let optional = |t: Ty| t.has_member(Ty::Undefined) || t.is_dynamic();
+        let fields = members.fields.iter().filter(|f| !optional(f.1));
+        let methods = members.methods.iter().filter(|m| !m.0.starts_with('#'));
+        let required: Vec<String> = fields
+            .map(|f| f.0.clone())
+            .chain(
+                methods
+                    .filter(|m| m.0.accessor_of().is_none())
+                    .map(|m| m.0.clone()),
+            )
+            .collect();
+        // (Anything may be used as a type without required properties: what
+        // has an accessor is read by name. But not the methods of classes.)
+        let split = |name: &str, ty: Ty| match required[..] {
+            _ if name == ast::CALL_MEMBER => false,
+            [] => ty.non_null().signature().is_some() && self.accessors.is_class_method(name),
+            _ => self.accessors.may_have(name, &required),
+        };
+        let fields = std::mem::take(&mut members.fields);
+        for (name, ty, readonly) in fields {
+            if split(&name, ty) {
+                members.add_accessors(&name, ty, readonly);
+            } else {
+                members.fields.push((name, ty, readonly));
+            }
+        }
     }
 
     fn add_member_field(&mut self, members: &mut Members, name: &ast::Ident, t: Ty, ro: bool) {
@@ -992,25 +1211,20 @@ impl Checker<'_> {
 
     fn members_of_(&mut self, ty: Ty) -> Option<std::rc::Rc<Members>> {
         match ty.kind() {
-            TyKind::Object(fields) => {
-                let mut direct = Vec::new();
-                let mut methods = Vec::new();
-                for (n, t) in fields {
-                    if self.accessor_names.contains(&n) {
-                        methods.push((getter(&n), Vec::new(), t));
-                        methods.push((setter(&n), vec![t], Ty::Void));
-                    } else {
-                        direct.push((n, t, false));
-                    }
+            TyKind::Object(fields, _) => {
+                // (Once: accessors noted later do not change what the reads
+                // checked before refer to.)
+                if let Some(members) = self.object_members.get(&ty) {
+                    return Some(members.clone());
                 }
-                Some(std::rc::Rc::new(Members {
-                    overloads: Default::default(),
-                    fields: direct,
-                    methods,
-                    rest_methods: Default::default(),
-                    generic: Vec::new(),
-                    ctor: None,
-                }))
+                let mut members = Members {
+                    fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
+                    ..Members::default()
+                };
+                self.split_accessors(&mut members);
+                let members = std::rc::Rc::new(members);
+                self.object_members.insert(ty, members.clone());
+                Some(members)
             }
             TyKind::Interface(uid) => {
                 let _ = uid;
@@ -1080,13 +1294,36 @@ impl Checker<'_> {
             );
             return Some(error_expr(span));
         }
-        // A property its index signature covers: read by name (P2003).
-        if let Some(t) = self
-            .iface_index(obj.ty)
-            .and_then(|i| self.ifaces[i].index_ty)
-            .filter(|_| !members.methods.iter().any(|m| m.0 == property.name))
+        // A property its index signature covers.
+        if let Some(t) =
+            (members.index).filter(|_| !members.methods.iter().any(|m| m.0 == property.name))
         {
-            return Some(self.ext_read(obj, &property.name, t, span));
+            let missing_ok = std::mem::take(&mut self.dict_missing_ok);
+            let key = Self::str_const(&property.name, property.span);
+            return Some(self.index_read(obj, key, t, missing_ok, span));
+        }
+        if members.generic.iter().any(|g| g.0 == property.name) {
+            let expected = self.call_expected.filter(|e| e.0 == span).map(|e| e.1);
+            return Some(self.generic_iface_value(obj, &property.name, Err(expected), span));
+        }
+        // A method as a value: a closure that calls it on the object, as of
+        // a class's (overloaded ones have no one type).
+        let mut named = (members.methods.iter().enumerate()).filter(|(_, m)| m.0 == property.name);
+        if let (Some((method, (name, params, ret))), None) = (named.next(), named.next()) {
+            let rest = members.rest_methods.contains(name);
+            let fty = Ty::func_rest(params.clone(), *ret, rest);
+            let iface = self.iface_id(obj.ty);
+            let params = Params::closure(fty, span);
+            let mut args = vec![params.captured(obj.ty)];
+            args.extend(params.args());
+            let call = ExprKind::CallIface {
+                iface,
+                method: method as u32,
+                args,
+            };
+            let body = return_call(mk(call, *ret, span), *ret);
+            let name = format!("<bound {name}>");
+            return Some(self.build_closure(&name, params, obj, body));
         }
         let msg = if members.methods.iter().any(|m| m.0 == property.name) {
             "using a method as a value is not implemented yet".to_string()
@@ -1145,7 +1382,11 @@ impl Checker<'_> {
     ) -> Option<hir::Expr> {
         let members = self.members_of(obj.ty)?;
         if let Some(g) = members.generic.iter().find(|g| g.0 == method.name).cloned() {
-            return Some(self.generic_iface_call(ctx, obj, &members, g, type_args, args, span));
+            return Some(self.generic_iface_call(ctx, obj, &g.0, type_args, args, span));
+        }
+        if let Some(&decl) = members.generic_overloads.get(&method.name) {
+            let call = (decl, method, type_args);
+            return Some(self.generic_overload_call(ctx, obj, &members, call, args, span));
         }
         if let Some(t) = type_args.first() {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
@@ -1153,10 +1394,15 @@ impl Checker<'_> {
         let Some(i) = members.methods.iter().position(|m| m.0 == method.name) else {
             if members.fields.iter().any(|f| f.0 == method.name)
                 || members.methods.iter().any(|m| m.0 == getter(&method.name))
+                || members.index.is_some()
             {
                 let value = self.iface_field_read(obj, method, span)?;
                 return Some(self.call_value(ctx, value, args, span));
             }
+            let obj = match self.object_proto_call(ctx, obj, method, args, span) {
+                Ok(e) => return Some(e),
+                Err(obj) => obj,
+            };
             let msg = format!("type `{}` has no method `{}`", obj.ty, method.name);
             self.error(codes::NO_PROPERTY, msg, method.span);
             self.check_args_only(ctx, args);
@@ -1170,7 +1416,7 @@ impl Checker<'_> {
                 obj,
                 (iface, i as u32),
                 &method.name,
-                (&params, ret),
+                (&params, ret, members.rest_methods.contains(&method.name)),
                 &sigs,
                 args,
                 span,
@@ -1198,6 +1444,91 @@ impl Checker<'_> {
         ))
     }
 
+    /// `obj.method<T>(args)` of an overloaded method with generic signatures,
+    /// declared by interface `decl`.
+    fn generic_overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        members: &Members,
+        (decl, method, type_args): (usize, &ast::Ident, &[ast::TypeExpr]),
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let sigs: Vec<ast::OverloadSig> = (self.ifaces[decl].sigs.iter())
+            .filter_map(|s| match s {
+                ast::MemberSig::Method {
+                    name,
+                    type_params,
+                    params,
+                    ret,
+                } if name.name == method.name => Some(ast::OverloadSig {
+                    type_params: type_params.clone(),
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    span: name.span,
+                }),
+                _ => None,
+            })
+            .collect();
+        let outer = self.ifaces[decl].type_args.clone();
+        let ns = self.iface_ns(decl);
+        let name = &method.name;
+        let Some((_, ret, checked)) =
+            self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span, None, &ns)
+        else {
+            return error_expr(span);
+        };
+        let slot = members.methods.iter().position(|m| m.0 == *name);
+        let slot = slot.expect("an overloaded method");
+        let (_, params, all_ret) = &members.methods[slot];
+        let has_rest = members.rest_methods.contains(name);
+        let iface = self.iface_id(obj.ty);
+        let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &checked, span);
+        let call = ExprKind::CallIface {
+            iface,
+            method: slot as u32,
+            args: all,
+        };
+        self.convert_overload_ret(mk(call, *all_ret, span), *all_ret, ret)
+    }
+
+    /// The object and the checked arguments of a call of an overloaded
+    /// method, as its dispatch signature takes them.
+    fn dispatch_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        (params, has_rest): (&[Ty], bool),
+        args: &[ast::Expr],
+        checked: &[Option<hir::Expr>],
+        span: Span,
+    ) -> Vec<hir::Expr> {
+        let mut all = vec![obj];
+        let fixed = params.len() - has_rest as usize;
+        for (k, &p) in params[..fixed].iter().enumerate() {
+            let e = match checked.get(k).cloned().flatten() {
+                Some(e) => {
+                    let (given, errors) = self.speculate(|c| c.coerce(e.clone(), p));
+                    // (A literal typed by the signature, `number[]` for an
+                    // `any[]`, is made as the method takes it.)
+                    match errors.has_errors() {
+                        true => self.check_expr_coerce(ctx, &args[k], p),
+                        false => given,
+                    }
+                }
+                None => mk(ExprKind::Const(hir::Const::Undefined), p, span),
+            };
+            all.push(e);
+        }
+        if has_rest {
+            let from = fixed.min(args.len());
+            let (tail, checked) = (&args[from..], checked[from..].to_vec());
+            all.push(self.rest_array_checked(ctx, tail, checked, params[fixed], span));
+        }
+        all
+    }
+
     /// A call of overloaded interface method `slot` (with the dispatch
     /// signature `dispatch`): the first of `sigs` the arguments match, its
     /// arguments converted to the dispatch parameters (omitted ones
@@ -1209,26 +1540,21 @@ impl Checker<'_> {
         obj: hir::Expr,
         (iface, slot): (hir::IfaceId, u32),
         name: &str,
-        (params, ret): (&[Ty], Ty),
-        sigs: &[(Vec<Ty>, Ty)],
+        (params, ret, has_rest): (&[Ty], Ty, bool),
+        sigs: &[MethodSig],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
         let mut last = Vec::new();
-        for (ps, r) in sigs {
+        for sig in sigs {
             let mark = self.diags.len();
-            let Some(checked) = self.check_overload_args(ctx, ps, false, args, Vec::new()) else {
+            let Some(checked) =
+                self.check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
+            else {
                 crate::overload::keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             };
-            let mut all = vec![obj];
-            for (k, &p) in params.iter().enumerate() {
-                let e = match checked.get(k).cloned().flatten() {
-                    Some(e) => self.coerce(e, p),
-                    None => mk(ExprKind::Const(hir::Const::Undefined), p, span),
-                };
-                all.push(e);
-            }
+            let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &checked, span);
             let call = mk(
                 ExprKind::CallIface {
                     iface,
@@ -1238,7 +1564,7 @@ impl Checker<'_> {
                 ret,
                 span,
             );
-            return self.convert_overload_ret(call, ret, *r);
+            return self.convert_overload_ret(call, ret, sig.ret);
         }
         for a in args {
             let mark = self.diags.len();
@@ -1247,9 +1573,9 @@ impl Checker<'_> {
         }
         let list: Vec<String> = sigs
             .iter()
-            .map(|(ps, r)| {
-                let ps: Vec<String> = ps.iter().map(|t| t.to_string()).collect();
-                format!("`{name}({}): {r}`", ps.join(", "))
+            .map(|s| {
+                let ps: Vec<String> = s.params.iter().map(|t| t.to_string()).collect();
+                format!("`{name}({}): {}`", ps.join(", "), s.ret)
             })
             .collect();
         self.diags.push(
@@ -1266,92 +1592,6 @@ impl Checker<'_> {
             }
         }
         error_expr(span)
-    }
-
-    /// `obj.m<T>(args)` for generic method `g` of interface type `obj.ty`:
-    /// a call of the interface method for the instance.
-    #[allow(clippy::too_many_arguments)]
-    fn generic_iface_call(
-        &mut self,
-        ctx: &mut FnCtx,
-        obj: hir::Expr,
-        members: &Members,
-        (name, decl, si, _): (String, usize, usize, usize),
-        type_args: &[ast::TypeExpr],
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let ast::MemberSig::Method {
-            type_params,
-            params,
-            ret,
-            ..
-        } = self.ifaces[decl].sigs[si].clone()
-        else {
-            unreachable!("a method signature")
-        };
-        let outer = self.ifaces[decl].type_args.clone();
-        let sig = crate::generics::GenericSig {
-            type_params: &type_params,
-            params: &params,
-            ret: Some(&ret),
-            outer: outer.clone(),
-            ns: self.iface_ns(decl),
-        };
-        let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
-            return error_expr(span);
-        };
-        // (The signature's types resolve where the interface is declared.)
-        let decl_ns = self.iface_ns(decl);
-        let tys = self.with_ns(decl_ns.clone(), |this| {
-            this.with_defaults(&type_params, tys, &outer)
-        });
-        let Some(env) = self.with_ns(decl_ns.clone(), |this| {
-            this.with_type_env(&outer, |this| {
-                this.type_arguments(&type_params, &tys, &name, span)
-            })
-        }) else {
-            return error_expr(span);
-        };
-        let mut full = outer;
-        full.extend(env);
-        let (ptys, rty) = self.with_ns(decl_ns, |this| {
-            this.with_type_env(&full, |this| {
-                // (An optional parameter's type with `undefined`.)
-                let ps: Vec<Ty> = params
-                    .iter()
-                    .map(|p| match &p.ty {
-                        Some(t) if p.optional => Ty::union([this.resolve_type(t), Ty::Undefined]),
-                        Some(t) => this.resolve_type(t),
-                        None => Ty::Error,
-                    })
-                    .collect();
-                (ps, this.resolve_type(&ret))
-            })
-        });
-        let Some(owner) = self.iface_index(obj.ty) else {
-            return error_expr(span);
-        };
-        let insts = &mut self.ifaces[owner].generic_instances;
-        let k = match insts.iter().position(|x| x.0 == name && x.1 == tys) {
-            Some(k) => k,
-            None => {
-                insts.push((name.clone(), tys, ptys.clone(), rty));
-                insts.len() - 1
-            }
-        };
-        let iface = self.iface_id(obj.ty);
-        let mut all = vec![obj];
-        all.extend(self.instance_args(ctx, &name, &ptys, args, checked, span));
-        mk(
-            ExprKind::CallIface {
-                iface,
-                method: (members.methods.len() + k) as u32,
-                args: all,
-            },
-            rty,
-            span,
-        )
     }
 }
 
@@ -1370,18 +1610,28 @@ fn add_call_base(members: &mut Members, ty: Ty) -> bool {
     true
 }
 
-/// The dispatch signature of overloaded interface method signatures `sigs`
-/// (see `Members::overloads`).
-fn dispatch_sig(sigs: &[(Vec<Ty>, Ty)]) -> (Vec<Ty>, Ty) {
-    let n = sigs.iter().map(|s| s.0.len()).max().unwrap_or(0);
-    let params = (0..n)
-        .map(|i| {
-            Ty::union(
-                sigs.iter()
-                    .map(|s| s.0.get(i).copied().unwrap_or(Ty::Undefined)),
-            )
-        })
-        .collect();
-    let ret = Ty::union(sigs.iter().map(|s| s.1));
-    (params, ret)
+/// The members written in object type `ty`, and the named types it has those
+/// of too (`Base<T> & { kids: Node<T>[] }`). `None` when it is of others.
+#[allow(clippy::type_complexity)]
+fn object_parts(
+    ty: &ast::TypeExpr,
+) -> Option<(Vec<ast::MemberSig>, Vec<(ast::Ident, Vec<ast::TypeExpr>)>)> {
+    match ty {
+        ast::TypeExpr::Object(sigs, _) => Some((sigs.clone(), Vec::new())),
+        ast::TypeExpr::Intersection(parts, _) => {
+            let (mut sigs, mut named) = (Vec::new(), Vec::new());
+            for p in parts {
+                match p {
+                    ast::TypeExpr::Object(s, _) => sigs.extend(s.iter().cloned()),
+                    ast::TypeExpr::Named(n) => named.push((n.clone(), Vec::new())),
+                    ast::TypeExpr::Generic { name, args, .. } => {
+                        named.push((name.clone(), args.clone()));
+                    }
+                    _ => return None,
+                }
+            }
+            Some((sigs, named))
+        }
+        _ => None,
+    }
 }

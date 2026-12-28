@@ -5,11 +5,28 @@
 //! [`Span`] and optional notes / help. [`SourceMap`] owns the source files
 //! and renders diagnostics in a rustc-like format.
 
-use std::fmt::{self, Write as _};
+use std::{
+    borrow::Cow,
+    fmt::{self, Write as _},
+    sync::OnceLock,
+};
 
 pub mod map;
 pub mod names;
 pub mod timing;
+
+/// The name of a file as shown: without the version (`Counter?2.tsx`) that
+/// tells the versions of a module in one program apart (`tsl_driver::
+/// Linking`).
+pub fn shown_name(name: &str) -> Cow<'_, str> {
+    if let Some((before, rest)) = name.rsplit_once('?') {
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        if after.len() < rest.len() && (after.is_empty() || after.starts_with('.')) {
+            return format!("{before}{after}").into();
+        }
+    }
+    name.into()
+}
 
 /// Identifies a file inside a [`SourceMap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -127,12 +144,42 @@ pub struct Diagnostics {
     items: Vec<Diagnostic>,
 }
 
+/// `text` without the namespaces of modules (`#m6.Point` is `Point` of the
+/// sixth module, a name of the compiler's own); `None` where it has none.
+pub fn without_modules(text: &str) -> Option<String> {
+    let mut found = false;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("#m") {
+        let (before, name) = rest.split_at(at);
+        out.push_str(before);
+        let digits = (name[2..].bytes()).take_while(u8::is_ascii_digit).count();
+        let end = 2 + digits;
+        if digits > 0 && name[end..].starts_with('.') {
+            found = true;
+            rest = &name[end + 1..];
+        } else {
+            out.push_str("#m");
+            rest = &name[2..];
+        }
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
 impl Diagnostics {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn push(&mut self, diagnostic: Diagnostic) {
+    pub fn push(&mut self, mut diagnostic: Diagnostic) {
+        let d = &mut diagnostic;
+        let texts = (d.label.iter_mut().chain(&mut d.help)).chain(&mut d.notes);
+        for text in texts.chain(std::iter::once(&mut d.message)) {
+            if let Some(plain) = without_modules(text) {
+                *text = plain;
+            }
+        }
         self.items.push(diagnostic);
     }
 
@@ -196,37 +243,45 @@ impl IntoIterator for Diagnostics {
     }
 }
 
-/// One source file and its line table.
+/// The text of a source file (`&'static str` or `String`: one that the
+/// program is built with is not copied).
+pub type Text = Cow<'static, str>;
+
+/// One source file.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
     pub name: String,
-    pub text: String,
-    line_starts: Vec<u32>,
+    pub text: Text,
+    /// Where its lines start, made when it is asked for.
+    line_starts: OnceLock<Vec<u32>>,
 }
 
 impl SourceFile {
-    pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
-        let text = text.into();
-        let mut line_starts = vec![0];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i as u32 + 1);
-            }
-        }
+    pub fn new(name: impl Into<String>, text: impl Into<Text>) -> Self {
         Self {
             name: name.into(),
-            text,
-            line_starts,
+            text: text.into(),
+            line_starts: OnceLock::new(),
         }
     }
 
-    /// Zero-based line index and one-based column (in characters).
+    fn line_starts(&self) -> &[u32] {
+        self.line_starts.get_or_init(|| {
+            let ends = self.text.bytes().zip(1..).filter(|(b, _)| *b == b'\n');
+            std::iter::once(0).chain(ends.map(|(_, i)| i)).collect()
+        })
+    }
+
+    /// Zero-based line index and one-based column (in characters). Places
+    /// after the text are those of copies of code in it: see
+    /// [`place_in_text`].
     pub fn line_col(&self, offset: u32) -> (usize, usize) {
-        let line = match self.line_starts.binary_search(&offset) {
+        let offset = place_in_text(offset, self.text.len());
+        let line = match self.line_starts().binary_search(&offset) {
             Ok(l) => l,
             Err(l) => l - 1,
         };
-        let start = self.line_starts[line] as usize;
+        let start = self.line_starts()[line] as usize;
         let end = (offset as usize).min(self.text.len());
         let col = self.text[start..end].chars().count() + 1;
         (line, col)
@@ -234,13 +289,23 @@ impl SourceFile {
 
     /// The text of a zero-based line, without the trailing newline.
     pub fn line_text(&self, line: usize) -> &str {
-        let start = self.line_starts[line] as usize;
+        let start = self.line_starts()[line] as usize;
         let end = self
-            .line_starts
+            .line_starts()
             .get(line + 1)
             .map(|&e| e as usize)
             .unwrap_or(self.text.len());
         self.text[start..end].trim_end_matches(['\n', '\r'])
+    }
+}
+
+/// Where in a text of `len` bytes the code at `offset` is written: copies of
+/// code (each at places of its own, as names are known by them) are a
+/// multiple of `len + 1` after it.
+pub fn place_in_text(offset: u32, len: usize) -> u32 {
+    match offset as usize > len {
+        true => offset % (len as u32 + 1),
+        false => offset,
     }
 }
 
@@ -255,9 +320,15 @@ impl SourceMap {
         Self::default()
     }
 
-    pub fn add(&mut self, name: impl Into<String>, text: impl Into<String>) -> FileId {
+    pub fn add(&mut self, name: impl Into<String>, text: impl Into<Text>) -> FileId {
         self.files.push(SourceFile::new(name, text));
         FileId(self.files.len() as u32 - 1)
+    }
+
+    /// Gives file `id` another text.
+    pub fn replace(&mut self, id: FileId, text: impl Into<Text>) {
+        let file = &mut self.files[id.0 as usize];
+        *file = SourceFile::new(std::mem::take(&mut file.name), text);
     }
 
     /// Number of files.
@@ -293,7 +364,8 @@ impl SourceMap {
             let (end_line, end_col) = file.line_col(span.end.max(span.start));
             let line_no = (line + 1).to_string();
             let pad = " ".repeat(line_no.len());
-            let _ = writeln!(out, "{pad}--> {}:{}:{}", file.name, line + 1, col);
+            let name = shown_name(&file.name);
+            let _ = writeln!(out, "{pad}--> {name}:{}:{col}", line + 1);
             let _ = writeln!(out, "{pad} |");
             let text = file.line_text(line);
             let _ = writeln!(out, "{line_no} | {text}");

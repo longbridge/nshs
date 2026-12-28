@@ -12,15 +12,6 @@ error[TSL2001]: expected `string`, found `number`
 8 | const t = 1 satisfies string;
   |           ^
 
-error[TSL2001]: cannot convert `number` to `unknown` with `as`
-  --> casts.ts:10:15
-   |
-10 | const boxed = x as unknown;
-   |               ^^^^^^^^^^^^
-   |
-   = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
-   = help: the conversion changes the value's representation; write it out instead of `as` (e.g. `unknown(x)` for numbers), or assign to a `unknown` variable
-
 error[TSL2001]: cannot convert `number[]` to `[number, number]` with `as`
   --> casts.ts:12:13
    |

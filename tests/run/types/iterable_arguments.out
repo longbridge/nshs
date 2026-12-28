@@ -1,0 +1,8 @@
+console.log: a=1&b=2
+console.log: m=n
+console.log: a:1,b:2 it:x=y it:m=n
+console.log: k:v
+console.log: http yes null
+console.log: yes
+console.log: [ 1, 2 ]
+console.log: [ 1, 'a' ]

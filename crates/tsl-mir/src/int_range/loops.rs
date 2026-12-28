@@ -48,7 +48,7 @@ fn exact_f64_const(
 
 /// What the passes ask about a function and its variables.
 pub(super) struct Facts {
-    pub(super) preds: Vec<Vec<usize>>,
+    pub(super) preds: crate::cfg::Preds,
     dom: Vec<Vec<u64>>,
     pub(super) live: live::Liveness,
     /// By variable: how many times it is assigned and read.
@@ -503,7 +503,7 @@ fn cmp_orientations(op: CmpOp, lhs: Var, rhs: Var) -> Option<[Reading; 2]> {
 
 /// The blocks of the natural loop of back edge `latch -> head` (backward BFS
 /// from `latch` to `head`).
-fn natural_loop(preds: &[Vec<usize>], head: usize, latch: usize) -> HashSet<usize> {
+fn natural_loop(preds: &crate::cfg::Preds, head: usize, latch: usize) -> HashSet<usize> {
     let mut loop_blocks = HashSet::default();
     loop_blocks.insert(head);
     let mut queue = VecDeque::new();
@@ -554,7 +554,7 @@ fn defined_only_in_latch(
 /// materialized once at its top).
 pub(super) fn loop_live_exits(
     f: &Function,
-    preds: &[Vec<usize>],
+    preds: &crate::cfg::Preds,
     liv: &live::Liveness,
     loop_blocks: &HashSet<usize>,
     idx: Var,

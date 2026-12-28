@@ -1,0 +1,6 @@
+console.log: 3 true auto 7
+console.log: 3 1.5 null
+console.log: 2,4,6
+console.log: TypeError: JSON.parse: expected 1 or 2 or 3, got 4 at $.day
+console.log: TypeError: JSON.parse: expected true, got a boolean at $.on
+console.log: TypeError: JSON.parse: expected 1 or 2 or 3, got a string at $.day
