@@ -8,8 +8,9 @@ license.workspace = true
 [dependencies]
 nshs-native.workspace = true
 flate2 = "1"
-brotli = "7"
+brotli = "9"
 crc32fast = "1"
+zstd = "0.14"
 
 [dev-dependencies]
 nshs.workspace = true

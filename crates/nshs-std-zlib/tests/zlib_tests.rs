@@ -143,3 +143,61 @@ assert.strictEqual(zlib.constants.BROTLI_DEFAULT_QUALITY, 11);
 "#,
     );
 }
+
+/// Zstandard, `maxOutputLength`, and callbacks with and without options.
+#[test]
+fn zstd_output_limits_and_callbacks() {
+    run_both_modes(
+        r#"
+import zlib, * as all from "zlib";
+import { Buffer } from "buffer";
+import assert from "assert";
+
+assert.strictEqual(
+  zlib.zstdCompressSync("hello hello hello", { level: 19 }).toString("hex"),
+  "28b52ffd00686d00003868656c6c6f20680100d98a11"
+);
+assert.strictEqual(zlib.gzipSync, all.gzipSync);
+
+const packed = [
+  zlib.gzipSync("hello"), zlib.deflateSync("hello"), zlib.deflateRawSync("hello"),
+  zlib.brotliCompressSync("hello"), zlib.zstdCompressSync("hello"),
+];
+const unpack = [
+  zlib.gunzipSync, zlib.inflateSync, zlib.inflateRawSync, zlib.brotliDecompressSync, zlib.zstdDecompressSync,
+];
+function message(f: () => unknown): string {
+  try {
+    f();
+  } catch (e) {
+    return `${e.name}: ${e.message}`;
+  }
+  return "none";
+}
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(unpack[i](packed[i], { maxOutputLength: 5 }).toString(), "hello");
+  const over = message(() => unpack[i](packed[i], { maxOutputLength: 4 }));
+  assert.strictEqual(over, "RangeError: Cannot create a Buffer larger than 4 bytes");
+  assert.ok(message(() => unpack[i](Buffer.from([1, 2, 3]))).startsWith("Error: "));
+}
+assert.ok(message(() => zlib.gzipSync("a", { maxOutputLength: -1 })).startsWith("RangeError"));
+assert.ok(message(() => zlib.gzipSync("a", { maxOutputLength: NaN })).startsWith("RangeError"));
+assert.ok(message(() => zlib.gzipSync("a", { maxOutputLength: "1" as any })).startsWith("TypeError"));
+
+const seen: string[] = [];
+zlib.zstdCompress("hello", { level: 1 }, (e, z) => {
+  assert.strictEqual(e, null);
+  zlib.zstdDecompress(z, (e, out) => seen.push(`${e} ${out}`));
+  zlib.zstdDecompress(z, { maxOutputLength: 3 }, (e, out) => {
+    assert.ok(e instanceof RangeError);
+    assert.strictEqual(out, undefined);
+    seen.push("over");
+  });
+});
+seen.push("after");
+setTimeout(() => {
+  assert.deepStrictEqual(seen.sort(), ["after", "null hello", "over"]);
+}, 300);
+"#,
+    );
+}

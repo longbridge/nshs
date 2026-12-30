@@ -1,11 +1,13 @@
-//! Standard library `zlib` module for `nshs`, backed by `flate2`,
-//! `brotli`, and `crc32fast`.
+//! Standard library `zlib` module for `nshs`, backed by `flate2`, `brotli`,
+//! `zstd` and `crc32fast`.
 
-use std::io::{Read, Write};
+use std::{
+    io::Read,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use flate2::{
-    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
-    write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+    read::{DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder},
     Compression,
 };
 use nshs_native::{spawn_blocking, ts_module, Extension, HostError, HostModule};
@@ -26,108 +28,97 @@ pub fn host_module() -> HostModule {
     host_zlib::module()
 }
 
-fn make_level(level: i32) -> Compression {
-    if level < 0 {
-        Compression::default()
-    } else {
-        Compression::new((level as u32).min(9))
+/// The most bytes one call may decompress to ([`limit_output`]).
+static LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Has every call that decompresses fail once it has made more than `bytes`
+/// bytes, in this process, whatever its `maxOutputLength` is: a program can
+/// be given a few kilobytes that decompress to gigabytes.
+pub fn limit_output(bytes: u64) {
+    LIMIT.store(bytes, Ordering::Relaxed);
+}
+
+/// What a call does, as `zlib.ts` numbers it.
+#[derive(Clone, Copy)]
+struct Work {
+    op: i32,
+    /// The level (or Brotli's quality); below zero the format's own.
+    level: i32,
+    /// Brotli's window, as a power of two.
+    window: i32,
+    /// The most bytes it may give; below zero any number.
+    limit: f64,
+}
+
+impl Work {
+    fn run(self, data: &[u8]) -> Result<Vec<u8>, HostError> {
+        let level = match self.level {
+            ..0 => Compression::default(),
+            level => Compression::new(level.min(9) as u32),
+        };
+        match self.op {
+            0 => self.read(data, GzEncoder::new(data, level)),
+            1 => self.read(data, ZlibEncoder::new(data, level)),
+            2 => self.read(data, DeflateEncoder::new(data, level)),
+            3 => {
+                let quality = if self.level < 0 { 11 } else { self.level.min(11) };
+                let window = if self.window < 10 { 22 } else { self.window.min(24) };
+                let encoder =
+                    brotli::CompressorReader::new(data, 8096, quality as u32, window as u32);
+                self.read(data, encoder)
+            }
+            4 => {
+                let level = match self.level {
+                    ..0 => zstd::DEFAULT_COMPRESSION_LEVEL,
+                    level => level,
+                };
+                let encoder = zstd::stream::read::Encoder::new(data, level);
+                self.read(data, encoder.map_err(failed)?)
+            }
+            5 => self.read(data, GzDecoder::new(data)),
+            6 => self.read(data, ZlibDecoder::new(data)),
+            7 => self.read(data, DeflateDecoder::new(data)),
+            8 => self.read(data, brotli::Decompressor::new(data, 8096)),
+            9 => {
+                let decoder = zstd::stream::read::Decoder::new(data);
+                self.read(data, decoder.map_err(failed)?)
+            }
+            // Either of the two.
+            _ => {
+                let gzip = data.starts_with(&[0x1f, 0x8b]);
+                let op = if gzip { 5 } else { 6 };
+                Work { op, ..self }.run(data)
+            }
+        }
+    }
+
+    /// All that `reader` gives, unless it is too much. One byte past the
+    /// limit is enough to know: the rest is not made.
+    fn read(self, data: &[u8], reader: impl Read) -> Result<Vec<u8>, HostError> {
+        let process = if self.op < 5 {
+            u64::MAX
+        } else {
+            LIMIT.load(Ordering::Relaxed)
+        };
+        let limit = if self.limit < 0.0 {
+            process
+        } else {
+            process.min(self.limit as u64)
+        };
+        let cutoff = limit.saturating_add(1);
+        let mut out = Vec::with_capacity((data.len() as u64).min(cutoff) as usize);
+        reader.take(cutoff).read_to_end(&mut out).map_err(failed)?;
+        if out.len() as u64 > limit {
+            return Err(HostError::range_error(format!(
+                "Cannot create a Buffer larger than {limit} bytes"
+            )));
+        }
+        Ok(out)
     }
 }
 
-fn do_gzip(data: &[u8], level: i32) -> std::result::Result<Vec<u8>, HostError> {
-    let mut enc = GzEncoder::new(Vec::new(), make_level(level));
-    enc.write_all(data)
-        .map_err(|e| HostError::msg(format!("gzip failed: {e}")))?;
-    enc.finish()
-        .map_err(|e| HostError::msg(format!("gzip finish failed: {e}")))
-}
-
-fn do_gunzip(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-    let mut dec = GzDecoder::new(data);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out)
-        .map_err(|e| HostError::msg(format!("gunzip failed: {e}")))?;
-    Ok(out)
-}
-
-fn do_deflate(data: &[u8], level: i32) -> std::result::Result<Vec<u8>, HostError> {
-    let mut enc = ZlibEncoder::new(Vec::new(), make_level(level));
-    enc.write_all(data)
-        .map_err(|e| HostError::msg(format!("deflate failed: {e}")))?;
-    enc.finish()
-        .map_err(|e| HostError::msg(format!("deflate finish failed: {e}")))
-}
-
-fn do_inflate(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-    let mut dec = ZlibDecoder::new(data);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out)
-        .map_err(|e| HostError::msg(format!("inflate failed: {e}")))?;
-    Ok(out)
-}
-
-fn do_deflate_raw(data: &[u8], level: i32) -> std::result::Result<Vec<u8>, HostError> {
-    let mut enc = DeflateEncoder::new(Vec::new(), make_level(level));
-    enc.write_all(data)
-        .map_err(|e| HostError::msg(format!("deflateRaw failed: {e}")))?;
-    enc.finish()
-        .map_err(|e| HostError::msg(format!("deflateRaw finish failed: {e}")))
-}
-
-fn do_inflate_raw(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-    let mut dec = DeflateDecoder::new(data);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out)
-        .map_err(|e| HostError::msg(format!("inflateRaw failed: {e}")))?;
-    Ok(out)
-}
-
-fn do_unzip(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-    if data.len() >= 2 && data[0] == 0x1F && data[1] == 0x8B {
-        do_gunzip(data)
-    } else {
-        do_inflate(data)
-    }
-}
-
-fn do_brotli_compress(
-    data: &[u8],
-    quality: i32,
-    lgwin: i32,
-) -> std::result::Result<Vec<u8>, HostError> {
-    let q = if quality < 0 {
-        11u32
-    } else {
-        (quality as u32).min(11)
-    };
-    let w = if lgwin < 10 {
-        22u32
-    } else {
-        (lgwin as u32).min(24)
-    };
-    let mut out = Vec::new();
-    {
-        let mut enc = brotli::CompressorWriter::new(&mut out, 4096, q, w);
-        enc.write_all(data)
-            .map_err(|e| HostError::msg(format!("brotliCompress failed: {e}")))?;
-        enc.flush()
-            .map_err(|e| HostError::msg(format!("brotliCompress flush failed: {e}")))?;
-    }
-    Ok(out)
-}
-
-fn do_brotli_decompress(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-    let mut dec = brotli::Decompressor::new(data, 4096);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out)
-        .map_err(|e| HostError::msg(format!("brotliDecompress failed: {e}")))?;
-    Ok(out)
-}
-
-fn do_crc32(data: &[u8], init: u32) -> u32 {
-    let mut h = crc32fast::Hasher::new_with_initial(init);
-    h.update(data);
-    h.finalize()
+fn failed(e: std::io::Error) -> HostError {
+    HostError::msg(format!("IO Error: {e}"))
 }
 
 #[ts_module(name = "native:zlib")]
@@ -135,111 +126,44 @@ mod host_zlib {
     use super::*;
 
     #[ts_fn]
-    pub fn gzip_sync(data: &[u8], level: i32) -> std::result::Result<Vec<u8>, HostError> {
-        do_gzip(data, level)
-    }
-
-    #[ts_fn]
-    pub fn gunzip_sync(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-        do_gunzip(data)
-    }
-
-    #[ts_fn]
-    pub fn deflate_sync(data: &[u8], level: i32) -> std::result::Result<Vec<u8>, HostError> {
-        do_deflate(data, level)
-    }
-
-    #[ts_fn]
-    pub fn inflate_sync(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-        do_inflate(data)
-    }
-
-    #[ts_fn]
-    pub fn deflate_raw_sync(data: &[u8], level: i32) -> std::result::Result<Vec<u8>, HostError> {
-        do_deflate_raw(data, level)
-    }
-
-    #[ts_fn]
-    pub fn inflate_raw_sync(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-        do_inflate_raw(data)
-    }
-
-    #[ts_fn]
-    pub fn unzip_sync(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-        do_unzip(data)
-    }
-
-    #[ts_fn]
-    pub fn brotli_compress_sync(
+    pub fn run(
+        op: i32,
         data: &[u8],
-        quality: i32,
-        lgwin: i32,
+        level: i32,
+        window: i32,
+        limit: f64,
     ) -> std::result::Result<Vec<u8>, HostError> {
-        do_brotli_compress(data, quality, lgwin)
+        let work = Work {
+            op,
+            level,
+            window,
+            limit,
+        };
+        work.run(data)
     }
 
+    /// [`run`] on another thread.
     #[ts_fn]
-    pub fn brotli_decompress_sync(data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
-        do_brotli_decompress(data)
+    pub async fn start(
+        op: i32,
+        data: Vec<u8>,
+        level: i32,
+        window: i32,
+        limit: f64,
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        let work = Work {
+            op,
+            level,
+            window,
+            limit,
+        };
+        spawn_blocking(move || work.run(&data)).await
     }
 
     #[ts_fn]
     pub fn crc32(data: &[u8], init: f64) -> f64 {
-        do_crc32(data, init as u32) as f64
-    }
-
-    #[ts_fn]
-    pub async fn gzip_async(data: Vec<u8>, level: i32) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_gzip(&data, level)).await
-    }
-
-    #[ts_fn]
-    pub async fn gunzip_async(data: Vec<u8>) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_gunzip(&data)).await
-    }
-
-    #[ts_fn]
-    pub async fn deflate_async(
-        data: Vec<u8>,
-        level: i32,
-    ) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_deflate(&data, level)).await
-    }
-
-    #[ts_fn]
-    pub async fn inflate_async(data: Vec<u8>) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_inflate(&data)).await
-    }
-
-    #[ts_fn]
-    pub async fn deflate_raw_async(
-        data: Vec<u8>,
-        level: i32,
-    ) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_deflate_raw(&data, level)).await
-    }
-
-    #[ts_fn]
-    pub async fn inflate_raw_async(data: Vec<u8>) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_inflate_raw(&data)).await
-    }
-
-    #[ts_fn]
-    pub async fn unzip_async(data: Vec<u8>) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_unzip(&data)).await
-    }
-
-    #[ts_fn]
-    pub async fn brotli_compress_async(
-        data: Vec<u8>,
-        quality: i32,
-        lgwin: i32,
-    ) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_brotli_compress(&data, quality, lgwin)).await
-    }
-
-    #[ts_fn]
-    pub async fn brotli_decompress_async(data: Vec<u8>) -> std::result::Result<Vec<u8>, HostError> {
-        spawn_blocking(move || do_brotli_decompress(&data)).await
+        let mut h = crc32fast::Hasher::new_with_initial(init as u32);
+        h.update(data);
+        h.finalize() as f64
     }
 }

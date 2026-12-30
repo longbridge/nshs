@@ -1813,7 +1813,7 @@ impl Checker<'_> {
 
     /// A call of an async host function `f(args)`:
     /// `(#p = new Promise<T>(), f(args, (v) => #p.fulfill(v),
-    /// (m) => #p.fail(new Error(m))), #p)`.
+    /// (e) => #p.fail(e)), #p)`.
     pub(crate) fn async_host_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -1869,17 +1869,9 @@ impl Checker<'_> {
             )
         };
         let fulfill = callback(t, call(&p, "fulfill", vec![name_expr("#v", span)], span));
-        let error = e(
-            ast::ExprKind::New {
-                class: prelude_ident("Error", span),
-                type_args: Vec::new(),
-                args: vec![name_expr("#v", span)],
-            },
-            span,
-        );
         let fail = callback(
-            ast::TypeExpr::Named(ident("string", span)),
-            call(&p, "fail", vec![error], span),
+            ast::TypeExpr::Named(prelude_ident("Error", span)),
+            call(&p, "fail", vec![name_expr("#v", span)], span),
         );
         for cb in [fulfill, fail] {
             let x = self.check_expr(ctx, &cb, None);

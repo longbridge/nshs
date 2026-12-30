@@ -2,8 +2,8 @@
  * Compression, decompression, and CRC-32 checksum utilities (`zlib`).
  *
  * Provides synchronous, callback-based asynchronous, and streaming (`Transform`)
- * APIs for Gzip, Deflate, raw Deflate, auto-detect Unzip, and Brotli, along with
- * IEEE 802.3 CRC-32 calculation.
+ * APIs for Gzip, Deflate, raw Deflate, auto-detect Unzip, Brotli, and Zstandard,
+ * along with IEEE 802.3 CRC-32 calculation.
  *
  * @module
  * @example
@@ -93,9 +93,24 @@ export const constants: ZlibConstants = {
  * const small = gzipSync("payload", { level: constants.Z_BEST_COMPRESSION });
  * ```
  */
-export interface ZlibOptions {
+export interface ZlibOptions extends OutputOptions {
   /** Compression level from `0` (none) to `9` (best), or `-1` for default. */
   level?: number;
+}
+
+/** Configuration options for Zstandard compression functions. */
+export interface ZstdOptions extends OutputOptions {
+  /** Compression level from `1` (fastest) to `22` (best); `3` by default. */
+  level?: number;
+}
+
+/** Options of every function: also of those that decompress. */
+export interface OutputOptions {
+  /**
+   * The most bytes the output may have: when it would have more, a
+   * `RangeError` is thrown (or given to the callback).
+   */
+  maxOutputLength?: number;
 }
 
 /**
@@ -112,7 +127,7 @@ export interface ZlibOptions {
  * const br = brotliCompressSync("hello world", { quality: 6, lgwin: 22 });
  * ```
  */
-export interface BrotliOptions {
+export interface BrotliOptions extends OutputOptions {
   /** Compression quality from `0` (fastest) to `11` (best). */
   quality?: number;
   /** Base-2 logarithm of the LZ77 sliding window size (defaults to `22`). */
@@ -123,30 +138,55 @@ export interface BrotliOptions {
  * Node-style error-first callback invoked when an asynchronous zlib operation completes.
  *
  * @param err - Error if compression/decompression failed, or `null` on success.
- * @param result - Resulting `Buffer` (empty `Buffer` when `err` is non-null).
+ * @param result - Resulting `Buffer` (`undefined` when `err` is non-null).
  */
 export type ZlibCallback = (err: Error | null, result: Buffer) => void;
 
+// What the host does (`nshs-std-zlib/src/lib.rs`).
+const GZIP = 0;
+const DEFLATE = 1;
+const DEFLATE_RAW = 2;
+const BROTLI = 3;
+const ZSTD = 4;
+const GUNZIP = 5;
+const INFLATE = 6;
+const INFLATE_RAW = 7;
+const UNBROTLI = 8;
+const UNZSTD = 9;
+const UNZIP = 10;
 
-function resolveLevel(options?: ZlibOptions): number {
-  if (options !== undefined && options.level !== undefined) {
-    return f64(Math.trunc(options.level));
-  }
-  return -1;
+/** The options of any function. */
+interface Options extends ZlibOptions, BrotliOptions {}
+
+/** `options.maxOutputLength` (-1: none). */
+function limitOf(options?: OutputOptions): number {
+  const limit = options?.maxOutputLength;
+  if (limit === undefined) return -1;
+  if (typeof limit !== "number") throw new TypeError("options.maxOutputLength must be a number");
+  if (!(limit >= 0)) throw new RangeError("options.maxOutputLength must be a non-negative number");
+  return limit;
 }
 
-function resolveBrotliQuality(options?: BrotliOptions): number {
-  if (options !== undefined && options.quality !== undefined) {
-    return f64(Math.trunc(options.quality));
-  }
-  return -1;
+function levelOf(options?: Options): number {
+  return Math.trunc(options?.level ?? options?.quality ?? -1);
 }
 
-function resolveBrotliLgwin(options?: BrotliOptions): number {
-  if (options !== undefined && options.lgwin !== undefined) {
-    return f64(Math.trunc(options.lgwin));
-  }
-  return 22;
+function run(op: number, data: InputType, options?: Options): Buffer {
+  const limit = limitOf(options);
+  return new Buffer(_zlib.run(op, _bytesOf(data), levelOf(options), options?.lgwin ?? 22, limit));
+}
+
+/** Does it on another thread, then calls the callback, which is the last of
+ * the arguments. */
+function start(op: number, data: InputType, options: Options | ZlibCallback, callback?: ZlibCallback): void {
+  const done = typeof options === "function" ? options : callback;
+  if (typeof done !== "function") throw new TypeError("Callback parameter is not a function");
+  const given = typeof options === "function" ? undefined : options;
+  const limit = limitOf(given);
+  _zlib.start(op, _bytesOf(data), levelOf(given), given?.lgwin ?? 22, limit).then(
+    (bytes: u8[]) => done(null, new Buffer(bytes)),
+    (e: Error) => done(e, undefined!),
+  );
 }
 
 /**
@@ -167,7 +207,7 @@ function resolveBrotliLgwin(options?: BrotliOptions): number {
  * ```
  */
 export function gzipSync(data: InputType, options?: ZlibOptions): Buffer {
-  return new Buffer(_zlib.gzipSync(_bytesOf(data), resolveLevel(options)));
+  return run(GZIP, data, options);
 }
 
 /**
@@ -184,8 +224,8 @@ export function gzipSync(data: InputType, options?: ZlibOptions): Buffer {
  * const text = gunzipSync(gz).toString("utf8");
  * ```
  */
-export function gunzipSync(data: InputType): Buffer {
-  return new Buffer(_zlib.gunzipSync(_bytesOf(data)));
+export function gunzipSync(data: InputType, options?: OutputOptions): Buffer {
+  return run(GUNZIP, data, options);
 }
 
 /**
@@ -205,7 +245,7 @@ export function gunzipSync(data: InputType): Buffer {
  * ```
  */
 export function deflateSync(data: InputType, options?: ZlibOptions): Buffer {
-  return new Buffer(_zlib.deflateSync(_bytesOf(data), resolveLevel(options)));
+  return run(DEFLATE, data, options);
 }
 
 /**
@@ -222,8 +262,8 @@ export function deflateSync(data: InputType, options?: ZlibOptions): Buffer {
  * console.log(inflateSync(buf).toString("utf8")); // "payload"
  * ```
  */
-export function inflateSync(data: InputType): Buffer {
-  return new Buffer(_zlib.inflateSync(_bytesOf(data)));
+export function inflateSync(data: InputType, options?: OutputOptions): Buffer {
+  return run(INFLATE, data, options);
 }
 
 /**
@@ -243,7 +283,7 @@ export function inflateSync(data: InputType): Buffer {
  * ```
  */
 export function deflateRawSync(data: InputType, options?: ZlibOptions): Buffer {
-  return new Buffer(_zlib.deflateRawSync(_bytesOf(data), resolveLevel(options)));
+  return run(DEFLATE_RAW, data, options);
 }
 
 /**
@@ -260,8 +300,8 @@ export function deflateRawSync(data: InputType, options?: ZlibOptions): Buffer {
  * const out = inflateRawSync(raw).toString("utf8");
  * ```
  */
-export function inflateRawSync(data: InputType): Buffer {
-  return new Buffer(_zlib.inflateRawSync(_bytesOf(data)));
+export function inflateRawSync(data: InputType, options?: OutputOptions): Buffer {
+  return run(INFLATE_RAW, data, options);
 }
 
 /**
@@ -280,8 +320,8 @@ export function inflateRawSync(data: InputType): Buffer {
  * const b = unzipSync(deflateSync("two")).toString("utf8");
  * ```
  */
-export function unzipSync(data: InputType): Buffer {
-  return new Buffer(_zlib.unzipSync(_bytesOf(data)));
+export function unzipSync(data: InputType, options?: OutputOptions): Buffer {
+  return run(UNZIP, data, options);
 }
 
 /**
@@ -302,13 +342,7 @@ export function unzipSync(data: InputType): Buffer {
  * ```
  */
 export function brotliCompressSync(data: InputType, options?: BrotliOptions): Buffer {
-  return new Buffer(
-    _zlib.brotliCompressSync(
-      _bytesOf(data),
-      resolveBrotliQuality(options),
-      resolveBrotliLgwin(options)
-    )
-  );
+  return run(BROTLI, data, options);
 }
 
 /**
@@ -325,8 +359,8 @@ export function brotliCompressSync(data: InputType, options?: BrotliOptions): Bu
  * const plain = brotliDecompressSync(br).toString("utf8");
  * ```
  */
-export function brotliDecompressSync(data: InputType): Buffer {
-  return new Buffer(_zlib.brotliDecompressSync(_bytesOf(data)));
+export function brotliDecompressSync(data: InputType, options?: OutputOptions): Buffer {
+  return run(UNBROTLI, data, options);
 }
 
 /**
@@ -373,15 +407,10 @@ export function crc32(data: InputType, value?: number): number {
  * });
  * ```
  */
-export function gzip(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .gzipAsync(_bytesOf(data), -1)
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function gzip(data: InputType, callback: ZlibCallback): void;
+export function gzip(data: InputType, options: ZlibOptions, callback: ZlibCallback): void;
+export function gzip(data: InputType, options: ZlibOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(GZIP, data, options, callback);
 }
 
 /**
@@ -401,15 +430,10 @@ export function gzip(data: InputType, callback: ZlibCallback): void {
  * });
  * ```
  */
-export function gunzip(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .gunzipAsync(_bytesOf(data))
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function gunzip(data: InputType, callback: ZlibCallback): void;
+export function gunzip(data: InputType, options: OutputOptions, callback: ZlibCallback): void;
+export function gunzip(data: InputType, options: OutputOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(GUNZIP, data, options, callback);
 }
 
 /**
@@ -429,15 +453,10 @@ export function gunzip(data: InputType, callback: ZlibCallback): void {
  * });
  * ```
  */
-export function deflate(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .deflateAsync(_bytesOf(data), -1)
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function deflate(data: InputType, callback: ZlibCallback): void;
+export function deflate(data: InputType, options: ZlibOptions, callback: ZlibCallback): void;
+export function deflate(data: InputType, options: ZlibOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(DEFLATE, data, options, callback);
 }
 
 /**
@@ -454,15 +473,10 @@ export function deflate(data: InputType, callback: ZlibCallback): void {
  * });
  * ```
  */
-export function inflate(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .inflateAsync(_bytesOf(data))
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function inflate(data: InputType, callback: ZlibCallback): void;
+export function inflate(data: InputType, options: OutputOptions, callback: ZlibCallback): void;
+export function inflate(data: InputType, options: OutputOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(INFLATE, data, options, callback);
 }
 
 /**
@@ -471,15 +485,10 @@ export function inflate(data: InputType, callback: ZlibCallback): void {
  * @param data - Input string (UTF-8) or `Buffer`.
  * @param callback - Error-first callback receiving the compressed `Buffer`.
  */
-export function deflateRaw(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .deflateRawAsync(_bytesOf(data), -1)
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function deflateRaw(data: InputType, callback: ZlibCallback): void;
+export function deflateRaw(data: InputType, options: ZlibOptions, callback: ZlibCallback): void;
+export function deflateRaw(data: InputType, options: ZlibOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(DEFLATE_RAW, data, options, callback);
 }
 
 /**
@@ -488,15 +497,10 @@ export function deflateRaw(data: InputType, callback: ZlibCallback): void {
  * @param data - Raw Deflate-encoded `Buffer`.
  * @param callback - Error-first callback receiving the decompressed `Buffer`.
  */
-export function inflateRaw(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .inflateRawAsync(_bytesOf(data))
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function inflateRaw(data: InputType, callback: ZlibCallback): void;
+export function inflateRaw(data: InputType, options: OutputOptions, callback: ZlibCallback): void;
+export function inflateRaw(data: InputType, options: OutputOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(INFLATE_RAW, data, options, callback);
 }
 
 /**
@@ -505,15 +509,10 @@ export function inflateRaw(data: InputType, callback: ZlibCallback): void {
  * @param data - Gzip- or Deflate-encoded `Buffer`.
  * @param callback - Error-first callback receiving the decompressed `Buffer`.
  */
-export function unzip(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .unzipAsync(_bytesOf(data))
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function unzip(data: InputType, callback: ZlibCallback): void;
+export function unzip(data: InputType, options: OutputOptions, callback: ZlibCallback): void;
+export function unzip(data: InputType, options: OutputOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(UNZIP, data, options, callback);
 }
 
 /**
@@ -535,15 +534,10 @@ export function unzip(data: InputType, callback: ZlibCallback): void {
  * });
  * ```
  */
-export function brotliCompress(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .brotliCompressAsync(_bytesOf(data), -1, 22)
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function brotliCompress(data: InputType, callback: ZlibCallback): void;
+export function brotliCompress(data: InputType, options: BrotliOptions, callback: ZlibCallback): void;
+export function brotliCompress(data: InputType, options: BrotliOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(BROTLI, data, options, callback);
 }
 
 /**
@@ -560,15 +554,51 @@ export function brotliCompress(data: InputType, callback: ZlibCallback): void {
  * });
  * ```
  */
-export function brotliDecompress(data: InputType, callback: ZlibCallback): void {
-  _zlib
-    .brotliDecompressAsync(_bytesOf(data))
-    .then((bytes: u8[]) => {
-      callback(null, new Buffer(bytes));
-    })
-    .catch((e: Error) => {
-      callback(e, Buffer.alloc(0));
-    });
+export function brotliDecompress(data: InputType, callback: ZlibCallback): void;
+export function brotliDecompress(data: InputType, options: OutputOptions, callback: ZlibCallback): void;
+export function brotliDecompress(data: InputType, options: OutputOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(UNBROTLI, data, options, callback);
+}
+
+/**
+ * Synchronously compresses `data` using Zstandard (RFC 8878).
+ *
+ * @param data - Input string (UTF-8) or bytes to compress.
+ * @param options - Optional compression `level` (`3` by default).
+ * @returns Zstandard-compressed `Buffer`.
+ * @example
+ * ```ts
+ * import { zstdCompressSync, zstdDecompressSync } from "zlib";
+ *
+ * const z = zstdCompressSync("hello world", { level: 19 });
+ * console.log(zstdDecompressSync(z).toString("utf8")); // "hello world"
+ * ```
+ */
+export function zstdCompressSync(data: InputType, options?: ZstdOptions): Buffer {
+  return run(ZSTD, data, options);
+}
+
+/**
+ * Synchronously decompresses Zstandard-compressed bytes.
+ *
+ * @throws {Error} If `data` is not valid Zstandard data.
+ */
+export function zstdDecompressSync(data: InputType, options?: OutputOptions): Buffer {
+  return run(UNZSTD, data, options);
+}
+
+/** Compresses `data` using Zstandard in the background, then calls `callback`. */
+export function zstdCompress(data: InputType, callback: ZlibCallback): void;
+export function zstdCompress(data: InputType, options: ZstdOptions, callback: ZlibCallback): void;
+export function zstdCompress(data: InputType, options: ZstdOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(ZSTD, data, options, callback);
+}
+
+/** Decompresses Zstandard-compressed bytes in the background, then calls `callback`. */
+export function zstdDecompress(data: InputType, callback: ZlibCallback): void;
+export function zstdDecompress(data: InputType, options: OutputOptions, callback: ZlibCallback): void;
+export function zstdDecompress(data: InputType, options: OutputOptions | ZlibCallback, callback?: ZlibCallback): void {
+  start(UNZSTD, data, options, callback);
 }
 
 /**
@@ -747,93 +777,39 @@ export function createBrotliDecompress(): ZlibTransform {
   return new ZlibTransform((b: InputType) => brotliDecompressSync(b));
 }
 
-class ZlibModule {
-  constants: ZlibConstants = constants;
-  gzipSync(data: InputType, options?: ZlibOptions): Buffer {
-    return gzipSync(data, options);
-  }
-  gunzipSync(data: InputType): Buffer {
-    return gunzipSync(data);
-  }
-  deflateSync(data: InputType, options?: ZlibOptions): Buffer {
-    return deflateSync(data, options);
-  }
-  inflateSync(data: InputType): Buffer {
-    return inflateSync(data);
-  }
-  deflateRawSync(data: InputType, options?: ZlibOptions): Buffer {
-    return deflateRawSync(data, options);
-  }
-  inflateRawSync(data: InputType): Buffer {
-    return inflateRawSync(data);
-  }
-  unzipSync(data: InputType): Buffer {
-    return unzipSync(data);
-  }
-  brotliCompressSync(data: InputType, options?: BrotliOptions): Buffer {
-    return brotliCompressSync(data, options);
-  }
-  brotliDecompressSync(data: InputType): Buffer {
-    return brotliDecompressSync(data);
-  }
-  crc32(data: InputType, value?: number): number {
-    return crc32(data, value);
-  }
-  gzip(data: InputType, cb: ZlibCallback): void {
-    gzip(data, cb);
-  }
-  gunzip(data: InputType, cb: ZlibCallback): void {
-    gunzip(data, cb);
-  }
-  deflate(data: InputType, cb: ZlibCallback): void {
-    deflate(data, cb);
-  }
-  inflate(data: InputType, cb: ZlibCallback): void {
-    inflate(data, cb);
-  }
-  deflateRaw(data: InputType, cb: ZlibCallback): void {
-    deflateRaw(data, cb);
-  }
-  inflateRaw(data: InputType, cb: ZlibCallback): void {
-    inflateRaw(data, cb);
-  }
-  unzip(data: InputType, cb: ZlibCallback): void {
-    unzip(data, cb);
-  }
-  brotliCompress(data: InputType, cb: ZlibCallback): void {
-    brotliCompress(data, cb);
-  }
-  brotliDecompress(data: InputType, cb: ZlibCallback): void {
-    brotliDecompress(data, cb);
-  }
-  createGzip(options?: ZlibOptions): ZlibTransform {
-    return createGzip(options);
-  }
-  createGunzip(): ZlibTransform {
-    return createGunzip();
-  }
-  createDeflate(options?: ZlibOptions): ZlibTransform {
-    return createDeflate(options);
-  }
-  createInflate(): ZlibTransform {
-    return createInflate();
-  }
-  createDeflateRaw(options?: ZlibOptions): ZlibTransform {
-    return createDeflateRaw(options);
-  }
-  createInflateRaw(): ZlibTransform {
-    return createInflateRaw();
-  }
-  createUnzip(): ZlibTransform {
-    return createUnzip();
-  }
-  createBrotliCompress(options?: BrotliOptions): ZlibTransform {
-    return createBrotliCompress(options);
-  }
-  createBrotliDecompress(): ZlibTransform {
-    return createBrotliDecompress();
-  }
-}
-
 /** Default export exposing all `zlib` functions and constants on a single object. */
-export default new ZlibModule();
+export default {
+  constants,
+  gzipSync,
+  gunzipSync,
+  deflateSync,
+  inflateSync,
+  deflateRawSync,
+  inflateRawSync,
+  unzipSync,
+  brotliCompressSync,
+  brotliDecompressSync,
+  crc32,
+  gzip,
+  gunzip,
+  deflate,
+  inflate,
+  deflateRaw,
+  inflateRaw,
+  unzip,
+  brotliCompress,
+  brotliDecompress,
+  zstdCompressSync,
+  zstdDecompressSync,
+  zstdCompress,
+  zstdDecompress,
+  createGzip,
+  createGunzip,
+  createDeflate,
+  createInflate,
+  createDeflateRaw,
+  createInflateRaw,
+  createUnzip,
+  createBrotliCompress,
+  createBrotliDecompress,
+};

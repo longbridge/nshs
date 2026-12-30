@@ -113,7 +113,6 @@ pub(crate) fn error_of_object(info: &nshs_bytecode::ErrorInfo, exc: Raw) -> Runt
     let kind = match name.as_str() {
         "RangeError" => ErrorKind::RangeError,
         "TypeError" => ErrorKind::TypeError,
-        "HostError" => ErrorKind::HostError,
         "InternalError" => ErrorKind::InternalError,
         _ => ErrorKind::Error,
     };

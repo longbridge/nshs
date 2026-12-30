@@ -200,7 +200,7 @@ pub enum ErrorKind {
     TypeError,
     /// Invalid JSON text or regular expression pattern.
     SyntaxError,
-    /// An error returned by a Rust host function.
+    /// An error returned by a Rust host function: an `Error` for TypeScript.
     HostError,
     /// The VM reached a state the compiler guarantees impossible.
     InternalError,
@@ -224,7 +224,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::RangeError => "RangeError",
             ErrorKind::TypeError => "TypeError",
             ErrorKind::SyntaxError => "SyntaxError",
-            ErrorKind::HostError => "HostError",
+            ErrorKind::HostError => "Error",
             ErrorKind::InternalError => "InternalError",
             ErrorKind::Error => "Error",
             ErrorKind::Interrupted => "Interrupted",

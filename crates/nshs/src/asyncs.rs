@@ -324,8 +324,8 @@ impl Vm {
                 let call = match (value, r) {
                     (Ok(v), _) => machine.call_closure(f, &[v]),
                     (Err(e), Some(r)) => {
-                        let message = e.message.to_raw(machine.heap());
-                        machine.call_closure(r, &[message])
+                        let error = machine.error_object(&e);
+                        machine.call_closure(r, &[error])
                     }
                     (Err(e), None) => Err(e),
                 };

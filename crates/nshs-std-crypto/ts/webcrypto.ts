@@ -564,7 +564,7 @@ async function derive(algorithm: Algorithm, key: CryptoKey, count: number | null
     if (iterations === 0) throw failed("iterations is 0");
     return await native.pbkdf2Async(key.__bytes, salt, iterations, count / 8, hash);
   } catch (e) {
-    throw NAMED.includes(e.name) && !(e instanceof TypeError && e.name === "HostError") ? e : failed(e.message);
+    throw NAMED.includes(e.name) ? e : failed(e.message);
   }
 }
 

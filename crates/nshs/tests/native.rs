@@ -158,7 +158,7 @@ fn run_extension_suite(register: impl Fn(&mut Vm) -> nshs::Result<String>) {
         let panics = vm.get_func::<(), i32>("panics").unwrap();
         match panics.call(&mut vm, ()) {
             Err(Error::Runtime(e)) => {
-                assert_eq!(e.kind, ErrorKind::HostError);
+                assert_eq!(e.kind, ErrorKind::Error);
                 assert!(e.message.contains("native panic"), "{e}");
             }
             other => panic!("expected an error, got {other:?}"),

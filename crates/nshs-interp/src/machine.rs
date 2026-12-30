@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     enter::{call_entry, collect, in_env, Collect, Loaded},
+    errors::make_error,
     HostCx,
 };
 
@@ -240,6 +241,14 @@ impl Machine {
         // SAFETY: `closure` is a live closure object of this machine.
         let callee = unsafe { aux_of(closure) };
         self.call(callee, &all)
+    }
+
+    /// The error object of `err` for the program, which must have the error
+    /// classes (one that calls async host functions does).
+    pub fn error_object(&mut self, err: &RuntimeError) -> Raw {
+        let prog = &self.vm.prog;
+        let info = prog.errors.as_ref().expect("the program's error classes");
+        make_error(&mut self.heap, prog, self.vm.first_class, info, err)
     }
 
     /// The values the host makes available to its functions.

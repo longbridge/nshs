@@ -143,7 +143,7 @@ export function unchecked(s: string): number { return parse(s) * 2; }
         assert_eq!(safe.call(&mut vm, (" 42 ".into(),)).unwrap(), "ok 42");
         assert_eq!(
             safe.call(&mut vm, ("x".into(),)).unwrap(),
-            "HostError: invalid digit found in string"
+            "Error: invalid digit found in string"
         );
         let range = vm.get_func::<(i32,), String>("range").unwrap();
         assert_eq!(range.call(&mut vm, (1,)).unwrap(), "fine");
