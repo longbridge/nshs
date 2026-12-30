@@ -2,7 +2,7 @@
 
 nshs is the TypeScript runtime for [NSH](https://github.com/longbridge/nsh): a type checker, compiler, interpreter,
 JIT, garbage collector and standard library in Rust. The library crate is `ts-lite`, the command is `tsl`, and the
-other crates start with `tsl-`. In the documents "ts-lite" means this project.
+other crates start with `tsl-`. In the documents the project is "nshs"; `ts-lite` is only the crate.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first, above all its scope, before you implement or review a change.
 
@@ -23,7 +23,7 @@ A program goes through the crates in this order:
 | `ts-lite` | The embedding API and the pure TypeScript modules |
 | `tsl-native`, `tsl-abi`, `tsl-macros` | Modules written in Rust |
 | `tsl-std-*` | Standard library modules on Rust |
-| `tsl-cli`, `tsl-doc` | The `tsl` command, documentation output |
+| `tsl-cli`, `tsl-doc` | The `tsl` command, for developing and testing nshs (not released on its own); documentation output |
 | `nsh-jsx` | NSH's JSX compiler as a syntax transform |
 
 | Document | What |
@@ -31,6 +31,7 @@ A program goes through the crates in this order:
 | [design.md](docs/design.md) | How nshs works and why. Later sections of chapter 11 replace earlier decisions |
 | [ts-differences.md](docs/ts-differences.md) | Every difference from TypeScript |
 | [nsh-integration.md](docs/nsh-integration.md) | How NSH runs on nshs, its status and measurements |
+| [benchmarks.md](docs/benchmarks.md) | Speed and memory compared with Go and QuickJS |
 | [platforms.md](docs/platforms.md) | Packages, platforms and the web |
 | [js-compat.md](docs/js-compat.md) | A withdrawn plan, kept as history. Do not follow it |
 
@@ -47,7 +48,9 @@ These are long: search for the section you need instead of reading them whole.
 - A value the garbage collector must see is rooted across anything that can allocate. Test such code with
   `gc_stress`.
 - Dependencies go in `[workspace.dependencies]` when more than one crate uses them.
-- Comments, diagnostics and commit messages are in English. Each document stays in the language it is written in.
+- All descriptive text is in English: documents, comments, diagnostics, commit messages, issues and pull requests.
+  Other languages appear only as data, such as Unicode strings in tests. `design.md`, `ts-differences.md`,
+  `platforms.md` and `js-compat.md` are still in Chinese until they are translated: write what you add in English.
 
 ## Verification
 

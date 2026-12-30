@@ -148,6 +148,8 @@ Node.js and TypeScript.
 
 ### Documentation
 
+- All descriptive text is in English: documents, comments, diagnostics, commit messages, issues and pull requests. Some
+  older documents are still in Chinese until they are translated; write what you add to them in English.
 - A change that adds or removes a difference from TypeScript updates [ts-differences.md](docs/ts-differences.md).
 - A change to how nshs works updates the section of [design.md](docs/design.md) that describes it.
 - A change that affects how NSH runs on nshs updates [nsh-integration.md](docs/nsh-integration.md).

@@ -17,9 +17,9 @@ for (let i = 0; i < N; i++) {
   prev = r;
 }
 
-let sum = 0n;
+let sum = 0;
 for (let i = 0; i < items.length; i++) {
   const r = items[i];
-  sum += BigInt(r.id) + BigInt(r.flags) + BigInt(Math.trunc(r.x)) + BigInt(Math.trunc(r.y));
+  sum += r.id + r.flags + Math.trunc(r.x) + Math.trunc(r.y);
 }
 console.log(`${items.length} ${sum}`);

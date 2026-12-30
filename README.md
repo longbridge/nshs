@@ -1,6 +1,6 @@
 # nshs
 
-**The JavaScript runtime made for [Native Shell (NSH)](https://nsh.dev), with TypeScript as its language.**
+**The JavaScript runtime made for [NSH](https://nsh.dev), with TypeScript as its language.**
 
 nshs runs TypeScript directly. There is no step that turns it into JavaScript first, and no Node.js or `tsc` to
 install: it checks the types of a program, compiles it, and runs it as native code or in an interpreter.
@@ -61,23 +61,48 @@ under [What it does not do](#what-it-does-not-do).
 > `nsh run`, `nsh dev`, `nsh test` and `nsh package` use nshs with `--vm tsl`. It has been tested on macOS, Linux, an
 > iOS simulator and an Android emulator; apps on Windows have not been tested yet.
 
+## Performance
+
+Above 1× nshs is better, below it worse. Averages are geometric means.
+
 ### Compared with QuickJS
 
-The same NSH scripts on both engines, median time of a call:
+The same NSH scripts and apps on both engines:
 
 | | QuickJS | nshs | |
-|---|---|---|---|
-| `fib(30)` | 50.2 ms | 5.95 ms | 8.4× |
+|---|---:|---:|---:|
 | Methods and fields of objects | 27.3 ms | 0.55 ms | 50× |
+| `await` | 5.08 ms | 0.37 ms | 14× |
+| `fib(30)` | 50.2 ms | 5.95 ms | 8.4× |
 | Array `map` / `filter` / `reduce` / `sort` | 24.6 ms | 5.05 ms | 4.9× |
 | `Map` with string keys | 10.7 ms | 3.29 ms | 3.3× |
 | `JSON.stringify` and `parse` | 3.75 ms | 1.94 ms | 1.9× |
-| `await` | 5.08 ms | 0.37 ms | 14× |
-| Memory with 200,000 objects held | 86 MB | 43 MB | half |
+| **Average of 19 scripts** | | | **4.2×** |
+| Memory with 200,000 objects held | 86 MB | 43 MB | 2.0× |
+| Size of the host program | 63 MB | 81 MB | 0.8× |
 
-Launch times are about equal, and so are most list updates, where the work is mostly NSH's own. The host program is
-larger: 81 MB against 63 MB. Measured on an Apple M4 with release builds of the macOS host, 2026-12-30;
+Launch times and most list updates are about equal. Apple M4, 2026-12-30;
 [all results](docs/nsh-integration.md#performance-against-quickjs-macos).
+
+### Compared with Go
+
+The same algorithms in TypeScript and in Go:
+
+| | Go | nshs (JIT) | |
+|---|---:|---:|---:|
+| `async` / `await` | 17.6 ms | 5.93 ms | 3.0× |
+| Allocating trees | 904 ms | 410 ms | 2.2× |
+| JSON parsing | 28.7 ms | 13.2 ms | 2.2× |
+| Interface and closure calls | 39.9 ms | 40.3 ms | 1.0× |
+| `Map` | 7.47 ms | 13.6 ms | 0.55× |
+| `fib` | 32.4 ms | 59.8 ms | 0.54× |
+| Sieve over a `Uint8Array` | 75.9 ms | 163 ms | 0.47× |
+| **Average of 15 benchmarks** | | | **1.1×** |
+| Memory of an empty program | 4.2 MB | 24.6 MB | 0.17× |
+| **Average memory of 6 programs** | | | **0.51×** |
+
+Without the JIT, as on iOS, nshs takes 4.7 times as long as Go on average. Apple M3, Go 1.26, 2026-12-30;
+[all results](docs/benchmarks.md#compared-with-go).
 
 ## Standard library
 
@@ -93,18 +118,6 @@ always there. Modules follow the names of Node.js:
 
 The app that embeds nshs decides which of them a program gets. NSH apps use
 [NSH's own modules](https://nsh.dev/modules/standard-modules).
-
-## Command line
-
-The `tsl` command runs and checks programs without NSH:
-
-| Command | What it does |
-|---|---|
-| `tsl run app.ts` | Runs a program |
-| `tsl check app.ts` | Reports type errors, and what costs performance |
-| `tsl build app.ts` | Compiles a program to a `.tslc` file, which `tsl run` runs |
-| `tsl build --target js app.ts` | Outputs JavaScript |
-| `tsl doc src` | Makes a documentation site from the source |
 
 ## In a Rust app
 

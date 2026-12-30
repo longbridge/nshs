@@ -1,6 +1,6 @@
-# ts-lite 多平台方案：依赖、运行器、Web 与 nsh 接入
+# nshs 多平台方案：依赖、运行器、Web 与 nsh 接入
 
-> 状态：**方案**，部分已实施（nsh 接入见 `nsh-integration.md`，Web 见第 6 节）。本文档描述 ts-lite 从"嵌入 Rust 的 VM"扩展为可在桌面、移动端与 Web 上发布应用的语言工具链，首要目标是替换 nsh（`e:\work\nsh`）中的 QuickJS。语言本身的设计仍以 `design.md` 为准；与 TS 的差异仍记在 `ts-differences.md`。
+> 状态：**方案**，部分已实施（nsh 接入见 `nsh-integration.md`，Web 见第 6 节）。本文档描述 nshs 从"嵌入 Rust 的 VM"扩展为可在桌面、移动端与 Web 上发布应用的语言工具链，首要目标是替换 nsh（`e:\work\nsh`）中的 QuickJS。语言本身的设计仍以 `design.md` 为准；与 TS 的差异仍记在 `ts-differences.md`。
 
 ---
 
@@ -8,7 +8,7 @@
 
 | # | 目标 |
 |---|------|
-| P1 | **替换 nsh 的 QuickJS**：nsh 应用（TSX）由 ts-lite 编译与执行，打包流程、签名、在线更新沿用 nsh 现有的机制 |
+| P1 | **替换 nsh 的 QuickJS**：nsh 应用（TSX）由 nshs 编译与执行，打包流程、签名、在线更新沿用 nsh 现有的机制 |
 | P2 | **发布不需要 Rust**：应用 = 预编译的运行器 + 编译好的 `.tslc`；只有应用带了自己的 Rust 包时才需要 Rust 工具链 |
 | P3 | **标准库最小化**：核心只保留 ECMAScript 内建与语言机制；其余能力作为官方包或用户包按需引入 |
 | P4 | **两种依赖**：纯 TS 包；Rust 包（Rust 代码 + TS 外壳，形态同现有 `tsl-std-*`） |
@@ -17,7 +17,7 @@
 | P7 | **平台可用性可检查**：每个包、每个 API 可声明支持的平台，用到当前目标平台不支持的 API 是**编译错误** |
 | P8 | **行为一致**：同一程序在各原生平台（解释 / JIT）与 Web 上的行为尽可能一致；无法消除的差异写入 `ts-differences.md` |
 
-与 `design.md` 的关系：`design.md` 第 0 节的非目标"不把 TS 编译成 JS 再执行"指的是**执行模型**——ts-lite 不以 JS 引擎为语义基础。Web 目标是例外：程序由 ts-lite 做类型检查，擦除类型后交给浏览器的 JS 引擎，语义是 JS 的（2026-12-25 改定，见第 6 节）。
+与 `design.md` 的关系：`design.md` 第 0 节的非目标"不把 TS 编译成 JS 再执行"指的是**执行模型**——nshs 不以 JS 引擎为语义基础。Web 目标是例外：程序由 nshs 做类型检查，擦除类型后交给浏览器的 JS 引擎，语义是 JS 的（2026-12-25 改定，见第 6 节）。
 
 ---
 
@@ -32,7 +32,7 @@
 - **其他平台**同样是预编译运行器 + 资源目录；macOS / Windows / Linux 另有"link kit"，用随 nsh 发布的 `rust-lld` 与 SDK 桩把预编译运行器重新链接、去掉没用到的部分，不需要 Rust。
 - **Web**：TSX 直接作为浏览器 ES 模块运行，UI 引擎是 wasm（`nsh.wasm`，按应用从 `nsh-browser.wasm` 裁剪链接）。
 
-ts-lite 照搬这个模式：运行器中的 QuickJS 换成 ts-lite 的 VM，`bundle.nshc` 换成 `.tslc`。打包（`.app`、APK、MSIX…）、签名与在线更新的外壳仍由 nsh 负责；本文档只描述 ts-lite 一侧要提供的能力。
+nshs 照搬这个模式：运行器中的 QuickJS 换成 nshs 的 VM，`bundle.nshc` 换成 `.tslc`。打包（`.app`、APK、MSIX…）、签名与在线更新的外壳仍由 nsh 负责；本文档只描述 nshs 一侧要提供的能力。
 
 ---
 
@@ -42,7 +42,7 @@ ts-lite 照搬这个模式：运行器中的 QuickJS 换成 ts-lite 的 VM，`bu
 开发机：  .ts / .tsx ─ 语法 ─ 检查器 ─┬─ HIR ─ MIR ─ 字节码 ─ .tslc
                                        └─ 改写与擦除类型 ─ JS 模块（Web）
 
-运行器（预编译，按平台）：  ts-lite VM（解释器 [+ JIT]）+ 官方 Rust 包 + 宿主（nsh 或 tsl）
+运行器（预编译，按平台）：  nshs VM（解释器 [+ JIT]）+ 官方 Rust 包 + 宿主（nsh 或 tsl）
 应用：                      运行器 + .tslc（+ 资源）
 带用户 Rust 包的应用：       cargo 重编运行器（VM + 官方包 + 用户包）+ .tslc
 ```
@@ -145,7 +145,7 @@ CLI 专用的全局 `print(s: string)` 不属于标准库，保留为 `tsl` 命�
 一个普通 Cargo crate，额外带：
 
 - `ts/` 目录：TS 外壳（公开 API），其中以 `declare module "native:xxx"` 声明本包的原语；
-- Cargo 元数据中的 ts-lite 段：
+- Cargo 元数据中的 nshs 段：
 
   ```toml
   [package.metadata.tslite]
@@ -216,7 +216,7 @@ CLI 专用的全局 `print(s: string)` 不属于标准库，保留为 `tsl` 命�
 | Windows / macOS / Linux / Android | JIT（运行时探测，不可用时退回解释器，现状） |
 | iOS | 解释器（系统禁止运行时生成机器码） |
 
-iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite 的解释器有静态类型，预期不低于 QuickJS。
+iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；nshs 的解释器有静态类型，预期不低于 QuickJS。
 
 ### 5.2 发布运行器与开发运行器
 
@@ -227,7 +227,7 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 ### 5.3 `.tslc` 格式
 
 - 已有：格式版本（`FORMAT_VERSION`）与 HIR / MIR / 字节码定义的模式指纹（`SCHEMA_HASH`），加载时校验。
-- 与 nsh 的 QuickJS 字节码一样，`.tslc` 绑定 ts-lite 的确切版本：在线更新包必须与设备上运行器的版本一致，不一致时拒绝加载（由 nsh 的更新机制回退到随应用发布的版本）。
+- 与 nsh 的 QuickJS 字节码一样，`.tslc` 绑定 nshs 的确切版本：在线更新包必须与设备上运行器的版本一致，不一致时拒绝加载（由 nsh 的更新机制回退到随应用发布的版本）。
 - `.tslc` 只加载可信输入（`design.md` 已注明）；nsh 的签名包满足这一点。
 
 ### 5.4 独立程序（不经 nsh）
@@ -238,14 +238,14 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 ## 6. Web 目标
 
-> 2026-12-25 改定并实现。原方案（从 HIR 生成 JS、在 JS 里逐项还原 ts-lite 的语义）不做：nsh 的 Web 宿主本来就把应用作为 ES 模块交给浏览器引擎，与浏览器 API、npm 包、`nsh-bundler` 的热更新共用同一套对象；另建一套值表示会让这些全部要包一层，产物也更大更慢。代价是没有 ts-lite 的运行期检查，见 6.3。
+> 2026-12-25 改定并实现。原方案（从 HIR 生成 JS、在 JS 里逐项还原 nshs 的语义）不做：nsh 的 Web 宿主本来就把应用作为 ES 模块交给浏览器引擎，与浏览器 API、npm 包、`nsh-bundler` 的热更新共用同一套对象；另建一套值表示会让这些全部要包一层，产物也更大更慢。代价是没有 nshs 的运行期检查，见 6.3。
 
 ### 6.1 输出方式
 
 新 crate `tsl-js`，由 `Vm::compile_js`（`ts-lite` 的特性 `js`）与 `tsl build --target js` 使用：
 
-1. ts-lite 先按原生的规则对整个程序做类型检查，有错即停（性能提示 `TSL-P…` 不报告：它们说的是 ts-lite 自己的引擎）。
-2. 只有 ts-lite 才有的写法在**源码上**改写成 TypeScript：映射表达式 `{ [K in keyof T as …]: … }`、不带执行器的 `new Promise<T>()` 与 `fulfill` / `fail`、`reflect` 模块。它们调用一个小运行时（`tsl_js::RUNTIME`），用到的模块才导入。
+1. nshs 先按原生的规则对整个程序做类型检查，有错即停（性能提示 `TSL-P…` 不报告：它们说的是 nshs 自己的引擎）。
+2. 只有 nshs 才有的写法在**源码上**改写成 TypeScript：映射表达式 `{ [K in keyof T as …]: … }`、不带执行器的 `new Promise<T>()` 与 `fulfill` / `fail`、`reflect` 模块。它们调用一个小运行时（`tsl_js::RUNTIME`），用到的模块才导入。
 3. 其余（类型擦除、`enum`、`namespace`、参数属性、无用的导入）由 oxc 完成。某个导入的名字是不是类型，由整个程序判定（`tsl_js::Program`），不要求写 `import type`。
 
 模块仍是模块，对象、函数、类、数组、`Promise` 都是引擎自己的。
@@ -273,14 +273,14 @@ node <目录>/main.js
 `nsh run | build | package --vm tsl --target web`（nsh-cli 的特性 `tsl`）：
 
 - `nsh_tsl::check` 用与原生相同的 nsh 模块声明检查应用，返回程序的文件与改写过的模块（`keep_types`）。
-- `nsh-bundler` 的 `Checker` 在打包前调用它，用改写过的源码替换相应文件，其余步骤（nsh 的 JSX、tree shaking、分包、热更新）不变。没用 ts-lite 特有写法的应用，产物与不带 `--vm tsl` 时相同。
+- `nsh-bundler` 的 `Checker` 在打包前调用它，用改写过的源码替换相应文件，其余步骤（nsh 的 JSX、tree shaking、分包、热更新）不变。没用 nshs 特有写法的应用，产物与不带 `--vm tsl` 时相同。
 - 开发服务器也监视只有类型的文件；类型错误显示在页面上，改对后恢复。
 
 验证：14 个 example 都能打包，gallery 的 91 个页面在 Chromium 中与普通构建的文字相同（时间、随机数等实时内容除外）；网站 demo 87 个中 86 个可打包，`el-split-view` 是 demo 自身的类型错误（把样式对象当颜色用，tsc 也拒绝）。
 
 ### 6.5 Rust 包编为 wasm（未做）
 
-nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项。独立的 ts-lite 程序在浏览器中使用 `tsl-native` 包时才需要：由宏生成 wasm 导出与 JS 包装，getrandom 用 `custom` 后端，声明 `web` 的包不能用线程、fs、net。
+nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项。独立的 nshs 程序在浏览器中使用 `tsl-native` 包时才需要：由宏生成 wasm 导出与 JS 包装，getrandom 用 `custom` 后端，声明 `web` 的包不能用线程、fs、net。
 
 ---
 
@@ -298,17 +298,17 @@ nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项�
 
 | 工作 | 说明 |
 |------|------|
-| JSX / TSX | 语法层与检查器支持 JSX（ts-lite 现在完全不支持）；按 nsh 的 JSX 约定（Solid 风格的 signal + 组件函数）定型元素与属性 |
-| nsh 代码对照 | 用 nsh 的 examples（约 400 个 TSX 文件）与 `nsh/base` 检查 ts-lite 更严格的类型规则（无 `any`、名义类、函数类型精确匹配等）下需要改写的写法，必要时调整 ts-lite 或 nsh 的 API 写法 |
-| 宿主绑定 | 把 `nsh-js`（约 5.7 万行 Rust，基于 rquickjs）的绑定层移植到 ts-lite 的宿主 API（`register_fn`、宿主类、`TypedFunc`、异步宿主函数） |
-| 打包 | nsh 的 `bundle.nshc` 换成 `.tslc`，运行器换成内嵌 ts-lite 的版本；打包、签名、在线更新流程不变 |
+| JSX / TSX | 语法层与检查器支持 JSX（nshs 现在完全不支持）；按 nsh 的 JSX 约定（Solid 风格的 signal + 组件函数）定型元素与属性 |
+| nsh 代码对照 | 用 nsh 的 examples（约 400 个 TSX 文件）与 `nsh/base` 检查 nshs 更严格的类型规则（无 `any`、名义类、函数类型精确匹配等）下需要改写的写法，必要时调整 nshs 或 nsh 的 API 写法 |
+| 宿主绑定 | 把 `nsh-js`（约 5.7 万行 Rust，基于 rquickjs）的绑定层移植到 nshs 的宿主 API（`register_fn`、宿主类、`TypedFunc`、异步宿主函数） |
+| 打包 | nsh 的 `bundle.nshc` 换成 `.tslc`，运行器换成内嵌 nshs 的版本；打包、签名、在线更新流程不变 |
 | 性能 | 各平台对照 QuickJS 的基准（启动、渲染、列表滚动、iOS 解释执行） |
 
 ### 8.1 类型规则对照结果
 
 用 `tsl check` 对 nsh 生成的声明（约 1.8 万行）中的关键写法逐个探测，并统计应用代码（959 个 TS / TSX 文件）的写法。JSX 尚不支持，TSX 本身未能检查。
 
-**ts-lite 缺少、需要补上的 TS 特性**（与设计不冲突，按官方 TS 行为实现）：
+**nshs 缺少、需要补上的 TS 特性**（与设计不冲突，按官方 TS 行为实现）：
 
 | 特性 | nsh 中的用处 | 程度 |
 |------|-------------|------|
@@ -327,27 +327,27 @@ nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项�
 
 **原则**：nsh **使用方**写的 TS / TSX 尽量不改（以 nsh 的 `examples/` 与 `website/demos` 为代表）；nsh **内部**（声明生成器、JSX 编译器、运行时与绑定、`crates/` 下的测试）可以改。
 
-**与 ts-lite 规则冲突的写法及决定**：
+**与 nshs 规则冲突的写法及决定**：
 
 | 写法 | 位置 | 决定 |
 |------|------|------|
 | 交叉类型 `A & B`（组合 props、`MotionFrame`、i18n 的 `string & {}`） | nsh 声明 | **改 nsh 的声明生成器**：改用 `interface extends` 或合并后的对象类型 |
-| `(e as Error & { code?: string }).code` | 使用方 4 处、nsh 内部测试 5 处 | **ts-lite 支持检查型 `as` 到交叉类型**：只在 `as` 中允许 `T & { 额外的可选属性 }`；值的实际类有该字段就读它，否则为 `undefined` |
+| `(e as Error & { code?: string }).code` | 使用方 4 处、nsh 内部测试 5 处 | **nshs 支持检查型 `as` 到交叉类型**：只在 `as` 中允许 `T & { 额外的可选属性 }`；值的实际类有该字段就读它，否则为 `undefined` |
 | 联合中含 `void`（`effect(fn: () => void \| (() => void))`） | nsh 声明 | **改 nsh 的声明**：写成两个重载，使用方写法不变 |
-| 返回值的函数赋给 `() => void`；必填属性的对象变量传给可选属性的接口 | 使用方 | **ts-lite 对齐 TS**：编译器生成适配（丢弃返回值、必填字段转可选），同现有少参数回调的适配闭包 |
-| 向下转型 `as`（`as DocNode`、`as Extract<…>`、`e.target as HTMLElement`） | 使用方约 110 处（`examples` 76、`website` 37） | **ts-lite 恢复检查型 `as`**：向下转型生成一次运行时类型测试，失败抛 `TypeError`（同 `design.md` 11.14 之前的 `CheckedCast`）；向上转型仍零成本。调整 11.14 中"`as` 只允许零成本转换"的规则 |
+| 返回值的函数赋给 `() => void`；必填属性的对象变量传给可选属性的接口 | 使用方 | **nshs 对齐 TS**：编译器生成适配（丢弃返回值、必填字段转可选），同现有少参数回调的适配闭包 |
+| 向下转型 `as`（`as DocNode`、`as Extract<…>`、`e.target as HTMLElement`） | 使用方约 110 处（`examples` 76、`website` 37） | **nshs 恢复检查型 `as`**：向下转型生成一次运行时类型测试，失败抛 `TypeError`（同 `design.md` 11.14 之前的 `CheckedCast`）；向上转型仍零成本。调整 11.14 中"`as` 只允许零成本转换"的规则 |
 | `any`（富文本编辑器扩展的 `options: any`、`globals` 中的流 API） | nsh 声明 | 改 nsh 的声明为具体类型或 `unknown` |
-| `any` 在使用方（`children: any`；读 `JSON.parse` 结果的字段，`examples/gallery/demos/chat/local.ts`） | 使用方 2 处 | **ts-lite 支持 `any` 的最小形式 + 只读动态访问**（2026-12-19，见 design.md 11.16）：可收窄、传递、检查型转换为具体类型；读成员、调用、运算经运行时查找，只在出现 `any` 处付费；不支持写入 |
-| `Object.defineProperty` 动态加 getter（`examples/nsh-gallery-ui/theme.ts` 2 处） | 仓库内部的共享 UI 层 | **改 nsh**：写成静态的 getter 对象字面量（导出的名字与类型不变，使用方不受影响）；ts-lite 不支持运行时增加属性 |
+| `any` 在使用方（`children: any`；读 `JSON.parse` 结果的字段，`examples/gallery/demos/chat/local.ts`） | 使用方 2 处 | **nshs 支持 `any` 的最小形式 + 只读动态访问**（2026-12-19，见 design.md 11.16）：可收窄、传递、检查型转换为具体类型；读成员、调用、运算经运行时查找，只在出现 `any` 处付费；不支持写入 |
+| `Object.defineProperty` 动态加 getter（`examples/nsh-gallery-ui/theme.ts` 2 处） | 仓库内部的共享 UI 层 | **改 nsh**：写成静态的 getter 对象字面量（导出的名字与类型不变，使用方不受影响）；nshs 不支持运行时增加属性 |
 | 宿主 API 返回 `unknown`、使用方再 `as` 成自己的类型（编辑器的 `resolve`、`nodeRect`、`pageCoordsAtPos`、`getAttributes`、`findParentNode`） | nsh 声明 | **改 nsh 的声明为精确类型**：如实反映运行时的值时使用方的 `as` 仍成立，并多数变为零成本；验收为 `tsc --strict` 检查 examples 与 website/demos 不新增错误 |
 
 尚未覆盖：运行时语义差异（数组越界抛 `RangeError`、对象字面量属性顺序等）类型检查发现不了，在 nsh 的测试套件中暴露。
 
 ### 8.2 静态接入方案
 
-**总原则**：泛型与结构化的部分写在 TS 中、由 ts-lite 单态化；Rust 宿主只处理具体类型（数值、字符串、句柄）。不靠 `unknown` 装箱与运行时按名查找。
+**总原则**：泛型与结构化的部分写在 TS 中、由 nshs 单态化；Rust 宿主只处理具体类型（数值、字符串、句柄）。不靠 `unknown` 装箱与运行时按名查找。
 
-#### 8.2.1 JSX 归 nsh，ts-lite 提供通用的语法变换钩子
+#### 8.2.1 JSX 归 nsh，nshs 提供通用的语法变换钩子
 
 nsh 的 JSX 语义属于框架（`crates/nsh-bundler/src/jsx.rs`，Solid 风格）：
 
@@ -355,7 +355,7 @@ nsh 的 JSX 语义属于框架（`crates/nsh-bundler/src/jsx.rs`，Solid 风格�
 - 宿主元素（`View`、`Text` 等）就地编成渲染器调用：静态值 `prop(el, "name", v)`，动态值 `bindProp(el, "name", () => …)`、`insert`；静态子树打包成模板（`template` / `clone`）。
 - `<If>` / `<Each>` 是控制流。
 
-ts-lite 不内置任何框架的 JSX 语义，只提供**通用的语法变换钩子**，作用在 **ts-lite 自己的 AST** 上，接口中没有 oxc 的类型（2026-12-23 决定；nsh 因 rolldown 锁定 oxc 0.153，ts-lite 为 0.162，共享 oxc AST 会把两边的版本绑死）：
+nshs 不内置任何框架的 JSX 语义，只提供**通用的语法变换钩子**，作用在 **nshs 自己的 AST** 上，接口中没有 oxc 的类型（2026-12-23 决定；nsh 因 rolldown 锁定 oxc 0.153，nshs 为 0.162，共享 oxc AST 会把两边的版本绑死）：
 
 - 解析时 JSX 保留为 AST 节点 `ExprKind::JsxElement`（标签、属性、子节点、元素类型；文本保留原文，`tsl_syntax::jsx_text` 给出 tsc 规则下的值）。
 - 嵌入方实现 `tsl_syntax::SyntaxTransform`，注册到 `Project::transforms`；每个源文件解析后、检查前依次调用。
@@ -363,7 +363,7 @@ ts-lite 不内置任何框架的 JSX 语义，只提供**通用的语法变换�
 - 辅助：`visit::VisitMut` 遍历模块；`parse_expr` 把生成的代码文本解析成节点；`set_spans` 让生成的节点取 JSX 元素的位置。nsh 现有的做法（生成带空位的代码、解析、把应用自己的表达式移进空位）可以照搬，表达式保留原来的位置，诊断仍指向原 TSX。
 - `ts_lite` 再导出 `syntax`（即 `tsl_syntax`）、`Transforms`、`FileId`、`Span`。
 
-nsh 的 JSX 编译器改写为在 ts-lite AST 上工作，输出**带类型的 TS** 节点（现在输出 JS 文本）。
+nsh 的 JSX 编译器改写为在 nshs AST 上工作，输出**带类型的 TS** 节点（现在输出 JS 文本）。
 
 #### 8.2.2 宿主元素的属性按属性定型
 
@@ -382,7 +382,7 @@ nsh 的 JSX 编译器改写为在 ts-lite AST 上工作，输出**带类型的 T
 
 #### 8.2.5 保留 getter 的展开与 `split`
 
-JS 的 `{ ...a }` 会立即求值 getter，响应式的展开需要**转发**：新对象的每个字段都是读源对象同名字段的 getter。ts-lite 已有值层面的映射表达式 `{ [K in keyof x]: x[K] }`（TS 没有的扩展，4.4），增加其 getter 形式：
+JS 的 `{ ...a }` 会立即求值 getter，响应式的展开需要**转发**：新对象的每个字段都是读源对象同名字段的 getter。nshs 已有值层面的映射表达式 `{ [K in keyof x]: x[K] }`（TS 没有的扩展，4.4），增加其 getter 形式：
 
 ```ts
 const forwarded = { get [K in keyof x]() { return x[K]; } };
@@ -390,7 +390,7 @@ const forwarded = { get [K in keyof x]() { return x[K]; } };
 
 按 `x` 的静态类型逐字段展开为 getter，零动态。nsh 的 JSX 编译器（多个展开时依次展开，后者覆盖前者）与 `split` 的 TS 实现使用它。
 
-#### 8.2.6 ts-lite 侧的规则对齐（均同 TS）
+#### 8.2.6 nshs 侧的规则对齐（均同 TS）
 
 - 只有 getter 的对象字面量可赋给字段可写的接口（组件 props 的 getter；写入时抛 `TypeError`，同 JS 严格模式）。
 - 有返回值的函数可赋给返回 `void` 的函数类型（编译器生成丢弃返回值的适配）。
@@ -402,7 +402,7 @@ const forwarded = { get [K in keyof x]() { return x[K]; } };
 
 ### 8.3 接入现状（2026-12-27）
 
-nsh 的应用已可用 ts-lite 开发、测试与运行（`nsh run | test | build | package --vm tsl`），原生打包目前只有 macOS。验收结果、与 QuickJS 的差异与性能对比、尚不支持的部分见 `docs/nsh-integration.md`。与上文方案不同的地方：
+nsh 的应用已可用 nshs 开发、测试与运行（`nsh run | test | build | package --vm tsl`），原生打包目前只有 macOS。验收结果、与 QuickJS 的差异与性能对比、尚不支持的部分见 `docs/nsh-integration.md`。与上文方案不同的地方：
 
 - **运行时写在 TS 中**（nsh 的 `crates/nsh-tsl/runtime/`）：响应式图、渲染器、列表、导航、动画、`fetch` 等，没有用 Rust 的 `nsh_core::reactive`（8.2.3）。
 - **值就地读取**：属性、样式、参数与画布记录由 Rust 直接读 VM 中的对象（`HostCx::value`），没有做 8.2.2 的按属性定型的设置函数；事件载荷、触摸与动画操作仍经 JSON。
@@ -416,7 +416,7 @@ nsh 的应用已可用 ts-lite 开发、测试与运行（`nsh run | test | buil
 |------|------|------|
 | 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`tslite.json` 的 TS 包与 Rust 包、包级 `targets` 与 `@platform`、`TSL2030`、自动核对；`tsl-std-*` 与 `std_core` 的模块改为官方包；移除动态库扩展；带用户 Rust 包时重编运行器与共享缓存 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
 | 2 | 运行器：发布运行器（只加载 `.tslc`、不含编译器）与开发运行器；`tsl build` 的独立程序；`.tslc` 版本校验 | 各桌面平台独立程序运行 lang 用例；发布运行器体积报告 |
-| 3 | JSX / TSX 与 8.1 中 ts-lite 缺少的 TS 特性（调用签名、递归类型别名、`keyof` 字面量联合与泛型索引访问、泛型 `Pick` / `Omit`、可选回调的上下文定型、属性上的 `as const`、键重映射）；函数与结构兼容对齐 TS | 各特性的 check 与 run 用例；nsh 声明在 ts-lite 下通过检查（nsh 侧按 8.1 改完之后） |
+| 3 | JSX / TSX 与 8.1 中 nshs 缺少的 TS 特性（调用签名、递归类型别名、`keyof` 字面量联合与泛型索引访问、泛型 `Pick` / `Omit`、可选回调的上下文定型、属性上的 `as const`、键重映射）；函数与结构兼容对齐 TS | 各特性的 check 与 run 用例；nsh 声明在 nshs 下通过检查（nsh 侧按 8.1 改完之后） |
 | 4 | nsh 接入（第 8 节）：宿主绑定、打包替换、nsh examples 通过、iOS 解释执行基准 | nsh 的测试与 examples 在各平台通过；基准不低于 QuickJS |
 | 5 | Web：`tsl-js` 输出 JS 模块，nsh 的 Web 目标可用 `--vm tsl`（**已完成**，第 6 节） | 用例在 node 中的输出与 `.out` 相同（差别逐个登记）；nsh Web 示例运行 |
 | 6 | Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
