@@ -85,7 +85,8 @@ impl Checker<'_> {
         let missing_ok = std::mem::take(&mut self.missing_ok);
         let expected = expected.map(Ty::flat);
         self.index_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Index { .. });
-        self.ident_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Ident(_));
+        self.ident_missing_ok = (missing_ok && matches!(e.kind, ast::ExprKind::Ident(_)))
+            .then(|| expected.unwrap_or(Ty::Unknown));
         self.dict_missing_ok = missing_ok
             && matches!(
                 e.kind,
@@ -1176,7 +1177,7 @@ impl Checker<'_> {
                     // (Closures may assign it: checked when read, as a module
                     // variable is; read as declared where `undefined` is
                     // expected, `v ?? d`.)
-                    Some(_) if missing_ok => e,
+                    Some(_) if missing_ok.is_some_and(|to| self.can_coerce_to(e.ty, to)) => e,
                     Some(t) => self.narrow_checked(e, t),
                     _ => e,
                 }

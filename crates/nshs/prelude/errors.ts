@@ -342,6 +342,19 @@ class __Thrown extends Error {
   constructor(public value: any) {
     super(__anyText(value));
     this.name = "";
+    // (It has none; an empty one would be filled in.)
+    this.stack = " ";
+  }
+
+  /** Says what an object has, for a rejection nobody handled. */
+  describe(): void {
+    const value: any = this.value;
+    if (typeof value !== "object" || value === null) return;
+    try {
+      this.message = JSON.stringify(value) ?? this.message;
+    } catch {
+      // (A cycle, or what a `toJSON` threw.)
+    }
   }
 }
 

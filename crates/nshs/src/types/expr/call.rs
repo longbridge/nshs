@@ -271,7 +271,7 @@ impl Checker<'_> {
         error_expr(span)
     }
 
-    fn method_call(
+    pub(super) fn method_call(
         &mut self,
         ctx: &mut FnCtx,
         object: &ast::Expr,
@@ -1129,23 +1129,8 @@ impl Checker<'_> {
                 .all(|m| self.class_index(*m).is_some() || m.elem().is_some() || m.is_structural())
         {
             let mut stmts = Vec::new();
-            let (shared, diags) = self.speculate(|c| -> Vec<ast::Expr> {
-                args.iter()
-                    .map(|a| match &a.kind {
-                        ast::ExprKind::Lambda(_)
-                        | ast::ExprKind::Ident(_)
-                        | ast::ExprKind::Number { .. }
-                        | ast::ExprKind::Str(_)
-                        | ast::ExprKind::Bool(_)
-                        | ast::ExprKind::Null => a.clone(),
-                        _ => {
-                            let x = c.check_expr(ctx, a, None);
-                            c.bind_temp(ctx, x, &mut stmts)
-                        }
-                    })
-                    .collect()
-            });
-            if !diags.has_errors() {
+            let shared = self.shared_args(ctx, args, &mut stmts);
+            if let Some(shared) = shared {
                 let r = self.union_class_dispatch(ctx, obj, span, |this, ctx, member| {
                     this.method_call_on(ctx, member, method, type_args, &shared, span)
                 });
@@ -1170,7 +1155,38 @@ impl Checker<'_> {
         if method.name == "toString" && args.is_empty() && obj.ty.signature().is_some() {
             return self.function_text(obj);
         }
+        if let Some(call) = self.union_function_method(ctx, &obj, method, args, span) {
+            return call;
+        }
         self.no_method(ctx, obj, method, args, span)
+    }
+
+    /// `args` for calls of which one runs: evaluated before them, in
+    /// `stmts`, unless evaluating one has no effect. `None` when one has an
+    /// error.
+    pub(super) fn shared_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        stmts: &mut Vec<hir::Stmt>,
+    ) -> Option<Vec<ast::Expr>> {
+        let (shared, diags) = self.speculate(|c| -> Vec<ast::Expr> {
+            args.iter()
+                .map(|a| match &a.kind {
+                    ast::ExprKind::Lambda(_)
+                    | ast::ExprKind::Ident(_)
+                    | ast::ExprKind::Number { .. }
+                    | ast::ExprKind::Str(_)
+                    | ast::ExprKind::Bool(_)
+                    | ast::ExprKind::Null => a.clone(),
+                    _ => {
+                        let x = c.check_expr(ctx, a, None);
+                        c.bind_temp(ctx, x, stmts)
+                    }
+                })
+                .collect()
+        });
+        (!diags.has_errors()).then_some(shared)
     }
 
     /// Reports a call of a method `obj` does not have.

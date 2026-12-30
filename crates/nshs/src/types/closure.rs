@@ -1112,13 +1112,8 @@ impl Checker<'_> {
         match self.narrowed(ctx, &NKey::Capture(index)) {
             // (A boxed variable other closures may assign is checked when
             // read, as a module variable is.)
-            Some(t) if boxed => {
-                if missing_ok {
-                    e
-                } else {
-                    self.narrow_checked(e, t)
-                }
-            }
+            Some(_) if boxed && missing_ok.is_some_and(|to| self.can_coerce_to(e.ty, to)) => e,
+            Some(t) if boxed => self.narrow_checked(e, t),
             Some(t) => self.narrow_expr(e, t),
             None => e,
         }
@@ -1162,7 +1157,9 @@ impl Checker<'_> {
         // any union with exactly one function member (as in tsc, the
         // contextual signature comes from the function members), or with
         // one taking as many parameters as the lambda requires (tsc drops
-        // the others: `(() => E) | ((v: () => T) => E)` for `(v) => ...`).
+        // the others: `(() => E) | ((v: () => T) => E)` for `(v) => ...`). Of
+        // several that take the same, its parameters are typed, not its
+        // result.
         let required = lam
             .params
             .iter()
@@ -1174,15 +1171,24 @@ impl Checker<'_> {
             _ => Ty::union((t.members().into_iter()).map(|m| self.function_type(m).unwrap_or(m))),
         });
         let sig = expected.and_then(|t| {
-            t.non_null().signature().or_else(|| {
+            let known = |(params, ret)| (params, Some(ret));
+            t.non_null().signature().map(known).or_else(|| {
                 let members: Vec<Ty> = t
                     .members()
                     .into_iter()
                     .filter(|m| m.signature().is_some())
                     .collect();
                 let one = |ms: Vec<Ty>| match ms.as_slice() {
-                    [m] => m.signature(),
-                    _ => None,
+                    [m] => m.signature().map(known),
+                    [m, others @ ..] => {
+                        let (params, _) = m.signature()?;
+                        let same = |o: &Ty| {
+                            o.has_rest() == m.has_rest()
+                                && o.signature().is_some_and(|(ps, _)| ps == params)
+                        };
+                        others.iter().all(same).then_some((params, None))
+                    }
+                    [] => None,
                 };
                 one(members.clone()).or_else(|| {
                     one(members
@@ -1209,7 +1215,7 @@ impl Checker<'_> {
                 let context = Context {
                     params,
                     rest: rest_expected,
-                    ret: Some(ret),
+                    ret,
                 };
                 self.check_lambda_in(ctx, lam, Some(context))
             }

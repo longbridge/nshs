@@ -702,9 +702,10 @@ struct Checker<'a> {
     missing_ok: bool,
     /// For the index expression being checked: set when `missing_ok` was.
     index_missing_ok: bool,
-    /// For the identifier being checked: set when `missing_ok` was (a
-    /// variable closures assign is then read as declared, unchecked).
-    ident_missing_ok: bool,
+    /// For the identifier being checked: what is expected, when `missing_ok`
+    /// was set (a variable closures assign is then read as declared,
+    /// unchecked, if that will do).
+    ident_missing_ok: Option<Ty>,
     /// For the property or index read being checked: set when
     /// `missing_ok` was (a dictionary entry is then `T | undefined`,
     /// elsewhere `T`, a `TypeError` when missing).
@@ -1359,7 +1360,7 @@ impl<'a> Checker<'a> {
             pattern_globals: HashMap::default(),
             missing_ok: false,
             index_missing_ok: false,
-            ident_missing_ok: false,
+            ident_missing_ok: None,
             dict_missing_ok: false,
             keep_literal_unions: false,
             tuple_ret_hint: None,

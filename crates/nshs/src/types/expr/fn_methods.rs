@@ -1095,6 +1095,80 @@ impl Checker<'_> {
         seq(stmts, result, Ty::Any, span)
     }
 
+    /// `f.call(x, ...)` (`apply`, `bind`) of `f`, one of several function
+    /// types: of the one it is at run time. `None` for anything else.
+    pub(super) fn union_function_method(
+        &mut self,
+        ctx: &mut FnCtx,
+        f: &hir::Expr,
+        how: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let members = f.ty.flat().members();
+        if !matches!(how.name.as_str(), "call" | "apply" | "bind")
+            || members.len() < 2
+            || members.iter().any(|m| m.signature().is_none())
+        {
+            return None;
+        }
+        // (`f.apply(x, [a, b])` is `f.call(x, a, b)`.)
+        if let ("apply", [this, list]) = (how.name.as_str(), args) {
+            if let ast::ExprKind::Array(items) = &list.kind {
+                let args = [std::slice::from_ref(this), items].concat();
+                let call = ast::Ident {
+                    name: "call".into(),
+                    span: how.span,
+                };
+                return self.union_function_method(ctx, f, &call, &args, span);
+            }
+        }
+        let mut stmts = Vec::new();
+        ctx.scopes.push(Default::default());
+        let f = self.temp(ctx, f.clone(), &mut stmts);
+        let calls = self.shared_args(ctx, args, &mut stmts).map(|args| {
+            let call = |m: &Ty| {
+                let mut bound = Vec::new();
+                let of_type = self.narrow_expr(f.clone(), *m);
+                let of_type = self.bind_temp(ctx, of_type, &mut bound);
+                let call = self.method_call(ctx, &of_type, how, &[], &args, span);
+                let ty = call.ty;
+                seq(bound, call, ty, span)
+            };
+            members.iter().map(call).collect::<Vec<_>>()
+        });
+        ctx.scopes.pop();
+        let calls = calls?;
+        let ty = match calls.iter().any(|c| c.ty == Ty::Void) {
+            true => Ty::Void,
+            false => Ty::union(calls.iter().map(|c| c.ty)),
+        };
+        let mut calls = members.into_iter().zip(calls).rev();
+        let (_, last) = calls.next()?;
+        let last = self.coerced_unless_void(last, ty);
+        let call = calls.fold(last, |rest, (m, call)| {
+            let test = ExprKind::TypeTest {
+                expr: Box::new(f.clone()),
+                test: hir::TypeTest::FnType(m),
+            };
+            let kind = ExprKind::Cond {
+                cond: Box::new(mk(test, Ty::Bool, span)),
+                then: Box::new(self.coerced_unless_void(call, ty)),
+                else_: Box::new(rest),
+            };
+            mk(kind, ty, span)
+        });
+        Some(seq(stmts, call, ty, span))
+    }
+
+    /// `e` as a `ty`; a call whose result is not used (`void`) as it is.
+    fn coerced_unless_void(&mut self, e: hir::Expr, ty: Ty) -> hir::Expr {
+        match ty {
+            Ty::Void => e,
+            _ => self.coerce(e, ty),
+        }
+    }
+
     /// `f.call` (`apply`, `bind`) of function `obj` without a call.
     pub(super) fn function_method_value(
         &mut self,

@@ -2377,7 +2377,12 @@ impl Checker<'_> {
                 span,
             );
         }
-        self.optional_access(ctx, obj, span, |this, ctx, present| {
+        // (The rest of the chain has the link's object: `m?.forEach((v, k) =>
+        // m.set(k, v))`.)
+        let (_, present) = self.null_facts(ctx, subject, Ty::Undefined, true);
+        let saved = ctx.narrow.clone();
+        self.apply_facts(ctx, &present);
+        let value = self.optional_access(ctx, obj, span, |this, ctx, present| {
             let mut stmts = Vec::new();
             let name = this.bind_temp(ctx, present, &mut stmts);
             let mut rest = e.clone();
@@ -2399,7 +2404,9 @@ impl Checker<'_> {
             let value = this.optional_chain(ctx, &rest, rest_expected, true);
             let ty = value.ty;
             seq(stmts, value, ty, span)
-        })
+        });
+        ctx.narrow = saved;
+        value
     }
 
     /// The optional chain `e` whose link at `depth` is `x.f?.(args)`, `f` a

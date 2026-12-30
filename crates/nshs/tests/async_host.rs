@@ -287,3 +287,27 @@ fn a_host_runs_the_microtasks_after_loading() {
     let rejected = vm.unhandled_rejection().expect("a rejection").to_string();
     assert!(rejected.starts_with("Error: nobody"), "{rejected}");
 }
+
+/// A reason that is no error reads as it, without a name or a stack.
+#[test]
+fn an_unhandled_reason_that_is_no_error() {
+    let mut vm = Vm::with_config(nshs::VmConfig {
+        host_runs_jobs: true,
+        ..Default::default()
+    });
+    let main = r#"
+Promise.reject("a text");
+Promise.reject({ code: 5, on: [1, "b"] });
+Promise.reject(undefined);
+"#;
+    vm.load("main.ts", main).unwrap();
+    vm.run_jobs().unwrap();
+    let mut reasons = Vec::new();
+    while let Some(e) = vm.unhandled_rejection() {
+        reasons.push(e.to_string());
+    }
+    assert_eq!(
+        reasons,
+        ["a text", r#"{"code":5,"on":[1,"b"]}"#, "undefined"]
+    );
+}
