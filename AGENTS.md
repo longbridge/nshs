@@ -31,6 +31,7 @@ A program goes through the crates in this order:
 | [design.md](docs/design.md) | How nshs works and why. Later sections of chapter 11 replace earlier decisions |
 | [ts-differences.md](docs/ts-differences.md) | Every difference from TypeScript |
 | [nsh-integration.md](docs/nsh-integration.md) | How NSH runs on nshs, its status and measurements |
+| [benchmarks.md](docs/benchmarks.md) | Speed and memory compared with Go and QuickJS |
 | [platforms.md](docs/platforms.md) | Packages, platforms and the web |
 | [js-compat.md](docs/js-compat.md) | A withdrawn plan, kept as history. Do not follow it |
 
