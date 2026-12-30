@@ -28,6 +28,9 @@ pub struct Module {
     /// The global declaration files (a project's `files`): a module's own
     /// top-level declarations hide theirs.
     pub global_files: Vec<FileId>,
+    /// Those of them the embedder registered: library code, as its modules
+    /// (see `prelude_files`), whose names the program may still hide.
+    pub host_globals: Vec<FileId>,
     /// The root file is a module (it imports or exports something): its
     /// top-level names are its own, not every file's.
     pub is_module: bool,

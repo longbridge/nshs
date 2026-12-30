@@ -2104,12 +2104,19 @@ impl Checker<'_> {
     }
 
     /// Whether field `f` is what the standard library keeps in an object:
-    /// no property that JS lists (see `hir::Field::internal`).
+    /// no property that JS lists (see `hir::Field::internal`). Of the web's
+    /// interfaces, the classes with a `[Symbol.toStringTag]`, none is one:
+    /// theirs are accessors.
     pub(crate) fn is_internal(&self, f: &FieldInfo) -> bool {
-        self.in_prelude(f.span)
+        let of_interface = || {
+            let tag = getter("@@toStringTag");
+            self.classes[f.owner].method(&tag).is_some()
+        };
+        self.in_library(f.span)
             && (f.name.starts_with('_')
                 || f.access != Access::Public
-                || self.is_prelude_class(f.owner))
+                || self.is_prelude_class(f.owner)
+                || of_interface())
     }
 
     /// See `hir::Class::error`.

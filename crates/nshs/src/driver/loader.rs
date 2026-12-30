@@ -37,6 +37,7 @@ pub(crate) fn parse_with_prelude(
         modules: Vec::new(),
         files: vec![file],
         virtual_files: Vec::new(),
+        host_globals: Vec::new(),
         virtual_modules: Vec::new(),
         waiting: Vec::new(),
         ambient: module.ambient_modules.clone(),
@@ -118,6 +119,7 @@ pub(crate) fn parse_with_prelude(
     merged.prelude_parts = prelude_files.len();
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
+    merged.host_globals = loader.host_globals;
     merged.types_only = types_only;
     merged.run_order = order.modules;
     merged.lazy_modules = order.lazy;
@@ -265,6 +267,7 @@ struct Loader<'p> {
     /// Virtual standard-library modules loaded via bare specifiers (treated as
     /// prelude files for diagnostic mapping).
     virtual_files: Vec<FileId>,
+    host_globals: Vec<FileId>,
     /// `(internal_ns, logical_name)` for each loaded virtual TypeScript module.
     virtual_modules: Vec<(String, String)>,
     /// The ambient modules declared by the program (see
@@ -589,7 +592,10 @@ impl Loader<'_> {
                 queue.push(resolve_file(&path, &r));
             }
             let id = match registered {
-                Some(id) => id,
+                Some(id) => {
+                    self.host_globals.push(id);
+                    id
+                }
                 None => {
                     self.project
                         .inputs

@@ -262,6 +262,12 @@ impl Checker<'_> {
         self.module.prelude_files.contains(&span.file)
     }
 
+    /// Whether `span` lies in the prelude, a module of the embedder's or a
+    /// global file of its own.
+    pub(crate) fn in_library(&self, span: crate::diagnostics::Span) -> bool {
+        self.in_prelude(span) || self.module.host_globals.contains(&span.file)
+    }
+
     /// Whether the code being checked is prelude code, and its namespace
     /// proper (see [`prelude_scoped`]).
     fn split_ns(&self) -> (bool, &str) {

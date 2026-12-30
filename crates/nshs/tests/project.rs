@@ -492,20 +492,22 @@ console.log(total({ model: make(3), scale: 2 }));
     assert_eq!(check(&dir, main, &Project::default()), none);
 }
 
+/// A machine with a module `native:log` whose `line` keeps what it is given.
+fn logging() -> (nshs::Vm, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+    let lines = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
+    let sink = lines.clone();
+    let mut vm = nshs::Vm::new();
+    let module = nshs::HostModule::new("native:log");
+    vm.register_module(module.func("line", move |s: String| sink.borrow_mut().push(s)))
+        .unwrap();
+    (vm, lines)
+}
+
 /// A global file's code runs before that of the modules that use what it
 /// declares, and after that of those it imports.
 #[test]
 fn a_global_file_runs_before_the_modules() {
-    use std::{cell::RefCell, rc::Rc};
-
-    let lines = Rc::new(RefCell::new(Vec::new()));
-    let sink = lines.clone();
-    let mut vm = nshs::Vm::new();
-    vm.register_module(
-        nshs::HostModule::new("native:log")
-            .func("line", move |s: String| sink.borrow_mut().push(s)),
-    )
-    .unwrap();
+    let (mut vm, lines) = logging();
     let globals = r#"
 import { line } from "native:log";
 import { mark } from "before";
@@ -534,4 +536,45 @@ console.log(1);
 "#;
     vm.load("main.ts", main).unwrap();
     assert_eq!(*lines.borrow(), ["> used", "> main 1", "> replaced 1"]);
+}
+
+/// A global file the host registers is library code, as its modules: what
+/// its classes keep, and the properties of web interfaces, are none that
+/// JavaScript lists.
+#[test]
+fn what_the_classes_of_the_host_keep_is_not_listed() {
+    let (mut vm, lines) = logging();
+    let globals = r#"
+class Event {
+  readonly timeStamp = 1;
+  __type: string;
+  constructor(type: string) { this.__type = type; }
+  get type(): string { return this.__type; }
+  get [Symbol.toStringTag](): string { return "Event"; }
+}
+class Options {
+  __kept = 1;
+  shown = 2;
+}
+"#;
+    vm.register_ts_module("globals", globals).unwrap();
+    vm.set_project(Project {
+        global_files: vec!["globals".into()],
+        ..Default::default()
+    });
+    let main = r#"
+import { line } from "native:log";
+const e = new Event("x");
+class Own extends Event { more = 3; }
+const o: any = e;
+line(JSON.stringify([
+  Object.keys(e), e, { ...e }, "timeStamp" in e, o.timeStamp, e.type, String(e),
+  new Own("y"), new Options(),
+]));
+"#;
+    vm.load("main.ts", main).unwrap();
+    assert_eq!(
+        *lines.borrow(),
+        [r#"[[],{},{},true,1,"x","[object Event]",{"more":3},{"shown":2}]"#]
+    );
 }

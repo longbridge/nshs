@@ -214,6 +214,7 @@ impl Lowerer {
             prelude_files: Vec::new(),
             prelude_parts: 0,
             global_files: Vec::new(),
+            host_globals: Vec::new(),
             is_module: self.module_file,
             virtual_modules: Vec::new(),
             ambient_modules: std::mem::take(&mut self.ambient_modules),
