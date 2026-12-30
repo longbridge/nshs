@@ -2,7 +2,11 @@
 
 use super::{coerce::literal_texts, numeric_literal, wants_literal};
 use crate::{
-    diagnostics::{codes, names::getter, Diagnostic, Span},
+    diagnostics::{
+        codes,
+        names::{getter, MemberName as _},
+        Diagnostic, Span,
+    },
     hir,
     hir::{BinOp, CmpOp, Const, ExprKind, Ty, UnOp},
     syntax::ast,
@@ -1614,6 +1618,28 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether objects of types `a` and `b` have a property in common.
+    fn comparable_objects(&mut self, a: Ty, b: Ty) -> bool {
+        let mut fields = |t: Ty| -> Vec<String> {
+            let mut names = Vec::new();
+            for m in t.members() {
+                if let Some((_, added)) = m.ext_parts() {
+                    names.extend(added.into_iter().map(|f| f.0));
+                }
+                if let Some(c) = self.class_index(m) {
+                    names.extend(self.classes[c].fields.iter().map(|f| f.name.clone()));
+                } else if let Some(m) = self.members_of(m) {
+                    names.extend(m.fields.iter().map(|f| f.0.clone()));
+                    let accessors = m.methods.iter().filter_map(|m| m.0.accessor_of());
+                    names.extend(accessors.map(str::to_string));
+                }
+            }
+            names
+        };
+        let of_a = fields(a);
+        fields(b).iter().any(|name| of_a.contains(name))
+    }
+
     /// Whether one of `a` and `b` is a dictionary the other, an object, may be
     /// used as.
     fn comparable_dicts(&mut self, a: Ty, b: Ty) -> bool {
@@ -1647,11 +1673,12 @@ impl Checker<'_> {
         let (l, r, ty) = match self.unify(l, r) {
             Ok(v) => v,
             // (Functions of different types, one of which may be used as the
-            // other, and arrays.)
+            // other, objects with a property in common, and arrays.)
             Err((a, b))
                 if equality
                     && (self.comparable_functions(a, b)
                         || self.comparable_dicts(a, b)
+                        || self.comparable_objects(a, b)
                         || (a.elem().is_some() && b.elem().is_some())) =>
             {
                 let (l, r) = operands;

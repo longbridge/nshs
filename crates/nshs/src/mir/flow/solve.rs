@@ -11,8 +11,8 @@ use super::{
 use crate::{
     diagnostics::names::MemberName,
     mir::{
-        BlockId, CastTarget, Const, DynParam, ElemKind, Function, Inst, Intrinsic, Program,
-        Terminator, TypeOfTag, TypeTest, Var, ABSENT_FIELD, NO_CLASS,
+        BlockId, CastTarget, ClassKind, Const, DynParam, ElemKind, Function, Inst, Intrinsic,
+        Program, Terminator, TypeOfTag, TypeTest, Var, ABSENT_FIELD, NO_CLASS,
     },
 };
 
@@ -676,6 +676,23 @@ impl<'p> Flow<'p> {
                 }
                 self.lose_all(vars, &args[1..]);
                 Sets::EMPTY
+            }
+            // (An object of a class no code may make otherwise, whose
+            // properties are written by name.)
+            Inst::Intrinsic {
+                op: Intrinsic::AnyBlank,
+                ..
+            } => {
+                let mut made = self.sets.any(Source::Runtime);
+                for (c, class) in self.prog.classes.iter().enumerate() {
+                    if class.kind == ClassKind::Plain {
+                        let one = self.sets.one(Origin::Class(c as u32));
+                        self.rewrite(one);
+                        self.lose(one);
+                        made = self.join(made, one);
+                    }
+                }
+                made
             }
             Inst::Intrinsic { op, args, .. } => match intrinsic(*op) {
                 Keeps::Nothing if op.returns_ref() => self.sets.one(Origin::Str),

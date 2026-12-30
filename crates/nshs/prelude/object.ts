@@ -4,6 +4,7 @@ import {
   accessor as __objectAccessor,
   arrange as __arrange,
   classNames as __classNames,
+  blank as __blank,
   define as __objectDefine,
   hasOwn as __hasOwn,
   ownAre as __ownAre,
@@ -220,6 +221,20 @@ function __constructorOf(o: unknown): __ClassObject {
   return __classNamed(o === Object.prototype ? ["Object"] : __classNames(o));
 }
 
+/** The object whose prototype was asked for last: which instance of a generic class. */
+let __asked: any = undefined;
+
+/** A new object of the class of which `o` is the prototype. */
+function __blankOf(o: any): any {
+  if (o instanceof __Prototype) {
+    for (const name of Object.keys(__classObjects)) {
+      const made = __classObjects[name] === o.of ? __blank(name, __asked) : null;
+      if (made !== null) return made;
+    }
+  }
+  throw new TypeError("Object.create takes the prototype of a class or null: other objects are no prototypes");
+}
+
 /** `o.constructor` of an `any` value, which may have such a property. */
 function __anyConstructor(o: any): any {
   const key: string = "constructor";
@@ -366,7 +381,9 @@ namespace Object {
       const base = o.of.base;
       return base === null ? null : base.prototype;
     }
-    return o === Object.prototype ? null : __constructorOf(o).prototype;
+    if (o === Object.prototype) return null;
+    __asked = o;
+    return __constructorOf(o).prototype;
   }
 
   /**

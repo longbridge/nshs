@@ -49,9 +49,15 @@ pub enum TyKind {
     /// `index` and `input`) or `RegExpMatchArray` (`false`). A subtype of
     /// `(string | undefined)[]`, and the first of the second.
     MatchArray(bool),
+    /// Some of the groups of such a result (`m.slice(1)`), without its
+    /// `index`. TypeScript takes all for strings.
+    MatchGroups,
     /// `RegExpIndicesArray` (ES2022 `d` flag): array of `[number, number] |
     /// undefined` with optional `.groups` kept in the array's extra reference.
     MatchIndices(Ty),
+    /// `TemplateStringsArray`: the strings of a tagged template, with their
+    /// `raw` ones kept in the array's extra reference.
+    TemplateStrings,
     /// An instance of a class, identified by a process-wide unique id
     /// (see [`Ty::new_class`]).
     Class(ClassUid),
@@ -350,6 +356,21 @@ impl Ty {
     /// `RegExpExecArray` (`exec`) or `RegExpMatchArray`.
     pub fn match_array(exec: bool) -> Ty {
         Ty::intern(TyKind::MatchArray(exec))
+    }
+
+    /// `TemplateStringsArray`.
+    pub fn template_strings() -> Ty {
+        Ty::intern(TyKind::TemplateStrings)
+    }
+
+    /// Some of the groups of a match.
+    pub fn match_groups() -> Ty {
+        Ty::intern(TyKind::MatchGroups)
+    }
+
+    /// Whether this is an array of the groups of a match.
+    pub fn is_match(self) -> bool {
+        matches!(self.kind_ref(), TyKind::MatchArray(_) | TyKind::MatchGroups)
     }
 
     /// Creates the type of a newly declared class. Every call creates a
@@ -758,8 +779,11 @@ impl Ty {
     pub fn elem(self) -> Option<Ty> {
         match self.kind_ref() {
             TyKind::Array(e) | TyKind::ReadonlyArray(e) => Some(*e),
-            TyKind::MatchArray(_) => Some(Ty::union([Ty::Str, Ty::Undefined])),
+            TyKind::MatchArray(_) | TyKind::MatchGroups => {
+                Some(Ty::union([Ty::Str, Ty::Undefined]))
+            }
             TyKind::MatchIndices(e) => Some(*e),
+            TyKind::TemplateStrings => Some(Ty::Str),
             _ => None,
         }
     }
@@ -834,7 +858,9 @@ impl Ty {
                 TyKind::Array(_)
                     | TyKind::ReadonlyArray(_)
                     | TyKind::MatchArray(_)
+                    | TyKind::MatchGroups
                     | TyKind::MatchIndices(_)
+                    | TyKind::TemplateStrings
                     | TyKind::Dict(_)
                     | TyKind::Class(_)
                     | TyKind::Ext(..)
@@ -906,7 +932,9 @@ impl fmt::Display for Ty {
             TyKind::AnyObject => f.write_str("object"),
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
+            TyKind::MatchGroups => f.write_str("string[]"),
             TyKind::MatchIndices(_) => f.write_str("RegExpIndicesArray"),
+            TyKind::TemplateStrings => f.write_str("TemplateStringsArray"),
             TyKind::Array(e) | TyKind::ReadonlyArray(e) => {
                 let ro = if matches!(self.kind_ref(), TyKind::ReadonlyArray(_)) {
                     "readonly "
@@ -1027,7 +1055,9 @@ enum Shape {
     Primitive(u32),
     Array(u32),
     MatchArray(bool),
+    MatchGroups,
     MatchIndices(u32),
+    TemplateStrings,
     Class(String),
     Interface(String),
     Object(Vec<(String, u32)>),
@@ -1060,7 +1090,9 @@ impl TypeTable {
                 // (Only read or not makes no difference at run time.)
                 TyKind::Array(e) | TyKind::ReadonlyArray(e) => Shape::Array(at(e)),
                 TyKind::MatchArray(exec) => Shape::MatchArray(*exec),
+                TyKind::MatchGroups => Shape::MatchGroups,
                 TyKind::MatchIndices(e) => Shape::MatchIndices(at(e)),
+                TyKind::TemplateStrings => Shape::TemplateStrings,
                 TyKind::Class(uid) => Shape::Class(named(uid)),
                 TyKind::Interface(uid) => Shape::Interface(named(uid)),
                 TyKind::Object(_, true) => {
@@ -1136,7 +1168,9 @@ impl TypeTable {
             Shape::Primitive(i) => Ty(((*i as usize) < PRIMITIVES.len()).then_some(*i)?),
             Shape::Array(e) => Ty::array(at(*e)?),
             Shape::MatchArray(exec) => Ty::match_array(*exec),
+            Shape::MatchGroups => Ty::match_groups(),
             Shape::MatchIndices(e) => Ty::match_indices(at(*e)?),
+            Shape::TemplateStrings => Ty::template_strings(),
             Shape::Class(name) => class(name).unwrap_or_else(|| Ty::new_class(name)),
             Shape::Interface(name) => Ty::new_interface(name),
             Shape::Object(list) => Ty::object(fields(list, &mut at)?),

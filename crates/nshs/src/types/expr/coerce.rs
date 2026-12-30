@@ -489,6 +489,20 @@ impl Checker<'_> {
             }
             return y;
         }
+        // (Strings all, as TypeScript has it.)
+        if e.ty.is_match()
+            && matches!(target.non_null().kind(), TyKind::Array(t) | TyKind::ReadonlyArray(t) if t == Ty::Str)
+        {
+            let span = e.span;
+            let mut groups = self.call_prelude_fn_hir(
+                crate::types::prelude::PreludeFn::AllMatched,
+                &[],
+                vec![e],
+                span,
+            );
+            groups.ty = target.non_null();
+            return self.convert(groups, target);
+        }
         // A promise of another type argument, one of them `unknown` or `any`
         // (`Promise<any>` as `Promise<string[]>` and back, as in
         // TypeScript), or an `unknown` / `any` value as a promise (one of
@@ -540,6 +554,13 @@ impl Checker<'_> {
                 let span = e.span;
                 let x = mk(ExprKind::CheckedCast(Box::new(e)), ct, span);
                 return self.coerce(x, target);
+            }
+        }
+        // (Objects of any kind may be put into it there.)
+        if let Some(elem) = e.ty.elem() {
+            let written = self.probing == 0 && !self.in_prelude(e.span);
+            if target == Ty::array(Ty::Any) && !elem.is_dynamic() && written {
+                self.open_dynamic_target(elem, &mut Vec::new());
             }
         }
         // (Arrays of such unions, `readonly (MenuItem | null)[]` for the
@@ -813,15 +834,6 @@ impl Checker<'_> {
             } else {
                 self.coerce(undef, target)
             };
-        }
-        // `TemplateStringsArray` implicitly coerces to `string[]` and
-        // `readonly string[]` (its cooked strings array) so
-        // `function tag(strings: readonly string[], ...)` works.
-        if (target == Ty::array(Ty::Str) || target == Ty::readonly_array(Ty::Str))
-            && self.is_template_strings_array(e.ty)
-        {
-            let arr = self.template_strings_as_array(e);
-            return self.coerce(arr, target);
         }
         // (`any` too, checked to be one at run time.)
         if target == Ty::AnyObject && e.ty == Ty::Any {
@@ -1119,6 +1131,13 @@ impl Checker<'_> {
     /// Converts an `unknown` value to a static type (an error: it must be
     /// narrowed).
     pub(crate) fn cast_dynamic(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
+        let e = match self.converts_any && e.ty == Ty::Any {
+            true => match self.converted_any(e, target) {
+                Ok(x) => return x,
+                Err(e) => e,
+            },
+            false => e,
+        };
         // An `any` value converts with a check at run time (design doc
         // 11.17).
         let promised = match e.ty == Ty::Any && target.is_union() {
@@ -1268,7 +1287,11 @@ impl Checker<'_> {
                 from.tuple_array()?;
                 from.tuple_fields()?
             }
-            TyKind::Array(_) | TyKind::MatchArray(_) | TyKind::MatchIndices(_) => {
+            TyKind::Array(_)
+            | TyKind::MatchArray(_)
+            | TyKind::MatchGroups
+            | TyKind::MatchIndices(_)
+            | TyKind::TemplateStrings => {
                 vec![from.elem().expect("array type")]
             }
             // A union of arrays and tuples stored as arrays (`["a", "b"] |
@@ -1446,7 +1469,9 @@ impl Checker<'_> {
                 TyKind::Array(_)
                     | TyKind::ReadonlyArray(_)
                     | TyKind::MatchArray(_)
+                    | TyKind::MatchGroups
                     | TyKind::MatchIndices(_)
+                    | TyKind::TemplateStrings
                     | TyKind::Func(..)
             )
     }

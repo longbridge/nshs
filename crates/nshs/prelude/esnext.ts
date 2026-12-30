@@ -289,12 +289,13 @@ namespace Object {
     return out;
   }
 
-  /** An object without a prototype: a new dictionary. */
-  export function create(o: null, properties?: PropertyDescriptorMap): any {
-    if (o !== null) {
-      throw new TypeError("Object prototype may only be null");
-    }
-    const out: Record<string, any> = {};
+  /**
+   * An object with prototype `o`: of a class, for its prototype, without its
+   * constructor run; an object without one, for `null`, is a new dictionary.
+   */
+  export function create<O>(o: O, properties?: PropertyDescriptorMap): any {
+    const dictionary: Record<string, any> = {};
+    const out: any = o === null || o === Object.prototype ? dictionary : __blankOf(o);
     return properties === undefined ? out : Object.defineProperties(out, properties);
   }
 }

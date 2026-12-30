@@ -128,6 +128,9 @@ pub(crate) unsafe fn program_intrinsic(
                 };
                 Ok(string_array(heap, names))
             }
+            Intrinsic::AnyBlank => {
+                Ok(blank(heap, prog, first_class, &str_ref(a[0]), a[1]).unwrap_or(0))
+            }
             Intrinsic::AnyDelete => delete(heap, prog, class_of(heap, a[0]), a[0], a[1]),
             Intrinsic::AnyOwnAre => Ok(u64::from(are_own(
                 heap,
@@ -179,6 +182,38 @@ fn class_names(prog: &Program, class: Option<&Class>, kind: ValueKind) -> Vec<St
     }
     names.push("Object".into());
     names
+}
+
+/// `Intrinsic::AnyBlank`.
+///
+/// # Safety
+///
+/// `like` must be 0 or a live object of `heap`.
+unsafe fn blank(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    name: &str,
+    like: Raw,
+) -> Option<Raw> {
+    let is = |c: &Class| c.name.split('<').next() == Some(name) && c.kind == ClassKind::Plain;
+    // SAFETY: guaranteed by the caller.
+    let kind = unsafe { heap.kind_of(like) };
+    let same = match kind {
+        ValueKind::Object(t) => prog.class_of_type(t, first_class).filter(|c| is(c)),
+        _ => None,
+    };
+    let at = (0..prog.classes.len()).find(|&i| match same {
+        Some(class) => std::ptr::eq(&prog.classes[i], class),
+        None => is(&prog.classes[i]),
+    })?;
+    let object = crate::interp::machine::alloc_new(heap, prog, first_class, at as u32);
+    // (A property once it holds something, however it is written.)
+    let fields = 0..prog.classes[at].fields.len() as u32;
+    let own: Vec<u32> = fields.map(|i| i | OWN_IF_DEFINED).collect();
+    // SAFETY: a new object of the class.
+    unsafe { heap.set_own_list(object, &own) };
+    Some(object)
 }
 
 /// A new `string[]`.

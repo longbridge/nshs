@@ -259,8 +259,9 @@ impl Flow<'_> {
         let Origin::Class(k) = o else { return None };
         let plain = self.prog.classes[k as usize].kind.is_plain();
         // (`toString` and the others every object has.)
-        (plain && !self.members[k as usize].contains(name) && !OBJECT_MEMBERS.contains(&name))
-            .then_some(k)
+        let of_all = OBJECT_MEMBERS.contains(&name)
+            || FUNCTION_MEMBERS.contains(&name) && named_field(self.prog, k, CALL_MEMBER).is_some();
+        (plain && !self.members[k as usize].contains(name) && !of_all).then_some(k)
     }
 
     /// What `each` gives for every origin of `s`, when it is the same.

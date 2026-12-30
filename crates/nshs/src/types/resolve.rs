@@ -198,10 +198,14 @@ impl<'a> Checker<'a> {
                     _ => unreachable!(),
                 }
             }
+            // (`{}` as it was written before that: any value but `null` and
+            // `undefined`.)
+            "Object" => Ty::object(Vec::new()),
             // Regular expression matches (C6b): arrays of
             // `string | undefined` with `index` / `input` / `groups`.
             "RegExpMatchArray" => Ty::match_array(false),
             "RegExpExecArray" => Ty::match_array(true),
+            "TemplateStringsArray" => Ty::template_strings(),
             "RegExpIndicesArray" => {
                 let pair = crate::types::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
                 Ty::match_indices(Ty::union([pair, Ty::Undefined]))

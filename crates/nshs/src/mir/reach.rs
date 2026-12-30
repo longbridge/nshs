@@ -6,8 +6,8 @@
 use crate::{
     diagnostics::map::{HashMap, HashSet},
     mir::{
-        Block, ClassKind, DynRet, DynSig, FuncId, Function, Inst, Program, SourceLoc, Terminator,
-        TypeDesc,
+        Block, ClassKind, DynRet, DynSig, FuncId, Function, Inst, Intrinsic, Program, SourceLoc,
+        Terminator, TypeDesc,
     },
 };
 
@@ -277,6 +277,11 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
                     }
                     Inst::Call { func, .. } | Inst::NewClosure { func, .. } => work.push(*func),
                     Inst::NewObject { class, .. } => classes.push(*class as usize),
+                    // (An object of any class.)
+                    Inst::Intrinsic {
+                        op: Intrinsic::AnyBlank,
+                        ..
+                    } => classes.extend(0..n_classes),
                     Inst::DynCall { args, .. } if !args.is_empty() => {
                         dynamic = true;
                         work.append(&mut entries);

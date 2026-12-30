@@ -195,6 +195,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "vacate"(UNKNOWN, F64) -> VOID, I::ArrayVacate;
             "move"(UNKNOWN, I32, I32, I32) -> BOOL, I::ArrayMove;
             "append"(UNKNOWN, UNKNOWN, I32, I32) -> BOOL, I::ArrayAppend;
+            "templateStrings"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
         }
         "native:regexp" {
             "execArray"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
@@ -213,6 +214,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "arrange"(UNKNOWN, Ty::array(STR)) -> VOID, I::AnyArrange;
             "symbolNames"(UNKNOWN) -> Ty::array(STR), I::AnySymbols;
             "classNames"(UNKNOWN) -> Ty::array(STR), I::ClassNames;
+            "blank"(STR, UNKNOWN) -> UNKNOWN, I::AnyBlank;
         }
         // Typed loads and stores in a `u8[]` (`prelude/arraybuffer.ts`): the
         // bytes, the index, (the value,) and whether they are little-endian.

@@ -127,7 +127,9 @@ impl<'k, 'a> Keys<'k, 'a> {
             TyKind::Array(e) => Key::new("array").num(self.ty(e)),
             TyKind::ReadonlyArray(e) => Key::new("readonly").num(self.ty(e)),
             TyKind::MatchArray(exec) => Key::new("match").num(exec.into()),
+            TyKind::MatchGroups => Key::new("groups"),
             TyKind::MatchIndices(e) => Key::new("indices").num(self.ty(e)),
+            TyKind::TemplateStrings => Key::new("template"),
             TyKind::Dict(e) => Key::new("dict").num(self.ty(e)),
             TyKind::Class(_) => match self.classes.get(&t).copied() {
                 Some(c) => Key(self.class(c)),

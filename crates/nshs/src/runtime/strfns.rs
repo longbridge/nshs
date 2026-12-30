@@ -813,6 +813,7 @@ impl Heap {
                 | I::JsonParse
                 | I::AnyKeys
                 | I::AnySymbols
+                | I::AnyBlank
                 | I::AnyHas
                 | I::AnyHasOwn
                 | I::FnName

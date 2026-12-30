@@ -393,6 +393,9 @@ impl Checker<'_> {
         if let Some(method) = method_of_literal(function) {
             return Some(self.check_expr(ctx, &method_call(method, how, args, span), None));
         }
+        if let Some(call) = self.function_with_properties(ctx, function, how) {
+            return self.function_method_call(ctx, &call, how, args, span);
+        }
         let declared = match &function.kind {
             ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name) {
                 Some(Binding::Func(f)) => Some(f),
@@ -723,6 +726,39 @@ impl Checker<'_> {
         true
     }
 
+    /// The function of `object`, one with properties of its own of which
+    /// none is called `how`.
+    fn function_with_properties(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        how: &ast::Ident,
+    ) -> Option<ast::Expr> {
+        // (The function of one is a plain function.)
+        let of = |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Member { property, .. } if property.name == ast::CALL_MEMBER);
+        if of(object) {
+            return None;
+        }
+        let passing = std::mem::replace(&mut self.passing_this, true);
+        let (ty, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+        self.passing_this = passing;
+        if !ty.is_structural() && self.class_index(ty).is_none() {
+            return None;
+        }
+        let members = self.members_of(ty)?;
+        let has = |name: &str| {
+            members.fields.iter().any(|f| f.0 == name)
+                || members.methods.iter().any(|m| m.0 == name)
+        };
+        (has(ast::CALL_MEMBER) && !has(&how.name)).then(|| {
+            let call = ast::Ident {
+                name: ast::CALL_MEMBER.into(),
+                span: object.span,
+            };
+            member(object.clone(), &call)
+        })
+    }
+
     /// The type of `function` as a value, a function type.
     fn type_of_function(&mut self, ctx: &mut FnCtx, function: &ast::Expr) -> Option<Ty> {
         let passing = std::mem::replace(&mut self.passing_this, true);
@@ -1011,6 +1047,15 @@ impl Checker<'_> {
         };
         let on_function = self.coerce(on_function, Ty::Any);
         let load = self.check_expr(ctx, &f, None);
+        // (Or one with properties, none of them called so.)
+        let name = ast::Expr {
+            kind: ast::ExprKind::Str(how.name.clone()),
+            span,
+        };
+        let with_properties = vec![f.clone(), name];
+        let with_properties =
+            crate::types::destructure::prelude_call("__callableWithout", with_properties, span);
+        let with_properties = self.check_expr(ctx, &with_properties, Some(Ty::Bool));
         let named = Some(Ok((how.name.as_str(), how.span)));
         let (by_name, diags) =
             self.speculate(|c| c.any_call(ctx, load.clone(), named.clone(), &args, span));
@@ -1021,9 +1066,21 @@ impl Checker<'_> {
             false => mk(
                 ExprKind::Cond {
                     cond: Box::new(mk(
-                        ExprKind::TypeTest {
-                            expr: Box::new(load),
-                            test: hir::TypeTest::Function,
+                        ExprKind::Cond {
+                            cond: Box::new(mk(
+                                ExprKind::TypeTest {
+                                    expr: Box::new(load),
+                                    test: hir::TypeTest::Function,
+                                },
+                                Ty::Bool,
+                                span,
+                            )),
+                            then: Box::new(mk(
+                                ExprKind::Const(hir::Const::Bool(true)),
+                                Ty::Bool,
+                                span,
+                            )),
+                            else_: Box::new(with_properties),
                         },
                         Ty::Bool,
                         span,

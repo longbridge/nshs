@@ -255,9 +255,10 @@ impl Checker<'_> {
             return None;
         }
         let mut out = Vec::new();
+        let converts = !self.in_prelude(span);
         for (i, &t) in params.iter().enumerate() {
             out.push(match args.get(i) {
-                Some(a) => self.check_expr_coerce(ctx, a, t),
+                Some(a) => self.converting(converts, |c| c.check_expr_coerce(ctx, a, t)),
                 None => Self::absent(t, span),
             });
         }

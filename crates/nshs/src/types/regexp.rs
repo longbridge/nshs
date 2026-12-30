@@ -19,7 +19,7 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, seq},
-        prelude::PreludeClass,
+        prelude::{PreludeClass, PreludeFn},
         Binding, Checker, FnCtx,
     },
 };
@@ -83,7 +83,9 @@ impl Checker<'_> {
                 from.elem().is_some_and(|el| to == Ty::array(el))
                     || (exec && to == Ty::match_array(false))
             }
+            hir::TyKind::MatchGroups => from.elem().is_some_and(|el| to == Ty::array(el)),
             hir::TyKind::MatchIndices(el) => to == Ty::array(el),
+            hir::TyKind::TemplateStrings => to == Ty::array(Ty::Str),
             _ => false,
         }
     }
@@ -98,6 +100,13 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
+        if obj.ty == Ty::template_strings() && property.name == "raw" {
+            let raw = ExprKind::Intrinsic {
+                op: Intrinsic::ArrayExtra,
+                args: vec![obj],
+            };
+            return Ok(mk(raw, Ty::readonly_array(Ty::Str), span));
+        }
         if let hir::TyKind::MatchIndices(_) = obj.ty.kind() {
             if property.name == "groups" {
                 let pair = crate::types::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
@@ -329,7 +338,11 @@ impl Checker<'_> {
                     let rest = l.params.last().is_some_and(|p| p.rest);
                     (None, Some(if rest { usize::MAX } else { l.params.len() }))
                 } else {
-                    let r = self.check_expr(ctx, &args[1], None);
+                    let mut r = self.check_expr(ctx, &args[1], None);
+                    if r.ty == Ty::Any {
+                        let text = PreludeFn::ReplacementText;
+                        r = self.call_prelude_fn_hir(text, &[], vec![r], span);
+                    }
                     if r.ty == Ty::Error {
                         return PatternCall::Done(error_expr(span));
                     }

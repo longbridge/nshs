@@ -1309,12 +1309,19 @@ impl Checker<'_> {
 
     /// Turns a dotted name `"a.b.c"` back into a member-access expression.
     pub(crate) fn dotted_to_expr(name: &ast::Ident) -> ast::Expr {
-        let mut parts = name.name.split('.');
-        let first = parts.next().unwrap_or(&name.name);
+        let (of_prelude, path) = match name.name.strip_prefix(ast::PRELUDE_REF) {
+            Some(path) => (true, path),
+            None => (false, name.name.as_str()),
+        };
+        let mut parts = path.split('.');
+        let first = parts.next().unwrap_or(path);
         let mut expr = ast::Expr {
-            kind: ast::ExprKind::Ident(ast::Ident {
-                name: first.to_string(),
-                span: name.span,
+            kind: ast::ExprKind::Ident(match of_prelude {
+                true => ast::Ident::prelude(first, name.span),
+                false => ast::Ident {
+                    name: first.to_string(),
+                    span: name.span,
+                },
             }),
             span: name.span,
         };

@@ -373,6 +373,49 @@ impl Checker<'_> {
         ))
     }
 
+    /// `Object.assign(target, a, ...)`, `a` an instance of a class `target` is
+    /// not of: `Object.assign(target, { ...a }, ...)`. (The type of `a` stands
+    /// for more than its properties, which `target` does not get.)
+    pub(super) fn assign_instances(
+        &mut self,
+        ctx: &mut FnCtx,
+        function: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<Vec<ast::Expr>> {
+        let [target, sources @ ..] = args else {
+            return None;
+        };
+        if function.name != "Object.assign" || self.in_prelude(span) {
+            return None;
+        }
+        let mut class_of = |c: &mut Self, e: &ast::Expr| {
+            if matches!(e.kind, ast::ExprKind::Spread(_) | ast::ExprKind::Object(_)) {
+                return None;
+            }
+            let ty = c.speculate(|c| c.check_expr(ctx, e, None).ty).0;
+            (c.class_index(ty)).filter(|&k| !c.classes[k].anonymous)
+        };
+        let of_target = class_of(self, target);
+        let mut args = vec![target.clone()];
+        let mut changed = false;
+        for e in sources {
+            let class = class_of(self, e);
+            if class.is_none() || class == of_target {
+                args.push(e.clone());
+                continue;
+            }
+            changed = true;
+            let name = "...".to_string();
+            let own = (ast::Ident { name, span: e.span }, e.clone());
+            args.push(ast::Expr {
+                kind: ast::ExprKind::Object(vec![own]),
+                span: e.span,
+            });
+        }
+        changed.then_some(args)
+    }
+
     /// `C.prototype.isPrototypeOf(x)`: `x instanceof C`.
     pub(super) fn is_prototype_of(
         &mut self,

@@ -110,6 +110,31 @@ Number.prototype.toLocaleString = function (
   return __numberToLocale(this, locales, options);
 };
 
+/** The digits of `value`, at least 0, as `String` gives them, without an exponent. */
+function __plainDecimal(value: number): string {
+  const text = `${value}`;
+  const e = text.indexOf("e");
+  if (e < 0) return text;
+  const exponent = Number(text.slice(e + 1));
+  const digits = text.slice(0, e).replace(".", "");
+  return exponent < 0 ? "0." + "0".repeat(-exponent - 1) + digits : digits.padEnd(exponent + 1, "0");
+}
+
+/** The decimal number `text` with at most `places` digits after its point, a half rounded up. */
+function __roundedDecimal(text: string, places: number): string {
+  const dot = text.indexOf(".");
+  if (dot < 0 || text.length - dot - 1 <= places) return text;
+  const digits = (text.slice(0, dot) + text.slice(dot + 1, dot + 1 + places)).split("");
+  let i = digits.length - 1;
+  if (text.charAt(dot + 1 + places) >= "5") {
+    while (i >= 0 && digits[i] === "9") digits[i--] = "0";
+    if (i < 0) digits.unshift("1");
+    else digits[i] = String(Number(digits[i]) + 1);
+  }
+  const point = digits.length - places;
+  return digits.slice(0, point).join("") + (places > 0 ? "." + digits.slice(point).join("") : "");
+}
+
 /**
  * `value` as `en-US` writes it: digits grouped by thousands with `,`, at most
  * `maximumFractionDigits` (3) and at least `minimumFractionDigits` (0)
@@ -127,10 +152,11 @@ function __enUsNumber(
   }
   const min = options?.minimumFractionDigits ?? 0;
   const max = Math.max(options?.maximumFractionDigits ?? Math.max(3, min), min);
-  const text = Math.abs(value).toFixed(max);
+  const text = __roundedDecimal(__plainDecimal(Math.abs(value)), max);
   const dot = text.indexOf(".");
   let int = dot < 0 ? text : text.slice(0, dot);
   let frac = dot < 0 ? "" : text.slice(dot + 1);
+  frac = frac.padEnd(min, "0");
   while (frac.length > min && frac.endsWith("0")) {
     frac = frac.slice(0, frac.length - 1);
   }

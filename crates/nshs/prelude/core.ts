@@ -27,6 +27,11 @@ declare module "native:operator" {
    */
   export function operator(op: string): void;
 }
+declare module "native:array" {
+  /** The `cooked` strings of a tagged template, with their `raw` ones. */
+  export function templateStrings(cooked: string[], raw: string[]): TemplateStringsArray;
+}
+import { templateStrings as __templateStrings } from "native:array";
 import { boundTo as __boundTo } from "native:object";
 import { operator as __operator } from "native:operator";
 
@@ -64,6 +69,51 @@ function __toNumber(x: unknown): number {
 /** `Number(x)`, which a `bigint` can be given. */
 function __numberOf(x: unknown): number {
   return typeof x === "bigint" ? Number(String(x)) : __toNumber(x);
+}
+
+/** An `any` given for a `string` of a function of the standard library: its
+ * text, as JavaScript converts it. */
+function __textArgument(x: any): string {
+  return `${x}`;
+}
+
+/** An `any` given for a `number | undefined` of such a function. */
+function __numberOrMissing(x: any): number | undefined {
+  return x === undefined ? undefined : __numberOf(x);
+}
+
+/** An `any` given for a `string` or a value of another type of such a
+ * function: the text of a value that is no object. */
+function __textOrOther(x: any): any {
+  const other = x === undefined || typeof x === "function" || (typeof x === "object" && x !== null);
+  return other ? x : `${x}`;
+}
+
+/** An `any` given for what a match is replaced by. */
+function __replacementText(x: any): string {
+  if (typeof x === "function") throw new TypeError("a replacement function needs a type: `f as (match: string) => string`");
+  return `${x}`;
+}
+
+/** `groups` of a match, used as strings: all took part in it. */
+function __allMatched(groups: (string | undefined)[]): (string | undefined)[] {
+  const i = groups.indexOf(undefined);
+  if (i >= 0) throw new TypeError(`element ${i} of the match is undefined: its group matched nothing`);
+  return groups;
+}
+
+/** The elements of an `any[]` spread for the numbers such a function takes. */
+function __numberArguments(xs: any[]): number[] {
+  const out: number[] = [];
+  for (const x of xs) out.push(__numberOf(x));
+  return out;
+}
+
+/** The elements of an `any[]` spread for the strings such a function takes. */
+function __textArguments(xs: any[]): string[] {
+  const out: string[] = [];
+  for (const x of xs) out.push(`${x}`);
+  return out;
 }
 
 /** The index that `key`, of any type or a name, is in an array. */
@@ -297,71 +347,6 @@ function __anyCompare(a: unknown, b: unknown): number {
   return x < y ? -1 : x > y ? 1 : x === y ? 0 : NaN;
 }
 
-/**
- * Immutable array-like object passed as the first argument to a tagged template
- * literal function.
- *
- * Indexed elements yield the cooked template segments (with escape sequences
- * such as `\n` and `\t` processed), while {@link raw} exposes the raw,
- * unescaped source segments exactly as written in the template literal.
- *
- * @remarks
- * A template with `N` interpolated `${...}` expressions always produces
- * `N + 1` string segments in both the cooked elements and {@link raw} (even
- * when an expression appears at the very start or end of the template, in
- * which case the boundary segment is `""`).
- *
- * @example
- * Building a simple SQL-style parameterized query tag:
- * ```ts
- * function sql(strings: TemplateStringsArray, ...params: unknown[]): { text: string; params: unknown[] } {
- *   let text = strings[0];
- *   for (let i = 0; i < params.length; i++) {
- *     text += "$" + (i + 1) + strings[i + 1];
- *   }
- *   return { text, params };
- * }
- * const q = sql`SELECT * FROM users WHERE id = ${42} AND active = ${true}`;
- * // q.text === "SELECT * FROM users WHERE id = $1 AND active = $2"
- * ```
- *
- * @example
- * Inspecting raw escape sequences with `strings.raw`:
- * ```ts
- * function inspect(strings: TemplateStringsArray): string {
- *   return strings.raw[0];
- * }
- * console.log(inspect`line1\nline2`); // "line1\\nline2"
- * ```
- */
-class TemplateStringsArray {
-  /**
-   * Creates a `TemplateStringsArray` from cooked and raw template segments.
-   *
-   * @param __cooked - Cooked template string segments with escape sequences interpreted.
-   * @param raw - Raw template string segments as written in source code.
-   */
-  constructor(readonly __cooked: string[], readonly raw: string[]) {}
-  /**
-   * The number of template string segments in this array.
-   *
-   * Always equals the number of interpolated expressions plus one, and matches
-   * `this.raw.length`.
-   *
-   * @returns Segment count as a 32-bit integer.
-   *
-   * @example
-   * ```ts
-   * function countSegments(strings: TemplateStringsArray, ..._vals: unknown[]): number {
-   *   return strings.length;
-   * }
-   * console.log(countSegments`a${1}b${2}c`); // 3
-   * ```
-   */
-  get length(): i32 {
-    return this.__cooked.length;
-  }
-}
 
 /** What the call being made is given as `this` (`f.call(x)`), for functions with a `this` parameter. */
 let __receiver: any = undefined;
@@ -405,6 +390,11 @@ function __rebound(f: any, self: any): any {
   if (of === undefined || of === self || self === undefined || self === null) return undefined;
   if (of.constructor === self.constructor) return __methodOr(undefined, self, f.name);
   throw new TypeError(`cannot call the method "${f.name}" of a class on an object that is not of the class`);
+}
+
+/** Whether `f`, no plain function, can be called and has no property `name`. */
+function __callableWithout(f: any, name: string): boolean {
+  return typeof f === "function" && f[name] === undefined;
 }
 
 /** What a function returned as a `boolean`: whether `x` is true, as what calls it asks. */

@@ -402,6 +402,9 @@ impl Checker<'_> {
     ) -> (FuncId, Vec<hir::Expr>) {
         let params = self.funcs[func.0 as usize].params.clone();
         let decls = self.param_decls(func);
+        let converts =
+            |c: &Self, i: usize| c.converts_argument(decls.get(i).or(decls.last()), span);
+        let converts: Vec<bool> = (0..params.len()).map(|i| converts(self, i)).collect();
         // (A version for a number of rest arguments has one parameter per
         // argument; see `restspec`.)
         let decls = if decls.len() == params.len() && !self.rest_arity.contains_key(&func) {
@@ -452,10 +455,11 @@ impl Checker<'_> {
                     given.set_maybe(i + offset);
                 }
             }
-            let e = match checked[i].take() {
-                Some(e) => self.coerce(e, want),
-                None => self.check_expr_coerce(ctx, a, want),
-            };
+            let checked = checked[i].take();
+            let e = self.converting(converts[i + offset], |c| match checked {
+                Some(e) => c.coerce(e, want),
+                None => c.check_expr_coerce(ctx, a, want),
+            });
             out.push(e);
         }
         let mut callee = func;
@@ -509,7 +513,16 @@ impl Checker<'_> {
         // The rest parameter.
         let tail = args.get(rest_fixed..).unwrap_or(&[]);
         let checked = checked.split_off(rest_fixed.min(checked.len()));
-        let array = self.rest_array_checked(ctx, tail, checked, params[fixed], span);
+        let array = params[fixed];
+        let converted = match converts[fixed] {
+            true => self.converted_rest(ctx, tail, array),
+            false => None,
+        };
+        let array = converted.unwrap_or_else(|| {
+            self.converting(converts[fixed], |c| {
+                c.rest_array_checked(ctx, tail, checked, array, span)
+            })
+        });
         out.push(array);
         (callee, out)
     }

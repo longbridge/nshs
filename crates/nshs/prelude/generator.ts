@@ -117,7 +117,7 @@ interface Iterable<T> {
  * console.log(it.next().value, it.next().value); // 2 1
  * ```
  */
-interface Iterator<T, TReturn = void, TNext = undefined> {
+interface Iterator<T, TReturn = any, TNext = undefined> {
   next(v?: TNext): IteratorResult<T, TReturn>;
   return?(v?: TReturn): IteratorResult<T, TReturn>;
   throw?(e: Error): IteratorResult<T, TReturn>;

@@ -826,9 +826,7 @@ pub(crate) unsafe fn dyn_set(
                     let own =
                         |f: &&crate::interp::own::Field| f.0 == name && !name.is_compiler_field();
                     if let Some(field) = class.fields.iter().find(own) {
-                        if class.kind == ClassKind::ObjectLiteral {
-                            crate::interp::own::written(heap, class, obj, name);
-                        }
+                        crate::interp::own::written(heap, class, obj, name);
                         set_class_field(heap, prog, first_class, obj, class, field, value)?;
                         return Ok(SetOutcome::Done);
                     }

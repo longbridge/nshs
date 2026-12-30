@@ -395,6 +395,13 @@ impl Checker<'_> {
             let key = self.check_dict_key(ctx, index);
             return self.dict_read(obj, key, v, missing_ok && !iter_key, span);
         }
+        // (In an instance of a generic function: `x[k]` of a `T` that is
+        // `unknown` there.)
+        if obj.ty.is_dynamic() && obj.ty != Ty::Any && !self.type_env.is_empty() {
+            let mut object = obj;
+            object.ty = Ty::Any;
+            return self.index_expr(ctx, object, object_span, index, span);
+        }
         if obj.ty == Ty::Any {
             // `x[k]` of an `any` value: read at run time (P2001).
             let key = self.check_expr(ctx, index, None);
@@ -548,37 +555,6 @@ impl Checker<'_> {
                 self.check_expr(ctx, e, expected)
             }
         }
-    }
-
-    /// Whether `ty` is the prelude's `TemplateStringsArray` (by identity: a
-    /// user class of that name is not).
-    pub(crate) fn is_template_strings_array(&self, ty: Ty) -> bool {
-        matches!(
-            (self.class_index(ty), self.prelude_get("TemplateStringsArray")),
-            (Some(c), Some(Binding::Class(p))) if c == p
-        )
-    }
-
-    pub(crate) fn template_strings_as_array(&self, e: hir::Expr) -> hir::Expr {
-        let Some(c) = self
-            .class_index(e.ty)
-            .filter(|_| self.is_template_strings_array(e.ty))
-        else {
-            return e;
-        };
-        let Some((fi, _)) = self.classes[c].field("__cooked") else {
-            return e;
-        };
-        let span = e.span;
-        mk(
-            ExprKind::Load(Place::Field {
-                object: Box::new(e),
-                class: hir::ClassId(c as u32),
-                field: fi as u32,
-            }),
-            Ty::array(Ty::Str),
-            span,
-        )
     }
 
     /// What module variable `g` is declared as.
@@ -796,10 +772,6 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let obj = str_literal_as_string(obj);
-        if self.is_template_strings_array(obj.ty) {
-            let arr = self.template_strings_as_array(obj);
-            return self.index_access(ctx, arr, index, object_span, span);
-        }
         // `o[KEY]`, `o[E.A]`, `o[SYM]` on a static object / class / interface.
         if obj.ty.is_structural() || self.class_index(obj.ty).is_some() {
             if let Some(name) = self.static_prop_key(ctx, index) {
@@ -908,12 +880,15 @@ impl Checker<'_> {
                 let idx = self.check_index(ctx, index);
                 match obj.ty {
                     Ty::Error => error_expr(span),
+                    // (Where a value cannot be: `Array.isArray(x) ? x[0] :
+                    // x` for a `T` that is no array.)
+                    Ty::Never => seq(vec![hir::Stmt::Expr(idx)], obj, Ty::Never, span),
                     // A group of a regular expression match: a `string` (the
                     // whole match `m[0]` always is; a group that did not take
                     // part throws a `TypeError`, as an index out of bounds
                     // does), or `string | undefined` where that is expected
                     // (`m[2] ?? ""`, `if (m[2])`).
-                    t if matches!(t.kind_ref(), crate::hir::TyKind::MatchArray(_)) => {
+                    t if t.is_match() => {
                         let read = mk(
                             ExprKind::Load(Place::Elem {
                                 array: Box::new(obj),
@@ -922,6 +897,7 @@ impl Checker<'_> {
                             t.elem().unwrap_or(Ty::Error),
                             span,
                         );
+                        let first = first && t.kind() != crate::hir::TyKind::MatchGroups;
                         if missing_ok && !first {
                             read
                         } else {

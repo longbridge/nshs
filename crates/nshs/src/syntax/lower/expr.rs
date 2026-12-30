@@ -354,8 +354,12 @@ impl Lowerer {
         }
         let qspan = self.span(t.quasi.span);
         let tsa = Expr {
-            kind: ExprKind::New {
-                class: Ident::prelude("TemplateStringsArray", qspan),
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident(Ident::prelude(TEMPLATE_STRINGS, qspan)),
+                    span: qspan,
+                }),
+                optional: false,
                 type_args: Vec::new(),
                 args: vec![
                     Expr {

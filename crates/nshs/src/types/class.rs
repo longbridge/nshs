@@ -567,7 +567,9 @@ impl Checker<'_> {
             hir::TyKind::AnyObject
             | hir::TyKind::Array(_)
             | hir::TyKind::MatchArray(_)
+            | hir::TyKind::MatchGroups
             | hir::TyKind::MatchIndices(_)
+            | hir::TyKind::TemplateStrings
             | hir::TyKind::Dict(_)
             | hir::TyKind::Interface(_)
             | hir::TyKind::Object(..)
@@ -1557,19 +1559,24 @@ impl Checker<'_> {
     /// The types of the fields of class `idx`, whose other members are not
     /// known yet, by name: of those without one, of their initializers.
     pub(crate) fn early_fields(&mut self, idx: usize) -> Vec<(String, Ty)> {
-        let decl = self.class_decl(idx);
-        let env = self.classes[idx].type_args.clone();
-        let ns = self.class_ns(idx);
         let mut out = Vec::new();
         for i in 0..self.classes[idx].fields.len() {
             let f = &self.classes[idx].fields[i];
-            let (name, mut ty) = (f.name.clone(), f.ty);
+            let (name, mut ty, owner) = (f.name.clone(), f.ty, f.owner);
+            if ty != Ty::Error {
+                out.push((name, ty));
+                continue;
+            }
+            // (An inherited one: as in the class that declares it.)
+            let decl = self.class_decl(owner);
             let of = |d: &&ast::FieldDecl| !d.is_static && d.name.name == name;
             let init = decl.fields.iter().find(of).filter(|d| d.ty.is_none());
-            if let (Ty::Error, Some(init)) = (ty, init.and_then(|d| d.init.as_ref())) {
-                let mut ctx = self.method_ctx(Some(idx), Some(idx), RetMode::Known(Ty::Void));
+            if let Some(init) = init.and_then(|d| d.init.as_ref()) {
+                let env = self.classes[owner].type_args.clone();
+                let ns = self.class_ns(owner);
+                let mut ctx = self.method_ctx(Some(owner), Some(owner), RetMode::Known(Ty::Void));
                 let (t, d) = self.speculate(|c| {
-                    c.with_ns(ns.clone(), |c| {
+                    c.with_ns(ns, |c| {
                         c.with_type_env(&env, |c| {
                             let e = c.check_expr(&mut ctx, init, None);
                             c.storable(e).ty

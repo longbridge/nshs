@@ -1404,6 +1404,7 @@ impl Checker<'_> {
             return self.check_resumable_lambda(ctx, lam, expected_params, expected_ret);
         }
         let span = lam.span;
+        let takes_groups = self.takes_groups;
         let (params, defaults) =
             self.closure_params_in(ctx, &lam.params, expected_params.as_deref());
         let ret = match &lam.ret {
@@ -1449,6 +1450,7 @@ impl Checker<'_> {
                 expr: body_expr,
                 boxed,
                 self_name,
+                takes_groups,
                 lexical_this: lam.is_arrow,
                 resumable: None,
                 is_expression: true,
@@ -1577,6 +1579,7 @@ impl Checker<'_> {
                     f.name.name.clone(),
                     ret.map(|r| Ty::func_rest(params, r, rest)),
                 )),
+                takes_groups: false,
                 lexical_this: false,
                 resumable: None,
                 is_expression: false,
@@ -1605,6 +1608,13 @@ impl Checker<'_> {
     }
 
     fn check_closure_body(&mut self, ctx: &mut FnCtx, spec: ClosureSpec<'_>) -> hir::Expr {
+        let outer = std::mem::take(&mut self.takes_groups);
+        let closure = self.checked_closure(ctx, spec);
+        self.takes_groups = outer;
+        closure
+    }
+
+    fn checked_closure(&mut self, ctx: &mut FnCtx, spec: ClosureSpec<'_>) -> hir::Expr {
         trace_span(spec.span, ctx.probing, self.spec_depth);
         let mut ret_mode = match spec.ret {
             Some(t) => RetMode::Known(t),
@@ -1682,6 +1692,10 @@ impl Checker<'_> {
                 };
                 let local = child.add_local(&name.name, ty);
                 params.push(local);
+                if spec.takes_groups && p.ty.is_none() && ty == Ty::union([Ty::Str, Ty::Undefined])
+                {
+                    child.narrow.insert(NKey::Assumed(local), Ty::Str);
+                }
                 self.declare_local(
                     &mut child,
                     &name,
@@ -2186,6 +2200,7 @@ impl Checker<'_> {
                         declared.map(|r| Ty::func_rest(param_tys.clone(), r, rest)),
                     )
                 }),
+                takes_groups: self.takes_groups,
                 lexical_this: lam.is_arrow,
                 resumable: Some(ClosureResumable {
                     mode,
@@ -2677,6 +2692,8 @@ struct ClosureSpec<'a> {
     expr: Option<&'a ast::Expr>,
     boxed: HashSet<String>,
     self_name: Option<(String, Option<Ty>)>,
+    /// See [`Checker::takes_groups`].
+    takes_groups: bool,
     lexical_this: bool,
     /// An async, generator, or async generator closure.
     resumable: Option<ClosureResumable>,

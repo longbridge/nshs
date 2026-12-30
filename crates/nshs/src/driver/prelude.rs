@@ -70,8 +70,12 @@ pub fn prelude_sources() -> Vec<(&'static str, &'static str)> {
 
 /// Whether `text` mentions `RegExp` or may contain a regular expression
 /// literal (a `/` that starts an operand: after `(`, `,`, `=`, `:`, `[`,
-/// `!`, `&`, `|`, `?`, `{`, `}`, `;`, `return` or at the start).
+/// `!`, `&`, `|`, `?`, `{`, `}`, `;`, a spread, an arrow, `return` or
+/// another operator, or at the start).
 fn uses_regexp(text: &str) -> bool {
+    const OPERATORS: [&[u8]; 9] = [
+        b"return", b"...", b"=>", b"typeof", b"yield", b"case", b"else", b" of", b" in",
+    ];
     // String methods that may take a pattern or a replacement function.
     if ["RegExp", ".match(", ".matchAll(", ".search(", ".replace("]
         .iter()
@@ -94,7 +98,7 @@ fn uses_regexp(text: &str) -> bool {
         match j.checked_sub(1).map(|k| b[k]) {
             None => return true,
             Some(c) if b"(,=:[!&|?{};".contains(&c) => return true,
-            _ if b[..j].ends_with(b"return") => return true,
+            _ if OPERATORS.iter().any(|w| b[..j].ends_with(w)) => return true,
             _ => {}
         }
     }

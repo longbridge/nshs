@@ -426,6 +426,12 @@ impl<'a> Checker<'a> {
             }
             // Over an `any` value: its own enumerable keys at run time
             // (`reflect.fieldNames`), as tsc / node do for any object.
+            // (Not run.)
+            None if t == Ty::Never => {
+                let value = self.check_expr(ctx, object, None);
+                out.push(hir::Stmt::Expr(value));
+                return;
+            }
             None if matches!(t, Ty::Any) => {
                 let keys = self.keys_by_name(ctx, object);
                 self.bind_temp(ctx, keys, out)
@@ -537,7 +543,6 @@ impl<'a> Checker<'a> {
             }
         }
         let it = self.check_expr(ctx, iterable, None);
-        let it = self.template_strings_as_array(it);
         let it = self.tuple_as_array(ctx, it);
         let it = self.union_arrays_as_array(it);
         let it = match self.union_values(ctx, it, false, stmt.span) {
@@ -968,6 +973,10 @@ impl<'a> Checker<'a> {
         let label = self.push_loop(ctx, labels);
         ctx.scopes.push(HashMap::default());
         let var = ctx.add_local(&name.name, elem_ty);
+        if it.ty.is_match() {
+            ctx.narrow
+                .insert(crate::types::narrow::NKey::Assumed(var), Ty::Str);
+        }
         self.declare_local(
             ctx,
             name,

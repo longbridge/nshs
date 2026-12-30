@@ -549,9 +549,16 @@ impl Checker<'_> {
                             f.1 = self.intersection_type(vec![a, b], span);
                         } else if !(conform::fn_like(a) && conform::fn_like(b)) {
                             // (`number | undefined` with `number`; `never`
-                            // when no value has both types.)
+                            // when no value has both types: of literal
+                            // types, as no object has. One of the type
+                            // `Object.assign` gives may.)
                             let (t, d) = self.speculate(|c| c.intersection_type(vec![a, b], span));
-                            f.1 = if d.has_errors() { Ty::Never } else { t };
+                            let literals = a.widened() != a && b.widened() != b;
+                            f.1 = match d.has_errors() || t == Ty::Never {
+                                true if literals => Ty::Never,
+                                true => Ty::Any,
+                                false => t,
+                            };
                         }
                     }
                 }

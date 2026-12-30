@@ -331,6 +331,10 @@ pub struct Ident {
     pub span: Span,
 }
 
+/// The prelude's function that makes the strings a tagged template passes:
+/// once for each such expression of a program.
+pub const TEMPLATE_STRINGS: &str = "__templateStrings";
+
 impl Ident {
     /// An identifier for the prelude's top-level declaration `name`, for
     /// code the compiler synthesizes (user code may shadow `name`).

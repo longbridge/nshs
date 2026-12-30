@@ -1061,6 +1061,11 @@ pub enum Intrinsic {
     /// about to be written: it is one of its own from now on, after those
     /// there are.
     OwnWritten,
+    /// `AnyBlank(name, like)`: a new object of the class called `name` (of
+    /// that of `like`, if it is called so) without any property and without
+    /// its constructor run; `null` when there is no such class
+    /// (`Object.create(C.prototype)`).
+    AnyBlank,
     /// `ClassNames(obj)` (`native:object`): the names of the object's class
     /// and of its base classes, without type arguments, as a `string[]`.
     ClassNames,
@@ -1183,6 +1188,7 @@ impl Intrinsic {
                 | JsonStringify
                 | AnyKeys
                 | AnySymbols
+                | AnyBlank
                 | AnyAccessor
                 | FnBound
                 | ClassNames
@@ -1202,7 +1208,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 93] = {
+    pub const ALL: [Intrinsic; 94] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1256,6 +1262,7 @@ impl Intrinsic {
             FnBound,
             AnyArrange,
             OwnWritten,
+            AnyBlank,
             ClassNames,
             DateNow,
             PerfNow,

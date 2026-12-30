@@ -731,7 +731,20 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let obj = str_literal_as_string(crate::types::hir_build::possible(obj));
+        let mut obj = str_literal_as_string(crate::types::hir_build::possible(obj));
+        // (Of the groups of a match: an array of them, some of which are
+        // groups too.)
+        if obj.ty.is_match() {
+            let some = Ty::array(obj.ty.elem().expect("an array"));
+            obj.ty = some;
+            let outer = std::mem::replace(&mut self.takes_groups, true);
+            let mut result = self.method_call_on(ctx, obj, method, type_args, args, span);
+            self.takes_groups = outer;
+            if result.ty == some {
+                result.ty = Ty::match_groups();
+            }
+            return result;
+        }
         // A method of `never` (unreachable code): its arguments are checked,
         // the result is `never`.
         if obj.ty == Ty::Never {
@@ -746,6 +759,10 @@ impl Checker<'_> {
                 return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
             }
         }
+        let obj = match self.search_by_any(ctx, obj, method, args, span) {
+            Ok(found) => return found,
+            Err(obj) => obj,
+        };
         let obj = self.as_one_array(obj);
         let obj = self.as_one_promise(obj);
         // (`string | string[]`: the method of the one it is.)
@@ -859,15 +876,6 @@ impl Checker<'_> {
         }
         let obj = deref(obj, hir::Access::Read(method.name.clone()));
         if let Some(class) = self.class_index(obj.ty) {
-            if self.is_template_strings_array(obj.ty)
-                && self.classes[class].method(&method.name).is_none()
-                && !is_array_mutator(&method.name)
-            {
-                let cooked = self.template_strings_as_array(obj.clone());
-                if let Ok(e) = self.builtin_method(ctx, cooked, method, &[], args, span) {
-                    return e;
-                }
-            }
             let e = self.instance_call(ctx, obj, class, method, args, span);
             return self.as_receiver(class, class, &method.name, e);
         }
@@ -1525,12 +1533,103 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let Some(strings) = self.template_strings(ctx, callee, args, span) {
+            return strings;
+        }
         let Some((iface, given)) = self.any_argument(ctx, callee, type_args, args) else {
             return self.call_with(ctx, callee, type_args, args, span);
         };
         let open = self.call_with(ctx, callee, type_args, &given, span);
         let closed = self.call_with(ctx, callee, type_args, args, span);
         Self::if_open(iface, open, closed)
+    }
+
+    /// Function expression `callee`, called at once with `args`, with the
+    /// types of these for its parameters without one.
+    fn typed_by_arguments(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        args: &[ast::Expr],
+    ) -> Option<ast::Expr> {
+        let ast::ExprKind::Lambda(lambda) = &callee.kind else {
+            return None;
+        };
+        let untyped = |p: &ast::Param| p.ty.is_none() && p.default.is_none();
+        if !lambda.params.iter().any(untyped) {
+            return None;
+        }
+        let mut given = Vec::new();
+        for arg in args {
+            let (arg, spread) = match &arg.kind {
+                ast::ExprKind::Spread(list) => (&**list, true),
+                _ => (arg, false),
+            };
+            let ty = self.speculate(|c| c.check_expr(ctx, arg, None).ty).0;
+            match crate::types::typeops::tuple_elems(ty) {
+                Some(elems) if spread => given.extend(elems),
+                _ if spread => return None,
+                _ => given.push(ty.widened()),
+            }
+        }
+        let mut lambda = lambda.clone();
+        for (i, p) in lambda.params.iter_mut().enumerate() {
+            if !untyped(p) {
+                continue;
+            }
+            let ty = if p.rest {
+                Ty::array(Ty::union(given.iter().skip(i).copied()))
+            } else {
+                // (One not given is `undefined`.)
+                p.optional |= i >= given.len();
+                given.get(i).copied().unwrap_or(Ty::Any)
+            };
+            p.ty = Some(ast::TypeExpr::Internal(ty.to_raw(), p.span));
+        }
+        Some(ast::Expr {
+            kind: ast::ExprKind::Lambda(lambda),
+            span: callee.span,
+        })
+    }
+
+    /// The strings of a tagged template: made when it is first evaluated,
+    /// the same ones each time.
+    fn template_strings(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let made_by = ast::Ident::prelude(ast::TEMPLATE_STRINGS, span);
+        if !matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name == made_by.name) {
+            return None;
+        }
+        let (strings, kept_ty) = (
+            Ty::template_strings(),
+            Ty::union([Ty::template_strings(), Ty::Undefined]),
+        );
+        self.globals.push(crate::types::GlobalInfo {
+            name: format!("#template{}", self.globals.len()),
+            ty: Some(kept_ty),
+            span: Span::default(),
+            maybe_unset: false,
+        });
+        let place = Place::Global(hir::GlobalId(self.globals.len() as u32 - 1));
+        let kept = mk(ExprKind::Load(place.clone()), kept_ty, span);
+        let made = self.call_with(ctx, callee, &[], args, span);
+        let value = Box::new(self.coerce(made, kept_ty));
+        let missing = ExprKind::TypeTest {
+            expr: Box::new(kept.clone()),
+            test: hir::TypeTest::Undefined,
+        };
+        let one = ExprKind::Cond {
+            cond: Box::new(mk(missing, Ty::Bool, span)),
+            then: Box::new(mk(ExprKind::Assign { place, value }, kept_ty, span)),
+            else_: Box::new(kept),
+        };
+        let one = Box::new(mk(one, kept_ty, span));
+        Some(mk(ExprKind::NonNull(one), strings, span))
     }
 
     fn call_with(
@@ -1586,6 +1685,9 @@ impl Checker<'_> {
             }
             if let Some(e) = self.symbol_for_call(ctx, name, args, span) {
                 return e;
+            }
+            if let Some(args) = self.assign_instances(ctx, name, args, span) {
+                return self.call_with(ctx, callee, type_args, &args, span);
             }
             if let Some(e) = self.empty_conversion(ctx, name, args, span) {
                 return e;
@@ -1660,7 +1762,8 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let ast::ExprKind::Ident(name) = &callee.kind else {
-            let value = self.check_expr(ctx, callee, None);
+            let typed = self.typed_by_arguments(ctx, callee, args);
+            let value = self.check_expr(ctx, typed.as_ref().unwrap_or(callee), None);
             return self.call_value(ctx, value, args, span);
         };
         match self.called_binding(ctx, &name.name) {

@@ -2479,7 +2479,7 @@ impl Checker<'_> {
 
     /// If `ty` is an instance of the generic class or interface `name`,
     /// its type arguments.
-    fn instance_args_of(&self, name: &str, ty: Ty) -> Option<Vec<Ty>> {
+    pub(crate) fn instance_args_of(&self, name: &str, ty: Ty) -> Option<Vec<Ty>> {
         let template = match self.type_get(name)? {
             Binding::Class(c) => c,
             Binding::Interface(i) => {

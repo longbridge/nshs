@@ -7,6 +7,7 @@
 
 mod accessor;
 mod bigint;
+mod builtin_args;
 mod class;
 mod classval;
 mod closure;
@@ -1027,6 +1028,14 @@ struct Checker<'a> {
     pub(crate) global_file_ifaces: HashSet<usize>,
     /// Set while `implicit_open` must not apply (see `check_expr_coerce`).
     pub(crate) no_implicit_open: bool,
+    /// Whether an argument of a function of the standard library is checked,
+    /// for a parameter of a primitive type: an `any` is converted to it, as
+    /// in JavaScript (see `builtin_args`).
+    pub(crate) converts_any: bool,
+    /// Whether the callback checked next takes the groups of a match, which
+    /// TypeScript takes for strings all: `undefined` only where that is
+    /// looked for.
+    pub(crate) takes_groups: bool,
     /// Matching objects to interfaces for a conversion or an itable (see
     /// `conversion_mismatch`).
     pub(crate) absent_ok: bool,
@@ -1429,6 +1438,8 @@ impl<'a> Checker<'a> {
             prelude_ifaces: HashSet::default(),
             global_file_ifaces: HashSet::default(),
             no_implicit_open: false,
+            converts_any: false,
+            takes_groups: false,
             absent_ok: false,
             by_name_stack: Vec::new(),
             ns_merges: Vec::new(),
