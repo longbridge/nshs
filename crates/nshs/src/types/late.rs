@@ -65,7 +65,7 @@ impl VisitMut for Uses<'_> {
     }
 }
 
-fn uses(e: &ast::Expr, names: &[String]) -> bool {
+pub(crate) fn uses(e: &ast::Expr, names: &[String]) -> bool {
     let mut uses = Uses {
         names,
         found: false,

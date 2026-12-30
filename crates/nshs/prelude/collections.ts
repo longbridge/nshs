@@ -77,7 +77,7 @@ function __hash<T>(k: T): i32 {
 }
 
 function __sameKey<K>(a: K, b: K): boolean {
-  return a === b || (a !== a && b !== b);
+  return a === b || (a !== a && b !== b) || (typeof a === "number" && typeof b === "number" && isNaN(a) && isNaN(b));
 }
 
 /** The entries from which on a `Map` has slots. */
@@ -534,6 +534,7 @@ class Map<K, V> {
    * ```
    */
   *keys(): Generator<K> {
+    ("lasting");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
       if (moves.next !== null) {
@@ -564,6 +565,7 @@ class Map<K, V> {
    * ```
    */
   *values(): Generator<V> {
+    ("lasting");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
       if (moves.next !== null) {
@@ -592,6 +594,7 @@ class Map<K, V> {
    * ```
    */
   *entries(): Generator<[K, V]> {
+    ("lasting");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
       if (moves.next !== null) {
@@ -614,6 +617,7 @@ class Map<K, V> {
    * @returns Generator of `[key, value]` entry tuples.
    */
   *[Symbol.iterator](): Generator<[K, V]> {
+    ("lasting");
     yield* this.entries();
   }
 }
@@ -762,6 +766,7 @@ class Set<T> {
    * @returns Generator of `[value, value]` pairs.
    */
   *entries(): Generator<[T, T]> {
+    ("lasting");
     for (const x of this.map.keys()) {
       yield [x, x];
     }
@@ -772,6 +777,7 @@ class Set<T> {
    * @returns Generator of set elements.
    */
   *[Symbol.iterator](): Generator<T> {
+    ("lasting");
     yield* this.map.keys();
   }
 }

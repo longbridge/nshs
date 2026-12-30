@@ -743,6 +743,8 @@ struct Checker<'a> {
     rec_guess: HashSet<FuncId>,
     /// Nesting of `speculate`.
     spec_depth: u32,
+    /// Whether an array of numbers is used as one of more types.
+    prim_views: std::cell::Cell<bool>,
     /// Lambdas whose `void` return type is their context's (see
     /// `FnCtx::void_from_context`).
     contextual_void: HashSet<Span>,
@@ -1310,6 +1312,7 @@ impl<'a> Checker<'a> {
             expando_fns: HashMap::default(),
             rec_guess: HashSet::default(),
             spec_depth: 0,
+            prim_views: Default::default(),
             contextual_void: HashSet::default(),
             body_diags: Vec::new(),
             typeof_waits: None,
@@ -1861,6 +1864,7 @@ impl<'a> Checker<'a> {
         let init = FuncId(funcs.len() as u32);
         funcs.push(init_func);
         let keys = self.program_keys(&mut funcs);
+        let views = self.view_fns();
         let mut classes = self.finish_classes();
         for (c, &key) in classes.iter_mut().zip(&keys.classes) {
             c.key = key;
@@ -1890,6 +1894,7 @@ impl<'a> Checker<'a> {
             init,
             exports,
             errors: self.error_classes(),
+            views,
             types: std::mem::take(&mut self.types),
             hosts: self.hosts,
         }

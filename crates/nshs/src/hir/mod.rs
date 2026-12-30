@@ -453,6 +453,8 @@ pub struct Program {
     pub exports: Vec<Export>,
     pub hosts: Vec<HostSig>,
     pub errors: Option<ErrorClasses>,
+    /// When arrays of numbers or booleans are used as arrays of more types.
+    pub views: Option<ViewFns>,
     /// Static types described for the runtime library (see [`TypeDesc`]).
     pub types: Vec<TypeDesc>,
 }
@@ -581,6 +583,20 @@ pub struct ErrorClasses {
     pub type_error: ClassId,
     pub range_error: ClassId,
     pub syntax_error: ClassId,
+}
+
+/// The prelude's functions that work on an array whose elements are stored in
+/// another way than its type says: a `number[]` used as an `unknown[]` or a
+/// `(number | string)[]` is the same array (a change through either is seen
+/// through the other, as in JavaScript).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewFns {
+    pub get: FuncId,
+    pub set: FuncId,
+    pub push: FuncId,
+    pub pop: FuncId,
+    /// A copy as the type says, for the host.
+    pub boxed: FuncId,
 }
 
 #[derive(Debug, Clone)]

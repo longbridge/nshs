@@ -314,8 +314,16 @@ function __parseDate(s: string): number {
       i++;
     } else if (c === "+" || c === "-") {
       const oh = __digits(s, i + 1, 2);
-      const om = __digits(s, i + 4, 2);
-      if (oh < 0 || om < 0 || s.charAt(i + 3) !== ":") {
+      let om = __digits(s, i + 4, 2);
+      if (oh < 0) {
+        return NaN;
+      }
+      if (s.charAt(i + 3) !== ":") {
+        // (`+0200`.)
+        om = __digits(s, i + 3, 2);
+        i--;
+      }
+      if (om < 0) {
         return NaN;
       }
       offset = (oh * 60 + om) * (c === "-" ? -1 : 1);
@@ -387,6 +395,30 @@ function __parseText(s: string): number {
         }
         if (time[0] > 24 || time[1] > 59 || time[2] > 59) {
           return NaN;
+        }
+      } else if (i - from >= 3 && (s.charAt(i) === "/" || s.charAt(i) === "-") && digit(i + 1) && month < 0 && isNaN(year)) {
+        // `2026/12/10`, `2026-1-5`.
+        year = n;
+        const separator = s.charAt(i);
+        for (let k = 0; k < 2 && (k === 0 || s.charAt(i) === separator) && digit(i + 1); k++) {
+          const at = i + 1;
+          i = at;
+          while (digit(i)) {
+            i++;
+          }
+          const part = parseInt(s.slice(at, i), 10);
+          if (k === 0) {
+            month = part - 1;
+          } else {
+            day = part;
+          }
+        }
+        if (isNaN(day)) {
+          day = 1;
+        }
+        // (`2026-1-5T08:30`.)
+        if (s.charAt(i) === "T" && digit(i + 1)) {
+          i++;
         }
       } else if (i < s.length && s.charAt(i) === "/" && month < 0) {
         month = n - 1;

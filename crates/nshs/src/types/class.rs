@@ -713,17 +713,8 @@ impl Checker<'_> {
                     }
                 }
                 None if f.init.is_some() => Ty::Error, // inferred below
-                None => {
-                    self.error(
-                        codes::CANNOT_INFER,
-                        format!(
-                            "field `{}` needs a type annotation or an initializer",
-                            f.name.name
-                        ),
-                        f.name.span,
-                    );
-                    Ty::Error
-                }
+                // (What the constructor gives it, as TypeScript's `any`.)
+                None => Ty::Any,
             };
             add_field(
                 self,
@@ -1597,10 +1588,18 @@ impl Checker<'_> {
         self.refresh_inherited_fields(idx);
         {
             let decl = self.class_decl(idx);
-            for f in decl.fields.iter().filter(|f| !f.is_static) {
-                let Some(init) = &f.init else {
-                    continue;
-                };
+            // (First those that read no other field, then functions: what
+            // they return may be of a field declared after them.)
+            let mut fields: Vec<_> = (decl.fields.iter())
+                .filter(|f| !f.is_static)
+                .filter_map(|f| Some((f, f.init.as_ref()?)))
+                .collect();
+            fields.sort_by_key(|(_, init)| match init.kind {
+                _ if !crate::types::late::uses(init, &[]) => 0,
+                ast::ExprKind::Lambda(_) => 2,
+                _ => 1,
+            });
+            for (f, init) in fields {
                 let Some((fi, info)) = self.classes[idx].field(&f.name.name) else {
                     continue;
                 };
@@ -1851,6 +1850,8 @@ impl Checker<'_> {
             }
         }
 
+        self.error_accessors(&mut ctx, class, decl.name.span, &mut body);
+
         // Every own field must be initialized.
         let assigned = top_level_this_assignments(decl.ctor.as_ref());
         for f in &self.classes[class].fields {
@@ -1887,6 +1888,62 @@ impl Checker<'_> {
             body,
             span: decl.span,
             captures: None,
+        }
+    }
+
+    /// `class E extends Error { get name() { return "E"; } }`, whose objects
+    /// have the name as the property `Error` has it in: written there once
+    /// they are made. (In JavaScript, it is found before that of
+    /// `Error.prototype`. A message given is a property of the object, found
+    /// before the accessor.)
+    fn error_accessors(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: usize,
+        span: Span,
+        body: &mut Vec<hir::Stmt>,
+    ) {
+        let Some(error) = self.error_class() else {
+            return;
+        };
+        if class == error || !self.is_subclass(class, error) {
+            return;
+        }
+        let e = |kind| ast::Expr { kind, span };
+        let of_this = |name: String| {
+            e(ast::ExprKind::Member {
+                object: Box::new(e(ast::ExprKind::This)),
+                property: ast::Ident { name, span },
+                optional: false,
+            })
+        };
+        for name in ["name", "message"] {
+            let get = getter(name);
+            let inherited = (self.classes[class].field(name)).is_some_and(|f| f.1.owner == error);
+            if !inherited || self.classes[class].method(&get).is_none() {
+                continue;
+            }
+            let value = e(ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(of_this(get)),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            });
+            let value = match name {
+                "message" => e(ast::ExprKind::Logical {
+                    op: ast::LogicalOp::Or,
+                    lhs: Box::new(of_this(name.to_string())),
+                    rhs: Box::new(value),
+                }),
+                _ => value,
+            };
+            let set = e(ast::ExprKind::Assign {
+                op: None,
+                target: Box::new(of_this(name.to_string())),
+                value: Box::new(value),
+            });
+            let set = self.check_expr(ctx, &set, None);
+            body.push(hir::Stmt::Expr(set));
         }
     }
 

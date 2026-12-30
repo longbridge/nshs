@@ -85,6 +85,7 @@ Array.prototype.forEach = function <T>(
 
 /** A generator of the elements, in order. */
 Array.prototype.values = function* <T>(this: readonly T[]): Generator<T> {
+  ("lasting");
   for (let i: i32 = 0; i < this.length; i++) {
     yield this[i];
   }
@@ -95,6 +96,7 @@ Array.prototype.values = function* <T>(this: readonly T[]): Generator<T> {
  * `Iterable<T>` (`for...of` over an array does not call it).
  */
 Array.prototype[Symbol.iterator] = function* <T>(this: readonly T[]): Generator<T> {
+  ("lasting");
   for (let i: i32 = 0; i < this.length; i++) {
     yield this[i];
   }
@@ -102,6 +104,7 @@ Array.prototype[Symbol.iterator] = function* <T>(this: readonly T[]): Generator<
 
 /** A generator of the indices, in order. */
 Array.prototype.keys = function* <T>(this: readonly T[]): Generator<number> {
+  ("lasting");
   for (let i: i32 = 0; i < this.length; i++) {
     yield i;
   }
@@ -109,6 +112,7 @@ Array.prototype.keys = function* <T>(this: readonly T[]): Generator<number> {
 
 /** A generator of `[index, element]` pairs, in order. */
 Array.prototype.entries = function* <T>(this: readonly T[]): Generator<[number, T]> {
+  ("lasting");
   for (let i: i32 = 0; i < this.length; i++) {
     yield [i, this[i]];
   }
@@ -773,3 +777,35 @@ function __isIterableOf<S>(x: S): x is Extract<S, Iterable<unknown>> {
  * ```
  */
 type ReadonlyArray<T> = readonly T[];
+
+/** Argument `i` of a call given the elements of `args`. */
+function __argumentAt(args: readonly any[], i: i32): any {
+  return i >= 0 && i < args.length ? args[i] : undefined;
+}
+
+// An array stored in another way than the type it is used as says (`ViewFns`
+// in the compiler): a `number[]` used as an `unknown[]`.
+
+function __viewGet(array: any, i: i32): any {
+  return array[i];
+}
+
+function __viewSet(array: any, i: i32, value: any): void {
+  array[i] = value;
+}
+
+function __viewPush(array: any, value: any): void {
+  array.push(value);
+}
+
+function __viewPop(array: any): any {
+  return array.pop();
+}
+
+function __viewBoxed(array: any): any {
+  const boxed: any[] = [];
+  for (const x of array) {
+    boxed.push(x);
+  }
+  return boxed;
+}

@@ -47,6 +47,10 @@ function __toNumber(x: unknown): number {
     return 0;
   }
   if (typeof x === "object") {
+    const primitive = __primitive(x, "number");
+    if (primitive !== x) {
+      return __toNumber(primitive);
+    }
     const own = __ownValue(x);
     return typeof own === "object" ? Number(`${x}`) : __toNumber(own);
   }
@@ -64,6 +68,10 @@ function __ownValue(x: unknown): unknown {
 function __added(x: unknown): unknown {
   if (typeof x !== "object" || x === null) {
     return x;
+  }
+  const primitive = __primitive(x, "default");
+  if (primitive !== x) {
+    return primitive;
   }
   const of: any = x;
   return typeof of.toISOString === "function" ? x : __ownValue(x);
@@ -177,6 +185,39 @@ function __anyElems(x: any): any[] {
     out.push(x[i]);
   }
   return out;
+}
+
+/** `String(v)` of a value of no class with a `toString()`: an object may have
+ * one all the same, a function that is a property of it. */
+function __anyText(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "number") return String(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v === null || v === undefined) return v === null ? "null" : "undefined";
+  if (Array.isArray(v)) {
+    // (An array in itself is empty there.)
+    if (__joining.includes(v)) return "";
+    __joining.push(v);
+    try {
+      return v.join();
+    } finally {
+      __joining.pop();
+    }
+  }
+  const primitive = __primitive(v, "string");
+  if (primitive !== v) return String(primitive);
+  const o: any = v;
+  const own: any = Object.hasOwn(o, "toString") ? o.toString : undefined;
+  return typeof own === "function" ? String(own()) : __objectTag(o);
+}
+
+/** The arrays whose elements are made text. */
+const __joining: unknown[] = [];
+
+/** What `[Symbol.toPrimitive]` of object `o` gives, `o` when it has none. */
+function __primitive(o: any, hint: string): unknown {
+  const convert: any = Symbol.toPrimitive in o ? o[Symbol.toPrimitive] : undefined;
+  return typeof convert === "function" ? convert.call(o, hint) : o;
 }
 
 /** The order of values whose kinds are known only at run time (`any`):

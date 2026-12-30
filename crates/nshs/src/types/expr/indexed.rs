@@ -308,6 +308,36 @@ impl Checker<'_> {
         Some(self.intrinsic(hir::Intrinsic::AnyDelete, vec![obj, key], Ty::Bool, span))
     }
 
+    /// `delete o[k]` of an object with the properties it has, whose type has
+    /// an index signature only as the `T` of a generic function.
+    pub(super) fn keyed_delete(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let ast::ExprKind::Index {
+            object,
+            index,
+            optional: false,
+        } = &target.kind
+        else {
+            return None;
+        };
+        let of = self.object_ty(ctx, object)?;
+        let literal = matches!(
+            index.kind,
+            ast::ExprKind::Str(_) | ast::ExprKind::Number { .. }
+        );
+        if literal || !of.is_structural() || of.elem().is_some() {
+            return None;
+        }
+        let obj = self.check_expr(ctx, object, None);
+        let key = self.index_key(ctx, Key::Computed(index));
+        self.forget_target(ctx, target);
+        Some(self.intrinsic(hir::Intrinsic::AnyDelete, vec![obj, key], Ty::Bool, span))
+    }
+
     /// `{ a: 1, [k]: v }` of an object type with an index signature for
     /// `k`: the object of the properties before the first such one, the
     /// others then assigned in order.

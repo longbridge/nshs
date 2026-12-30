@@ -1456,10 +1456,14 @@ impl Checker<'_> {
                 self.match_template(quasis, types, text, bindings)
             }
             ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
-                if let Some(arr_el) = ty.elem() {
-                    self.match_infer(el, arr_el, bindings)
-                } else {
-                    false
+                // (A tuple is one of the union of its elements; a `readonly`
+                // array no `(infer U)[]`.)
+                let fixed = matches!(ty.kind_ref(), TyKind::ReadonlyArray(_))
+                    && matches!(pattern, ast::TypeExpr::Array(..));
+                let elem = (ty.elem()).or_else(|| Some(Ty::union(tuple_elems(ty)?)));
+                match elem.filter(|_| !fixed) {
+                    Some(elem) => self.match_infer(el, elem, bindings),
+                    None => false,
                 }
             }
             ast::TypeExpr::Tuple(elems, _) => {

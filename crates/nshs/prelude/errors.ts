@@ -326,3 +326,22 @@ class URIError extends Error {
     this.name = "URIError";
   }
 }
+
+/** What is thrown for a `value` that is not an error; `catch` gives the value
+ * itself. As an error nobody caught, it says what the value is. */
+class __Thrown extends Error {
+  constructor(public value: any) {
+    super(__anyText(value));
+    this.name = "";
+  }
+}
+
+/** The error to throw for `throw value`. */
+function __thrown(value: any): Error {
+  return value instanceof Error ? value : new __Thrown(value);
+}
+
+/** The value a `catch` that caught `error` gets. */
+function __caught(error: Error): any {
+  return error instanceof __Thrown ? error.value : error;
+}

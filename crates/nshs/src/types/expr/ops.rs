@@ -717,9 +717,10 @@ impl Checker<'_> {
                         };
                     }
                 }
-                let expr = &named;
-                let deleted = self.index_delete(ctx, expr, span);
-                if let Some(e) = deleted.or_else(|| self.delete_property(ctx, expr, span)) {
+                let deleted = (self.index_delete(ctx, &named, span))
+                    .or_else(|| self.delete_property(ctx, &named, span))
+                    .or_else(|| self.keyed_delete(ctx, expr, span));
+                if let Some(e) = deleted {
                     return e;
                 }
                 self.diags.push(
@@ -1586,6 +1587,7 @@ impl Checker<'_> {
         if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
             let mut parts = Vec::new();
             for x in [l, r] {
+                let x = self.added(x);
                 let x = self.stringify(ctx, x);
                 match x.kind {
                     ExprKind::Concat(inner) => parts.extend(inner),
@@ -1598,6 +1600,24 @@ impl Checker<'_> {
             return self.dynamic_binary(op, l, r, span);
         }
         self.numeric_binary_hir(op, l, r, span)
+    }
+
+    /// What `x` is in `x + "text"`: an object's own value (`valueOf`), if
+    /// it may have one.
+    pub(super) fn added(&mut self, x: hir::Expr) -> hir::Expr {
+        let own = x.ty.is_dynamic()
+            || !x.ty.is_union()
+                && self.class_index(x.ty).is_some()
+                && !self.is_bigint(x.ty)
+                && ["valueOf", "@@toPrimitive"]
+                    .iter()
+                    .any(|m| self.has_method(x.ty, m));
+        if !own {
+            return x;
+        }
+        let span = x.span;
+        let x = self.coerce(x, Ty::Unknown);
+        self.call_prelude_fn_hir(PreludeFn::Added, &[], vec![x], span)
     }
 
     /// Whether values of types `a` and `b` may be the same function.
@@ -1627,8 +1647,12 @@ impl Checker<'_> {
         let (l, r, ty) = match self.unify(l, r) {
             Ok(v) => v,
             // (Functions of different types, one of which may be used as the
-            // other.)
-            Err((a, b)) if equality && self.comparable_functions(a, b) => {
+            // other, and arrays.)
+            Err((a, b))
+                if equality
+                    && (self.comparable_functions(a, b)
+                        || (a.elem().is_some() && b.elem().is_some())) =>
+            {
                 let (l, r) = operands;
                 let (l, r) = (self.coerce(l, Ty::Unknown), self.coerce(r, Ty::Unknown));
                 (l, r, Ty::Unknown)
@@ -1664,18 +1688,15 @@ impl Checker<'_> {
             let ok = ty.is_numeric()
                 || ty == Ty::Str
                 || (!ordered && (ty == Ty::Bool || ty.is_reference()));
-            // `number | string` operands (`a[key] < b[key]`, TypeScript
-            // allows comparable types): ordered as JavaScript orders them,
-            // strings by their code units when both are, else as numbers.
-            if !ok
-                && ordered
-                && both_strings
-                && ty.is_union()
-                && ty
-                    .members()
-                    .iter()
-                    .all(|m| matches!(m.widened(), Ty::Str | Ty::F64))
-            {
+            // Other operands (`a[key] < b[key]` of `number | string`, dates;
+            // TypeScript allows comparable types): ordered as JavaScript
+            // orders them, strings by their code units when both are, else
+            // as numbers.
+            let strings = both_strings
+                && (ty.members().iter()).all(|m| matches!(m.widened(), Ty::Str | Ty::F64));
+            let others = !ty.is_union() || !ty.has_member(Ty::Str);
+            let nullish = |t: Ty| t.members().iter().any(|m| m.is_nullish());
+            if !ok && ordered && (strings || others && !nullish(l.ty) && !nullish(r.ty)) {
                 let (l, r) = (self.coerce(l, Ty::Unknown), self.coerce(r, Ty::Unknown));
                 let c = self.call_prelude_fn_hir(PreludeFn::AnyCompare, &[], vec![l, r], span);
                 let zero = mk(ExprKind::Const(Const::F64(0.0)), Ty::F64, span);
@@ -1997,7 +2018,7 @@ impl Checker<'_> {
             return self.dynamic_to_string(ctx, e);
         }
         // Arrays (their elements joined with `,`) and other objects
-        // (`[object Object]`): formatted at run time as union values.
+        // (`[object Object]`): formatted at run time.
         if e.ty.elem().is_some()
             || crate::types::typeops::tuple_elems(e.ty).is_some()
             || (e.ty.is_reference()
@@ -2008,10 +2029,8 @@ impl Checker<'_> {
                 && !e.ty.is_nullish()
                 && e.ty != Ty::Unknown)
         {
-            let span = e.span;
-            let t = e.ty;
-            let u = self.coerce(e, Ty::union([t, Ty::Undefined]));
-            return mk(ExprKind::Convert(Box::new(u)), Ty::Str, span);
+            let e = self.coerce(e, Ty::Unknown);
+            return self.dynamic_to_string(ctx, e);
         }
         if e.ty.signature().is_some() {
             return self.function_text(e);
@@ -2098,7 +2117,7 @@ impl Checker<'_> {
                     span,
                 )),
                 then: Box::new(self.function_text(v.clone())),
-                else_: Box::new(mk(ExprKind::Convert(Box::new(v)), Ty::Str, span)),
+                else_: Box::new(self.call_prelude_fn_hir(PreludeFn::AnyText, &[], vec![v], span)),
             },
             Ty::Str,
             span,

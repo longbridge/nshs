@@ -664,7 +664,10 @@ impl Checker<'_> {
             } => {
                 let (base, mut path, owner_ty) = self.path_base(ctx, object)?;
                 let types = (owner_ty.members().into_iter())
-                    .map(|m| self.property_type(m, &property.name))
+                    .map(|m| {
+                        (self.property_type(m, &property.name))
+                            .or_else(|| m.dict_value().or(self.index_type(m)))
+                    })
                     .collect::<Option<Vec<Ty>>>()?;
                 let field_ty = Ty::union(types);
                 path.push(property.name.clone());
@@ -890,7 +893,7 @@ impl Checker<'_> {
         let Some((NKey::Local(of), _)) = self.path_of(ctx, source) else {
             return;
         };
-        if vars.len() > 1 && ty.is_union() && !ty.is_dynamic() {
+        if ty.is_union() && !ty.is_dynamic() {
             let source = source.clone();
             ctx.parts.push(Parts { of, source, vars });
         }
@@ -1153,6 +1156,11 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, rhs) else {
                     return (Vec::new(), Vec::new());
                 };
+                // (`unknown & Record<"prop", unknown>`: its properties are
+                // read at run time.)
+                if ty == Ty::Unknown {
+                    return (vec![(key, Ty::Any)], Vec::new());
+                }
                 // A class instance with a property its class does not
                 // declare: `C & { prop: unknown }`, as in TypeScript.
                 if !ty.is_union()

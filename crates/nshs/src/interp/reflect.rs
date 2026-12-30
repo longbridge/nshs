@@ -6,7 +6,6 @@ use crate::{
     bytecode::{Class, Program},
     diagnostics::names::{getter, is_symbol, setter, MemberName},
     interp::{
-        dynamic::set_class_field,
         functions::{class_value_name, function_info},
         inspect::Inspector,
         json,
@@ -124,9 +123,7 @@ pub(crate) unsafe fn program_intrinsic(
                 };
                 Ok(string_array(heap, names))
             }
-            Intrinsic::AnyDelete => {
-                delete(heap, prog, first_class, class_of(heap, a[0]), a[0], a[1])
-            }
+            Intrinsic::AnyDelete => delete(heap, class_of(heap, a[0]), a[0], a[1]),
             _ => return None,
         })
     }
@@ -449,8 +446,6 @@ unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Ra
 /// As for [`has_own`].
 unsafe fn delete(
     heap: &mut Heap,
-    prog: &Program,
-    first_class: u32,
     class: Option<&Class>,
     obj: Raw,
     key: Raw,
@@ -463,7 +458,7 @@ unsafe fn delete(
                 heap.dyn_delete(obj, &name);
             }
             _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == name)) => {
-                delete_field(heap, prog, first_class, class.expect("a class"), obj, &name)?;
+                delete_field(heap, class.expect("a class"), obj, &name)?;
             }
             ValueKind::Object(_) | ValueKind::Array => {
                 if let Some(d) = heap.ext_area(obj) {
@@ -483,8 +478,6 @@ unsafe fn delete(
 /// `obj` must be a live instance of `class` of `heap`.
 unsafe fn delete_field(
     heap: &mut Heap,
-    prog: &Program,
-    first_class: u32,
     class: &Class,
     obj: Raw,
     name: &str,
@@ -494,10 +487,14 @@ unsafe fn delete_field(
     // SAFETY: guaranteed by the caller.
     unsafe {
         let member = &class.fields[field];
-        set_class_field(heap, prog, first_class, obj, class, member, UNDEFINED).map_err(|_| {
+        // (A number or boolean read after it is `undefined` too.)
+        let (_, offset, elem, _) = *member;
+        let prim = elem.prim().map_or(crate::runtime::PRIM_REF, |p| p.tag());
+        let Some(missing) = crate::runtime::missing_value(prim, false) else {
             let text = format!("Cannot delete property '{name}' of #<Object>");
-            RuntimeError::new(ErrorKind::TypeError, text)
-        })?;
+            return Err(RuntimeError::new(ErrorKind::TypeError, text));
+        };
+        crate::interp::json::write_field(obj, offset, elem, missing);
         let mut own: Vec<u32> = match heap.own_list(obj) {
             Some(list) => list.to_vec(),
             None => (0..class.fields.len() as u32).collect(),

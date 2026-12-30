@@ -413,8 +413,9 @@ impl Checker<'_> {
     /// [`Checker::iter_elem`], also of an `any` and of a union whose members
     /// are iterated in different ways.
     pub(crate) fn spread_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
-        if ty == Ty::Any {
-            return Some(Ty::Any);
+        // (`never`: the code is not reached.)
+        if matches!(ty, Ty::Any | Ty::Never) {
+            return Some(ty);
         }
         self.iter_elem(ty, span)
             .or_else(|| self.union_iter_elem(ty, false, span))
@@ -515,6 +516,20 @@ impl Checker<'_> {
             yield_ty,
             next_ty,
         });
+    }
+
+    /// Whether `f`, a generator function of the prelude, says that it is the
+    /// iterator of an array, a string or a collection by beginning with
+    /// `("lasting")` (see the constructor of `Generator`).
+    fn is_lasting(&self, f: &hir::Function) -> bool {
+        self.module.prelude_files.contains(&f.span.file)
+            && matches!(
+                f.body.first(),
+                Some(hir::Stmt::Expr(hir::Expr {
+                    kind: hir::ExprKind::Const(hir::Const::Str(s)),
+                    ..
+                })) if s == "lasting"
+            )
     }
 
     /// The outer function of `f`, a function checked after
@@ -631,6 +646,10 @@ impl Checker<'_> {
                 });
                 let step_ty = Ty::func(vec![ret], Ty::Bool);
                 let step_var = self.hidden(ctx, STEP, step_ty);
+                let mut args = vec![name_expr(STEP, span)];
+                if self.is_lasting(&f) {
+                    args.push(e(ast::ExprKind::Bool(true), span));
+                }
                 let new = e(
                     ast::ExprKind::New {
                         class: prelude_ident("Generator", span),
@@ -639,7 +658,7 @@ impl Checker<'_> {
                             ast::TypeExpr::Internal(ty_ret.to_raw(), span),
                             ast::TypeExpr::Internal(ty_next.to_raw(), span),
                         ],
-                        args: vec![name_expr(STEP, span)],
+                        args,
                     },
                     span,
                 );

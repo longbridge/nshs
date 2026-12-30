@@ -1053,7 +1053,25 @@ impl Checker<'_> {
             }
             return error_expr(span);
         }
-        let expected_elem = expected.and_then(|t| t.elem());
+        // (An `any` array may be given elements of any type later.)
+        let expected_elem = expected.and_then(|t| match t {
+            Ty::Any => Some(Ty::Any),
+            t => t.elem(),
+        });
+        // `[[], [0]]`: the empty ones are of the others' type.
+        let empty = |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Array(xs) if xs.is_empty());
+        if expected_elem.is_none() && items.iter().any(empty) {
+            if let Some(other) = items.iter().find(|x| !empty(x)) {
+                let (elem, _) = self.speculate(|c| c.check_expr(ctx, other, None).ty);
+                if elem.elem().is_some() {
+                    let array = Some(Ty::array(elem));
+                    let (_, found) = self.speculate(|c| c.array_literal(ctx, items, array, span));
+                    if !found.has_errors() {
+                        return self.array_literal(ctx, items, array, span);
+                    }
+                }
+            }
+        }
         if items.is_empty() {
             return match expected_elem {
                 Some(e) => mk(ExprKind::ArrayLit(Vec::new()), Ty::array(e), span),

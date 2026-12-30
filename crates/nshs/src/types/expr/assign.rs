@@ -1138,6 +1138,7 @@ impl Checker<'_> {
         }
         let (op, value) = if op == ast::BinaryOp::Add && ty == Ty::Str {
             let v = self.check_expr(ctx, value, None);
+            let v = self.added(v);
             (hir::CompoundOp::Concat, self.stringify(ctx, v))
         } else {
             let ok = if op.is_bitwise() {

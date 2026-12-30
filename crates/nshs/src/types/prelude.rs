@@ -77,8 +77,12 @@ impl IntrinsicFn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreludeFn {
     ToNumber,
+    Added,
     AnyAdd,
     AnyCompare,
+    AnyText,
+    Thrown,
+    Caught,
     BigintCompare,
     AnyElems,
     TypeofMember,
@@ -110,8 +114,12 @@ impl PreludeFn {
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::ToNumber => "__toNumber",
+            Self::Added => "__added",
             Self::AnyAdd => "__anyAdd",
             Self::AnyCompare => "__anyCompare",
+            Self::AnyText => "__anyText",
+            Self::Thrown => "__thrown",
+            Self::Caught => "__caught",
             Self::BigintCompare => "__bigintCompare",
             Self::AnyElems => "__anyElems",
             Self::TypeofMember => "__typeofMember",

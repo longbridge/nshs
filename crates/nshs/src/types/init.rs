@@ -1042,27 +1042,13 @@ impl<'a> Checker<'a> {
         declared: Option<Ty>,
         body: &mut Vec<hir::Stmt>,
     ) {
-        let Some(ty) = declared else {
-            self.implicit_any_field(f);
-            return;
-        };
+        let ty = declared.unwrap_or(Ty::Any);
         if let Some(slot) = ctx.declared_globals.get_mut(global.0 as usize) {
             *slot = true;
         }
         self.globals[global.0 as usize].maybe_unset = ty.is_reference() && !ty.is_nullable();
         let init = self.missing_value(ty, f.span);
         body.push(hir::Stmt::InitGlobal { global, init });
-    }
-
-    fn implicit_any_field(&mut self, f: &ast::FieldDecl) {
-        self.error(
-            codes::CANNOT_INFER,
-            format!(
-                "field `{}` needs a type annotation or an initializer",
-                f.name.name
-            ),
-            f.name.span,
-        );
     }
 
     pub(crate) fn init_statics_for(

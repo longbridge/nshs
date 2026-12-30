@@ -422,9 +422,37 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// `array`, or when it is an array of numbers or booleans a copy of it
+    /// as an `any[]`.
+    fn boxed_array(&mut self, array: Var) -> Var {
+        let Some(fns) = self.prog.views else {
+            return array;
+        };
+        let dst = self.new_var(MTy::Ref);
+        self.emit(Inst::Copy { dst, src: array });
+        let join = self.new_block();
+        for kind in [PrimKind::F64, PrimKind::Bool] {
+            let cond = self.new_var(MTy::Bool);
+            self.emit(Inst::TypeTest {
+                dst: cond,
+                src: array,
+                test: TypeTest::PrimArray(kind),
+            });
+            let (then, else_) = (self.new_block(), self.new_block());
+            self.terminate(Terminator::Branch { cond, then, else_ });
+            self.switch_to(then);
+            self.call(Some(dst), FuncId(fns.boxed.0), vec![array]);
+            self.jump(join);
+            self.switch_to(else_);
+        }
+        self.jump(join);
+        self.switch_to(join);
+        dst
+    }
+
     /// Calls `func` directly. (A `never` parameter holds an `any` value, see
     /// [`Self::copy_to_local`]: so is what is passed for it.)
-    fn call(&mut self, dst: Option<Var>, func: FuncId, mut args: Vec<Var>) {
+    pub(super) fn call(&mut self, dst: Option<Var>, func: FuncId, mut args: Vec<Var>) {
         let callee = &self.prog.funcs[func.0 as usize];
         for (arg, p) in args.iter_mut().zip(&callee.params) {
             let never = mty(callee.locals[p.0 as usize].ty).is_none();
@@ -477,7 +505,12 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::CallHost { host, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
-                let args = self.operands(&refs);
+                let mut args = self.operands(&refs);
+                for (arg, e) in args.iter_mut().zip(&refs) {
+                    if e.ty.members().into_iter().any(|t| self.is_view(t)) {
+                        *arg = self.boxed_array(*arg);
+                    }
+                }
                 self.check_runtime_args(&refs, &args);
                 let dst = ty.map(|t| self.new_var(t));
                 self.emit(Inst::CallHost {
@@ -612,26 +645,30 @@ impl<'a> FnBuilder<'a> {
                 }
                 let check = self.store_check(array.ty);
                 let ty = self.tables.array_type_of(array.ty);
+                let (view, array) = (self.is_view(array.ty), vs[0]);
                 for &v in &vs[1..] {
-                    if let Some(ty) = check {
-                        let index = self.new_var(MTy::I32);
-                        self.emit(Inst::ArrayLen {
-                            dst: index,
-                            array: vs[0],
-                        });
-                        self.emit(Inst::ArrayStoreCheck {
-                            array: vs[0],
+                    let index = self.new_var(MTy::I32);
+                    let check = check.map(|ty| {
+                        let value = v;
+                        let len = Inst::ArrayLen { dst: index, array };
+                        let check = Inst::ArrayStoreCheck {
+                            array,
                             index,
-                            value: v,
+                            value,
                             ty,
-                        });
-                    }
-                    self.emit(Inst::ArrayPush {
+                        };
+                        [len, check]
+                    });
+                    let push = Inst::ArrayPush {
                         dst: Some(len),
-                        array: vs[0],
+                        array,
                         value: v,
                         elem,
                         ty,
+                    };
+                    self.view(view, array, None, (check, push), |this, fns| {
+                        this.call(None, FuncId(fns.push.0), vec![array, v]);
+                        this.emit(Inst::ArrayLen { dst: len, array });
                     });
                 }
                 Some(len)
@@ -691,7 +728,10 @@ impl<'a> FnBuilder<'a> {
                 let array = self.expr(a).expect("array value");
                 self.deref_named(array, NullOp::Read, "pop");
                 let dst = self.new_var(ty.expect("element value"));
-                self.emit(Inst::ArrayPop { dst, array, elem });
+                let pop = Inst::ArrayPop { dst, array, elem };
+                self.view(self.is_view(a.ty), array, None, pop, |this, fns| {
+                    this.call(Some(dst), FuncId(fns.pop.0), vec![array]);
+                });
                 Some(dst)
             }
             ExprKind::StrIndex { string, index } => {

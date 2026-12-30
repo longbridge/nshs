@@ -164,6 +164,9 @@ fn cast_target_in(
                     .map(|e| {
                         if e.is_dynamic() {
                             Some(None)
+                        } else if e == Ty::Never {
+                            // (No value is one.)
+                            Some(Some(CastTarget::Union(Vec::new())))
                         } else {
                             cast_target_in(prog, e, seen, casts).map(Some)
                         }

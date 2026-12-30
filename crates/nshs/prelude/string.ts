@@ -256,6 +256,7 @@ String.prototype.valueOf = function (this: string): string {
  * `Iterable<string>` (`for...of` over a string does not call it).
  */
 String.prototype[Symbol.iterator] = function* (this: string): Generator<string> {
+  ("lasting");
   for (const c of this) {
     yield c;
   }

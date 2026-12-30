@@ -123,6 +123,13 @@ interface Iterator<T, TReturn = void, TNext = undefined> {
   throw?(e: Error): IteratorResult<T, TReturn>;
 }
 
+/** The iterators of arrays, collections and strings. */
+type ArrayIterator<T> = Generator<T>;
+type MapIterator<T> = Generator<T>;
+type SetIterator<T> = Generator<T>;
+type StringIterator<T> = Generator<T>;
+type RegExpStringIterator<T> = Generator<T>;
+
 /**
  * An {@link Iterator} that is also {@link Iterable} (returns itself or a
  * generator from `[Symbol.iterator]()`), such as every generator.
@@ -239,8 +246,12 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * Creates a new `Generator` backed by a compiled step function.
    *
    * @param step - State-machine step function that advances to the next `yield` and returns `true`, or stores the return value and returns `false`.
+   * @param lasting - Whether it is the iterator of an array, a string or a collection, which has no `return()` in JavaScript: a `break` or a pattern leaves it as it is, to go on from.
    */
-  constructor(private step: (g: Generator<T, TReturn, TNext>) => boolean) {}
+  constructor(
+    private step: (g: Generator<T, TReturn, TNext>) => boolean,
+    private lasting: boolean = false,
+  ) {}
   /**
    * Advances the generator state machine to the next `yield` point.
    *
@@ -330,6 +341,9 @@ class Generator<T, TReturn = void, TNext = undefined> {
    */
   return(v?: TReturn): IteratorResult<T, TReturn> {
     this.ret = v!;
+    if (this.lasting) {
+      return { value: this.ret, done: true };
+    }
     if (this.done || !this.started) {
       this.done = true;
       return { value: this.ret, done: true };
@@ -368,19 +382,22 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * console.log(g.throw(new Error("boom")));     // { value: "recovered: boom", done: false }
    * ```
    */
-  throw(e: Error): IteratorResult<T, TReturn> {
+  throw(e: any): IteratorResult<T, TReturn> {
     if (this.done || !this.started) {
       this.done = true;
       throw e;
     }
     this.mode = 2;
-    this.thrown = e;
+    this.thrown = __thrown(e);
     if (this.advance()) {
       return { value: this.value, done: false };
     }
     return { value: this.ret, done: true };
   }
   __close(): void {
+    if (this.lasting) {
+      return;
+    }
     if (this.done || !this.started) {
       this.done = true;
       return;
@@ -521,8 +538,8 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
    * @returns A `Promise` of the next {@link IteratorResult}, rejected when
    *   the generator does not catch `e`.
    */
-  throw(e: Error): Promise<IteratorResult<T, TReturn>> {
-    return this.ask(new __AsyncGenReq<T, TReturn, TNext>(2, undefined, this.none, e));
+  throw(e: any): Promise<IteratorResult<T, TReturn>> {
+    return this.ask(new __AsyncGenReq<T, TReturn, TNext>(2, undefined, this.none, __thrown(e)));
   }
   private ask(req: __AsyncGenReq<T, TReturn, TNext>): Promise<IteratorResult<T, TReturn>> {
     this.queue.push(req);

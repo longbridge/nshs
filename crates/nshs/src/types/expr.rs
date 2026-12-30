@@ -776,17 +776,7 @@ impl Checker<'_> {
                 return x;
             }
             if !elems.is_empty() {
-                self.diags.push(
-                            Diagnostic::error(
-                                codes::TYPE_MISMATCH,
-                                format!("cannot convert `{}` to `{target}` with `as`", x.ty),
-                            )
-                            .with_span(span)
-                            .with_help(
-                                "an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`",
-                            ),
-                        );
-                return error_expr(span);
+                return self.array_as_tuple(ctx, x, target, elems, ty, span);
             }
         }
         // (`chunk as R` in an instance with `R = never`, of which there is no
@@ -802,7 +792,156 @@ impl Checker<'_> {
             let any = self.coerce(x, Ty::Any);
             return self.coerce(any, target);
         }
-        self.as_cast(x, target, span)
+        self.converted_in_place(ctx, x, target, |c, x| c.as_cast(x, target, span))
+    }
+
+    /// `x as [A, B]` of an array: the same array when tuples of the type are
+    /// arrays of such elements, else a tuple of its elements.
+    fn array_as_tuple(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+        elems: Vec<Ty>,
+        ty: &ast::TypeExpr,
+        span: Span,
+    ) -> hir::Expr {
+        let elem = x.ty.elem().expect("an array");
+        let fits = |e: Ty| {
+            elem.is_dynamic()
+                || e.widened() == elem.widened()
+                || elem.members().iter().any(|m| m.widened() == e.widened())
+        };
+        if let Some(array) = target.tuple_array() {
+            let of = array.elem().expect("an array");
+            let same = of.is_reference() == elem.is_reference()
+                && (elem.is_reference() || of.repr() == elem.repr());
+            if same && elems.iter().all(|&e| fits(e) || e.is_reference()) {
+                return seq(Vec::new(), x, target, span);
+            }
+        }
+        let written = match ty {
+            ast::TypeExpr::Tuple(types, _) => (types.iter())
+                .map(|t| match t {
+                    ast::TupleElem::Required(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let Some(types) = written else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("cannot convert `{}` to `{target}` with `as`", x.ty),
+                span,
+            );
+            return error_expr(span);
+        };
+        let mut stmts = Vec::new();
+        let array = self.bind_temp(ctx, x, &mut stmts);
+        let expr = |kind| ast::Expr { kind, span };
+        let items = (types.iter().enumerate())
+            .map(|(i, ty)| {
+                let index = ast::ExprKind::Number {
+                    value: i as f64,
+                    is_int: true,
+                };
+                let index = Box::new(expr(index));
+                expr(ast::ExprKind::As {
+                    expr: Box::new(expr(ast::ExprKind::Index {
+                        object: Box::new(array.clone()),
+                        index,
+                        optional: false,
+                    })),
+                    ty: ty.clone(),
+                })
+            })
+            .collect();
+        let tuple = self.check_expr_coerce(ctx, &expr(ast::ExprKind::Array(items)), target);
+        seq(stmts, tuple, target, span)
+    }
+
+    /// `convert(x)`, which may make a new array or dictionary of an `any`
+    /// value: the variable or property `x` is read from holds that then, so
+    /// that what is written to one is there in the other.
+    pub(crate) fn converted_in_place(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+        convert: impl FnOnce(&mut Self, hir::Expr) -> hir::Expr,
+    ) -> hir::Expr {
+        let copies = |t: Ty| {
+            t.dict_value().is_some()
+                || matches!(t.kind_ref(), hir::TyKind::Array(e) if !e.is_reference())
+        };
+        if x.ty != Ty::Any || !target.members().into_iter().any(copies) {
+            return convert(self, x);
+        }
+        let span = x.span;
+        let mut stmts = Vec::new();
+        /// Where the value is read from.
+        enum From {
+            Place(Place),
+            /// The object and the name of the property.
+            Property(Vec<hir::Expr>),
+        }
+        let from = match x.kind {
+            ExprKind::Load(
+                place @ (Place::Local(_)
+                | Place::Global(_)
+                | Place::CaptureSlot(_)
+                | Place::CaptureBox(_)
+                | Place::CaptureCell(_)),
+            ) => From::Place(place),
+            ExprKind::InstPrim {
+                op: hir::InstPrim::ReflectProp,
+                args,
+            } => From::Property(
+                (args.into_iter())
+                    .map(|a| self.temp(ctx, a, &mut stmts))
+                    .collect(),
+            ),
+            kind => return convert(self, mk(kind, Ty::Any, span)),
+        };
+        let read = match &from {
+            From::Place(place) => mk(ExprKind::Load(place.clone()), Ty::Any, span),
+            From::Property(args) => self.any_prim(hir::InstPrim::ReflectProp, args.clone(), span),
+        };
+        let before = self.temp(ctx, read, &mut stmts);
+        let after = convert(self, before.clone());
+        if after.ty == Ty::Error {
+            return after;
+        }
+        let ty = after.ty;
+        let after = self.temp(ctx, after, &mut stmts);
+        let as_any = |c: &mut Self, x: &hir::Expr| c.coerce(x.clone(), Ty::Any);
+        let (lhs, rhs) = (as_any(self, &before), as_any(self, &after));
+        let value = as_any(self, &after);
+        let write = match from {
+            From::Place(place) => {
+                let value = Box::new(value);
+                mk(ExprKind::Assign { place, value }, Ty::Any, span)
+            }
+            From::Property(mut args) => {
+                args.push(value);
+                self.any_prim(hir::InstPrim::ReflectSet, args, span)
+            }
+        };
+        stmts.push(hir::Stmt::If {
+            cond: mk(
+                ExprKind::ValueEq {
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    equal: false,
+                },
+                Ty::Bool,
+                span,
+            ),
+            then: vec![hir::Stmt::Expr(write)],
+            else_: Vec::new(),
+        });
+        seq(stmts, after, ty, span)
     }
 
     /// `x instanceof Array` and `x instanceof Function`, whose instances are
@@ -885,7 +1024,7 @@ impl Checker<'_> {
             let callee = ast::ExprKind::Member {
                 object: Box::new(ex(ast::ExprKind::Ident(class.clone()))),
                 property: ast::Ident {
-                    name: "isExtensible".into(),
+                    name: "__isObject".into(),
                     span,
                 },
                 optional: false,

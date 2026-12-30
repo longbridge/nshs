@@ -755,6 +755,7 @@ class RegExp {
 }
 
 function* __regexMatches(re: RegExp, s: string): Generator<RegExpExecArray> {
+  ("lasting");
   // (Variables live across `yield` are not narrowed: `next` is checked
   // without them.)
   for (let m = re.exec(s); m !== null; m = re.exec(s)) {

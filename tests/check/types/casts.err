@@ -11,11 +11,3 @@ error[NSHS2001]: expected `string`, found `number`
   |
 8 | const t = 1 satisfies string;
   |           ^
-
-error[NSHS2001]: cannot convert `number[]` to `[number, number]` with `as`
-  --> casts.ts:12:13
-   |
-12 | const tup = arr as [number, number];
-   |             ^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = help: an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`

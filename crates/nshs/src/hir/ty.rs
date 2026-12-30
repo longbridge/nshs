@@ -535,6 +535,21 @@ impl Ty {
         })
     }
 
+    /// Whether an array of this type holds numbers or booleans as they are.
+    pub fn is_prim_elem(self) -> bool {
+        matches!(self.repr(), Ty::F64 | Ty::Bool)
+    }
+
+    /// Whether this is a type with numbers or booleans whose values are
+    /// references: a `number[]` or `boolean[]` may be used as an array of it
+    /// (see [`crate::hir::ViewFns`]).
+    pub fn holds_prims(self) -> bool {
+        self.is_dynamic()
+            || (self.is_union()
+                && self.is_reference()
+                && self.members().into_iter().any(Self::is_prim_elem))
+    }
+
     /// Whether this is a literal type.
     pub fn is_literal(self) -> bool {
         matches!(self.kind_ref(), TyKind::Literal(..))

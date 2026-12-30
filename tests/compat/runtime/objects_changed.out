@@ -1,0 +1,14 @@
+undefined true { x: 1, y: undefined }
+{ x: 1, y: 2 }
+{ x: 1, y: 5 }
+[ 10, 'red', 1, [ 'a' ] ] [ 1, 'red', 1, [ 'a' ] ] [ 10, undefined, undefined, [ 'a' ] ] [ undefined, 'red', 1, undefined ]
+{ y: null }
+{ y: 1 }
+{ b: undefined, c: 'q', a: 1 }
+{ a: 2, b: 3 } { a: undefined }
+{"b":2} { a: 1, b: 'x' }
+{ b: 2 } undefined false [ 'b' ]
+{ b: 2, a: 5 }
+{ a: 1, c: 'z' }
+{ a: 1, d: 'x' }
+{ y: 2, z: 1 }

@@ -134,6 +134,27 @@ fn other_literal(v: &ast::Expr, t: Ty) -> bool {
     }
 }
 
+/// What holds in a clause of a `switch` that the cases `entries` enter, whose
+/// facts are `of`: for what each says something of, one of the types.
+fn entered_facts(of: &[narrow::Facts], entries: &[usize]) -> narrow::Facts {
+    let last = |facts: &narrow::Facts, key: &narrow::NKey| {
+        (facts.iter().rev().find(|(k, _)| k == key)).map(|(_, t)| *t)
+    };
+    let mut out = narrow::Facts::new();
+    for (key, _) in entries.first().map_or(&[][..], |&k| &of[k][..]) {
+        let types: Option<Vec<Ty>> = entries.iter().map(|&k| last(&of[k], key)).collect();
+        if let Some(types) = types.filter(|_| out.iter().all(|(k, _)| k != key)) {
+            let types: Vec<Ty> = types.into_iter().filter(|t| *t != Ty::Never).collect();
+            let ty = match types.is_empty() {
+                true => Ty::Never,
+                false => Ty::union(types),
+            };
+            out.push((key.clone(), ty));
+        }
+    }
+    out
+}
+
 impl<'a> Checker<'a> {
     /// Checks `using x = init` / `await using x = init` followed by `rest` in
     /// the same block: binds `const x = init`, then checks `try { rest }
@@ -284,6 +305,54 @@ impl<'a> Checker<'a> {
             stmts: stmts.into(),
             span,
         }
+    }
+
+    /// For `switch (typeof x)` and `switch (true)`: what holds in each clause
+    /// entered from its own case (in `default`: from no case), and last what
+    /// does when no case matches.
+    fn case_facts(
+        &mut self,
+        ctx: &mut FnCtx,
+        disc: &ast::Expr,
+        cases: &[ast::SwitchCase],
+    ) -> Option<Vec<narrow::Facts>> {
+        let by_type = match &disc.kind {
+            ast::ExprKind::Unary {
+                op: ast::UnaryOp::TypeOf,
+                ..
+            } => true,
+            ast::ExprKind::Bool(true) => false,
+            _ => return None,
+        };
+        let saved = (ctx.narrow.clone(), ctx.fresh.clone());
+        let mut rest = narrow::Facts::new();
+        let mut out = vec![narrow::Facts::new(); cases.len() + 1];
+        for (k, case) in cases.iter().enumerate() {
+            let Some(test) = &case.test else { continue };
+            let cond = match by_type {
+                true => ast::Expr {
+                    kind: ast::ExprKind::Binary {
+                        op: ast::BinaryOp::Eq,
+                        lhs: Box::new(disc.clone()),
+                        rhs: Box::new(test.clone()),
+                    },
+                    span: test.span,
+                },
+                false => test.clone(),
+            };
+            let (yes, no) = self.cond_facts(ctx, &cond);
+            out[k] = rest.iter().cloned().chain(yes).collect();
+            self.apply_facts(ctx, &no);
+            rest.extend(no);
+        }
+        (ctx.narrow, ctx.fresh) = saved;
+        for (case, facts) in cases.iter().zip(&mut out) {
+            if case.test.is_none() {
+                *facts = rest.clone();
+            }
+        }
+        *out.last_mut().expect("the last") = rest;
+        Some(out)
     }
 
     /// `switch`: the discriminant is evaluated once and compared with the
@@ -438,11 +507,16 @@ impl<'a> Checker<'a> {
                 .collect::<Option<_>>()?;
             Some(narrow::without_lits(*ty, &lits))
         });
+        // `switch (typeof x)` and `switch (true)`: what the conditions
+        // `typeof x === "..."` say.
+        let by_condition = self.case_facts(ctx, disc, cases);
+        let mut entries: Vec<usize> = Vec::new();
         // (Each case entering a clause: `None` for `default`.)
         let mut entered: Vec<Option<Option<hir::Const>>> = Vec::new();
         // if (#case <= k) { clause k }
         for (k, c) in cases.iter().enumerate() {
             entered.push(c.test.as_ref().map(|t| self.const_of(ctx, t)));
+            entries.push(k);
             let narrowing = disc_path.as_ref().and_then(|(key, ty, prop)| {
                 let mut members = Vec::new();
                 for v in &entered {
@@ -478,6 +552,10 @@ impl<'a> Checker<'a> {
             });
             let narrowing =
                 narrowing.map_or_else(Vec::new, |(key, t)| self.clause_facts(ctx, key, t));
+            let narrowing = match &by_condition {
+                Some(facts) => entered_facts(facts, &entries),
+                None => narrowing,
+            };
             let saved: Vec<_> = (narrowing.into_iter())
                 .map(|(key, t)| (key.clone(), ctx.narrow.insert(key, t)))
                 .collect();
@@ -515,6 +593,7 @@ impl<'a> Checker<'a> {
             };
             if then.is_some_and(|t| ends_clause(t, label)) {
                 entered.clear();
+                entries.clear();
             }
             for (key, old) in saved.into_iter().rev() {
                 match old {
@@ -550,7 +629,9 @@ impl<'a> Checker<'a> {
                     })
                 }
             };
-            if exhaustive {
+            let none_left = (by_condition.as_ref().and_then(|facts| facts.last()))
+                .is_some_and(|rest| rest.iter().any(|(_, t)| *t == Ty::Never));
+            if exhaustive || none_left {
                 body.push(hir::Stmt::Exhausted);
             }
         }
@@ -779,32 +860,19 @@ impl<'a> Checker<'a> {
             }
             ast::StmtKind::Function(f) => self.check_nested_fn(ctx, f, out),
             ast::StmtKind::Throw(e) => {
-                let mut x = self.check_expr(ctx, e, None);
-                // (`throw e` for one caught as `any` or `unknown`: checked
-                // to be an `Error`.)
-                if let (true, Some(err)) = (x.ty.is_dynamic(), self.error_class()) {
-                    x = self.as_cast(x, self.classes[err].ty, e.span);
-                }
+                let x = self.check_expr(ctx, e, None);
                 let is_error = match (self.error_class(), self.class_index(x.ty)) {
                     (Some(err), Some(c)) => self.is_subclass(c, err),
+                    (None, _) => true,
                     _ => x.ty == Ty::Error,
                 };
-                if is_error {
-                    out.push(hir::Stmt::Throw(x));
-                } else if let (Ty::Never, Some(err)) = (x.ty, self.error_class()) {
-                    // (A value narrowed to nothing, `if (!(e instanceof
-                    // Error)) throw e;`: unreachable, thrown as an error.)
-                    let t = self.classes[err].ty;
-                    let x = self.coerce(x, t);
-                    out.push(hir::Stmt::Throw(x));
-                } else {
-                    // Only errors can be thrown (design doc 11.14).
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        format!("only `Error` values can be thrown, not `{}`", x.ty),
-                        e.span,
-                    );
-                }
+                // (What is thrown is an `Error`: one that holds any other
+                // value, which `catch` gives.)
+                let thrown = match is_error {
+                    true => x,
+                    false => self.call_prelude_fn_hir(PreludeFn::Thrown, &[], vec![x], e.span),
+                };
+                out.push(hir::Stmt::Throw(thrown));
             }
             ast::StmtKind::Try {
                 body,
@@ -1150,9 +1218,9 @@ impl<'a> Checker<'a> {
         });
     }
 
-    /// Declares the variable of a `catch` clause: an `Error`, all that can
-    /// be thrown. One declared as `any` or `unknown` is a variable of that
-    /// type `out` sets to it. The variable the error is caught in.
+    /// Declares the variable of a `catch` clause, `any` unless it is declared
+    /// `unknown` (in the prelude, where only errors are thrown, an `Error`):
+    /// `out` sets it to what was thrown. The variable the error is caught in.
     fn catch_variable(
         &mut self,
         ctx: &mut FnCtx,
@@ -1161,18 +1229,23 @@ impl<'a> Checker<'a> {
         out: &mut Vec<hir::Stmt>,
     ) -> hir::LocalId {
         let err_ty = (self.error_class()).map_or(Ty::Error, |c| self.classes[c].ty);
-        let declared = ty.map_or(err_ty, |t| self.resolve_type(t));
+        let undeclared = match self.in_prelude(name.span) {
+            true => err_ty,
+            false => Ty::Any,
+        };
+        let declared = ty.map_or(undeclared, |t| self.resolve_type(t));
         let caught = ctx.add_local(&name.name, err_ty);
         let mut id = caught;
         if matches!(declared, Ty::Any | Ty::Unknown) {
             id = ctx.add_local(&name.name, declared);
             let error = mk(ExprKind::Load(hir::Place::Local(caught)), err_ty, name.span);
-            let init = self.coerce(error, declared);
+            let value = self.call_prelude_fn_hir(PreludeFn::Caught, &[], vec![error], name.span);
+            let init = self.coerce(value, declared);
             out.push(hir::Stmt::Let { local: id, init });
         } else if declared != err_ty && declared != Ty::Error {
             self.error(
                 codes::TYPE_MISMATCH,
-                "a catch variable has type `Error`",
+                "a catch variable is of type `any` or `unknown`",
                 ty.map_or(name.span, ast::TypeExpr::span),
             );
         }

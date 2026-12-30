@@ -96,8 +96,12 @@ type __Flat<T, D extends number> = D extends 0 ? T
 /** Adds the elements of `xs`, flattened `depth` levels deep, to `out`. */
 function __flatInto<T, U>(out: U[], xs: readonly T[], depth: number): void {
   for (const x of xs) {
-    if (depth >= 1 && Array.isArray(x)) {
-      __flatInto(out, x, depth - 1);
+    if (depth >= 2 && Array.isArray(x)) {
+      __flatInto(out, [...x], depth - 1);
+    } else if (depth >= 1 && Array.isArray(x)) {
+      for (const y of x) {
+        out.push(y as unknown as U);
+      }
     } else {
       out.push(x as unknown as U);
     }
@@ -290,21 +294,6 @@ namespace Object {
     }
     const out: Record<string, any> = {};
     return properties === undefined ? out : Object.defineProperties(out, properties);
-  }
-
-  /** Whether `o` can get no properties: only what is not an object. */
-  export function isFrozen(o: unknown): boolean {
-    return !isExtensible(o);
-  }
-
-  /** Whether `o` can get no properties: only what is not an object. */
-  export function isSealed(o: unknown): boolean {
-    return !isExtensible(o);
-  }
-
-  /** Whether `o` can get properties: every object. */
-  export function isExtensible(o: unknown): boolean {
-    return (typeof o === "object" && o !== null) || typeof o === "function";
   }
 }
 

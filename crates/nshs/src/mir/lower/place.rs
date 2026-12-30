@@ -53,6 +53,9 @@ pub(super) enum PlaceRef {
         check: Option<u32>,
         /// The array type of the site.
         site: u32,
+        /// Whether the array may be stored in another way (see
+        /// [`FnBuilder::view`]).
+        view: bool,
     },
 }
 
@@ -70,6 +73,24 @@ impl PlaceRef {
             | PlaceRef::Boxed { .. }
             | PlaceRef::CaptureSlot { .. } => None,
         }
+    }
+}
+
+/// Instructions for [`FnBuilder::view`].
+pub(super) trait Insts {
+    fn each(self, emit: impl FnMut(Inst));
+}
+
+impl Insts for Inst {
+    fn each(self, mut emit: impl FnMut(Inst)) {
+        emit(self);
+    }
+}
+
+/// One after a check, if there is one.
+impl<I: IntoIterator<Item = Inst>> Insts for (Option<I>, Inst) {
+    fn each(self, emit: impl FnMut(Inst)) {
+        self.0.into_iter().flatten().chain([self.1]).for_each(emit);
     }
 }
 
@@ -119,6 +140,7 @@ impl<'a> FnBuilder<'a> {
                     ty: m,
                     check,
                     site: self.tables.array_type_of(array.ty),
+                    view: self.is_view(array.ty),
                 }
             }
             Place::Field {
@@ -169,6 +191,7 @@ impl<'a> FnBuilder<'a> {
                         ty: m,
                         check,
                         site: self.tables.array_type_of(it.ty),
+                        view: false,
                     };
                 }
                 let name = self.prog.ifaces[iface.0 as usize].fields[*member as usize]
@@ -217,15 +240,19 @@ impl<'a> FnBuilder<'a> {
                 index,
                 elem,
                 ty,
+                view,
                 ..
             } => {
                 let dst = self.new_var(ty);
-                self.emit(Inst::ArrayGet {
+                let get = Inst::ArrayGet {
                     dst,
                     array,
                     index,
                     elem,
                     checked: true,
+                };
+                self.view(view, array, Some(index), get, |this, fns| {
+                    this.call(Some(dst), FuncId(fns.get.0), vec![array, index]);
                 });
                 dst
             }
@@ -313,23 +340,28 @@ impl<'a> FnBuilder<'a> {
                 elem,
                 check,
                 site,
+                view,
                 ..
             } => {
-                if let Some(ty) = check {
-                    self.emit(Inst::ArrayStoreCheck {
-                        array,
-                        index,
-                        value: v,
-                        ty,
-                    });
-                }
-                self.emit(Inst::ArraySet {
+                let set = Inst::ArraySet {
                     array,
                     index,
                     value: v,
                     elem,
                     checked: true,
                     ty: site,
+                };
+                let check = check.map(|ty| {
+                    let value = v;
+                    [Inst::ArrayStoreCheck {
+                        array,
+                        index,
+                        value,
+                        ty,
+                    }]
+                });
+                self.view(view, array, None, (check, set), |this, fns| {
+                    this.call(None, FuncId(fns.set.0), vec![array, index, v]);
                 })
             }
             PlaceRef::Field {
@@ -373,6 +405,78 @@ impl<'a> FnBuilder<'a> {
 
     /// The array type of a site of (array or tuple) type `site` whose
     /// writes must be checked (see [`Inst::ArrayStoreCheck`]).
+    /// Whether arrays of type `array` may hold their elements in another way
+    /// (see [`hir::ViewFns`]).
+    pub(super) fn is_view(&self, array: Ty) -> bool {
+        self.prog.views.is_some() && (array.elem()).is_some_and(Ty::holds_prims)
+    }
+
+    /// Emits `insts`, which work on `array` as its type says it is stored;
+    /// with `view`, `other` instead when it is not (and `index`, if given, is
+    /// one of an element of it).
+    pub(super) fn view(
+        &mut self,
+        view: bool,
+        array: Var,
+        index: Option<Var>,
+        insts: impl Insts,
+        other: impl FnOnce(&mut Self, hir::ViewFns),
+    ) {
+        let Some(fns) = self.prog.views.filter(|_| view) else {
+            insts.each(|i| self.emit(i));
+            return;
+        };
+        let (as_typed, not, join) = (self.new_block(), self.new_block(), self.new_block());
+        let cond = self.new_var(MTy::Bool);
+        self.emit(Inst::TypeTest {
+            dst: cond,
+            src: array,
+            test: TypeTest::RefArray,
+        });
+        self.terminate(Terminator::Branch {
+            cond,
+            then: as_typed,
+            else_: not,
+        });
+        self.switch_to(not);
+        if let Some(index) = index {
+            // (What is read past the end is up to `insts`.)
+            let [zero, len] = [(); 2].map(|_| self.new_var(MTy::I32));
+            let [from, to] = [(); 2].map(|_| self.new_var(MTy::Bool));
+            let (upper, inside) = (self.new_block(), self.new_block());
+            self.emit(Inst::Const {
+                dst: zero,
+                value: Const::I32(0),
+            });
+            for (cond, op, rhs, then) in
+                [(from, CmpOp::Ge, zero, upper), (to, CmpOp::Lt, len, inside)]
+            {
+                if rhs == len {
+                    self.emit(Inst::ArrayLen { dst: len, array });
+                }
+                self.emit(Inst::Compare {
+                    dst: cond,
+                    op,
+                    ty: MTy::I32,
+                    lhs: index,
+                    rhs,
+                });
+                self.terminate(Terminator::Branch {
+                    cond,
+                    then,
+                    else_: as_typed,
+                });
+                self.switch_to(then);
+            }
+        }
+        other(self, fns);
+        self.jump(join);
+        self.switch_to(as_typed);
+        insts.each(|i| self.emit(i));
+        self.jump(join);
+        self.switch_to(join);
+    }
+
     pub(super) fn store_check(&mut self, site: Ty) -> Option<u32> {
         let elem = match site.kind() {
             hir::TyKind::Array(e) => e,

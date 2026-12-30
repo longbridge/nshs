@@ -22,14 +22,6 @@ error[NSHS2001]: expected `(number | string)[]`, found `[number, string]`
   |
   = help: a tuple of elements of different representations is a fixed-length struct, not an array; copy it into one with `[...t]`
 
-error[NSHS2001]: expected `(number | string)[]`, found `[number, number]`
-  --> tuple_array.ts:14:33
-   |
-14 | const ws: (number | string)[] = n;
-   |                                 ^
-   |
-   = help: a tuple used as an array is the same array: its elements must be values of `number | string` with the same representation; copy it into an array with `[...t]`
-
 warning[NSHS-P2003]: `any` value checked and converted to `number | string` at run time
 
 warning[NSHS-P2003]: `any` value checked and converted to `number | string` at run time

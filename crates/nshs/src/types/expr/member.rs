@@ -253,6 +253,9 @@ impl Checker<'_> {
                             }
                         }
                     }
+                    if let Some(value) = self.json_property(ctx, obj.ty, property, span) {
+                        return value;
+                    }
                     if let Some(e) = self.iface_field_read(obj, property, span) {
                         return e;
                     }
@@ -308,6 +311,9 @@ impl Checker<'_> {
                     }
                     (t, name) => {
                         if let Some(value) = self.builtin_method_value(ctx, &obj, property, span) {
+                            return value;
+                        }
+                        if let Some(value) = self.json_property(ctx, t, property, span) {
                             return value;
                         }
                         self.error(
@@ -1121,6 +1127,9 @@ impl Checker<'_> {
             let key = Self::str_const(&property.name, property.span);
             return self.index_read(obj, key, value, missing_ok, span);
         }
+        if let Some(value) = self.json_property(ctx, obj.ty, property, span) {
+            return value;
+        }
         self.error(
             codes::NO_PROPERTY,
             format!("type `{}` has no property `{}`", obj.ty, property.name),
@@ -1240,6 +1249,9 @@ impl Checker<'_> {
                     crate::types::classval::short_class_name(&self.classes[c].name).to_string();
                 mk(ExprKind::Const(Const::Str(short)), Ty::Str, span)
             }
+            None if self.is_json(c) && matches!(&property.name[..], "stringify" | "parse") => {
+                self.json_function(ctx, property, span)
+            }
             None => {
                 self.error(
                     codes::NO_PROPERTY,
@@ -1252,6 +1264,41 @@ impl Checker<'_> {
                 error_expr(span)
             }
         })
+    }
+
+    /// Whether class `c` is `JSON`.
+    fn is_json(&self, c: usize) -> bool {
+        self.prelude_get("JSON") == Some(Binding::Class(c))
+    }
+
+    /// `JSON.stringify` or `JSON.parse`, as `property` says, as a value.
+    fn json_function(&mut self, ctx: &mut FnCtx, property: &ast::Ident, span: Span) -> hir::Expr {
+        let name = format!("__{}Value", property.name);
+        let id = ast::ExprKind::Ident(ast::Ident::prelude(&name, span));
+        self.check_expr(ctx, &ast::Expr { kind: id, span }, None)
+    }
+
+    /// Property `property` of a `JSON` that is in a variable (`const { parse }
+    /// = JSON`).
+    fn json_property(
+        &mut self,
+        ctx: &mut FnCtx,
+        of: Ty,
+        property: &ast::Ident,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        if !matches!(&property.name[..], "stringify" | "parse") {
+            return None;
+        }
+        (self.is_typeof_json(of, span)).then(|| self.json_function(ctx, property, span))
+    }
+
+    /// Whether `ty` is `typeof JSON`.
+    pub(super) fn is_typeof_json(&mut self, ty: Ty, span: Span) -> bool {
+        match self.prelude_get("JSON") {
+            Some(Binding::Class(json)) if ty.is_structural() => self.class_typeof(json, span) == ty,
+            _ => false,
+        }
     }
 
     /// When every member of a discriminated union `ty` has property `prop`

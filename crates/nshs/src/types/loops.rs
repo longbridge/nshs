@@ -106,6 +106,21 @@ fn contains_break(s: &ast::Stmt) -> bool {
 }
 
 impl<'a> Checker<'a> {
+    /// The type of the elements of a value of the union type `ty`, all of
+    /// whose members have some, when an array holds them as an `any[]` does.
+    fn union_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
+        if !ty.is_union() || ty.elem().is_some() {
+            return None;
+        }
+        let elems = (ty.members().into_iter())
+            .map(|m| match m {
+                Ty::Str => Some(Ty::Str),
+                m => m.elem().or_else(|| self.iter_elem(m, span)),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Ty::union(elems)).filter(|e| e.is_reference())
+    }
+
     /// Checks `while (c) body`.
     pub(super) fn check_while(
         &mut self,
@@ -622,7 +637,21 @@ impl<'a> Checker<'a> {
                     span,
                 )
             }
-            _ => it,
+            // (One of several kinds of arrays, strings, sets...)
+            t => match self.union_elem(t, it.span) {
+                Some(elem) => {
+                    let span = it.span;
+                    let any = self.coerce(it, Ty::Any);
+                    let elems = self.call_prelude_fn_hir(
+                        crate::types::prelude::PreludeFn::AnyElems,
+                        &[],
+                        vec![any],
+                        span,
+                    );
+                    seq(Vec::new(), elems, Ty::array(elem), span)
+                }
+                None => it,
+            },
         };
         // `never` (unreachable code): no elements.
         let it = if it.ty == Ty::Never {

@@ -151,7 +151,7 @@ impl Checker<'_> {
             }
         }
         let mark = self.diags.len();
-        let y = self.coerce(x, target);
+        let y = self.converted_in_place(ctx, x, target, |c, x| c.coerce(x, target));
         if self.has_errors_since(mark) {
             self.note_literal_layout(ctx, e, target);
         }
@@ -224,7 +224,7 @@ impl Checker<'_> {
     pub(crate) fn coerce_value(&mut self, ctx: &mut FnCtx, x: hir::Expr, target: Ty) -> hir::Expr {
         self.note_evolving_use(ctx, &x, target);
         let x = self.assumed_for(ctx, x, target);
-        self.coerce(x, target)
+        self.converted_in_place(ctx, x, target, |c, x| c.coerce(x, target))
     }
 
     /// A value of a normalized object type (`{ x: number | undefined; y:
@@ -706,6 +706,9 @@ impl Checker<'_> {
             let span = e.span;
             // (The array type of the values, for the itables of `arr`'s
             // interfaces.)
+            if Self::prim_view(view_from, arr) {
+                self.prim_views.set(true);
+            }
             let own = match view_from.tuple_fields() {
                 Some(es) if es.iter().all(|&x| x == es[0]) => Ty::array(es[0]),
                 Some(_) => view_from.tuple_array().expect("tuple stored as an array"),
@@ -1197,6 +1200,14 @@ impl Checker<'_> {
         if Self::match_array_upcast(from, to) {
             return true;
         }
+        // An array of numbers as an array of more types (see
+        // `hir::ViewFns`).
+        if let (Some(fe), Some(te)) = (from.elem(), to.elem()) {
+            if !to.is_union() && Self::prim_in(fe, te) {
+                self.prim_views.set(true);
+                return true;
+            }
+        }
         // An array as a `readonly` array of the same elements, or of
         // supertypes with the same representation (only reading makes
         // this covariance sound).
@@ -1280,12 +1291,17 @@ impl Checker<'_> {
         'arrays: for arr in candidates {
             let te = arr.elem().expect("array type");
             let readonly = arr.is_readonly_array();
+            // (Not some of the elements: the array holds all in one way.)
+            let prims = elems.iter().filter(|&&x| x.is_prim_elem()).count();
+            if !union_of_arrays && prims > 0 && prims < elems.len() && te.is_reference() {
+                continue;
+            }
             if !readonly && !elems.iter().all(|&x| x == te) && !self.store_target(te) {
                 continue;
             }
             let mut opened = Vec::new();
             for &x in &elems {
-                if x == te {
+                if x == te || Self::prim_in(x, te) {
                     continue;
                 }
                 if !self.elem_upcasts(x, te, &mut opened)
@@ -1307,6 +1323,43 @@ impl Checker<'_> {
             return Some((arr, opened));
         }
         None
+    }
+
+    /// Whether `from`, used as an array of type `to`, may hold its elements
+    /// in another way than `to` says.
+    fn prim_view(from: Ty, to: Ty) -> bool {
+        let prim = |t: Ty| t.elem().is_some_and(Ty::is_prim_elem);
+        let tuple = |t: Ty| t.tuple_array().is_some_and(prim);
+        to.elem().is_some_and(Ty::holds_prims)
+            && from.members().into_iter().any(|t| prim(t) || tuple(t))
+    }
+
+    /// Whether an array of numbers or booleans of type `from` is used as an
+    /// array of `to`, whose values are references, as it is.
+    fn prim_in(from: Ty, to: Ty) -> bool {
+        from.is_prim_elem()
+            && to.holds_prims()
+            && (to.is_dynamic()
+                || (to.members().into_iter()).any(|t| from == t || from.lit_within(t)))
+    }
+
+    /// The prelude's functions for arrays used in another way than they are
+    /// stored, if the program has any.
+    pub(crate) fn view_fns(&self) -> Option<hir::ViewFns> {
+        if !self.prim_views.get() {
+            return None;
+        }
+        let id = |name: &str| match self.prelude_get(name) {
+            Some(crate::types::Binding::Func(id)) => Some(id),
+            _ => None,
+        };
+        Some(hir::ViewFns {
+            get: id("__viewGet")?,
+            set: id("__viewSet")?,
+            push: id("__viewPush")?,
+            pop: id("__viewPop")?,
+            boxed: id("__viewBoxed")?,
+        })
     }
 
     /// Whether a function of type `from` may be used as one of type `to`

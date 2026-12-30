@@ -512,6 +512,31 @@ function __bigintLit(s: string): __bigint {
   return new __bigint(sign, digits);
 }
 
+/** `BigInt(s)`: also `+1`, `0xff`, `0o17`, `0b11`, spaces around, and `""` (zero). */
+function __bigintText(s: string): __bigint {
+  const text = s.trim();
+  const prefix = text.slice(0, 2).toLowerCase();
+  const radix = prefix === "0x" ? 16 : prefix === "0o" ? 8 : prefix === "0b" ? 2 : 0;
+  if (radix === 0) {
+    const plus = text.charAt(0) === "+" && text.charAt(1) !== "-";
+    return text === "" ? new __bigint(1, []) : __bigintLit(plus ? text.slice(1) : text);
+  }
+  let value = new __bigint(1, []);
+  const base = BigInt(radix);
+  for (let i = 2; i < text.length; i++) {
+    const c = text.charCodeAt(i) | 32;
+    const digit = c >= 97 ? c - 87 : c >= 48 && c <= 57 ? c - 48 : radix;
+    if (digit < 0 || digit >= radix || text.charCodeAt(i) < 48) {
+      throw __biSyntax(s);
+    }
+    value = value.mul(base).add(BigInt(digit));
+  }
+  if (text.length === 2) {
+    throw __biSyntax(s);
+  }
+  return value;
+}
+
 /**
  * Converts an integer `number` or decimal `string` into a `bigint` value.
  *
@@ -569,7 +594,7 @@ function __bigintLit(s: string): __bigint {
  */
 function BigInt(x: number | string | boolean | __bigint): __bigint {
   if (typeof x === "string") {
-    return __bigintLit(x);
+    return __bigintText(x);
   }
   if (typeof x === "bigint") {
     return x;

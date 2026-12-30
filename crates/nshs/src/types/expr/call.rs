@@ -56,6 +56,9 @@ pub(super) fn any_receivers(method: &str) -> Vec<(Ty, hir::TypeTest)> {
     }
 }
 
+/// The prelude's function giving an element of an array spread into arguments.
+const ARGUMENT_AT: &str = "__argumentAt";
+
 impl Checker<'_> {
     /// Checks the arguments of a call that has an error, for theirs.
     pub(crate) fn check_args_only(&mut self, ctx: &mut FnCtx, args: &[ast::Expr]) {
@@ -848,6 +851,22 @@ impl Checker<'_> {
         }
         if obj.ty.is_structural() {
             let ty = obj.ty;
+            // (`const J = JSON; J.parse(s)`.)
+            if self.is_typeof_json(obj.ty, span) {
+                let ex = |kind| Box::new(ast::Expr { kind, span });
+                let callee = ex(ast::ExprKind::Member {
+                    object: ex(ast::ExprKind::Ident(ast::Ident::prelude("JSON", span))),
+                    property: method.clone(),
+                    optional: false,
+                });
+                let call = ast::ExprKind::Call {
+                    optional: false,
+                    callee,
+                    type_args: Vec::new(),
+                    args: args.to_vec(),
+                };
+                return self.check_expr(ctx, &ex(call), None);
+            }
             return match self.iface_call(ctx, obj, method, type_args, args, span) {
                 Some(e) => self.as_interface(ty, &method.name, e),
                 None => error_expr(span),
@@ -1724,6 +1743,15 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Vec<hir::Expr> {
+        let spread;
+        let mut stmts = Vec::new();
+        let args = match self.spread_any(ctx, params.len(), args, &mut stmts) {
+            Some(each) => {
+                spread = each;
+                &spread[..]
+            }
+            None => args,
+        };
         let optional_tail = args.len() < params.len()
             && params[args.len()..]
                 .iter()
@@ -1754,7 +1782,72 @@ impl Checker<'_> {
                 out.push(mk(ExprKind::Const(hir::Const::Undefined), t, span));
             }
         }
+        // (The array given is evaluated after the arguments before it.)
+        let at = self.spread_at(args);
+        if let Some(x) = out.get_mut(at) {
+            if !stmts.is_empty() {
+                let value = std::mem::replace(x, error_expr(span));
+                let (ty, span) = (value.ty, value.span);
+                *x = seq(stmts, value, ty, span);
+            }
+        }
         out
+    }
+
+    /// `f(a, ...rest)` of an `any[]` for a function of `params` parameters:
+    /// the arguments with an element for each parameter left, which `stmts`
+    /// take from the array.
+    fn spread_any(
+        &mut self,
+        ctx: &mut FnCtx,
+        params: usize,
+        args: &[ast::Expr],
+        stmts: &mut Vec<hir::Stmt>,
+    ) -> Option<Vec<ast::Expr>> {
+        let (last, first) = args.split_last()?;
+        let ast::ExprKind::Spread(array) = &last.kind else {
+            return None;
+        };
+        let spread = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Spread(_));
+        if first.len() >= params || first.iter().any(spread) {
+            return None;
+        }
+        let (ty, _) = self.speculate(|c| c.check_expr(ctx, array, None).ty);
+        if ty != Ty::Any && ty.elem() != Some(Ty::Any) {
+            return None;
+        }
+        let array = self.check_expr_coerce(ctx, array, Ty::array(Ty::Any));
+        let array = self.bind_temp(ctx, array, stmts);
+        let e = |kind| ast::Expr {
+            kind,
+            span: last.span,
+        };
+        let element = |i: usize| {
+            let index = ast::ExprKind::Number {
+                value: i as f64,
+                is_int: true,
+            };
+            let callee = ast::Ident::prelude(ARGUMENT_AT, last.span);
+            e(ast::ExprKind::Call {
+                callee: Box::new(e(ast::ExprKind::Ident(callee))),
+                type_args: Vec::new(),
+                args: vec![array.clone(), e(index)],
+                optional: false,
+            })
+        };
+        let each = (0..params - first.len()).map(element);
+        Some(first.iter().cloned().chain(each).collect())
+    }
+
+    /// Where [`Self::spread_any`] made arguments of an array, if it did.
+    fn spread_at(&self, args: &[ast::Expr]) -> usize {
+        let made = |a: &ast::Expr| match &a.kind {
+            ast::ExprKind::Call { callee, .. } => {
+                matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name.ends_with(ARGUMENT_AT))
+            }
+            _ => false,
+        };
+        args.iter().position(made).unwrap_or(args.len())
     }
 
     /// Built-in conversion functions: `i32(x)`, `f64(x)`, ...

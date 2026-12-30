@@ -264,6 +264,16 @@ impl<'p> Flow<'p> {
         }
     }
 
+    /// What reading a property of `object` (of origin `this`) by its name
+    /// gives in `f` when it is accessor `get`: a number or boolean boxed.
+    fn got(&mut self, f: u32, get: u32, vars: &[Set], object: Var, this: Set) -> Set {
+        let s = self.call(f, get, vars, &[object], Some(this));
+        match self.prog.funcs[get as usize].ret.and_then(|t| t.prim()) {
+            Some(p) => self.sets.one(boxed(p)),
+            None => s,
+        }
+    }
+
     /// The join of what `each` gives for every origin of the values of
     /// `s` (nothing for one that no value there can have: the types checked
     /// at compile time and by casts rule it out, as reading a field of a
@@ -337,7 +347,7 @@ impl<'p> Flow<'p> {
             return None;
         }
         let v = match named_getter(self.prog, k, name) {
-            Some(get) => self.call(f, get, vars, &[object], Some(this)),
+            Some(get) => self.got(f, get, vars, object, this),
             None => match named_field(self.prog, k, name)? {
                 (off, elem) if elem.is_ref() => self.read(Cell::Field(k, off), f),
                 (_, elem) => self.sets.one(boxed(elem.prim().expect("a primitive"))),
@@ -590,7 +600,7 @@ impl<'p> Flow<'p> {
                         return Some(c.read(Cell::Absent(k, name), f));
                     }
                     if let Some(get) = named_getter(prog, k, name) {
-                        return Some(c.call(f, get, vars, &[*object], Some(this)));
+                        return Some(c.got(f, get, vars, *object, this));
                     }
                     let (off, elem) = named_field(prog, k, name)?;
                     Some(match elem {

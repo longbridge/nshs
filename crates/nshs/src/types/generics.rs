@@ -198,13 +198,19 @@ impl Checker<'_> {
         {
             return true;
         }
+        // (`T extends Record<string, any>`: any object, also one of an
+        // interface or a class, as in TypeScript.)
+        if bound.dict_value() == Some(Ty::Any) && self.is_non_primitive(t) {
+            return true;
+        }
         // An object for a dictionary: each of its properties (`{ a: [string] }`
         // for `Record<string, unknown[]>`).
         if let (Some(value), None) = (bound.dict_value(), t.dict_value()) {
             if t.is_structural() {
                 if let Some(fields) = self.fields_of(t) {
-                    return (fields.into_iter())
-                        .all(|(_, f)| f == value || self.satisfies(f, value));
+                    return (fields.into_iter()).all(|(_, f)| {
+                        f == value || value.is_dynamic() || self.satisfies(f, value)
+                    });
                 }
             }
         }
@@ -928,7 +934,15 @@ impl Checker<'_> {
                             _ => None,
                         }
                     }
+                    // (`(keyof T)[]`: keys.)
                     let mut keyof_unbound = false;
+                    if let (
+                        Some(ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _)),
+                        ast::ExprKind::Array(_),
+                    ) = (param_te, &a.kind)
+                    {
+                        keyof_unbound = matches!(**e, ast::TypeExpr::KeyOf(..));
+                    }
                     let literal_array = match (param_of(param_te), &a.kind) {
                         (Some((id, elem_param)), ast::ExprKind::Array(_)) => sig
                             .type_params
@@ -979,6 +993,7 @@ impl Checker<'_> {
                         (Some(ast::TypeExpr::Union(members, _)), ast::ExprKind::Str(_)) => members
                             .iter()
                             .any(|m| matches!(m, ast::TypeExpr::Literal(..))),
+                        (Some(ast::TypeExpr::KeyOf(..)), ast::ExprKind::Str(_)) => true,
                         (Some(ast::TypeExpr::Named(id)), ast::ExprKind::Str(_)) => {
                             literal_bound.is_none()
                                 && (sig.type_params.iter())
@@ -2563,7 +2578,14 @@ impl Checker<'_> {
                         .map(|q| q.name.name.clone())
                         .zip(tys.iter().copied())
                         .collect();
-                    tys.push(self.uninferred(&env, p));
+                    // (`new Map()` is a `Map<any, any>`, as in TypeScript.)
+                    let untyped = ["Map", "Set", "WeakMap"]
+                        .iter()
+                        .any(|n| self.prelude_get(n) == Some(Binding::Class(template)));
+                    tys.push(match untyped && p.constraint.is_none() {
+                        true => Ty::Any,
+                        false => self.uninferred(&env, p),
+                    });
                 }
             }
         }

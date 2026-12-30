@@ -455,20 +455,63 @@ namespace Object {
     return o;
   }
 
-  /** Returns `o`; objects are not frozen (see the differences document). */
+  /** Returns `o`, noted as frozen: writes to it do not fail (see the
+   * differences document). */
   export function freeze<O>(o: O): O {
-    return o;
+    return __fix(o, 3);
   }
 
-  /** Returns `o`; objects are not sealed. */
+  /** Returns `o`, noted as sealed. */
   export function seal<O>(o: O): O {
-    return o;
+    return __fix(o, 2);
   }
 
-  /** Returns `o`; objects stay extensible. */
+  /** Returns `o`, noted as one that gets no more properties. */
   export function preventExtensions<O>(o: O): O {
-    return o;
+    return __fix(o, 1);
   }
+
+  /** Whether the properties of `o` are not to change. */
+  export function isFrozen(o: unknown): boolean {
+    return __isFixed(o, 3);
+  }
+
+  /** Whether `o` is to keep the properties it has. */
+  export function isSealed(o: unknown): boolean {
+    return __isFixed(o, 2);
+  }
+
+  /** Whether `o` can get properties. */
+  export function isExtensible(o: unknown): boolean {
+    return !__isFixed(o, 1);
+  }
+
+  /** Whether `o` is an object or a function (`o instanceof Object`). */
+  export function __isObject(o: unknown): boolean {
+    return (typeof o === "object" && o !== null) || typeof o === "function";
+  }
+}
+
+/** The objects given to `Object.preventExtensions` (1), `seal` (2) and
+ * `freeze` (3). */
+let __fixed: WeakMap<any, i32> | undefined = undefined;
+
+function __fix<O>(o: O, level: i32): O {
+  if (Object.__isObject(o)) {
+    const all = (__fixed ??= new WeakMap<any, i32>());
+    if (level > (all.get(o) ?? 0)) {
+      all.set(o, level);
+    }
+  }
+  return o;
+}
+
+function __isFixed(o: unknown, level: i32): boolean {
+  if (!Object.__isObject(o)) {
+    return true;
+  }
+  const has = __fixed?.get(o) ?? 0;
+  return has >= level || (has > 0 && Object.keys(o as any).length === 0);
 }
 
 /** `Object.setPrototypeOf(this, C.prototype)` in the constructor of `C`:
@@ -477,4 +520,15 @@ function __keepsPrototype(same: boolean): void {
   if (!same) {
     throw new TypeError("the prototype of an object cannot change: use `new.target.prototype`");
   }
+}
+
+/** `rest` of `const { a, b, ...rest } = o`, with `taken` the names before. */
+function __anyRest(o: any, taken: string[]): any {
+  const rest: Record<string, any> = {};
+  for (const key of Object.keys(o)) {
+    if (!taken.includes(key)) {
+      rest[key] = o[key];
+    }
+  }
+  return rest;
 }

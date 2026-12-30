@@ -410,6 +410,7 @@ impl Checker<'_> {
             _ => class,
         });
         let mut found = None;
+        let mut untyped = false;
         while let Some(c) = cur {
             if self.classes[c].item != usize::MAX {
                 let decl = self.class_decl(c);
@@ -418,6 +419,7 @@ impl Checker<'_> {
                     .iter()
                     .find(|f| f.is_static && f.name.name == name)
                 {
+                    untyped = f.init.is_none() && f.ty.is_none();
                     if let Some(init) = &f.init {
                         found = Some((c, init.clone(), f.readonly));
                         break;
@@ -427,6 +429,9 @@ impl Checker<'_> {
             cur = self.classes[c].parent;
         }
         let Some((owner, init, readonly)) = found else {
+            if untyped {
+                return Ty::Any;
+            }
             return Ty::Error;
         };
         if !self.typeof_pending.insert(global) {

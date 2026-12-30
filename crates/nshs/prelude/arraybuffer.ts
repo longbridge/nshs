@@ -559,6 +559,7 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
 
   /** `[index, value]` pairs. */
   *entries(): Generator<[number, E]> {
+    ("lasting");
     for (let i: i32 = 0; i < this.__len; i++) {
       yield [i, this.__get(i)];
     }
@@ -566,6 +567,7 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
 
   /** The indices. */
   *keys(): Generator<number> {
+    ("lasting");
     for (let i: i32 = 0; i < this.__len; i++) {
       yield i;
     }
@@ -573,6 +575,7 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
 
   /** The elements. */
   *values(): Generator<E> {
+    ("lasting");
     for (let i: i32 = 0; i < this.__len; i++) {
       yield this.__get(i);
     }

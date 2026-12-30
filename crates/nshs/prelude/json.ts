@@ -305,3 +305,13 @@ class JSON {
     return text;
   }
 }
+
+/** `JSON.stringify` as a value. */
+function __stringifyValue(value: any, replacer?: any, space?: any): string {
+  return JSON.stringify(value, replacer, space);
+}
+
+/** `JSON.parse` as a value. */
+function __parseValue(text: string, reviver?: any): any {
+  return JSON.parse(text, reviver);
+}

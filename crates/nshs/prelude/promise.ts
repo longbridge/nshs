@@ -289,7 +289,7 @@ class Promise<T> extends __AnyPromise {
    * ```
    */
   constructor(
-    executor?: (resolve: (value: T | Promise<T>) => void, reject: (reason: Error) => void) => void,
+    executor?: (resolve: (value: T | Promise<T>) => void, reject: (reason?: any) => void) => void,
   ) {
     super();
     if (executor !== undefined) {
@@ -297,12 +297,12 @@ class Promise<T> extends __AnyPromise {
     }
   }
   private runExecutor(
-    executor: (resolve: (value: T | Promise<T>) => void, reject: (reason: Error) => void) => void,
+    executor: (resolve: (value: T | Promise<T>) => void, reject: (reason?: any) => void) => void,
   ): void {
     try {
       executor(
         (v: T | Promise<T>): void => this.settleWith(v),
-        (e: Error): void => this.failWith(e),
+        (e?: any): void => this.failWith(__thrown(e)),
       );
     } catch (e) {
       this.failWith(e);
@@ -414,7 +414,7 @@ class Promise<T> extends __AnyPromise {
           if (g === undefined) {
             p.fail(this.reason!);
           } else {
-            p.follow(g(this.reason!));
+            p.follow(g(__caught(this.reason!)));
           }
           return;
         }
@@ -487,7 +487,7 @@ class Promise<T> extends __AnyPromise {
         return;
       }
       try {
-        p.follow(f(this.reason!));
+        p.follow(f(__caught(this.reason!)));
       } catch (e) {
         p.fail(e);
       }
@@ -592,9 +592,9 @@ class Promise<T> extends __AnyPromise {
    * console.log(msg); // "invalid token"
    * ```
    */
-  static reject<T>(reason: Error): Promise<T> {
+  static reject<T = never>(reason?: any): Promise<T> {
     const p = new Promise<T>();
-    p.fail(reason);
+    p.fail(__thrown(reason));
     return p;
   }
   /**
@@ -616,7 +616,7 @@ class Promise<T> extends __AnyPromise {
     return {
       promise: p,
       resolve: (value: T | Promise<T>): void => p.settleWith(value),
-      reject: (reason: Error): void => p.failWith(reason),
+      reject: (reason?: any): void => p.failWith(__thrown(reason)),
     };
   }
   /** Fulfills with `null` when this promise fulfills; rejects like it (tuple combinators). */
@@ -749,9 +749,9 @@ class Promise<T> extends __AnyPromise {
     const errors: (Error | undefined)[] = [];
     let left = values.length;
     const done = (): void => {
-      const all: Error[] = [];
+      const all: any[] = [];
       for (const e of errors) {
-        all.push(e!);
+        all.push(__caught(e!));
       }
       out.fail(new AggregateError(all, "All promises were rejected"));
     };
@@ -864,7 +864,7 @@ class Promise<T> extends __AnyPromise {
           if (g === undefined) {
             p.fail(from.settledReason()!);
           } else {
-            p.follow(g(from.settledReason()!));
+            p.follow(g(__caught(from.settledReason()!)));
           }
           return;
         }
@@ -887,7 +887,7 @@ class Promise<T> extends __AnyPromise {
           p.fulfill(from.settledValue() as T);
           return;
         }
-        p.follow(f(from.settledReason()!));
+        p.follow(f(__caught(from.settledReason()!)));
       } catch (e) {
         p.fail(e);
       }
@@ -1009,7 +1009,7 @@ class Promise<T> extends __AnyPromise {
     if (v instanceof Promise) {
       const a = Promise.anyPromise(v);
       if (a.settledState() === 2) {
-        const rej: PromiseRejectedResult = { status: "rejected", reason: a.settledReason()! };
+        const rej: PromiseRejectedResult = { status: "rejected", reason: __caught(a.settledReason()!) };
         return rej;
       }
     }
@@ -1091,5 +1091,5 @@ interface PromiseWithResolvers<T> {
   /** Fulfills `promise` with `value` (no effect once settled). */
   resolve: (value: T | Promise<T>) => void;
   /** Rejects `promise` with `reason` (no effect once settled). */
-  reject: (reason: Error) => void;
+  reject: (reason?: any) => void;
 }

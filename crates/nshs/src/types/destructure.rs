@@ -100,6 +100,41 @@ fn stmt(kind: ast::StmtKind, span: Span) -> ast::Stmt {
     ast::Stmt { kind, span }
 }
 
+/// Whether nothing in the function assigns variable `name`.
+fn unassigned(ctx: &FnCtx, name: &str) -> bool {
+    let assigned = ctx.assigned_names.as_ref();
+    assigned.is_some_and(|a| !a.contains(name)) && !ctx.closure_assigned.contains(name)
+}
+
+/// Whether `object`, which may be `null` or `undefined` when `nullable`, has
+/// property `name`.
+fn has_property(object: &ast::Expr, name: &str, nullable: bool, span: Span) -> ast::Expr {
+    let has = e(
+        ast::ExprKind::Binary {
+            op: ast::BinaryOp::In,
+            lhs: Box::new(e(ast::ExprKind::Str(name.to_string()), span)),
+            rhs: Box::new(object.clone()),
+        },
+        span,
+    );
+    if !nullable {
+        return has;
+    }
+    let there = ast::ExprKind::Binary {
+        op: ast::BinaryOp::LooseNe,
+        lhs: Box::new(object.clone()),
+        rhs: Box::new(e(ast::ExprKind::Null, span)),
+    };
+    e(
+        ast::ExprKind::Logical {
+            op: ast::LogicalOp::And,
+            lhs: Box::new(e(there, span)),
+            rhs: Box::new(has),
+        },
+        span,
+    )
+}
+
 /// The properties of an object literal.
 type Properties = Vec<(ast::Ident, ast::Expr)>;
 
@@ -117,6 +152,11 @@ impl Checker<'_> {
         // name of the class.)
         if ty.is_none() && self.prototype_class(ctx, value).is_some() {
             return (value.clone(), Ty::AnyObject);
+        }
+        // (A variable nothing assigns: what its properties turn out to be
+        // says what it is.)
+        if let (None, Some(t)) = (ty, self.constant_union(ctx, value)) {
+            return (value.clone(), t);
         }
         self.temps += 1;
         let name = format!("#tmp{}", self.temps);
@@ -136,6 +176,22 @@ impl Checker<'_> {
             _ => Ty::Error,
         };
         (name_expr(&name, span), ty)
+    }
+
+    /// The type of `e` when it is a local variable of a union type that
+    /// nothing assigns.
+    fn constant_union(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<Ty> {
+        let ast::ExprKind::Ident(name) = &e.kind else {
+            return None;
+        };
+        let Binding::Local { mutable, .. } = self.lookup(ctx, &name.name)? else {
+            return None;
+        };
+        if mutable && !unassigned(ctx, &name.name) {
+            return None;
+        }
+        let (_, ty) = self.path_of(ctx, e)?;
+        (ty.is_union() && !ty.is_dynamic()).then_some(ty)
     }
 
     /// The tuple of the unions of the elements of a union of tuples of
@@ -449,7 +505,11 @@ impl Checker<'_> {
                     // A copy of the remaining elements.
                     self.temps += 1;
                     let name = format!("#rest{}", self.temps);
-                    let local = ctx.add_local(&name, src_ty);
+                    let rest_ty = match src_ty.kind_ref() {
+                        hir::TyKind::ReadonlyArray(elem) => Ty::array(*elem),
+                        _ => src_ty,
+                    };
+                    let local = ctx.add_local(&name, rest_ty);
                     ctx.scopes.last_mut().expect("scope").insert(
                         name.clone(),
                         Binding::Local {
@@ -461,7 +521,7 @@ impl Checker<'_> {
                         local,
                         init: hir::Expr {
                             kind: ExprKind::ArrayLit(Vec::new()),
-                            ty: src_ty,
+                            ty: rest_ty,
                             span,
                         },
                     });
@@ -532,6 +592,22 @@ impl Checker<'_> {
                     self.note_parts(ctx, src, src_ty, vars);
                 }
                 if let Some(rest) = rest {
+                    if src_ty == Ty::Any {
+                        let taken = (props.iter())
+                            .map(|(k, _)| e(ast::ExprKind::Str(k.name.clone()), span))
+                            .collect();
+                        let callee = ast::Ident::prelude("__anyRest", span);
+                        let value = ast::ExprKind::Call {
+                            callee: Box::new(e(ast::ExprKind::Ident(callee), span)),
+                            type_args: Vec::new(),
+                            args: vec![src.clone(), e(ast::ExprKind::Array(taken), span)],
+                            optional: false,
+                        };
+                        let value = self.check_expr(ctx, &e(value, span), None);
+                        let tmp = self.bind_temp(ctx, value, out);
+                        self.destructure_part(ctx, mode, rest, &tmp, out);
+                        return;
+                    }
                     if let Some(val_ty) = src_ty.dict_value() {
                         // `const { a, ...rest } = dict`: copy all remaining
                         // keys into a fresh dictionary.
@@ -740,12 +816,8 @@ impl Checker<'_> {
                 continue;
             };
             // (A parameter's.)
-            let unassigned = || {
-                let assigned = ctx.assigned_names.as_ref();
-                assigned.is_some_and(|a| !a.contains(&name.name))
-                    && !ctx.closure_assigned.contains(&name.name)
-            };
-            if el.default.is_some() || kind != ast::LetKind::Const && !unassigned() {
+            let constant = kind == ast::LetKind::Const || unassigned(ctx, &name.name);
+            if el.default.is_some() || !constant {
                 continue;
             }
             if let Some((var, _)) = self.path_of(ctx, target) {
@@ -1903,34 +1975,7 @@ impl Checker<'_> {
                     );
                     e(ast::ExprKind::Chain(Box::new(link)), sp)
                 } else {
-                    let has = e(
-                        ast::ExprKind::Binary {
-                            op: ast::BinaryOp::In,
-                            lhs: Box::new(e(ast::ExprKind::Str(f.clone()), sp)),
-                            rhs: Box::new(src.clone()),
-                        },
-                        sp,
-                    );
-                    let cond = if nullable {
-                        let not_null = e(
-                            ast::ExprKind::Binary {
-                                op: ast::BinaryOp::LooseNe,
-                                lhs: Box::new(src.clone()),
-                                rhs: Box::new(e(ast::ExprKind::Null, sp)),
-                            },
-                            sp,
-                        );
-                        e(
-                            ast::ExprKind::Logical {
-                                op: ast::LogicalOp::And,
-                                lhs: Box::new(not_null),
-                                rhs: Box::new(has),
-                            },
-                            sp,
-                        )
-                    } else {
-                        has
-                    };
+                    let cond = has_property(&src, &f, nullable, sp);
                     e(
                         ast::ExprKind::Cond {
                             cond: Box::new(cond),
@@ -1942,8 +1987,8 @@ impl Checker<'_> {
                 };
                 // A property the value may lack (optional, or missing in
                 // some member) keeps an earlier value of that name when it
-                // reads `undefined` (object types do not record whether an
-                // optional property is present).
+                // reads `undefined`, unless it has it (`{ ...defaults,
+                // ...options }`).
                 let maybe = optional || !everywhere || nullable;
                 let prior = plain.iter().position(|(k, _)| k.name == f);
                 let read = match prior {
@@ -1957,7 +2002,9 @@ impl Checker<'_> {
                         let has_null = per
                             .iter()
                             .any(|fs| fs.iter().any(|(n, t)| *n == f && t.has_member(Ty::Null)));
-                        let merged = if has_null {
+                        let given = optional
+                            && !matches!(p.kind, ast::ExprKind::Ident(ref n) if n.name == "undefined");
+                        let merged = if has_null || given {
                             // (`null` is a value: only `undefined` keeps
                             // the earlier one.)
                             let defined = e(
@@ -1968,10 +2015,30 @@ impl Checker<'_> {
                                 },
                                 sp,
                             );
+                            let defined = match given {
+                                true => e(
+                                    ast::ExprKind::Logical {
+                                        op: ast::LogicalOp::Or,
+                                        lhs: Box::new(defined),
+                                        rhs: Box::new(has_property(&src, &f, nullable, sp)),
+                                    },
+                                    sp,
+                                ),
+                                false => defined,
+                            };
+                            // (Where the type has no `undefined`, it is there
+                            // all the same, as in TypeScript.)
+                            let valued = (per.iter().flatten())
+                                .any(|(n, t)| *n == f && t.non_null() != Ty::Never);
+                            let untyped = valued && !self.expected_optional(expected, &f);
+                            let then = match given && untyped {
+                                true => e(ast::ExprKind::NonNull(Box::new(read)), sp),
+                                false => read,
+                            };
                             e(
                                 ast::ExprKind::Cond {
                                     cond: Box::new(defined),
-                                    then: Box::new(read),
+                                    then: Box::new(then),
                                     else_: Box::new(p),
                                 },
                                 sp,
@@ -2006,6 +2073,17 @@ impl Checker<'_> {
             d.skip.dedup();
         }
         Some((plain, order.names()))
+    }
+}
+
+impl Checker<'_> {
+    /// Whether the property `name` of an object of type `t` may be
+    /// `undefined`.
+    fn expected_optional(&mut self, t: Option<Ty>, name: &str) -> bool {
+        let of = |m: Ty| self.fields_of(m).into_iter().flatten();
+        let members = t.map(|t| t.members()).unwrap_or_default();
+        let mut fields = members.into_iter().flat_map(of);
+        fields.any(|f| f.0 == name && f.1.has_member(Ty::Undefined))
     }
 }
 

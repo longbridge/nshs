@@ -1,6 +1,8 @@
-//! `var` variables used before their declaration, or declared again at the
-//! top level of a module: as in JavaScript, they are declared (`undefined`)
-//! where their function starts, and their declarations assign them.
+//! `var` variables used before their declaration, declared again at the top
+//! level of a module, or declared in a loop and used by a function made
+//! there: as in JavaScript, they are declared (`undefined`) where their
+//! function starts, and their declarations assign them. (A loop's others are
+//! as good as `let`: no one sees that each round has its own.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,23 +45,27 @@ impl Vars {
                 .collect();
             // (Not a parameter declared again, a loop's variable or one of a
             // pattern.)
-            let bodies: Vec<_> = places.iter().map(|p| found.vars.get(&p.start)).collect();
+            let bodies: Vec<_> = places
+                .iter()
+                .map(|p| found.vars.get(&p.start).map(|v| v.body))
+                .collect();
             let Some(first) = places.iter().min_by_key(|p| p.start) else {
                 continue;
             };
-            let Some(Some(&body)) = bodies.first() else {
+            let Some(&Some(body)) = bodies.first() else {
                 continue;
             };
-            if bodies.iter().any(|b| *b != Some(&body)) {
+            if bodies.iter().any(|b| *b != Some(body)) {
                 continue;
             }
+            let looped = places.iter().any(|p| found.vars[&p.start].looped);
             let mut uses = scoping.get_resolved_references(symbol);
             let early = uses.any(|r| {
                 !r.is_type()
                     && names
                         .at
                         .get(&r.node_id())
-                        .is_some_and(|&at| at < first.start)
+                        .is_some_and(|u| u.at < first.start || (looped && u.body != body))
             });
             if early || (body.is_none() && places.iter().any(|p| p != first)) {
                 let name = scoping.symbol_name(symbol).to_owned();
@@ -80,32 +86,67 @@ impl Vars {
 /// `for ... in`, and exported ones.
 #[derive(Default)]
 struct Found {
-    vars: HashMap<u32, Option<u32>>,
+    vars: HashMap<u32, Var>,
     body: Option<u32>,
+    /// Whether what is visited is in a loop of its function.
+    looped: bool,
+}
+
+/// A name declared with `var`.
+#[derive(Clone, Copy)]
+struct Var {
+    /// The body of its function.
+    body: Option<u32>,
+    looped: bool,
+}
+
+/// Visits what may run again, or is declared for what does.
+macro_rules! visit_loops {
+    ($($visit:ident: $walk:ident($node:ident),)*) => {
+        $(fn $visit(&mut self, s: &o::$node<'a>) {
+            let outer = std::mem::replace(&mut self.looped, true);
+            walk::$walk(self, s);
+            self.looped = outer;
+        })*
+    };
 }
 
 impl<'a> Visit<'a> for Found {
     fn visit_function(&mut self, f: &o::Function<'a>, flags: ScopeFlags) {
         let body = f.body.as_ref().map(|b| b.span.start);
-        let outer = std::mem::replace(&mut self.body, body);
+        let outer = (self.body, self.looped);
+        (self.body, self.looped) = (body, false);
         walk::walk_function(self, f, flags);
-        self.body = outer;
+        (self.body, self.looped) = outer;
+    }
+
+    visit_loops! {
+        visit_for_statement: walk_for_statement(ForStatement),
+        visit_for_in_statement: walk_for_in_statement(ForInStatement),
+        visit_for_of_statement: walk_for_of_statement(ForOfStatement),
+        visit_while_statement: walk_while_statement(WhileStatement),
+        visit_do_while_statement: walk_do_while_statement(DoWhileStatement),
     }
 
     fn visit_arrow_function_expression(&mut self, f: &o::ArrowFunctionExpression<'a>) {
         let o::ArrowFunctionBody::FunctionBody(b) = &f.body else {
             return walk::walk_arrow_function_expression(self, f);
         };
-        let outer = self.body.replace(b.span.start);
+        let outer = (self.body, self.looped);
+        (self.body, self.looped) = (Some(b.span.start), false);
         walk::walk_arrow_function_expression(self, f);
-        self.body = outer;
+        (self.body, self.looped) = outer;
     }
 
     fn visit_variable_declaration(&mut self, d: &o::VariableDeclaration<'a>) {
         if d.kind == o::VariableDeclarationKind::Var && !d.declare {
             for v in &d.declarations {
                 if let o::BindingPattern::BindingIdentifier(id) = &v.id {
-                    self.vars.insert(id.span.start, self.body);
+                    let var = Var {
+                        body: self.body,
+                        looped: self.looped,
+                    };
+                    self.vars.insert(id.span.start, var);
                 }
             }
         }
@@ -135,12 +176,41 @@ impl<'a> Visit<'a> for Found {
 /// Where each identifier is.
 #[derive(Default)]
 struct Names {
-    at: HashMap<oxc_syntax::node::NodeId, u32>,
+    at: HashMap<oxc_syntax::node::NodeId, Use>,
+    /// The function visited: its body, or the place of one without
+    /// (`() => x`).
+    body: Option<u32>,
+}
+
+struct Use {
+    at: u32,
+    body: Option<u32>,
 }
 
 impl<'a> Visit<'a> for Names {
+    fn visit_function(&mut self, f: &o::Function<'a>, flags: ScopeFlags) {
+        let body = f.body.as_ref().map(|b| b.span.start);
+        let outer = std::mem::replace(&mut self.body, body);
+        walk::walk_function(self, f, flags);
+        self.body = outer;
+    }
+
+    fn visit_arrow_function_expression(&mut self, f: &o::ArrowFunctionExpression<'a>) {
+        let at = match &f.body {
+            o::ArrowFunctionBody::FunctionBody(b) => b.span.start,
+            _ => f.span.start,
+        };
+        let outer = self.body.replace(at);
+        walk::walk_arrow_function_expression(self, f);
+        self.body = outer;
+    }
+
     fn visit_identifier_reference(&mut self, id: &o::IdentifierReference<'a>) {
-        self.at.insert(id.node_id(), id.span.start);
+        let name = Use {
+            at: id.span.start,
+            body: self.body,
+        };
+        self.at.insert(id.node_id(), name);
     }
 }
 
