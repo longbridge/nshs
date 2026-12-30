@@ -23,7 +23,7 @@ A program goes through the crates in this order:
 | `ts-lite` | The embedding API and the pure TypeScript modules |
 | `tsl-native`, `tsl-abi`, `tsl-macros` | Modules written in Rust |
 | `tsl-std-*` | Standard library modules on Rust |
-| `tsl-cli`, `tsl-doc` | The `tsl` command, documentation output |
+| `tsl-cli`, `tsl-doc` | The `tsl` command, for developing and testing nshs (not released on its own); documentation output |
 | `nsh-jsx` | NSH's JSX compiler as a syntax transform |
 
 | Document | What |
@@ -48,7 +48,9 @@ These are long: search for the section you need instead of reading them whole.
 - A value the garbage collector must see is rooted across anything that can allocate. Test such code with
   `gc_stress`.
 - Dependencies go in `[workspace.dependencies]` when more than one crate uses them.
-- Comments, diagnostics and commit messages are in English. Each document stays in the language it is written in.
+- All descriptive text is in English: documents, comments, diagnostics, commit messages, issues and pull requests.
+  Other languages appear only as data, such as Unicode strings in tests. `design.md`, `ts-differences.md`,
+  `platforms.md` and `js-compat.md` are still in Chinese until they are translated: write what you add in English.
 
 ## Verification
 

@@ -1,6 +1,6 @@
 # nshs
 
-**The JavaScript runtime made for [Native Shell (NSH)](https://nsh.dev), with TypeScript as its language.**
+**The JavaScript runtime made for [NSH](https://nsh.dev), with TypeScript as its language.**
 
 nshs runs TypeScript directly. There is no step that turns it into JavaScript first, and no Node.js or `tsc` to
 install: it checks the types of a program, compiles it, and runs it as native code or in an interpreter.
@@ -118,18 +118,6 @@ always there. Modules follow the names of Node.js:
 
 The app that embeds nshs decides which of them a program gets. NSH apps use
 [NSH's own modules](https://nsh.dev/modules/standard-modules).
-
-## Command line
-
-The `tsl` command runs and checks programs without NSH:
-
-| Command | What it does |
-|---|---|
-| `tsl run app.ts` | Runs a program |
-| `tsl check app.ts` | Reports type errors, and what costs performance |
-| `tsl build app.ts` | Compiles a program to a `.tslc` file, which `tsl run` runs |
-| `tsl build --target js app.ts` | Outputs JavaScript |
-| `tsl doc src` | Makes a documentation site from the source |
 
 ## In a Rust app
 
