@@ -1265,6 +1265,8 @@ mod tests {
             fields,
             ptr_offsets: Vec::new(),
             field_names: Vec::new(),
+            internal: Vec::new(),
+            error: None,
             field_casts: Vec::new(),
             assigned: Vec::new(),
             methods: Vec::new(),

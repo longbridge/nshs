@@ -667,10 +667,12 @@ impl Checker<'_> {
                     outer: outer.to_vec(),
                     ns: ns.to_string(),
                 };
+                let outer_call = std::mem::replace(&mut self.of_overloads, overloads.len() > 1);
                 let inferred = match first {
                     Some(t) => self.infer_call_with_first(ctx, &ov_sig, t, type_args, args, span),
                     None => self.infer_call(ctx, &ov_sig, type_args, args, span),
                 };
+                self.of_overloads = outer_call;
                 let Some((ov_tys, checked)) = inferred else {
                     let found = self.diags.split_off(mark);
                     intersect_errors(&mut common, &found);

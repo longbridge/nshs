@@ -241,7 +241,10 @@ log("loaded");
         settled += u32::from(vm.poll_async(&mut cx).unwrap());
     }
     assert_eq!(settled, 2);
-    assert_eq!(*log.borrow(), ["loaded", "caught no file missing", "doubled 8"]);
+    assert_eq!(
+        *log.borrow(),
+        ["loaded", "caught no file missing", "doubled 8"]
+    );
     assert!(vm.next_timer().is_some());
     vm.run_timers(std::time::Instant::now() + std::time::Duration::from_secs(1))
         .unwrap();

@@ -57,7 +57,7 @@ impl Checker<'_> {
         }
         let it = self.key_literal_type(ctx, index);
         let (base, values) = it.literals()?;
-        if base != Ty::Str || values.len() < 2 {
+        if base != Ty::Str {
             return None;
         }
         let keys: Vec<String> = values
@@ -106,7 +106,7 @@ impl Checker<'_> {
         let ty = if key == Ty::Any {
             None
         } else {
-            let (_, keys) = key.literals().filter(|k| k.1.len() > 1)?;
+            let (_, keys) = key.literals()?;
             let fields = self.fields_of(of)?;
             let of_key = |k: &Lit| match k {
                 Lit::Str(s) => fields.iter().find(|f| f.0 == *s).map(|f| f.1),

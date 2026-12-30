@@ -45,10 +45,11 @@ pub(super) fn may_assign_local(e: &hir::Expr) -> bool {
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)
+        | ExprKind::Impossible(e)
         | ExprKind::TypeTest { expr: e, .. } => may_assign_local(e),
         ExprKind::ValueEq { lhs, rhs, .. } => may_assign_local(lhs) || may_assign_local(rhs),
         ExprKind::Deref { expr, .. } => may_assign_local(expr),
-        ExprKind::NonNull(_) | ExprKind::Seq { .. } => true,
+        ExprKind::NonNull(_) | ExprKind::Seq { .. } | ExprKind::IfOpen { .. } => true,
         ExprKind::CallClosure { .. } => true,
         ExprKind::Load(Place::Elem { array, index }) => {
             may_assign_local(array) || may_assign_local(index)

@@ -11,7 +11,7 @@ use nshs_syntax::ast;
 
 use super::{coerce::literal_texts, numeric_literal, wants_literal};
 use crate::{
-    hir_build::{error_expr, mk, seq},
+    hir_build::{error_expr, mk, possible, seq},
     narrow::nullish_literal,
     prelude::PreludeFn,
     Checker, FnCtx,
@@ -300,6 +300,10 @@ impl Checker<'_> {
     }
 
     pub(crate) fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
+        self.as_it_is(possible(e), &mut |c, e| c.truth_of(e))
+    }
+
+    fn truth_of(&mut self, e: hir::Expr) -> hir::Expr {
         match e.ty {
             Ty::Bool | Ty::Error => e,
             // (Unreachable code: see `coerce`.)
@@ -1038,6 +1042,11 @@ impl Checker<'_> {
             return mk(compare, Ty::Bool, span);
         }
         let x = self.check_expr(ctx, x, None);
+        self.as_it_is(x, &mut |c, x| c.typeof_is(x, tag, span))
+    }
+
+    /// `typeof x === tag`.
+    fn typeof_is(&mut self, x: hir::Expr, tag: &str, span: Span) -> hir::Expr {
         let constant = |x: hir::Expr, b: bool| {
             seq(
                 vec![hir::Stmt::Expr(x)],
@@ -1496,6 +1505,27 @@ impl Checker<'_> {
                 }
             }
         }
+        let (l, r) = (possible(l), possible(r));
+        if keep {
+            // (Compared as they are.)
+            return self.as_it_is(l, &mut |c, l| {
+                c.as_it_is(r.clone(), &mut |c, r| {
+                    c.binary_values(ctx, (op, loose), l.clone(), r, span)
+                })
+            });
+        }
+        self.binary_values(ctx, (op, loose), l, r, span)
+    }
+
+    /// `l op r`, of the operands as checked (`loose`: `==` and `!=`).
+    fn binary_values(
+        &mut self,
+        ctx: &mut FnCtx,
+        (op, loose): (ast::BinaryOp, bool),
+        l: hir::Expr,
+        r: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
         // Equality of two compile-time constant strings (also `typeof x ===
         // "number"` with `x` of a static type): decided now.
         if op.is_equality() {
@@ -1506,8 +1536,8 @@ impl Checker<'_> {
                 return seq_const(stmts, hir::Const::Bool(result), Ty::Bool, span);
             }
         }
-        // An operand of type `never` (unreachable code, e.g. a value
-        // narrowed away): any operator applies, as in TypeScript.
+        // An operand of type `never` (unreachable code, e.g. a call that
+        // does not return): any operator applies, as in TypeScript.
         if l.ty == Ty::Never || r.ty == Ty::Never {
             let (value, ty) = if op.is_comparison() || op.is_equality() {
                 (hir::Const::Bool(false), Ty::Bool)
@@ -1853,6 +1883,10 @@ impl Checker<'_> {
 
     /// `String(e)` in concatenation and template strings.
     pub(crate) fn stringify(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
+        self.as_it_is(possible(e), &mut |c, e| c.text_of(ctx, e))
+    }
+
+    fn text_of(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
         if self.is_bigint(e.ty) {
             let span = e.span;
             let undef = mk(

@@ -7,7 +7,7 @@ use nshs_syntax::ast;
 
 use super::is_internal_numeric;
 use crate::{
-    hir_build::{error_expr, mk, seq},
+    hir_build::{error_expr, mk, possible, seq},
     Checker, FnCtx,
 };
 
@@ -454,6 +454,20 @@ impl Checker<'_> {
         if e.ty == target || e.ty == Ty::Error || target == Ty::Error {
             return e;
         }
+        // (Where values of other types are taken too, the one that is there:
+        // `new Date(row.at)`, whose type may only be said to be `Date`.)
+        let several = || target.is_union() && target.non_null().is_union();
+        if target.is_dynamic() || several() && !has_structural(target) {
+            return self.as_it_is(e, &mut |c, e| c.convert(e, target));
+        }
+        self.convert(e, target)
+    }
+
+    /// [`Self::coerce`] for a value whose type says what it is.
+    fn convert(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
+        if e.ty == target {
+            return e;
+        }
         // `any` as `void` / `undefined` (assignable to everything, as in
         // TypeScript): the value dropped (`resolve(v)` of a
         // `Promise<void>`).
@@ -740,6 +754,19 @@ impl Checker<'_> {
         // placeholder of that type.
         // (Of a union, a placeholder of its first member: the result of a
         // call of ambient overloads, whose implementation returns `never`.)
+        if let (ExprKind::Impossible(_), true) = (&e.kind, target != Ty::Never) {
+            if target.is_dynamic() || self.castable(target) {
+                let span = e.span;
+                let value = self.coerce(possible(e), Ty::Any);
+                return match target.is_dynamic() {
+                    true => self.coerce(value, target),
+                    false => {
+                        let value = self.narrow_checked(value, target);
+                        hir::Expr { span, ..value }
+                    }
+                };
+            }
+        }
         if e.ty == Ty::Never {
             if target.is_dynamic() || target == Ty::Void || target == Ty::Never {
                 return e;

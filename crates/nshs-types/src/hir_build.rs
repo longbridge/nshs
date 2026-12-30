@@ -3,6 +3,15 @@
 use nshs_diagnostics::Span;
 use nshs_hir::{self as hir, Const, ExprKind, Ty};
 
+/// `e`, or the `any` value where one of type `never` is (see
+/// [`ExprKind::Impossible`]).
+pub(crate) fn possible(e: hir::Expr) -> hir::Expr {
+    match e.kind {
+        ExprKind::Impossible(x) => *x,
+        _ => e,
+    }
+}
+
 pub(crate) fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
 }

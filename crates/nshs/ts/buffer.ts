@@ -44,7 +44,11 @@ export const kStringMaxLength: number = constants.MAX_STRING_LENGTH;
  * ```
  */
 export function atob(data: string): string {
-  return _core.atob(data);
+  const text = _core.atob(String(data));
+  if (text === null) {
+    throw new DOMException("The string to be decoded is not correctly encoded", "InvalidCharacterError");
+  }
+  return text;
 }
 
 /**
@@ -64,7 +68,9 @@ export function atob(data: string): string {
  * ```
  */
 export function btoa(data: string): string {
-  return _core.btoa(data);
+  const text = _core.btoa(String(data));
+  if (text === null) throw new DOMException("String contains an invalid character", "InvalidCharacterError");
+  return text;
 }
 
 function clampIndex(idx: number, len: number): number {
@@ -101,13 +107,63 @@ export function _bytesOf(source: string | ArrayBuffer | ArrayBufferView, encodin
   return start === 0 && end === all.length ? all : all.slice(start, end);
 }
 
-function checkRange(offset: number, size: number, len: number): void {
-  const o = Math.trunc(offset);
-  if (o < 0 || o + size > len) {
-    throw new RangeError(
-      `Attempt to access memory outside buffer bounds (offset=${o}, size=${size}, length=${len})`
-    );
+/** The place of `size` bytes at `offset` in `buf`'s, to read them. */
+function readAt(buf: Buffer, offset: number | undefined, size: number): i32 {
+  const at = offset === undefined ? 0 : Math.trunc(offset);
+  if (at < 0 || at + size > buf.__len) {
+    throw new RangeError('The value of "offset" is out of range');
   }
+  return buf.__offset + i32(at);
+}
+
+/** The place of `size` bytes at `offset` in `buf`'s, to write them. */
+function writeAt(buf: Buffer, offset: number | undefined, size: number): i32 {
+  const at = offset === undefined ? 0 : Math.trunc(offset);
+  if (at < 0 || at + size > buf.__len) {
+    throw new RangeError("The specified offset is out of range");
+  }
+  return buf.__offset + i32(at);
+}
+
+/** `value` as an integer from `min` to `max`. */
+function integer(value: number, min: number, max: number): number {
+  const n = Math.trunc(value);
+  if (n < min || n > max) throw new RangeError("Value out of range");
+  return n !== n ? 0 : n;
+}
+
+/** The size of a new buffer, for the function `name`. */
+function sizeOf(size: number, name: string): number {
+  const n = Math.trunc(size);
+  if (n < 0) {
+    throw _rangeError(`The value of "size" is out of range. Received ${size}`, "ERR_OUT_OF_RANGE");
+  }
+  const limit = _core.maxBytes();
+  if (n > limit) {
+    throw _rangeError(`${name}: the size ${size} is over the VM's ${limit}-byte limit`, "ERR_OUT_OF_RANGE");
+  }
+  return n !== n ? 0 : n;
+}
+
+/** Writes `bytes` over and over until `buf` is full; none leave it as it is. */
+function repeat(buf: Buffer, bytes: u8[]): void {
+  const n = bytes.length;
+  if (n === 0) return;
+  let from: i32 = 0;
+  for (let i: i32 = 0; i < buf.__len; i++) {
+    buf.__bytes[buf.__offset + i] = bytes[from];
+    from++;
+    if (from === n) from = 0;
+  }
+}
+
+/** The bytes of `source`, not a copy: at `offset` of `bytes`. */
+function bytesOf(source: ArrayBuffer | ArrayBufferView): { bytes: u8[]; offset: i32; length: i32 } {
+  if (source instanceof ArrayBuffer) {
+    const bytes = source.__bytes;
+    return { bytes, offset: 0, length: bytes.length };
+  }
+  return { bytes: source.__bytes, offset: source.__offset, length: i32(source.byteLength) };
 }
 
 /** A `RangeError` with Node.js' `code` (internal, shared with `crypto`). */
@@ -218,36 +274,42 @@ export class Buffer extends Uint8Array {
    * Buffer.from([0x41, 0x42, 0x43]).toString();   // "ABC"
    * ```
    */
-  static from(
-    value: string | Uint8Array | ArrayBuffer | readonly number[] | u8[],
-    encodingOrOffset?: string | number,
-    length?: number
-  ): Buffer {
+  static from(value: unknown, encodingOrOffset?: string | number, length?: number): Buffer {
+    const encoding = typeof encodingOrOffset === "string" ? encodingOrOffset : "utf8";
     if (typeof value === "string") {
-      const enc = typeof encodingOrOffset === "string" ? encodingOrOffset : "utf8";
-      return new Buffer(_core.strToBytes(value, enc));
+      return new Buffer(_core.strToBytes(value, encoding));
     }
-    if (value instanceof ArrayBuffer) {
-      // A view of the same memory.
-      const off = typeof encodingOrOffset === "number" ? encodingOrOffset : 0;
-      const rest = value.byteLength - off;
-      if (rest < 0) throw _rangeError('"offset" is outside of buffer bounds', "ERR_BUFFER_OUT_OF_BOUNDS");
-      if (length !== undefined && length > rest) {
-        throw _rangeError('"length" is outside of buffer bounds', "ERR_BUFFER_OUT_OF_BOUNDS");
-      }
-      return new Buffer(value, off, length);
-    }
-    if (value instanceof Uint8Array) {
+    if (value instanceof Buffer) {
       return new Buffer(viewBytes(value));
     }
-    const out: u8[] = [];
-    const len = lengthOf(value);
-    const n = typeof len === "number" ? len : 0;
-    for (let i = 0; i < n; i++) {
-      const item = getField(value, i);
-      out.push(u8(Math.trunc(typeof item === "number" ? item : 0) & 0xff));
+    const from = typeof encodingOrOffset === "number" ? Math.trunc(encodingOrOffset) : 0;
+    if (from < 0 || (length !== undefined && length < 0)) {
+      throw _rangeError('"offset" is outside of buffer bounds', "ERR_BUFFER_OUT_OF_BOUNDS");
     }
-    return new Buffer(out);
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      // A view of the same memory, of what there is of the range.
+      const buffer = value instanceof ArrayBuffer ? value : value.buffer;
+      const { offset, length: all } = bytesOf(value);
+      const start = Math.min(from, all);
+      const count = length === undefined ? all - start : Math.min(Math.trunc(length), all - start);
+      return new Buffer(buffer, offset + start, count);
+    }
+    if (Array.isArray(value)) {
+      const all = lengthOf(value) as number;
+      const start = Math.min(from, all);
+      const end = length === undefined ? all : Math.min(start + Math.trunc(length), all);
+      const out: u8[] = [];
+      for (let i = start; i < end; i++) {
+        const item = getField(value, i);
+        const byte = typeof item === "number" ? Math.trunc(item) : NaN;
+        if (!(byte >= 0 && byte <= 255)) {
+          throw new TypeError(`The element ${String(item)} at ${i} is not a byte`);
+        }
+        out.push(u8(byte));
+      }
+      return new Buffer(out);
+    }
+    return new Buffer(_core.strToBytes(String(value), encoding));
   }
 
   /**
@@ -273,23 +335,16 @@ export class Buffer extends Uint8Array {
    */
   static alloc(
     size: number,
-    fill?: string | Uint8Array | number,
+    fill?: string | ArrayBuffer | ArrayBufferView | number,
     encoding?: string
   ): Buffer {
-    const n = Math.trunc(size);
-    if (n < 0) {
-      throw _rangeError(
-        `The value of "size" is out of range. Received ${size}`,
-        "ERR_OUT_OF_RANGE"
-      );
-    }
-    const bytes: u8[] = [];
-    for (let i = 0; i < n; i++) {
-      bytes.push(u8(0));
-    }
-    const buf = new Buffer(bytes);
-    if (fill !== undefined && n > 0) {
-      buf.fill(fill, 0, n, encoding);
+    const buf = new Buffer(new ArrayBuffer(sizeOf(size, "Buffer.alloc")));
+    if (typeof fill === "string") {
+      repeat(buf, _core.strToBytes(fill, encoding ?? "utf8"));
+    } else if (typeof fill === "number") {
+      if (fill !== 0 && Number.isInteger(fill)) buf.fill(fill);
+    } else if (fill !== undefined && fill !== null) {
+      repeat(buf, _bytesOf(fill));
     }
     return buf;
   }
@@ -313,7 +368,7 @@ export class Buffer extends Uint8Array {
    * ```
    */
   static allocUnsafe(size: number): Buffer {
-    return Buffer.alloc(size);
+    return new Buffer(new ArrayBuffer(sizeOf(size, "Buffer.allocUnsafe")));
   }
 
   /**
@@ -324,7 +379,7 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If `size` is negative.
    */
   static allocUnsafeSlow(size: number): Buffer {
-    return Buffer.alloc(size);
+    return new Buffer(new ArrayBuffer(sizeOf(size, "Buffer.allocUnsafeSlow")));
   }
 
   /**
@@ -346,15 +401,14 @@ export class Buffer extends Uint8Array {
    * Buffer.byteLength("aGVsbG8=", "base64"); // 5
    * ```
    */
-  static byteLength(value: string | Uint8Array | ArrayBuffer, encoding?: string): number {
-    if (value instanceof Uint8Array) {
-      return value.byteLength;
-    }
-    if (value instanceof ArrayBuffer) {
-      return value.byteLength;
-    }
-    const enc = encoding !== undefined ? encoding : "utf8";
-    return f64(_core.byteLength(value, enc));
+  static byteLength(
+    value: string | ArrayBuffer | ArrayBufferView | readonly number[],
+    encoding?: string
+  ): number {
+    if (typeof value === "string") return f64(_core.byteLength(value, encoding ?? "utf8"));
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value.byteLength;
+    if (Array.isArray(value)) return value.length;
+    throw new Error("value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or string");
   }
 
   /**
@@ -417,30 +471,17 @@ export class Buffer extends Uint8Array {
    * ```
    */
   static concat(list: readonly Uint8Array[], totalLength?: number): Buffer {
-    let total = 0;
-    if (totalLength !== undefined) {
-      total = Math.trunc(totalLength);
-      if (total < 0) {
-        throw new RangeError("totalLength must be >= 0");
-      }
-    } else {
-      for (let i = 0; i < list.length; i++) {
-        total += list[i].length;
-      }
+    let room = totalLength === undefined ? Infinity : Math.trunc(totalLength);
+    if (room < 0) {
+      throw _rangeError(`The value of "length" is out of range. Received ${totalLength}`, "ERR_OUT_OF_RANGE");
     }
     const out: u8[] = [];
-    let written = 0;
-    for (let i = 0; i < list.length && written < total; i++) {
-      const v = list[i];
-      const b = v.__bytes;
-      for (let j: i32 = 0; j < v.__len && written < total; j++) {
-        out.push(b[v.__offset + j]);
-        written++;
-      }
-    }
-    while (written < total) {
-      out.push(u8(0));
-      written++;
+    for (const view of list) {
+      const bytes = view.__bytes;
+      const end = view.__offset + i32(Math.min(view.__len, room));
+      for (let i = view.__offset; i < end; i++) out.push(bytes[i]);
+      room -= view.__len;
+      if (room <= 0) break;
     }
     return new Buffer(out);
   }
@@ -540,7 +581,7 @@ export class Buffer extends Uint8Array {
    * @returns A new `Buffer` sharing the sliced bytes.
    */
   slice(start?: number, end?: number): Buffer {
-    return this.subarray(start, end);
+    return new Buffer(viewBytes(this.subarray(start, end)));
   }
 
   /**
@@ -569,25 +610,31 @@ export class Buffer extends Uint8Array {
    * ```
    */
   copy(
-    target: Uint8Array,
+    target: ArrayBuffer | ArrayBufferView,
     targetStart?: number,
     sourceStart?: number,
     sourceEnd?: number
   ): number {
-    const tStart = targetStart !== undefined ? Math.max(0, Math.trunc(targetStart)) : 0;
-    const sStart = sourceStart !== undefined ? Math.max(0, Math.trunc(sourceStart)) : 0;
-    const sLen = f64(this.__len);
-    const sEnd = sourceEnd !== undefined ? Math.min(sLen, Math.trunc(sourceEnd)) : sLen;
-    const tLen = f64(target.__len);
-    if (tStart >= tLen || sStart >= sEnd || sStart >= sLen) return 0;
-    const count = Math.min(sEnd - sStart, tLen - tStart);
-    // Copy via temporary array to safely handle overlapping self-copy.
-    const tmp: u8[] = [];
-    for (let i = 0; i < count; i++) {
-      tmp.push(this.__bytes[this.__offset + i32(sStart + i)]);
+    const to = targetStart !== undefined ? Math.trunc(targetStart) : 0;
+    const from = sourceStart !== undefined ? Math.trunc(sourceStart) : 0;
+    const end = sourceEnd !== undefined ? Math.min(this.__len, Math.trunc(sourceEnd)) : this.__len;
+    if (to < 0) throw new RangeError('The value of "targetStart" is out of range');
+    if (from < 0 || from > this.__len) throw new RangeError('The value of "sourceStart" is out of range');
+    if (sourceEnd !== undefined && sourceEnd < 0) {
+      throw new RangeError('The value of "sourceEnd" is out of range');
     }
-    for (let i = 0; i < count; i++) {
-      target.__bytes[target.__offset + i32(tStart + i)] = tmp[i32(i)];
+    const { bytes: out, offset, length } = bytesOf(target);
+    const count = Math.min(end - from, length - to);
+    if (!(count > 0)) return 0;
+    const n = i32(count);
+    const bytes = this.__bytes;
+    const source = this.__offset + i32(from);
+    const at = offset + i32(to);
+    // (From the end when they overlap that way.)
+    if (bytes === out && source < at) {
+      for (let i: i32 = n - 1; i >= 0; i--) out[at + i] = bytes[source + i];
+    } else {
+      for (let i: i32 = 0; i < n; i++) out[at + i] = bytes[source + i];
     }
     return count;
   }
@@ -673,27 +720,24 @@ export class Buffer extends Uint8Array {
    * // written === 5, buf.toString("utf8", 2, 7) === "hello"
    * ```
    */
-  write(
-    str: string,
-    offset?: number,
-    length?: number,
-    encoding?: string
-  ): number {
-    const len = f64(this.__len);
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    if (off < 0 || off > len) {
-      throw new RangeError("offset out of range");
+  write(str: string, encoding?: string): number;
+  write(str: string, offset: number, encoding?: string): number;
+  write(str: string, offset?: number, length?: number, encoding?: string): number;
+  write(str: string, offset?: number | string, length?: number | string, encoding?: string): number {
+    const at = typeof offset === "number" && Number.isInteger(offset) ? offset : 0;
+    if (at < 0 || at > this.__len) throw new RangeError('The value of "offset" is out of range');
+    let room = this.__len - at;
+    if (typeof length === "number" && Number.isInteger(length) && length >= 0) room = Math.min(room, length);
+    const given = typeof offset === "string" ? offset : typeof length === "string" ? length : encoding;
+    const name = given ?? "utf8";
+    const src = _core.strToBytes(str, name);
+    let n = i32(Math.min(src.length, room));
+    // No part of a character of UTF-8.
+    if (n < src.length && _core.isUtf8(name)) {
+      while (n > 0 && (f64(src[n]) & 0xc0) === 0x80) n--;
     }
-    const maxLen =
-      length !== undefined
-        ? Math.min(Math.max(0, Math.trunc(length)), len - off)
-        : len - off;
-    const enc = encoding !== undefined ? encoding : "utf8";
-    const src = _core.strToBytes(str, enc);
-    const n = Math.min(f64(src.length), maxLen);
-    for (let i = 0; i < n; i++) {
-      this.__bytes[this.__offset + i32(off + i)] = src[i32(i)];
-    }
+    const to = this.__offset + i32(at);
+    for (let i: i32 = 0; i < n; i++) this.__bytes[to + i] = src[i];
     return n;
   }
 
@@ -917,9 +961,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If `offset` is out of bounds.
    */
   readUInt8(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 1, f64(this.__len));
-    return f64(this.__bytes[this.__offset + i32(off)]);
+    const at = readAt(this, offset, 1);
+    return f64(this.__bytes[at]);
   }
 
   /** Alias for {@link readUInt8}. */
@@ -947,9 +990,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If `offset + 2 > this.length` or `offset < 0`.
    */
   readUInt16LE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 2, f64(this.__len));
-    return f64(this.__bytes[this.__offset + i32(off)]) + f64(this.__bytes[this.__offset + i32(off + 1)]) * 256;
+    const at = readAt(this, offset, 2);
+    return f64(this.__bytes[at]) + f64(this.__bytes[at + 1]) * 256;
   }
 
   /** Alias for {@link readUInt16LE}. */
@@ -965,9 +1007,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If `offset + 2 > this.length` or `offset < 0`.
    */
   readUInt16BE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 2, f64(this.__len));
-    return f64(this.__bytes[this.__offset + i32(off)]) * 256 + f64(this.__bytes[this.__offset + i32(off + 1)]);
+    const at = readAt(this, offset, 2);
+    return f64(this.__bytes[at]) * 256 + f64(this.__bytes[at + 1]);
   }
 
   /** Alias for {@link readUInt16BE}. */
@@ -1007,13 +1048,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   readUInt32LE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
+    const at = readAt(this, offset, 4);
     return (
-      f64(this.__bytes[this.__offset + i32(off)]) +
-      f64(this.__bytes[this.__offset + i32(off + 1)]) * 256 +
-      f64(this.__bytes[this.__offset + i32(off + 2)]) * 65536 +
-      f64(this.__bytes[this.__offset + i32(off + 3)]) * 16777216
+      f64(this.__bytes[at]) +
+      f64(this.__bytes[at + 1]) * 256 +
+      f64(this.__bytes[at + 2]) * 65536 +
+      f64(this.__bytes[at + 3]) * 16777216
     );
   }
 
@@ -1030,13 +1070,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   readUInt32BE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
+    const at = readAt(this, offset, 4);
     return (
-      f64(this.__bytes[this.__offset + i32(off)]) * 16777216 +
-      f64(this.__bytes[this.__offset + i32(off + 1)]) * 65536 +
-      f64(this.__bytes[this.__offset + i32(off + 2)]) * 256 +
-      f64(this.__bytes[this.__offset + i32(off + 3)])
+      f64(this.__bytes[at]) * 16777216 +
+      f64(this.__bytes[at + 1]) * 65536 +
+      f64(this.__bytes[at + 2]) * 256 +
+      f64(this.__bytes[at + 3])
     );
   }
 
@@ -1085,9 +1124,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   readFloatLE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
-    return _core.bytesToF32(this.__bytes, this.__offset + i32(off), true);
+    const at = readAt(this, offset, 4);
+    return _core.bytesToF32(this.__bytes, at, true);
   }
 
   /**
@@ -1098,9 +1136,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   readFloatBE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
-    return _core.bytesToF32(this.__bytes, this.__offset + i32(off), false);
+    const at = readAt(this, offset, 4);
+    return _core.bytesToF32(this.__bytes, at, false);
   }
 
   /**
@@ -1111,9 +1148,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   readDoubleLE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
-    return _core.bytesToF64(this.__bytes, this.__offset + i32(off), true);
+    const at = readAt(this, offset, 8);
+    return _core.bytesToF64(this.__bytes, at, true);
   }
 
   /**
@@ -1132,9 +1168,8 @@ export class Buffer extends Uint8Array {
    * ```
    */
   readDoubleBE(offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
-    return _core.bytesToF64(this.__bytes, this.__offset + i32(off), false);
+    const at = readAt(this, offset, 8);
+    return _core.bytesToF64(this.__bytes, at, false);
   }
 
   /**
@@ -1146,10 +1181,10 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeUInt8(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 1, f64(this.__len));
-    this.__bytes[this.__offset + i32(off)] = u8(Math.trunc(value) & 0xff);
-    return off + 1;
+    const v = u8(integer(value, 0, 255));
+    const at = writeAt(this, offset, 1);
+    this.__bytes[at] = v;
+    return at - this.__offset + 1;
   }
 
   /** Alias for {@link writeUInt8}. */
@@ -1166,7 +1201,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeInt8(value: number, offset?: number): number {
-    return this.writeUInt8(value, offset);
+    const v = integer(value, -0x80, 0x7f);
+    return this.writeUInt8(v < 0 ? v + 0x100 : v, offset);
   }
 
   /**
@@ -1178,12 +1214,11 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeUInt16LE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 2, f64(this.__len));
-    const v = Math.trunc(value);
-    this.__bytes[this.__offset + i32(off)] = u8(v & 0xff);
-    this.__bytes[this.__offset + i32(off + 1)] = u8((v >> 8) & 0xff);
-    return off + 2;
+    const v = integer(value, 0, 0xffff);
+    const at = writeAt(this, offset, 2);
+    this.__bytes[at] = u8(v & 0xff);
+    this.__bytes[at + 1] = u8((v >> 8) & 0xff);
+    return at - this.__offset + 2;
   }
 
   /** Alias for {@link writeUInt16LE}. */
@@ -1200,12 +1235,11 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeUInt16BE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 2, f64(this.__len));
-    const v = Math.trunc(value);
-    this.__bytes[this.__offset + i32(off)] = u8((v >> 8) & 0xff);
-    this.__bytes[this.__offset + i32(off + 1)] = u8(v & 0xff);
-    return off + 2;
+    const v = integer(value, 0, 0xffff);
+    const at = writeAt(this, offset, 2);
+    this.__bytes[at] = u8((v >> 8) & 0xff);
+    this.__bytes[at + 1] = u8(v & 0xff);
+    return at - this.__offset + 2;
   }
 
   /** Alias for {@link writeUInt16BE}. */
@@ -1222,7 +1256,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeInt16LE(value: number, offset?: number): number {
-    return this.writeUInt16LE(value, offset);
+    const v = integer(value, -0x8000, 0x7fff);
+    return this.writeUInt16LE(v < 0 ? v + 0x10000 : v, offset);
   }
 
   /**
@@ -1234,7 +1269,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeInt16BE(value: number, offset?: number): number {
-    return this.writeUInt16BE(value, offset);
+    const v = integer(value, -0x8000, 0x7fff);
+    return this.writeUInt16BE(v < 0 ? v + 0x10000 : v, offset);
   }
 
   /**
@@ -1258,14 +1294,13 @@ export class Buffer extends Uint8Array {
    * ```
    */
   writeUInt32LE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
-    const v = Math.trunc(value) >>> 0;
-    this.__bytes[this.__offset + i32(off)] = u8(v & 0xff);
-    this.__bytes[this.__offset + i32(off + 1)] = u8((v >>> 8) & 0xff);
-    this.__bytes[this.__offset + i32(off + 2)] = u8((v >>> 16) & 0xff);
-    this.__bytes[this.__offset + i32(off + 3)] = u8((v >>> 24) & 0xff);
-    return off + 4;
+    const v = integer(value, 0, 0xffffffff);
+    const at = writeAt(this, offset, 4);
+    this.__bytes[at] = u8(v & 0xff);
+    this.__bytes[at + 1] = u8((v >>> 8) & 0xff);
+    this.__bytes[at + 2] = u8((v >>> 16) & 0xff);
+    this.__bytes[at + 3] = u8((v >>> 24) & 0xff);
+    return at - this.__offset + 4;
   }
 
   /** Alias for {@link writeUInt32LE}. */
@@ -1282,14 +1317,13 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeUInt32BE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
-    const v = Math.trunc(value) >>> 0;
-    this.__bytes[this.__offset + i32(off)] = u8((v >>> 24) & 0xff);
-    this.__bytes[this.__offset + i32(off + 1)] = u8((v >>> 16) & 0xff);
-    this.__bytes[this.__offset + i32(off + 2)] = u8((v >>> 8) & 0xff);
-    this.__bytes[this.__offset + i32(off + 3)] = u8(v & 0xff);
-    return off + 4;
+    const v = integer(value, 0, 0xffffffff);
+    const at = writeAt(this, offset, 4);
+    this.__bytes[at] = u8((v >>> 24) & 0xff);
+    this.__bytes[at + 1] = u8((v >>> 16) & 0xff);
+    this.__bytes[at + 2] = u8((v >>> 8) & 0xff);
+    this.__bytes[at + 3] = u8(v & 0xff);
+    return at - this.__offset + 4;
   }
 
   /** Alias for {@link writeUInt32BE}. */
@@ -1306,7 +1340,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeInt32LE(value: number, offset?: number): number {
-    return this.writeUInt32LE(value, offset);
+    const v = integer(value, -0x80000000, 0x7fffffff);
+    return this.writeUInt32LE(v < 0 ? v + 0x100000000 : v, offset);
   }
 
   /**
@@ -1318,7 +1353,8 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeInt32BE(value: number, offset?: number): number {
-    return this.writeUInt32BE(value, offset);
+    const v = integer(value, -0x80000000, 0x7fffffff);
+    return this.writeUInt32BE(v < 0 ? v + 0x100000000 : v, offset);
   }
 
   /**
@@ -1342,13 +1378,12 @@ export class Buffer extends Uint8Array {
    * ```
    */
   writeFloatLE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
+    const at = writeAt(this, offset, 4);
     const bs = _core.f32ToBytes(value, true);
     for (let i: i32 = 0; i < 4; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 4;
+    return at - this.__offset + 4;
   }
 
   /**
@@ -1360,13 +1395,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeFloatBE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 4, f64(this.__len));
+    const at = writeAt(this, offset, 4);
     const bs = _core.f32ToBytes(value, false);
     for (let i: i32 = 0; i < 4; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 4;
+    return at - this.__offset + 4;
   }
 
   /**
@@ -1378,13 +1412,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeDoubleLE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
+    const at = writeAt(this, offset, 8);
     const bs = _core.f64ToBytes(value, true);
     for (let i: i32 = 0; i < 8; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 8;
+    return at - this.__offset + 8;
   }
 
   /**
@@ -1396,13 +1429,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeDoubleBE(value: number, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
+    const at = writeAt(this, offset, 8);
     const bs = _core.f64ToBytes(value, false);
     for (let i: i32 = 0; i < 8; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 8;
+    return at - this.__offset + 8;
   }
 
   /**
@@ -1412,9 +1444,8 @@ export class Buffer extends Uint8Array {
    * @returns Signed 64-bit `bigint`.
    */
   readBigInt64LE(offset?: number): bigint {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
-    return BigInt(_core.bytesToBigint64Str(this.__bytes, this.__offset + i32(off), true, true));
+    const at = readAt(this, offset, 8);
+    return BigInt(_core.bytesToBigint64Str(this.__bytes, at, true, true));
   }
 
   /**
@@ -1437,9 +1468,8 @@ export class Buffer extends Uint8Array {
    * ```
    */
   readBigInt64BE(offset?: number): bigint {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
-    return BigInt(_core.bytesToBigint64Str(this.__bytes, this.__offset + i32(off), false, true));
+    const at = readAt(this, offset, 8);
+    return BigInt(_core.bytesToBigint64Str(this.__bytes, at, false, true));
   }
 
   /**
@@ -1449,9 +1479,8 @@ export class Buffer extends Uint8Array {
    * @returns Unsigned 64-bit `bigint`.
    */
   readBigUInt64LE(offset?: number): bigint {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
-    return BigInt(_core.bytesToBigint64Str(this.__bytes, this.__offset + i32(off), true, false));
+    const at = readAt(this, offset, 8);
+    return BigInt(_core.bytesToBigint64Str(this.__bytes, at, true, false));
   }
 
   /** {@link readBigUInt64LE} (its other name). */
@@ -1466,9 +1495,8 @@ export class Buffer extends Uint8Array {
    * @returns Unsigned 64-bit `bigint`.
    */
   readBigUInt64BE(offset?: number): bigint {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
-    return BigInt(_core.bytesToBigint64Str(this.__bytes, this.__offset + i32(off), false, false));
+    const at = readAt(this, offset, 8);
+    return BigInt(_core.bytesToBigint64Str(this.__bytes, at, false, false));
   }
 
   /** {@link readBigUInt64BE} (its other name). */
@@ -1485,13 +1513,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeBigInt64LE(value: bigint, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
+    const at = writeAt(this, offset, 8);
     const bs = _core.bigint64StrToBytes(value.toString(), true, true);
     for (let i: i32 = 0; i < 8; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 8;
+    return at - this.__offset + 8;
   }
 
   /**
@@ -1503,13 +1530,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeBigInt64BE(value: bigint, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
+    const at = writeAt(this, offset, 8);
     const bs = _core.bigint64StrToBytes(value.toString(), false, true);
     for (let i: i32 = 0; i < 8; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 8;
+    return at - this.__offset + 8;
   }
 
   /**
@@ -1521,13 +1547,12 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If out of bounds.
    */
   writeBigUInt64LE(value: bigint, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
+    const at = writeAt(this, offset, 8);
     const bs = _core.bigint64StrToBytes(value.toString(), true, false);
     for (let i: i32 = 0; i < 8; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 8;
+    return at - this.__offset + 8;
   }
 
   /** {@link writeBigUInt64LE} (its other name). */
@@ -1552,13 +1577,12 @@ export class Buffer extends Uint8Array {
    * ```
    */
   writeBigUInt64BE(value: bigint, offset?: number): number {
-    const off = offset !== undefined ? Math.trunc(offset) : 0;
-    checkRange(off, 8, f64(this.__len));
+    const at = writeAt(this, offset, 8);
     const bs = _core.bigint64StrToBytes(value.toString(), false, false);
     for (let i: i32 = 0; i < 8; i++) {
-      this.__bytes[this.__offset + i32(off) + i] = bs[i];
+      this.__bytes[at + i] = bs[i];
     }
-    return off + 8;
+    return at - this.__offset + 8;
   }
 
   /** {@link writeBigUInt64BE} (its other name). */
@@ -1575,14 +1599,13 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If `byteLength` is outside `1..6` or `offset` is out of bounds.
    */
   readUIntLE(offset: number, byteLength: number): number {
-    const off = Math.trunc(offset);
     const bl = Math.trunc(byteLength);
     if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
-    checkRange(off, bl, f64(this.__len));
+    const at = readAt(this, offset, bl);
     let val = 0;
     let mul = 1;
     for (let i = 0; i < bl; i++) {
-      val += f64(this.__bytes[this.__offset + i32(off + i)]) * mul;
+      val += f64(this.__bytes[at + i32(i)]) * mul;
       mul *= 256;
     }
     return val;
@@ -1608,13 +1631,12 @@ export class Buffer extends Uint8Array {
    * ```
    */
   readUIntBE(offset: number, byteLength: number): number {
-    const off = Math.trunc(offset);
     const bl = Math.trunc(byteLength);
     if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
-    checkRange(off, bl, f64(this.__len));
+    const at = readAt(this, offset, bl);
     let val = 0;
     for (let i = 0; i < bl; i++) {
-      val = val * 256 + f64(this.__bytes[this.__offset + i32(off + i)]);
+      val = val * 256 + f64(this.__bytes[at + i32(i)]);
     }
     return val;
   }
@@ -1661,16 +1683,15 @@ export class Buffer extends Uint8Array {
    * @throws {RangeError} If `byteLength` is outside `1..6` or `offset` is out of bounds.
    */
   writeUIntLE(value: number, offset: number, byteLength: number): number {
-    const off = Math.trunc(offset);
     const bl = Math.trunc(byteLength);
     if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
-    checkRange(off, bl, f64(this.__len));
+    const at = writeAt(this, offset, bl);
     let v = Math.trunc(value);
     for (let i = 0; i < bl; i++) {
-      this.__bytes[this.__offset + i32(off + i)] = u8(v & 0xff);
+      this.__bytes[at + i32(i)] = u8(v & 0xff);
       v = Math.floor(v / 256);
     }
-    return off + bl;
+    return at - this.__offset + bl;
   }
 
   /**
@@ -1692,16 +1713,15 @@ export class Buffer extends Uint8Array {
    * ```
    */
   writeUIntBE(value: number, offset: number, byteLength: number): number {
-    const off = Math.trunc(offset);
     const bl = Math.trunc(byteLength);
     if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
-    checkRange(off, bl, f64(this.__len));
+    const at = writeAt(this, offset, bl);
     let v = Math.trunc(value);
     for (let i = bl - 1; i >= 0; i--) {
-      this.__bytes[this.__offset + i32(off + i)] = u8(v & 0xff);
+      this.__bytes[at + i32(i)] = u8(v & 0xff);
       v = Math.floor(v / 256);
     }
-    return off + bl;
+    return at - this.__offset + bl;
   }
 
   /**
@@ -1826,28 +1846,6 @@ export class Buffer extends Uint8Array {
       }
     }
     return this;
-  }
-
-  /**
-   * Returns a JSON-serializable representation of this buffer in Node.js format
-   * (`{ type: "Buffer", data: [...] }`).
-   *
-   * Automatically invoked by `JSON.stringify(buf)`.
-   *
-   * @returns Plain object containing the `"Buffer"` type tag and byte array.
-   * @example
-   * ```ts
-   * import { Buffer } from "buffer";
-   *
-   * JSON.stringify(Buffer.from("hi")); // '{"type":"Buffer","data":[104,105]}'
-   * ```
-   */
-  toJSON(): { type: string; data: number[] } {
-    const data: number[] = [];
-    for (let i: i32 = 0; i < this.__len; i++) {
-      data.push(f64(this.__bytes[this.__offset + i]));
-    }
-    return { type: "Buffer", data };
   }
 }
 

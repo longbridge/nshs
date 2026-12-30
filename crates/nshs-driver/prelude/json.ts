@@ -48,6 +48,22 @@ function __jsonLength(a: unknown): number {
   return typeof n === "number" ? n : 0;
 }
 
+/** What `reviver` makes of property `key` of `holder`, its own first. */
+function __jsonRevive(holder: any, key: string, reviver: (key: string, value: any) => any): any {
+  const value = holder[key];
+  if (value !== null && typeof value === "object") {
+    for (const k of __reflectKeys(value)) {
+      const made = __jsonRevive(value, k, reviver);
+      if (made === undefined) {
+        delete value[k];
+      } else {
+        value[k] = made;
+      }
+    }
+  }
+  return reviver(key, value);
+}
+
 /** Whether `val` is an object (not an array) with a `toJSON` method. */
 function __jsonHasToJson(val: unknown): boolean {
   if (val === null || typeof val !== "object" || Array.isArray(val)) {
@@ -172,17 +188,17 @@ class JSON {
    *
    * @remarks
    * When a type argument `T` is supplied (or inferred from an assignment target
-   * or return type), nshs parses directly into `T` and validates the JSON
-   * structure against it.
+   * or return type), nshs parses directly into `T`; what is not of that type
+   * is read at run time, as without one.
    *
    * Without a type argument or a context to infer it from, `T` is `any` (as
-   * TypeScript's result): the value read at run time. A `reviver` argument
-   * is not supported.
+   * TypeScript's result): the value read at run time.
    *
    * @template T - Target type to parse into (explicit, or inferred from context; `any` otherwise).
    * @param text - Valid JSON string to parse.
+   * @param reviver - Called with each property (the innermost first) and its value: what it returns is the value.
    * @returns The parsed value typed as `T`.
-   * @throws {SyntaxError} If `text` is not valid JSON or does not match the expected structure.
+   * @throws {SyntaxError} If `text` is not valid JSON.
    *
    * @example
    * Parsing JSON into a strongly typed object:
@@ -196,8 +212,22 @@ class JSON {
    * ```
    *
    */
-  static parse<T = any>(text: string): T {
-    return __jsonParse<T>(text, __typeOf<T>());
+  static parse<T = any>(text: string, reviver?: ((key: string, value: any) => any) | null): T {
+    if (typeof reviver === "function") {
+      return __jsonRevive({ "": __jsonParse<any>(text, __typeOf<any>()) }, "", reviver) as T;
+    }
+    try {
+      return __jsonParse<T>(text, __typeOf<T>());
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+      // (Not of the type as it is declared: what it is, if it can be a `T`.)
+      const value = __jsonParse<any>(text, __typeOf<any>());
+      try {
+        return value as T;
+      } catch {
+        throw e;
+      }
+    }
   }
   /**
    * Converts a value to a JSON string, optionally replacing values or filtering

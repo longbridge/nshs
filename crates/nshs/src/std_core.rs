@@ -20,7 +20,7 @@
 
 use base64::Engine as _;
 
-use crate::{ts_module, HostError, HostModule, Vm};
+use crate::{ts_module, HostError, Vm};
 
 const BUFFER_TS: &str = include_str!("../ts/buffer.ts");
 const EVENTS_TS: &str = include_str!("../ts/events.ts");
@@ -64,6 +64,9 @@ const CORE_MODULES: &[(&str, &str)] = &[
     ("readline/promises", READLINE_PROMISES_TS),
 ];
 
+/// The most bytes one buffer may have in a VM without a heap limit.
+const MAX_BYTES: usize = 1 << 30;
+
 /// Returns whether `name` is one of the pure-computation standard library
 /// modules built directly into `nshs`.
 pub(crate) fn is_core_module(name: &str) -> bool {
@@ -74,7 +77,9 @@ pub(crate) fn is_core_module(name: &str) -> bool {
 /// TypeScript standard library modules on `vm`.
 pub(crate) fn register(vm: &mut Vm) {
     let owners = CORE_MODULES.iter().map(|(name, _)| *name);
-    vm.register_module(host_module().private_to(owners))
+    let max_bytes = (vm.config.max_heap).map_or(MAX_BYTES, |heap| heap.min(MAX_BYTES)) as f64;
+    let host = host_core::module().func("maxBytes", move || max_bytes);
+    vm.register_module(host.private_to(owners))
         .expect("register built-in native:core");
     for &(name, src) in CORE_MODULES {
         vm.register_ts_module(name, src)
@@ -82,15 +87,12 @@ pub(crate) fn register(vm: &mut Vm) {
     }
 }
 
-fn host_module() -> HostModule {
-    host_core::module()
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Encoding {
     Utf8,
     Ascii,
     Latin1,
+    Windows1252,
     Hex,
     Base64,
     Base64Url,
@@ -98,19 +100,37 @@ enum Encoding {
     Utf16Be,
 }
 
-fn parse_encoding(enc: &str) -> std::result::Result<Encoding, HostError> {
-    match enc.to_ascii_lowercase().as_str() {
-        "" | "utf8" | "utf-8" => Ok(Encoding::Utf8),
-        "ascii" => Ok(Encoding::Ascii),
-        "latin1" | "binary" => Ok(Encoding::Latin1),
-        "hex" => Ok(Encoding::Hex),
-        "base64" => Ok(Encoding::Base64),
-        "base64url" => Ok(Encoding::Base64Url),
-        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Ok(Encoding::Utf16Le),
-        "utf16be" | "utf-16be" => Ok(Encoding::Utf16Be),
-        _ => Err(HostError::type_error(format!("Unknown encoding: {enc}"))),
-    }
+/// The encoding of `label`, as LLRT and the Encoding Standard name them
+/// (and Node.js: `binary`, `base64url`).
+fn parse_encoding(label: &str) -> std::result::Result<Encoding, HostError> {
+    Ok(match label.trim_ascii().to_ascii_lowercase().as_str() {
+        "utf8" | "utf-8" | "buffer" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8"
+        | "x-unicode20utf8" => Encoding::Utf8,
+        "ascii" | "us-ascii" | "ansi_x3.4-1968" => Encoding::Ascii,
+        "latin1" | "binary" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100"
+        | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" => Encoding::Latin1,
+        "windows-1252" | "cp1252" | "x-cp1252" => Encoding::Windows1252,
+        "hex" => Encoding::Hex,
+        "base64" => Encoding::Base64,
+        "base64url" => Encoding::Base64Url,
+        "utf16le" | "utf-16le" | "utf-16" | "ucs2" | "ucs-2" | "csunicode" | "iso-10646-ucs-2"
+        | "unicode" | "unicodefeff" => Encoding::Utf16Le,
+        "utf16be" | "utf-16be" | "unicodefffe" => Encoding::Utf16Be,
+        _ => {
+            return Err(HostError::msg(format!(
+                "The \"{label}\" encoding is not supported"
+            )))
+        }
+    })
 }
+
+/// The characters of Windows-1252's bytes `0x80..=0x9F` (those it has none
+/// for stand for themselves).
+const WINDOWS_1252: [u16; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+];
 
 fn hex_val(b: u8) -> Option<u8> {
     match b {
@@ -121,18 +141,13 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_hex(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len() / 2);
-    let mut i = 0;
-    while i + 1 < b.len() {
-        let (Some(hi), Some(lo)) = (hex_val(b[i]), hex_val(b[i + 1])) else {
-            break;
-        };
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    out
+fn decode_hex(s: &str) -> std::result::Result<Vec<u8>, HostError> {
+    let (pairs, rest) = s.as_bytes().as_chunks::<2>();
+    let decode = |&[hi, lo]: &[u8; 2]| Some((hex_val(hi)? << 4) | hex_val(lo)?);
+    let bytes: Option<Vec<u8>> = pairs.iter().map(decode).collect();
+    bytes
+        .filter(|_| rest.is_empty())
+        .ok_or_else(|| HostError::msg("HexError"))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -145,28 +160,39 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_base64_permissive(s: &str) -> Vec<u8> {
-    // Node.js permissive base64/base64url decoder: ignores
-    // whitespace/non-alphabet chars, normalizes base64url chars (`-` -> `+`,
-    // `_` -> `/`), stops at `=`.
-    let mut cleaned = Vec::with_capacity(s.len());
-    for b in s.bytes() {
-        if b == b'=' {
-            break;
-        }
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => cleaned.push(b),
-            b'-' => cleaned.push(b'+'),
-            b'_' => cleaned.push(b'/'),
-            _ => {}
+/// Base64 as the web decodes it: white space is skipped and the padding may
+/// be left out; `None` for anything else.
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    use base64::{
+        alphabet::STANDARD,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    };
+
+    const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+    );
+    let mut text: Vec<u8> = (s.bytes())
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'))
+        .collect();
+    if text.len().is_multiple_of(4) {
+        for _ in 0..2 {
+            text.pop_if(|b| *b == b'=');
         }
     }
-    if cleaned.len() % 4 == 1 {
-        cleaned.pop();
-    }
-    base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(&cleaned)
-        .unwrap_or_default()
+    FORGIVING.decode(&text).ok()
+}
+
+/// [`decode_base64`] of base64url too, for `Buffer`.
+fn decode_any_base64(s: &str) -> std::result::Result<Vec<u8>, HostError> {
+    let standard = if s.contains(['-', '_']) {
+        decode_base64(&s.replace('-', "+").replace('_', "/"))
+    } else {
+        decode_base64(s)
+    };
+    standard.ok_or_else(|| HostError::msg("Base64Error"))
 }
 
 fn percent_decode_bytes(s: &str) -> std::result::Result<Vec<u8>, HostError> {
@@ -189,6 +215,19 @@ fn percent_decode_bytes(s: &str) -> std::result::Result<Vec<u8>, HostError> {
         }
     }
     Ok(out)
+}
+
+/// The text of UTF-16 `bytes`; a byte left over is no character either.
+fn utf16_text(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|&pair| unit(pair)).collect();
+    let mut text = String::from_utf16_lossy(&units);
+    // (After half a pair of surrogates it is part of the same one.)
+    let half = units.last().is_some_and(|u| (0xD800..0xDC00).contains(u));
+    if !rest.is_empty() && !half {
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    text
 }
 
 /// `[protocol, username, password, hostname, port, pathname, search, hash,
@@ -216,7 +255,12 @@ mod host_core {
 
     #[ts_fn]
     pub fn is_encoding(enc: &str) -> bool {
-        !enc.is_empty() && parse_encoding(enc).is_ok()
+        parse_encoding(enc).is_ok()
+    }
+
+    #[ts_fn]
+    pub fn is_utf8(enc: &str) -> bool {
+        matches!(parse_encoding(enc), Ok(Encoding::Utf8))
     }
 
     #[ts_fn]
@@ -226,16 +270,17 @@ mod host_core {
             Encoding::Ascii | Encoding::Latin1 => {
                 Ok(s.encode_utf16().map(|u| (u & 0xFF) as u8).collect())
             }
-            Encoding::Utf16Le => {
-                let mut out = Vec::with_capacity(s.len() * 2);
-                for u in s.encode_utf16() {
-                    out.extend_from_slice(&u.to_le_bytes());
-                }
-                Ok(out)
+            Encoding::Windows1252 => {
+                let byte = |u: u16| {
+                    let high = WINDOWS_1252.iter().position(|&c| c == u);
+                    high.map_or(u as u8, |i| 0x80 + i as u8)
+                };
+                Ok(s.encode_utf16().map(byte).collect())
             }
+            Encoding::Utf16Le => Ok(s.encode_utf16().flat_map(u16::to_le_bytes).collect()),
             Encoding::Utf16Be => Ok(s.encode_utf16().flat_map(u16::to_be_bytes).collect()),
-            Encoding::Hex => Ok(decode_hex(s)),
-            Encoding::Base64 | Encoding::Base64Url => Ok(decode_base64_permissive(s)),
+            Encoding::Hex => decode_hex(s),
+            Encoding::Base64 | Encoding::Base64Url => decode_any_base64(s),
         }
     }
 
@@ -245,20 +290,16 @@ mod host_core {
             Encoding::Utf8 => Ok(String::from_utf8_lossy(bytes).into_owned()),
             Encoding::Ascii => Ok(bytes.iter().map(|&b| (b & 0x7F) as char).collect()),
             Encoding::Latin1 => Ok(bytes.iter().map(|&b| b as char).collect()),
-            Encoding::Utf16Le => {
-                let units: Vec<u16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                Ok(String::from_utf16_lossy(&units))
+            Encoding::Windows1252 => {
+                let char_of = |&b: &u8| {
+                    let high = usize::from(b).checked_sub(0x80);
+                    let unit = high.and_then(|i| WINDOWS_1252.get(i)).copied();
+                    char::from_u32(u32::from(unit.unwrap_or(b.into()))).unwrap_or(char::from(b))
+                };
+                Ok(bytes.iter().map(char_of).collect())
             }
-            Encoding::Utf16Be => {
-                let (units, _) = bytes.as_chunks::<2>();
-                let units: Vec<u16> = units.iter().map(|&c| u16::from_be_bytes(c)).collect();
-                Ok(String::from_utf16_lossy(&units))
-            }
+            Encoding::Utf16Le => Ok(utf16_text(bytes, u16::from_le_bytes)),
+            Encoding::Utf16Be => Ok(utf16_text(bytes, u16::from_be_bytes)),
             Encoding::Hex => Ok(encode_hex(bytes)),
             Encoding::Base64 => Ok(base64::engine::general_purpose::STANDARD.encode(bytes)),
             Encoding::Base64Url => {
@@ -453,40 +494,19 @@ mod host_core {
         }
     }
 
+    /// The bytes of base64 `s`, each as a character; `None` if it is not
+    /// base64.
     #[ts_fn]
-    pub fn atob(s: &str) -> std::result::Result<String, HostError> {
-        let cleaned: String = s
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
-            .collect();
-        if cleaned.len() % 4 == 1 {
-            return Err(HostError::msg("Invalid character"));
-        }
-        let mut pad_seen = false;
-        for ch in cleaned.bytes() {
-            if ch == b'=' {
-                pad_seen = true;
-                continue;
-            }
-            if pad_seen || !matches!(ch, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/') {
-                return Err(HostError::msg("Invalid character"));
-            }
-        }
-        let bytes = decode_base64_permissive(&cleaned);
-        Ok(bytes.into_iter().map(|b| b as char).collect())
+    pub fn atob(s: &str) -> Option<String> {
+        Some(decode_base64(s)?.into_iter().map(char::from).collect())
     }
 
+    /// The bytes that are the characters of `s`, in base64; `None` if one
+    /// is not a byte.
     #[ts_fn]
-    pub fn btoa(s: &str) -> std::result::Result<String, HostError> {
-        let mut bytes = Vec::with_capacity(s.len());
-        for ch in s.chars() {
-            let code = ch as u32;
-            if code > 0xFF {
-                return Err(HostError::msg("Invalid character"));
-            }
-            bytes.push(code as u8);
-        }
-        Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    pub fn btoa(s: &str) -> Option<String> {
+        let bytes: std::result::Result<Vec<u8>, _> = s.chars().map(u8::try_from).collect();
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes.ok()?))
     }
 
     #[ts_fn]

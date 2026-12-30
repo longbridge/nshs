@@ -9,7 +9,10 @@ use super::{
     closure, evolve, generator, layout::object_literal_init, narrow, typeops, Binding, Checker,
     FnCtx, Label, RetMode,
 };
-use crate::hir_build::error_expr;
+use crate::{
+    hir_build::{error_expr, mk},
+    prelude::PreludeFn,
+};
 
 /// Whether a `switch` clause body cannot fall through to the next one.
 fn ends_clause(stmts: &[hir::Stmt], label: LabelId) -> bool {
@@ -64,7 +67,7 @@ fn stmt_terminates(s: &hir::Stmt) -> bool {
             };
             infinite && !breaks_to(body, *label)
         }
-        hir::Stmt::Expr(e) => e.ty == Ty::Never,
+        hir::Stmt::Expr(e) => e.ty == Ty::Never && !matches!(e.kind, hir::ExprKind::Impossible(_)),
         hir::Stmt::Throw(_) | hir::Stmt::Exhausted => true,
         hir::Stmt::Try {
             body,
@@ -1062,6 +1065,7 @@ impl<'a> Checker<'a> {
                 | ast::StmtKind::DoWhile { .. }
                 | ast::StmtKind::For { .. }
                 | ast::StmtKind::ForOf { .. }
+                | ast::StmtKind::ForIn { .. }
                 | ast::StmtKind::Labeled { .. }
         );
         if is_loop {
@@ -1161,8 +1165,7 @@ impl<'a> Checker<'a> {
         let mut id = caught;
         if matches!(declared, Ty::Any | Ty::Unknown) {
             id = ctx.add_local(&name.name, declared);
-            let error =
-                crate::hir_build::mk(ExprKind::Load(hir::Place::Local(caught)), err_ty, name.span);
+            let error = mk(ExprKind::Load(hir::Place::Local(caught)), err_ty, name.span);
             let init = self.coerce(error, declared);
             out.push(hir::Stmt::Let { local: id, init });
         } else if declared != err_ty && declared != Ty::Error {
@@ -1343,6 +1346,17 @@ impl<'a> Checker<'a> {
         Ok(ret)
     }
 
+    /// The value `v` a lambda returns as a `boolean`. (Of an `any`, whether
+    /// it is true, as what calls it asks: `(x) => x.count`.)
+    pub(crate) fn check_condition_result(&mut self, ctx: &mut FnCtx, v: &ast::Expr) -> hir::Expr {
+        let e = self.check_expr_for(ctx, v, Ty::Bool);
+        if !e.ty.is_dynamic() {
+            return self.coerce(e, Ty::Bool);
+        }
+        let span = e.span;
+        self.call_prelude_fn_hir(PreludeFn::AsCondition, &[], vec![e], span)
+    }
+
     fn check_return(
         &mut self,
         ctx: &mut FnCtx,
@@ -1401,7 +1415,10 @@ impl<'a> Checker<'a> {
             }
             (RetMode::Known(t), Some(v)) => {
                 let t = *t;
-                let e = self.check_expr_coerce(ctx, v, t);
+                let e = match ctx.is_lambda && t == Ty::Bool {
+                    true => self.check_condition_result(ctx, v),
+                    false => self.check_expr_coerce(ctx, v, t),
+                };
                 out.push(hir::Stmt::Return(Some(e)));
             }
             // (`return;` gives `undefined`, which `unknown` and `any` take,

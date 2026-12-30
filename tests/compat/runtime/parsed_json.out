@@ -1,0 +1,40 @@
+{ n: 5, extra: 2 } true {"n":5,"extra":2}
+{ n: 5, extra: 2 } true {"n":5,"extra":2}
+{ p: [ { q: 7 }, { q: 2 } ] }
+true
+null
+true undefined
+true true { n: null }
+{ n: 1, x: 2 } {"n":1,"x":2} [ 'n', 'x' ]
+1 1577836800000
+3 1
+[ 1, null, 2 ]
+true null
+zz { s: 'zz' }
+other
+2 none
+[ 2, 3 ]
+0
+1577836800000 [ 2, 4, 6 ] false { a: { d: 2020-01-01T00:00:00.000Z }, n: [ 2, 4, 6 ] }
+c { t: 'c' }
+q { t: 'b', y: 'q', zz: 1 }
+2
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+x string
+1 { a: { b: 1, c: 2 } }
+1970-01-01T00:00:00.000Z Invalid Date [ 2024-12-31T23:59:59.999Z ] { d: 1969-12-31T23:59:59.999Z } 2000-02-29T00:00:00.000Z +010000-01-01T00:00:00.000Z -000001-01-01T00:00:00.000Z
+[ { a: 1 }, { a: 'x' } ] true -1
+y

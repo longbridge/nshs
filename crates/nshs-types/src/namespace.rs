@@ -473,9 +473,12 @@ impl Checker<'_> {
             .keys()
             .filter_map(|k| k.strip_prefix(&prefix))
             .filter(|m| !m.contains('.') && !m.starts_with('#'))
+            // (Nor what a module of the standard library keeps to itself.)
+            .filter(|m| ns.starts_with("#m") || !m.starts_with('_'))
             .filter(|m| {
                 let q = format!("{prefix}{m}");
-                (self.module_scope.get(&q)).is_none_or(|&b| self.is_exported(ns, &q, b))
+                !self.imported_locals.contains(&q)
+                    && (self.module_scope.get(&q)).is_none_or(|&b| self.is_exported(ns, &q, b))
             })
             .map(str::to_string)
             .collect();

@@ -918,6 +918,7 @@ impl Checker<'_> {
         if x.ty == Ty::Error {
             return error_expr(span);
         }
+        let x = crate::hir_build::possible(x);
         // `never` (unreachable code, e.g. an instantiation over an
         // empty tuple) is assignable to anything, as in TypeScript.
         if x.ty == Ty::Never {
@@ -941,6 +942,17 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
+        self.as_it_is(x, &mut |c, x| c.is_instance(ctx, x, target, span))
+    }
+
+    /// Whether `x` is an instance of class `target`.
+    fn is_instance(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: usize,
+        span: Span,
+    ) -> hir::Expr {
         // A generic class: a test for each of its instantiations
         // among the members of the operand's type (`v instanceof
         // Promise` on `Promise<number> | string`).
@@ -997,6 +1009,15 @@ impl Checker<'_> {
                 let missing_ok = std::mem::take(&mut self.ident_missing_ok);
                 let ty = ctx.locals[local.0 as usize].ty;
                 let e = mk(ExprKind::Load(Place::Local(local)), ty, span);
+                // (`x: never`, for what is not of any type it could have.)
+                let e = match ty {
+                    Ty::Never => mk(
+                        ExprKind::Impossible(Box::new(hir::Expr { ty: Ty::Any, ..e })),
+                        ty,
+                        span,
+                    ),
+                    _ => e,
+                };
                 // (`let x;` is `undefined` until assigned.)
                 let slot = crate::evolve::Slot::Local(local);
                 if ctx.narrow.contains_key(&NKey::Unassigned(slot))
@@ -1175,7 +1196,8 @@ impl Checker<'_> {
 
     /// Reports a use of the dynamic layer (design doc 1.2.4).
     pub(crate) fn perf(&mut self, code: &'static str, message: String, span: Span, help: &str) {
-        if self.module.prelude_files.contains(&span.file) {
+        // (Generated code has no place.)
+        if span.end == 0 || self.module.prelude_files.contains(&span.file) {
             return;
         }
         let p1 = code.starts_with("NSHS-P1");

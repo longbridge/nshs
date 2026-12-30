@@ -17,7 +17,10 @@ use nshs_diagnostics::{
 use nshs_hir::{Const, FuncId, Lit, Ty, TyKind};
 use nshs_syntax::ast;
 
-use crate::{class::StaticMember, Binding, Checker, FnCtx, RetMode};
+use crate::{
+    class::{ResolveState, StaticMember},
+    Binding, Checker, FnCtx, RetMode,
+};
 
 /// The literal values a type expression allows, if it is a literal type or
 /// a union of them.
@@ -213,6 +216,11 @@ impl Checker<'_> {
     pub(crate) fn fields_of(&mut self, ty: Ty) -> Option<Vec<(String, Ty)>> {
         if let Some(c) = self.class_index(ty) {
             self.resolve_class(c);
+            if self.classes[c].state == ResolveState::Fields {
+                let mut fields = self.early_fields(c);
+                fields.retain(|f| !f.0.starts_with('#'));
+                return Some(fields);
+            }
             // (A declaration's type: of the fields without one inferred now.)
             if !self.declared && self.classes[c].fields.iter().any(|f| f.ty == Ty::Error) {
                 self.check_field_initializers();
@@ -283,7 +291,7 @@ impl Checker<'_> {
 
     /// The type of property `name` of a structural type or class: a method's
     /// is a function type.
-    fn property_of(&mut self, ty: Ty, name: &str, span: Span) -> Option<Ty> {
+    pub(crate) fn property_of(&mut self, ty: Ty, name: &str, span: Span) -> Option<Ty> {
         let fields = self.fields_of(ty)?;
         if let Some((_, t)) = fields.into_iter().find(|f| f.0 == name) {
             return Some(t);
@@ -1916,6 +1924,36 @@ impl Checker<'_> {
             && self.type_param(&name.name).is_none()
     }
 
+    /// The type of the values of the own properties of a `t`: as in
+    /// TypeScript, `any` for one that is declared (an interface, a class),
+    /// whose objects may have others.
+    fn value_of(&mut self, t: Ty) -> Ty {
+        if t == Ty::Error {
+            return t;
+        }
+        if t.is_union() {
+            let members = t.members().into_iter().filter(|m| !m.is_nullish());
+            let values: Vec<Ty> = members.map(|m| self.value_of(m)).collect();
+            return match values.contains(&Ty::Any) {
+                true => Ty::Any,
+                false => Ty::union(values),
+            };
+        }
+        if let Some(elem) = t.elem().or_else(|| t.dict_value()).or(self.index_type(t)) {
+            return elem;
+        }
+        if let Some(elems) = tuple_elems(t) {
+            return Ty::union(elems);
+        }
+        if t.widened() == Ty::Str {
+            return Ty::Str;
+        }
+        match t.kind() {
+            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|f| f.1)),
+            _ => Ty::Any,
+        }
+    }
+
     /// Built-in generic types; `None` when `name` is not one of them (or is
     /// shadowed by a declaration).
     pub(crate) fn builtin_generic(
@@ -2040,6 +2078,11 @@ impl Checker<'_> {
                     return Some(t);
                 }
                 map_fields(self, &|t| t)
+            }
+            // What `Object.values` gives of an object.
+            "__ValueOf" => {
+                let t = self.resolve_type(&args[0]);
+                self.value_of(t)
             }
             "NonNullable" => {
                 if let Some(e) = one(self) {

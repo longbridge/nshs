@@ -323,12 +323,12 @@ impl<'a> FnBuilder<'a> {
         };
         // Parameters come first so that they are `Var(0)..Var(n)`.
         for &p in &f.params {
-            let ty = mty(f.locals[p.0 as usize].ty).unwrap_or(MTy::I32);
+            let ty = mty(f.locals[p.0 as usize].ty).unwrap_or(MTy::Ref);
             let v = b.new_var(ty);
             debug_assert_eq!(v.0, p.0);
         }
         for (i, l) in f.locals.iter().enumerate() {
-            let value_ty = mty(l.ty).unwrap_or(MTy::I32);
+            let value_ty = mty(l.ty).unwrap_or(MTy::Ref);
             if l.boxed {
                 let boxv = b.new_var(MTy::Ref);
                 if i < f.params.len() {

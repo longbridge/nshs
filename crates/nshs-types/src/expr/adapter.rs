@@ -446,7 +446,7 @@ impl Checker<'_> {
             let result = if ret == Ty::Any || ret == Ty::Unknown {
                 self.coerce(call, ret)
             } else {
-                self.cast_dynamic(call, ret)
+                self.convert_result(call, ret)
             };
             vec![hir::Stmt::Return(Some(result))]
         };

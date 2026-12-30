@@ -305,24 +305,24 @@ namespace Object {
    * function value; an object itself, those it does not declare in its
    * dynamic area (design doc 11.17).
    */
-  export function assign<F extends (...args: never[]) => unknown, U extends object>(
+  export function assign<F extends (...args: never[]) => unknown, U>(
     target: F,
     source: U,
   ): F & U;
-  export function assign<T extends object, U extends object>(target: T, source: U): T & U;
-  export function assign<T extends object, U extends object, V extends object>(
+  export function assign<T extends object, U>(target: T, source: U): T & U;
+  export function assign<T extends object, U, V>(
     target: T,
     source1: U,
     source2: V,
   ): T & U & V;
-  export function assign<T extends object, U extends object, V extends object, W extends object>(
+  export function assign<T extends object, U, V, W>(
     target: T,
     source1: U,
     source2: V,
     source3: W,
   ): T & U & V & W;
   export function assign<
-    T extends object, U extends object, V extends object, W extends object, X extends object,
+    T extends object, U, V, W, X,
   >(target: T, source1: U, source2: V, source3: W, source4: X): T & U & V & W & X;
   export function assign<T, U, V = {}, W = {}, X = {}>(
     target: T,
@@ -356,21 +356,27 @@ namespace Object {
     return __fieldNames(o);
   }
 
-  /** The values of the own properties of `o`, in order. */
-  export function values<O>(o: O): O[keyof O][] {
-    const out: O[keyof O][] = [];
-    for (const k in o) {
-      out.push(o[k]);
-    }
-    return out;
+  /**
+   * The values of the own properties of `o`, in order (but not one its type
+   * does not have, of another type).
+   */
+  export function values<O>(o: O): __ValueOf<O>[] {
+    return entries(o).map((e) => e[1]);
   }
 
-  /** `[name, value]` pairs of the own properties of `o`, in order. */
-  export function entries<O>(o: O): [string, O[keyof O]][] {
-    const out: [string, O[keyof O]][] = [];
-    for (const k in o) {
-      const e: [string, O[keyof O]] = [k, o[k]];
-      out.push(e);
+  /** `[name, value]` pairs of the own properties of `o`, as {@link values}. */
+  export function entries<O>(o: O): [string, __ValueOf<O>][] {
+    const out: [string, __ValueOf<O>][] = [];
+    const from: any = o;
+    for (const k of keys(o)) {
+      const value: any = from[k];
+      try {
+        const e: [string, __ValueOf<O>] = [k, value as __ValueOf<O>];
+        const got: any = e[1];
+        if (typeof got === typeof value) out.push(e);
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+      }
     }
     return out;
   }

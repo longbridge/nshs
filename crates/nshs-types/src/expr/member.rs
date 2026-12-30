@@ -24,6 +24,23 @@ pub(crate) fn checked_elem(read: hir::Expr) -> hir::Expr {
     read
 }
 
+/// `(o as any)[k] as ty`.
+pub(super) fn run_time_property(o: &ast::Expr, k: &ast::Expr, ty: Ty, span: Span) -> ast::Expr {
+    let ex = |kind| ast::Expr { kind, span };
+    let as_type = |x, ty: Ty| {
+        ex(ast::ExprKind::As {
+            expr: Box::new(x),
+            ty: ast::TypeExpr::Internal(ty.to_raw(), span),
+        })
+    };
+    let read = ex(ast::ExprKind::Index {
+        object: Box::new(as_type(o.clone(), Ty::Any)),
+        index: Box::new(k.clone()),
+        optional: false,
+    });
+    as_type(read, ty)
+}
+
 impl Checker<'_> {
     /// Checks `object.property`.
     pub(super) fn check_member_expr(
@@ -132,7 +149,7 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
-        let obj = str_literal_as_string(obj);
+        let obj = str_literal_as_string(crate::hir_build::possible(obj));
         if let Some(e) = self.constructor_of(&obj, property, span) {
             return e;
         }
@@ -546,7 +563,16 @@ impl Checker<'_> {
                 }
             }
         }
-        // A variable of a literal type (`k: K` where `K` is `"a"`).
+        // A variable of a literal type (`k: K` where `K` is `"a"`): not a
+        // string only said to be it.
+        let said = match &key.kind {
+            ast::ExprKind::As { .. } => true,
+            ast::ExprKind::Ident(id) => id.name.ends_with(crate::loops::OWN_KEY),
+            _ => false,
+        };
+        if said {
+            return None;
+        }
         let (path, declared) = self.path_of(ctx, key)?;
         let ty = ctx.narrow.get(&path).copied().unwrap_or(declared);
         match ty.literals()?.1.as_slice() {
@@ -585,7 +611,7 @@ impl Checker<'_> {
         // (Checked against the union of its property names, or of those
         // that are numbers.)
         for (base, names) in [(Ty::Str, strings), (Ty::F64, numbers)] {
-            if names.len() < 2 {
+            if names.is_empty() {
                 continue;
             }
             let key_ty = Ty::literal(base, names);
@@ -602,7 +628,7 @@ impl Checker<'_> {
                 }
             });
             let keys = (t.literals())
-                .filter(|(b, keys)| !d.has_errors() && *b == base && keys.len() > 1)
+                .filter(|(b, keys)| !d.has_errors() && *b == base && !keys.is_empty())
                 .map(|(_, keys)| keys);
             if let Some(keys) = keys {
                 return Ok(self.read_one_of(ctx, obj, index, key_ty, &keys, span));
@@ -659,8 +685,26 @@ impl Checker<'_> {
                 rhs: Box::new(ex(key)),
             }))
         };
-        let (last, rest) = keys.split_last().expect("several keys");
-        let chain = rest.iter().rev().fold(prop(last), |chain, k| {
+        // (The last also when it is no other: a string only said to be one of
+        // them reads the property it names.)
+        let checked = match &index.kind {
+            ast::ExprKind::As { .. } => true,
+            ast::ExprKind::Ident(id) => id.name.ends_with(crate::loops::OWN_KEY),
+            _ => false,
+        };
+        let types: Option<Vec<Ty>> = checked.then(|| {
+            let read = |k: &Lit| self.speculate(|c| c.check_expr(ctx, &prop(k), None).ty).0;
+            keys.iter().map(read).collect()
+        });
+        let any_other = types.map(|types| run_time_property(&o, &i, Ty::union(types), span));
+        let (last, rest) = match any_other {
+            Some(other) => (other, keys),
+            None => {
+                let (last, rest) = keys.split_last().expect("a key");
+                (prop(last), rest)
+            }
+        };
+        let chain = rest.iter().rev().fold(last, |chain, k| {
             ex(ast::ExprKind::Cond {
                 cond: is_key(k),
                 then: Box::new(prop(k)),

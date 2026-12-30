@@ -290,6 +290,12 @@ function __methodOr(read: any, of: any, name: string): any {
   return (...args: any[]): any => of[name](...args);
 }
 
+/** What a function returned as a `boolean`: whether `x` is true, as what calls it asks. */
+function __asCondition(x: any): boolean {
+  const kept = x === undefined || x === null || typeof x === "boolean";
+  return kept ? ((x as any) as boolean) : !!x;
+}
+
 /** The `this` a function was called with. */
 function __takeReceiver(): any {
   const x = __receiver;

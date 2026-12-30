@@ -10,11 +10,11 @@ use crate::fields::field;
 
 /// Where the elements of a typed array are.
 pub(crate) struct View {
-    kind: TypedArrayKind,
+    pub(crate) kind: TypedArrayKind,
     /// The `u8[]` they are in.
-    bytes: Raw,
+    pub(crate) bytes: Raw,
     /// The byte offset of the first.
-    offset: u32,
+    pub(crate) offset: u32,
     pub(crate) len: u32,
 }
 

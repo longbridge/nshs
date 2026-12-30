@@ -281,14 +281,14 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Assigns `v` to the local variable `dst`. A `never` local (narrowed to
-    /// an impossible type, assigned only in dead code) holds an `i32`
-    /// placeholder whatever the value's machine type.
+    /// Assigns `v` to the local variable `dst`. A `never` local holds an
+    /// `any` value (`hir::ExprKind::Impossible`), `undefined` for what has
+    /// none.
     pub(super) fn copy_to_local(&mut self, dst: Var, v: Var) {
-        if self.vars[dst.0 as usize] == MTy::I32 && self.vars[v.0 as usize] != MTy::I32 {
+        if self.vars[dst.0 as usize] == MTy::Ref && !self.vars[v.0 as usize].is_ref() {
             self.emit(Inst::Const {
                 dst,
-                value: Const::I32(0),
+                value: Const::Undefined,
             });
         } else {
             self.emit(Inst::Copy { dst, src: v });

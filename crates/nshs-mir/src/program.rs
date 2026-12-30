@@ -276,6 +276,11 @@ pub struct ClassLayout {
     pub ptr_offsets: Vec<u32>,
     /// Field names (in `fields` order), for dynamic access.
     pub field_names: Vec<String>,
+    /// By field, whether it is one of the standard library's own
+    /// (`hir::Field::internal`); empty when none is.
+    pub internal: Vec<bool>,
+    /// See `hir::Class::error`.
+    pub error: Option<String>,
     /// How `any` values are stored in each field.
     pub field_casts: Vec<DynParam>,
     /// By field, whether code assigns it other than in making the object

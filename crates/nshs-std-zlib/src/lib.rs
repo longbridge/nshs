@@ -61,8 +61,16 @@ impl Work {
             1 => self.read(data, ZlibEncoder::new(data, level)),
             2 => self.read(data, DeflateEncoder::new(data, level)),
             3 => {
-                let quality = if self.level < 0 { 11 } else { self.level.min(11) };
-                let window = if self.window < 10 { 22 } else { self.window.min(24) };
+                let quality = if self.level < 0 {
+                    11
+                } else {
+                    self.level.min(11)
+                };
+                let window = if self.window < 10 {
+                    22
+                } else {
+                    self.window.min(24)
+                };
                 let encoder =
                     brotli::CompressorReader::new(data, 8096, quality as u32, window as u32);
                 self.read(data, encoder)

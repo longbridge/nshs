@@ -227,7 +227,7 @@ impl Checker<'_> {
     }
 
     /// Whether class `class` has a method or accessor named `name`.
-    pub(super) fn has_member_named(&self, class: usize, name: &str) -> bool {
+    pub(crate) fn has_member_named(&self, class: usize, name: &str) -> bool {
         self.classes[class]
             .methods
             .iter()

@@ -188,6 +188,11 @@ pub(super) fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             .map(|(o, _)| *o)
             .collect();
         let l = ClassLayout {
+            internal: match class.fields.iter().any(|f| f.internal) {
+                true => class.fields.iter().map(|f| f.internal).collect(),
+                false => Vec::new(),
+            },
+            error: class.error.clone(),
             field_casts: Vec::new(),
             assigned: vec![false; class.fields.len()],
             methods: class

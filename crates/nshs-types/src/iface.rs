@@ -363,8 +363,11 @@ impl Checker<'_> {
         if tys.contains(&Ty::Error) {
             return Ty::Error;
         }
-        // `unknown` adds nothing.
+        // `unknown` adds nothing; anything with `any` is `any`.
         let tys: Vec<Ty> = tys.into_iter().filter(|t| *t != Ty::Unknown).collect();
+        if tys.contains(&Ty::Any) {
+            return Ty::Any;
+        }
         if tys.contains(&Ty::Never) {
             return Ty::Never;
         }
@@ -401,7 +404,8 @@ impl Checker<'_> {
                 .collect();
             let mut out = Vec::new();
             for m in tys[i].members() {
-                if m.is_nullish() && rest.iter().all(|t| t.is_structural()) {
+                let object = |t: &Ty| t.is_structural() || self.class_index(*t).is_some();
+                if m.is_nullish() && rest.iter().all(object) {
                     continue;
                 }
                 let mut parts = rest.clone();
@@ -690,12 +694,27 @@ impl Checker<'_> {
         let c = self.class_index(base)?;
         for &o in objs {
             let m = self.members_of(o)?;
+            // (`Partial<C>`: nothing more.)
+            let named = |f: &(String, Ty, bool)| {
+                self.classes[c].field(&f.0).is_some() || self.has_member_named(c, &f.0)
+            };
+            if m.fields.iter().all(named) {
+                let absent_ok = std::mem::replace(&mut self.absent_ok, true);
+                let all = self.extends_ty(base, o);
+                self.absent_ok = absent_ok;
+                if all {
+                    continue;
+                }
+            }
             if !m.methods.is_empty() || !m.generic.is_empty() || m.ctor.is_some() {
                 return None;
             }
             for (name, ty, _) in m.fields.iter().cloned() {
                 if let Some((_, f)) = self.classes[c].field(&name) {
-                    if f.ty == ty || self.same_repr_subtype(f.ty, ty) {
+                    // (As declared, when it is one of `ty` anyway:
+                    // `Partial<C>`.)
+                    let declared = f.ty;
+                    if declared == ty || self.extends_ty(declared, ty) {
                         continue;
                     }
                     return None;
@@ -703,6 +722,10 @@ impl Checker<'_> {
                 if self.classes[c].method(&name).is_some()
                     || self.classes[c].method(&getter(&name)).is_some()
                 {
+                    let own = self.property_of(base, &name, Span::default());
+                    if own.is_some_and(|own| self.extends_ty(own, ty)) {
+                        continue;
+                    }
                     return None;
                 }
                 match extra.iter().find(|f| f.0 == name) {
@@ -878,7 +901,7 @@ impl Checker<'_> {
         match self.ifaces[idx].state {
             ResolveState::Done => return,
             // (Its own members are known: see below.)
-            ResolveState::InProgress => return,
+            ResolveState::InProgress | ResolveState::Fields => return,
             ResolveState::Pending => {}
         }
         if let Some(parts) = self.late_intersections.get(&idx).cloned() {

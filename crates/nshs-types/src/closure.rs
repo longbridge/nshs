@@ -1644,6 +1644,7 @@ impl Checker<'_> {
                         body.push(hir::Stmt::Expr(v));
                         None
                     }
+                    Some(Ty::Bool) => Some(self.check_condition_result(ctx, e)),
                     Some(t) => Some(self.check_expr_coerce(ctx, e, t)),
                     None => {
                         // An array literal of the length of the tuple the

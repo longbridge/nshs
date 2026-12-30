@@ -135,7 +135,13 @@ impl Parser<'_, '_> {
             }
             p.i > st
         };
+        let first = self.i;
         if !digits(self) {
+            return self.fail();
+        }
+        // (No digits after a first 0.)
+        if self.i > first + 1 && self.s.at(first) == u16::from(b'0') {
+            self.i = first + 1;
             return self.fail();
         }
         if self.peek() == Some('.') {

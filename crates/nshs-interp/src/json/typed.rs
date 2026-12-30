@@ -91,6 +91,8 @@ struct TypedParser<'a, 'h, 'p> {
     path: Vec<String>,
     /// Whether a type error (rather than a syntax error) occurred.
     type_failed: bool,
+    /// Whether an object has not just the properties of its type.
+    others: bool,
 }
 
 /// `JSON.parse<T>(s)`: parses `s` into the representation of
@@ -126,6 +128,7 @@ pub(crate) unsafe fn parse_into(
         first_class,
         path: Vec::new(),
         type_failed: false,
+        others: false,
     };
     // SAFETY: guaranteed by the caller.
     let v = match unsafe { t.value(ty) } {
@@ -305,10 +308,32 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     (TypeDesc::Unknown, _) => true,
                     _ => false,
                 };
-                match members.iter().find(fits) {
+                let members: Vec<u32> = members.iter().filter(fits).copied().collect();
+                match members[..] {
+                    [] => self.mismatch(ty),
                     // SAFETY: guaranteed by the caller.
-                    Some(m) => unsafe { self.union_member(*m) },
-                    None => self.mismatch(ty),
+                    [m] => unsafe { self.union_member(m) },
+                    // The one it is exactly of, else an object read by name.
+                    _ => {
+                        let start = self.p.i;
+                        let others = std::mem::take(&mut self.others);
+                        for m in members {
+                            // SAFETY: guaranteed by the caller.
+                            match unsafe { self.union_member(m) } {
+                                Ok(v) if !std::mem::take(&mut self.others) => {
+                                    self.others = others;
+                                    return Ok(v);
+                                }
+                                Err(e) if !self.type_failed => return Err(e),
+                                _ => {}
+                            }
+                            self.type_failed = false;
+                            self.path.clear();
+                            self.p.i = start;
+                        }
+                        self.others = others;
+                        self.p.value()
+                    }
                 }
             }
             TypeDesc::Dict { value, kind } => {
@@ -507,9 +532,19 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                     self.p.heap.dyn_put(area, &name, v)?;
                                 }
                             }
-                            // Unknown properties are ignored.
+                            // One the type does not have: there too.
                             None => {
-                                self.p.value()?;
+                                self.others = true;
+                                let colon = std::mem::replace(&mut self.p.i, key);
+                                let name = self.p.string()?.units().to_string_lossy();
+                                self.p.i = colon;
+                                let v = self.p.value()?;
+                                // SAFETY: as above.
+                                unsafe {
+                                    let area = self.p.heap.ext_area_or_new(obj);
+                                    let area = area.expect("an object");
+                                    self.p.heap.dyn_put(area, &name, v)?;
+                                }
                             }
                         }
                         self.p.ws();

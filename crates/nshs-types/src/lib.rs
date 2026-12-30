@@ -813,6 +813,9 @@ struct Checker<'a> {
     /// span: type arguments not inferred from the arguments are inferred
     /// from it.
     pub(crate) call_expected: Option<(Span, Ty)>,
+    /// Whether the call whose type arguments are inferred is tried with one
+    /// of several overloads.
+    pub(crate) of_overloads: bool,
     /// Where instances of the prelude's generics were first needed in user
     /// code: their diagnostics are reported there.
     inst_sites: HashMap<FuncId, Span>,
@@ -1328,6 +1331,7 @@ impl<'a> Checker<'a> {
             adapters: HashMap::default(),
             type_env: Vec::new(),
             call_expected: None,
+            of_overloads: false,
             inst_sites: HashMap::default(),
             site: None,
             inst_depth: 0,

@@ -543,9 +543,23 @@ impl Checker<'_> {
         // A type predicate lambda (`(x): x is string => ...`) for a predicate
         // function type (`(value: T) => value is S`): `S` is its type.
         for (i, a) in args.iter().enumerate() {
-            let (ast::ExprKind::Lambda(lam), Some(ast::TypeExpr::Func { ret, .. })) =
-                (&a.kind, self.arg_type_expr(sig.params, i + offset))
+            let Some(ast::TypeExpr::Func { ret, .. }) = self.arg_type_expr(sig.params, i + offset)
             else {
+                continue;
+            };
+            // (A function with a predicate, by its name: `xs.filter(isText)`.)
+            if let (ast::ExprKind::Ident(_), ast::TypeExpr::Predicate(want)) = (&a.kind, &**ret) {
+                let have = self.resolve_call_predicate(ctx, a, &[], &[], span);
+                if let (Some(ast::TypeExpr::Named(id)), Some(t)) =
+                    (&want.ty, have.and_then(|p| p.target))
+                {
+                    if vars.contains(&id.name) && !bindings.contains_key(&id.name) {
+                        bindings.insert(id.name.clone(), t);
+                    }
+                }
+                continue;
+            }
+            let ast::ExprKind::Lambda(lam) = &a.kind else {
                 continue;
             };
             // (Or a lambda TypeScript infers a predicate for, `(r) => r.name
@@ -581,6 +595,15 @@ impl Checker<'_> {
                 // parameters are not named here.)
                 if let Some((0, t)) = self.inferred_predicate(ctx, lam, &pts) {
                     bindings.insert(id.name.clone(), t);
+                } else if self.of_overloads && !pts.contains(&Ty::Error) {
+                    // (No predicate: another overload is for it, which may
+                    // take any result, not only a boolean.)
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        "a type predicate (`x is T`) is expected here",
+                        a.span,
+                    );
+                    return None;
                 }
                 continue;
             }

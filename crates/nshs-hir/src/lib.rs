@@ -148,6 +148,9 @@ pub struct Class {
     /// their instances of `any`.
     pub any_methods: Vec<(String, u32)>,
     pub is_abstract: bool,
+    /// The class of the standard library its objects are errors by (`Error`
+    /// itself or the nearest one it extends).
+    pub error: Option<String>,
     pub kind: ClassKind,
     /// What it is, in a program that others can go on from (else 0): that
     /// of the same class in each.
@@ -263,6 +266,9 @@ pub struct Field {
     pub ty: Ty,
     /// Objects have the property once it is set (`declare x: T`).
     pub declared: bool,
+    /// No property of the objects that JS lists: what a class of the
+    /// standard library keeps in them.
+    pub internal: bool,
 }
 
 /// The signature of a function provided by the Rust host.
@@ -1448,6 +1454,20 @@ pub enum ExprKind {
     /// time (numbers convert between numeric types); fails with a
     /// `TypeError`.
     CheckedCast(Box<Expr>),
+    /// What a variable or property holds where its type is narrowed to
+    /// `never` (the `default:` past the cases of every member): an `any`
+    /// value, there for one that is not of its type. The expression's type
+    /// is `never`.
+    Impossible(Box<Expr>),
+    /// `open` when interface `iface` is open in the program (known once all
+    /// of it is checked), where `closed`, with the property of the
+    /// interface the value of its type, may fail: its object may be any,
+    /// with a value of another type there (`typeof cfg.port`).
+    IfOpen {
+        iface: IfaceId,
+        open: Box<Expr>,
+        closed: Box<Expr>,
+    },
     /// A dictionary with these entries (values of the value type).
     DictNew(Vec<(String, Expr)>),
     /// `dict[key]`: the value, or `null` when there is no such key (the

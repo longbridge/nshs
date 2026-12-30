@@ -110,6 +110,32 @@ fn quote(u: Units<'_>) -> String {
     out
 }
 
+/// Time `t`, in milliseconds since 1970, as `Date.toISOString` has it.
+fn date_text(t: f64) -> String {
+    if !t.is_finite() {
+        return "Invalid Date".into();
+    }
+    let ms = t as i64;
+    let (days, time) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // The civil date, by 400-year eras of years that start in March.
+    let z = days + 719_468;
+    let (era, day) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let from_march = (5 * day + 2) / 153;
+    let day = day - (153 * from_march + 2) / 5 + 1;
+    let month = from_march + if from_march < 10 { 3 } else { -9 };
+    let year = year + era * 400 + i64::from(month <= 2);
+    let year = match year {
+        0..=9999 => format!("{year:04}"),
+        _ if year < 0 => format!("-{:06}", -year),
+        _ => format!("+{year:06}"),
+    };
+    let (h, m) = (time / 3_600_000, time / 60_000 % 60);
+    let (s, ms) = (time / 1000 % 60, time % 1000);
+    format!("{year}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z")
+}
+
 fn is_identifier(k: &str) -> bool {
     let mut cs = k.chars();
     matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
@@ -180,6 +206,27 @@ impl<'a> Inspector<'a> {
             });
         }
         out
+    }
+
+    /// [`Self::class_fields`] and the fields the standard library keeps in
+    /// it, which tell it from another.
+    unsafe fn all_fields(&self, raw: Raw, class: &nshs_bytecode::Class) -> Props {
+        let internal = (class.fields.iter().zip(&class.internal))
+            .filter(|((name, ..), &internal)| internal && !is_hidden_field(name));
+        // SAFETY: `raw` is a live instance of `class`, the offsets of it.
+        unsafe {
+            let read = |(name, off, elem, _): &crate::own::Field| {
+                let v = crate::read::read(raw, *off, *elem);
+                (name.to_string(), elem_val(*elem, v))
+            };
+            let mut out: Props = internal.map(|(f, _)| read(f)).collect();
+            for prop in self.class_fields(raw, class) {
+                if !out.iter().any(|p| p.0 == prop.0) {
+                    out.push(prop);
+                }
+            }
+            out
+        }
     }
 
     /// The properties of an object literal of `class`: its methods (fields
@@ -326,11 +373,11 @@ impl<'a> Inspector<'a> {
         class: &nshs_bytecode::Class,
         name: &str,
     ) -> Option<Val> {
-        // SAFETY: as for `class_fields`.
-        unsafe { self.class_fields(raw, class) }
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v)
+        let (_, off, elem, _) = class.fields.iter().find(|f| *f.0 == *name)?;
+        // SAFETY: as for `class_fields`; the offset is of its class.
+        Some(elem_val(*elem, unsafe {
+            crate::read::read(raw, *off, *elem)
+        }))
     }
 
     /// Whether class `t` is the prelude's `Error` or derives from it.
@@ -462,6 +509,11 @@ impl<'a> Inspector<'a> {
                             let source = text(self.field_named(raw, class, "source"));
                             let flags = text(self.field_named(raw, class, "flags"));
                             return format!("/{source}/{flags}");
+                        }
+                        if *class.name == *"Date" && !class.internal.is_empty() {
+                            if let Some(Val::Prim(k, t)) = self.field_named(raw, class, "t") {
+                                return date_text(crate::dynamic::to_f64(k, t));
+                            }
                         }
                         if let Some(text) = self.binary_text(raw, class, recurse) {
                             return text;
@@ -614,7 +666,7 @@ impl<'a> Inspector<'a> {
             let Some(class) = self.class_of(t) else {
                 return Vec::new();
             };
-            let mut fields = self.class_fields(info, class);
+            let mut fields = self.all_fields(info, class);
             if fields.iter().any(|(n, v)| {
                 n == "index"
                     && (matches!(v, Val::Ref(0))
@@ -889,7 +941,13 @@ impl<'a> Inspector<'a> {
                 return Some((ClassKind::ObjectLiteral, self.dict_props(raw)));
             }
             let class = self.class_of(t)?;
-            Some((class.kind, self.instance_props(raw, class)))
+            let mut props = self.instance_props(raw, class);
+            if !class.internal.is_empty() {
+                props.extend(self.all_fields(raw, class));
+                props.sort_by(|a, b| a.0.cmp(&b.0));
+                props.dedup_by(|a, b| a.0 == b.0);
+            }
+            Some((class.kind, props))
         }
     }
 
@@ -1067,18 +1125,23 @@ impl<'a> Inspector<'a> {
             let indent = format!("\n{}", " ".repeat(self.indentation));
             let head = self.error_head(raw, class).replace('\n', &indent);
             let mut props = self.instance_props(raw, class);
-            // (Those of `Error` itself are in the head.)
-            let cause = props.iter().position(|(n, _)| n == "cause");
-            let cause = cause.map(|i| props.remove(i).1);
-            props.retain(|(n, _)| !matches!(n.as_str(), "name" | "message" | "stack"));
+            // (`name` is in the head.)
+            props.retain(|(n, _)| n != "name");
+            let own = |name: &str| {
+                let value = self.field_named(raw, class, name)?;
+                let set =
+                    !matches!(value, Val::Ref(v) if self.heap.kind_of(v) == ValueKind::Undefined);
+                set.then_some(value)
+            };
+            let inner_errors = [("cause", own("cause")), ("errors", own("errors"))];
             let mut inner = Vec::new();
             self.seen.push(raw);
             self.indentation += 2;
             self.prop_texts(props, recurse + 1, &mut inner);
-            match cause {
-                Some(Val::Ref(c)) if self.heap.kind_of(c) == ValueKind::Undefined => {}
-                Some(c) => inner.push(format!("[cause]: {}", self.value(c, recurse + 1))),
-                None => {}
+            for (name, value) in inner_errors {
+                if let Some(value) = value {
+                    inner.push(format!("[{name}]: {}", self.value(value, recurse + 1)));
+                }
             }
             self.indentation -= 2;
             self.seen.pop();

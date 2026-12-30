@@ -52,6 +52,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::BoxValue(x)
         | E::UnboxValue(x)
         | E::CheckedCast(x)
+        | E::Impossible(x)
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
@@ -75,6 +76,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         }
         E::Update { place, .. } => place_exprs_mut(place),
         E::Cond { cond, then, else_ } => vec![&mut **cond, &mut **then, &mut **else_],
+        E::IfOpen { open, closed, .. } => vec![&mut **open, &mut **closed],
         E::StrCodePointStr { string, index }
         | E::StrCharLen { string, index }
         | E::StrIndex { string, index } => vec![&mut **string, &mut **index],
@@ -137,6 +139,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::BoxValue(x)
         | E::UnboxValue(x)
         | E::CheckedCast(x)
+        | E::Impossible(x)
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
@@ -160,6 +163,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         }
         E::Update { place, .. } => place_exprs(place),
         E::Cond { cond, then, else_ } => vec![&**cond, &**then, &**else_],
+        E::IfOpen { open, closed, .. } => vec![&**open, &**closed],
         E::StrCodePointStr { string, index }
         | E::StrCharLen { string, index }
         | E::StrIndex { string, index } => vec![&**string, &**index],

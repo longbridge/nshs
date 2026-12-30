@@ -151,7 +151,8 @@ pub(crate) unsafe fn array_store_check(
         return Ok(());
     };
     // SAFETY: as above.
-    if unsafe { checked_cast(heap, prog, first_class, v, &prog.casts[t as usize]) } == Ok(v) {
+    let target = &prog.casts[t as usize];
+    if matches!(unsafe { cast(heap, prog, first_class, v, target, false) }, Ok(x) if x == v) {
         return Ok(());
     }
     // SAFETY: as above.
@@ -180,7 +181,9 @@ pub(crate) unsafe fn array_store_check(
     ))
 }
 
-/// Converts `v` (an `any` value) to `target`.
+/// Converts `v` (an `any` value) to `target`. (A string that is none of a
+/// type's literals stays what it is, as in JavaScript: a `default:` is for
+/// it.)
 ///
 /// # Safety
 ///
@@ -193,7 +196,11 @@ pub(crate) unsafe fn checked_cast(
     target: &CastTarget,
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
-    unsafe { cast(heap, prog, first_class, v, target) }.map_err(|e| e.error(prog))
+    unsafe {
+        cast(heap, prog, first_class, v, target, false)
+            .or_else(|_| cast(heap, prog, first_class, v, target, true))
+            .map_err(|e| e.error(prog))
+    }
 }
 
 /// Why a value does not convert.
@@ -222,7 +229,8 @@ impl CastError<'_> {
 }
 
 /// [`checked_cast`], whose error is put in words only for the caller: most
-/// values are not of the first types of a union that are tried.
+/// values are not of the first types of a union that are tried. `lenient`:
+/// string literal types take every string.
 ///
 /// # Safety
 ///
@@ -233,6 +241,7 @@ unsafe fn cast<'p>(
     first_class: u32,
     v: Raw,
     target: &'p CastTarget,
+    lenient: bool,
 ) -> Result<Raw, CastError<'p>> {
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(v) };
@@ -266,24 +275,36 @@ unsafe fn cast<'p>(
     };
     match target {
         // SAFETY: as above.
-        CastTarget::Rec(i) => unsafe { cast(heap, prog, first_class, v, &prog.casts[*i as usize]) },
+        CastTarget::Rec(i) => unsafe {
+            cast(
+                heap,
+                prog,
+                first_class,
+                v,
+                &prog.casts[*i as usize],
+                lenient,
+            )
+        },
         CastTarget::Object if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),
         CastTarget::Str if kind == ValueKind::Str => Ok(v),
+        // (Of the other strings too, as in JavaScript: which it is is
+        // compared where it matters. A union's members are told apart.)
         CastTarget::StrIn(values)
-            if kind == ValueKind::Str && {
-                // SAFETY: a live string.
-                let s = unsafe { nshs_runtime::str_ref(v) };
-                values.iter().any(|x| *x == *s)
-            } =>
+            if kind == ValueKind::Str
+                && (lenient || {
+                    // SAFETY: a live string.
+                    let s = unsafe { nshs_runtime::str_ref(v) };
+                    values.iter().any(|x| *x == *s)
+                }) =>
         {
             Ok(v)
         }
         CastTarget::Union(members) => {
             for m in members {
                 // SAFETY: as above.
-                if let Ok(raw) = unsafe { cast(heap, prog, first_class, v, m) } {
+                if let Ok(raw) = unsafe { cast(heap, prog, first_class, v, m, lenient) } {
                     return Ok(match m {
                         // (Primitives of a union are boxed.)
                         CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
@@ -322,9 +343,8 @@ unsafe fn cast<'p>(
                 values.push(match t {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => {
-                        unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?
-                    }
+                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient) }
+                        .map_err(|_| fail())?,
                 });
             }
             let meta = &prog.classes[*class as usize];
@@ -404,8 +424,8 @@ unsafe fn cast<'p>(
                         // objects.
                         let x = unsafe { array_get(v, i) }.unwrap_or(0);
                         // SAFETY: as above.
-                        let y =
-                            unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?;
+                        let y = unsafe { cast(heap, prog, first_class, x, t, lenient) }
+                            .map_err(|_| fail())?;
                         same &= y == x;
                         items.push(y);
                     }
@@ -439,9 +459,8 @@ unsafe fn cast<'p>(
                 let y = match value.as_deref() {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => {
-                        unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?
-                    }
+                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient) }
+                        .map_err(|_| fail())?,
                 };
                 keys.push(heap.alloc_str(&name));
                 values.push(y);
@@ -469,7 +488,7 @@ unsafe fn cast<'p>(
                             return true;
                         }
                         let x = unsafe { array_get(values, i) }.unwrap_or(0);
-                        matches!(unsafe { cast(heap, prog, first_class, x, t) }, Ok(y) if y == x)
+                        matches!(unsafe { cast(heap, prog, first_class, x, t, lenient) }, Ok(y) if y == x)
                     })
                 }
             };
@@ -505,9 +524,8 @@ unsafe fn cast<'p>(
                 let y = match value.as_deref() {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => {
-                        unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?
-                    }
+                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient) }
+                        .map_err(|_| fail())?,
                 };
                 keys.push(heap.alloc_str(name));
                 values.push(y);
@@ -541,7 +559,7 @@ unsafe fn cast<'p>(
         } if v == UNDEFINED => Ok(v),
         CastTarget::OrNullish { inner, .. } => {
             // SAFETY: as above.
-            let raw = unsafe { cast(heap, prog, first_class, v, inner) }?;
+            let raw = unsafe { cast(heap, prog, first_class, v, inner, lenient) }?;
             match **inner {
                 CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
                     Ok(heap.alloc_prim(p.tag(), raw))

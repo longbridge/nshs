@@ -302,6 +302,10 @@ impl Checker<'_> {
             return e;
         }
         let span = e.span;
+        if to == Ty::Never && !matches!(e.ty, Ty::Void | Ty::Error) {
+            let value = self.coerce(e, Ty::Any);
+            return mk(ExprKind::Impossible(Box::new(value)), to, span);
+        }
         if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Never {
             self.register_cast_target(to);
             self.note_checked_instance(to, span);
@@ -2063,6 +2067,10 @@ impl Checker<'_> {
 
     /// `typeof e` as a string.
     pub(crate) fn type_of(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
+        self.as_it_is(e, &mut |c, e| c.type_tag(e, span))
+    }
+
+    fn type_tag(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
         let symbol = matches!(self.prelude_get("__symbol").as_ref(),
             Some(Binding::Class(c)) if self.classes[*c].ty == e.ty);
         if self.is_bigint(e.ty) || symbol {

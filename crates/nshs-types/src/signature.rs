@@ -405,6 +405,9 @@ impl Checker<'_> {
             call.ty = ret;
             return call;
         }
+        if call.ty.is_dynamic() && ret == Ty::Bool {
+            return self.call_prelude_fn_hir(PreludeFn::AsCondition, &[], vec![call], span);
+        }
         if call.ty.is_dynamic() && !ret.is_dynamic() {
             return self.cast_dynamic(call, ret);
         }

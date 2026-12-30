@@ -857,10 +857,13 @@ impl Checker<'_> {
     /// interface or object type).
     pub(crate) fn static_fields(&mut self, ty: Ty) -> Option<Vec<String>> {
         if let Some(c) = self.class_index(ty) {
-            // (What the standard library's classes keep in private fields is
-            // no property in JavaScript: `{ ...map }` is `{}`.)
+            // (What the standard library's classes keep in their fields is
+            // no property in JavaScript: `{ ...map }` is `{}`. Those of an
+            // error are, for its type has them.)
+            let error = self.known_error(c).is_some();
             let hidden = |f: &&crate::class::FieldInfo| {
-                f.access == nshs_syntax::ast::Access::Private && self.in_prelude(f.span)
+                let named = error && f.access == nshs_syntax::ast::Access::Public;
+                self.is_internal(f) && !named
             };
             let fields = self.classes[c].fields.iter().filter(|f| !hidden(f));
             return Some(fields.map(|f| f.name.clone()).collect());

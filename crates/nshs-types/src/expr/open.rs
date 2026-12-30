@@ -6,7 +6,7 @@ use nshs_diagnostics::{
     Diagnostic, Span,
 };
 use nshs_hir as hir;
-use nshs_hir::{ExprKind, Ty};
+use nshs_hir::{ExprKind, Place, Ty};
 
 use super::coerce::{literal_narrowing, same_value};
 use crate::{
@@ -16,6 +16,87 @@ use crate::{
 };
 
 impl Checker<'_> {
+    /// What `make` gives for `e`, or, where `e` is a property of an object
+    /// that may be any (of an open interface) and so may hold a value of
+    /// another type, for the value that is there: `typeof cfg.port`,
+    /// `cfg.mode === "dark"`, where JavaScript uses it as it is.
+    pub(crate) fn as_it_is(
+        &mut self,
+        e: hir::Expr,
+        make: &mut dyn FnMut(&mut Self, hir::Expr) -> hir::Expr,
+    ) -> hir::Expr {
+        let read = self.read_as_it_is(&e);
+        let closed = make(self, e);
+        let Some((iface, value)) = read else {
+            return closed;
+        };
+        let open = make(self, value);
+        Self::if_open(iface, open, closed)
+    }
+
+    /// See [`ExprKind::IfOpen`].
+    pub(super) fn if_open(iface: hir::IfaceId, open: hir::Expr, closed: hir::Expr) -> hir::Expr {
+        if open.ty != closed.ty {
+            return closed;
+        }
+        let (ty, span) = (closed.ty, closed.span);
+        let kind = ExprKind::IfOpen {
+            iface,
+            open: Box::new(open),
+            closed: Box::new(closed),
+        };
+        mk(kind, ty, span)
+    }
+
+    /// The read of the property of an interface that `e` is, by its name,
+    /// and the interface.
+    pub(super) fn read_as_it_is(&mut self, e: &hir::Expr) -> Option<(hir::IfaceId, hir::Expr)> {
+        /// Whether evaluating `e` again changes nothing.
+        fn is_path(e: &hir::Expr) -> bool {
+            match &e.kind {
+                ExprKind::Load(Place::Field { object, .. } | Place::IfaceField { object, .. }) => {
+                    is_path(object)
+                }
+                ExprKind::Load(Place::Elem { array, index }) => is_path(array) && is_path(index),
+                ExprKind::Load(_) | ExprKind::Const(_) => true,
+                ExprKind::Seq { stmts, value } => stmts.is_empty() && is_path(value),
+                ExprKind::Deref { expr: x, .. }
+                | ExprKind::NonNull(x)
+                | ExprKind::UnboxValue(x)
+                | ExprKind::CheckedCast(x)
+                | ExprKind::Impossible(x) => is_path(x),
+                _ => false,
+            }
+        }
+        match &e.kind {
+            ExprKind::Load(Place::IfaceField {
+                object,
+                iface,
+                member,
+            }) => {
+                if e.ty.is_dynamic() || object.ty.tuple_array().is_some() || !is_path(object) {
+                    return None;
+                }
+                let members = self.members_of(object.ty)?;
+                let (name, ..) = members.fields.get(*member as usize)?;
+                if self.accessors.is_class_method(name) {
+                    return None;
+                }
+                let key = Self::str_const(name, e.span);
+                let args = vec![(**object).clone(), key];
+                Some((
+                    *iface,
+                    self.any_prim(hir::InstPrim::ReflectProp, args, e.span),
+                ))
+            }
+            ExprKind::Seq { stmts, value } if stmts.is_empty() => self.read_as_it_is(value),
+            ExprKind::NonNull(x) | ExprKind::UnboxValue(x) | ExprKind::CheckedCast(x) => {
+                self.read_as_it_is(x)
+            }
+            _ => None,
+        }
+    }
+
     /// Opens (see `implicit_open`) the object types in `t`, the target of
     /// a conversion of an `any` value: in it, as array elements,
     /// dictionary values and union members, and in their properties.

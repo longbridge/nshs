@@ -643,6 +643,7 @@ impl Checker<'_> {
                     .iter()
                     .map(|(n, t, _)| hir::Field {
                         declared: false,
+                        internal: false,
                         name: n.clone(),
                         ty: *t,
                     })

@@ -119,30 +119,25 @@ pub(crate) unsafe fn own_fields(
         let Some(class) = prog.class_of_type(t, first_class) else {
             return Own::Other;
         };
+        // The elements of a typed array (a `Buffer` too) under `"0"`, `"1"`,
+        // ...
+        if let Some(view) = crate::views::View::of(prog, class, raw) {
+            if view.kind.is_bigint() && view.len > 0 {
+                return Own::BigInt;
+            }
+            let values = nshs_runtime::bytes::typed_array_values(
+                view.kind,
+                view.bytes,
+                view.offset,
+                view.len,
+            );
+            for (i, x) in values.into_iter().enumerate() {
+                f(&i.to_string(), ElemKind::F64, x.to_bits());
+            }
+        }
         match class.kind {
             ClassKind::ClassValue => return Own::Other,
             ClassKind::BigInt => return Own::BigInt,
-            ClassKind::TypedArray(k) if k.is_bigint() => return Own::BigInt,
-            // Its elements under `"0"`, `"1"`, ...
-            ClassKind::TypedArray(kind) => {
-                let slot = |name: &str| {
-                    let (_, off, elem, _) = class.fields.iter().find(|f| f.0 == name)?;
-                    Some(read(raw, *off, *elem))
-                };
-                if let (Some(bytes), Some(offset), Some(len)) =
-                    (slot("__bytes"), slot("__offset"), slot("__len"))
-                {
-                    let values = nshs_runtime::bytes::typed_array_values(
-                        kind,
-                        bytes,
-                        offset as u32,
-                        len as u32,
-                    );
-                    for (i, x) in values.into_iter().enumerate() {
-                        f(&i.to_string(), ElemKind::F64, x.to_bits());
-                    }
-                }
-            }
             // A tuple (type `[A, B]`, fields `0`, `1`, ...).
             ClassKind::Tuple => {
                 let mut items: Vec<_> = class
@@ -158,17 +153,7 @@ pub(crate) unsafe fn own_fields(
             }
             _ => {}
         }
-        // (None of a built-in class.)
         let each_field = |f: &mut dyn FnMut(&str, ElemKind, Raw)| {
-            if matches!(
-                class.kind,
-                ClassKind::TypedArray(_)
-                    | ClassKind::RegExp
-                    | ClassKind::ArrayBuffer
-                    | ClassKind::DataView
-            ) {
-                return;
-            }
             each_own_field(heap, class, raw, &mut |(name, _, elem, _), v| {
                 // (Neither ES private fields nor hidden method fields.)
                 if !is_undefined(*elem, v) && !is_hidden_field(name) {

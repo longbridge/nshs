@@ -8,42 +8,66 @@ use nshs_diagnostics::{
 };
 use nshs_hir as hir;
 use nshs_hir::{ExprKind, LabelId, Ty};
-use nshs_syntax::ast;
+use nshs_syntax::{
+    ast,
+    visit::{self, VisitMut},
+};
 
 use super::{generator, prelude, Binding, Checker, FnCtx, Label};
 use crate::hir_build::{mk, seq};
 
-/// Whether a statement contains a `break` or `continue` (conservatively, at
-/// any depth, also in nested loops).
-fn contains_jump(s: &ast::Stmt) -> bool {
-    use ast::StmtKind as S;
-    match &s.kind {
-        S::Break(_) | S::Continue(_) => true,
-        S::Block(b) => b.stmts.iter().any(contains_jump),
-        S::If { then, else_, .. } => {
-            contains_jump(then) || else_.as_deref().is_some_and(contains_jump)
+/// Ends the name of the variable that is the key of a `for...in` where it
+/// is an index.
+pub(crate) const OWN_KEY: &str = "#own";
+
+/// Makes the indices `x[name]` of a loop's body `x[own]`.
+struct OwnKeyUses<'a> {
+    name: &'a str,
+    own: String,
+    /// Whether the body declares another `name`.
+    declared: bool,
+    found: bool,
+}
+
+impl OwnKeyUses<'_> {
+    fn declare(&mut self, name: &ast::Ident) {
+        self.declared |= name.name == self.name;
+    }
+}
+
+impl VisitMut for OwnKeyUses<'_> {
+    fn visit_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::ExprKind::Index { index, .. } = &mut e.kind {
+            if let ast::ExprKind::Ident(k) = &mut index.kind {
+                if k.name == self.name {
+                    k.name.clone_from(&self.own);
+                    self.found = true;
+                }
+            }
         }
-        S::While { body, .. }
-        | S::DoWhile { body, .. }
-        | S::For { body, .. }
-        | S::ForOf { body, .. }
-        | S::ForIn { body, .. }
-        | S::Labeled { body, .. } => contains_jump(body),
-        S::Switch { cases, .. } => cases.iter().any(|c| c.body.iter().any(contains_jump)),
-        S::Try {
-            body,
-            catch,
-            finally,
-        } => {
-            body.stmts.iter().any(contains_jump)
-                || catch
-                    .as_ref()
-                    .is_some_and(|c| c.body.stmts.iter().any(contains_jump))
-                || finally
-                    .as_ref()
-                    .is_some_and(|b| b.stmts.iter().any(contains_jump))
+        visit::walk_expr(self, e);
+    }
+
+    fn visit_stmt(&mut self, s: &mut ast::Stmt) {
+        use ast::StmtKind as S;
+        match &s.kind {
+            S::Let { name, .. }
+            | S::Using { name, .. }
+            | S::ForIn { name, .. }
+            | S::ForOf { name, .. } => self.declare(name),
+            _ => {}
         }
-        _ => false,
+        visit::walk_stmt(self, s);
+    }
+
+    fn visit_param(&mut self, p: &mut ast::Param) {
+        self.declare(&p.name);
+        visit::walk_param(self, p);
+    }
+
+    fn visit_pattern(&mut self, p: &mut ast::Pattern) {
+        p.each_name(&mut |name| self.declare(name));
+        visit::walk_pattern(self, p);
     }
 }
 
@@ -278,7 +302,9 @@ impl<'a> Checker<'a> {
         // does not say.)
         let is_enum = matches!(&object.kind, ast::ExprKind::Ident(id)
             if matches!(self.lookup(ctx, &id.name), Some(Binding::Enum(_))));
-        if is_enum {
+        // (The `name` of an error is one of its own once it is set.)
+        let error = |c| self.known_error(c).is_some();
+        if is_enum || self.class_index(t).is_some_and(error) {
             let ident = |name: &str| ast::Ident {
                 name: name.into(),
                 span,
@@ -311,6 +337,7 @@ impl<'a> Checker<'a> {
             Some(
                 fields
                     .iter()
+                    .filter(|f| !self.is_internal(f))
                     .filter_map(|f| {
                         if is_hidden_field(&f.name) {
                             accessor(&f.name)
@@ -333,60 +360,54 @@ impl<'a> Checker<'a> {
             keys.retain(|k| !nshs_diagnostics::names::is_symbol(k));
             keys
         });
-        // An object may be without an optional property.
-        let optional = self.optional_fields(t);
-        // `for (const k in o)` over an object variable with known
-        // fields: the body once per field, with `k` a literal key,
-        // so `o[k]` is a field access (as `O[Extract<keyof O,
-        // string>]` in tsc).
-        if let (Some(keys), ast::LetKind::Const, ast::ExprKind::Ident(_)) =
-            (&keys, kind, &object.kind)
-        {
-            if labels.is_empty() && !contains_jump(body) {
-                let mut stmts = Vec::new();
-                for k in keys {
-                    ctx.scopes.push(HashMap::default());
-                    let bind = ast::Stmt {
-                        kind: ast::StmtKind::Let {
-                            kind: ast::LetKind::Const,
-                            name: name.clone(),
-                            ty: None,
-                            init: Some(e(ast::ExprKind::Str(k.clone()))),
-                        },
-                        span: name.span,
-                    };
-                    let mut then = Vec::new();
-                    self.check_stmt(ctx, &bind, &mut then);
-                    self.check_stmt(ctx, body, &mut then);
-                    ctx.scopes.pop();
-                    if optional.contains(k) {
-                        let value = self.check_expr(ctx, object, None);
-                        let args = vec![self.coerce(value, Ty::Unknown), Self::str_const(k, span)];
-                        let has = hir::Intrinsic::AnyHasOwn;
-                        stmts.push(hir::Stmt::If {
-                            cond: self.intrinsic(has, args, Ty::Bool, span),
-                            then,
-                            else_: Vec::new(),
-                        });
-                    } else {
-                        stmts.append(&mut then);
-                    }
-                }
-                out.push(hir::Stmt::Block(stmts));
-                return;
+        // Over an object with known fields: the names it has, in its order.
+        // `o[k]` in the body is one of those fields (as `O[Extract<keyof O,
+        // string>]` in tsc): there the name is of the type of their names.
+        let known = keys
+            .as_ref()
+            .filter(|k| !k.is_empty() && *kind == ast::LetKind::Const);
+        let mut own_body = None;
+        if let Some(known) = known {
+            let mut uses = OwnKeyUses {
+                name: &name.name,
+                own: format!("{}{OWN_KEY}", name.name),
+                declared: false,
+                found: false,
+            };
+            let mut body = body.clone();
+            uses.visit_stmt(&mut body);
+            if uses.found && !uses.declared {
+                let lits = known.iter().cloned().map(hir::Lit::Str).collect();
+                let of = ast::TypeExpr::Internal(Ty::literal(Ty::Str, lits).to_raw(), span);
+                let bind = ast::StmtKind::Let {
+                    kind: ast::LetKind::Const,
+                    name: ast::Ident {
+                        name: uses.own,
+                        span,
+                    },
+                    ty: None,
+                    init: Some(e(ast::ExprKind::As {
+                        expr: Box::new(e(ast::ExprKind::Ident(name.clone()))),
+                        ty: of,
+                    })),
+                };
+                let bind = ast::Stmt { kind: bind, span };
+                let block = ast::Block {
+                    span: body.span,
+                    stmts: vec![bind, body].into(),
+                };
+                own_body = Some(ast::Stmt {
+                    span: block.span,
+                    kind: ast::StmtKind::Block(block),
+                });
             }
         }
+        let body = own_body.as_ref().unwrap_or(body);
         let iterable = match keys {
-            Some(_) if !optional.is_empty() => {
+            Some(_) => {
                 let keys = self.keys_by_name(ctx, object);
                 self.bind_temp(ctx, keys, out)
             }
-            Some(keys) => e(ast::ExprKind::Comma(vec![
-                object.clone(),
-                e(ast::ExprKind::Array(
-                    keys.into_iter().map(|k| e(ast::ExprKind::Str(k))).collect(),
-                )),
-            ])),
             None if t.elem().is_some() => {
                 let elem = t.elem().unwrap();
                 let obj_hir = self.check_expr(ctx, object, None);

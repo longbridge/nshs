@@ -58,6 +58,7 @@ pub(crate) const PRELUDES: &[Prelude] = preludes! {
     "float16" if uses_float16;
     "esnext" if |text| uses_esnext(text) || uses_disposable(text);
     "disposable" if uses_disposable;
+    "domexception" if |text| text.contains("DOMException");
 };
 
 /// All built-in prelude TypeScript sources (`(logical_name, source)`), for API

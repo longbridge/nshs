@@ -170,17 +170,17 @@ class TypeError extends Error {
  */
 class AggregateError extends Error {
   /** The list of underlying errors represented by this aggregate error. */
-  errors: Error[];
+  errors: any[];
   /**
    * Creates a new `AggregateError` instance.
    *
-   * @param errors - Array of errors to aggregate.
+   * @param errors - The errors to aggregate (or what else was thrown).
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(errors: Error[], message?: string, options?: ErrorOptions) {
+  constructor(errors: Iterable<any>, message?: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "AggregateError";
-    this.errors = errors;
+    this.errors = [...errors];
   }
 }
 

@@ -467,3 +467,69 @@ assert.strictEqual(als.getStore(), undefined);
 "#,
     );
 }
+
+/// What the QuickJS engine nsh used before gives (LLRT's `buffer`).
+#[test]
+fn buffer_as_llrt() {
+    run_both_modes(
+        r#"
+import { Buffer, atob, btoa } from "buffer";
+import * as all from "buffer";
+import assert from "assert";
+
+function failure(f: () => unknown): string {
+  try {
+    f();
+  } catch (e) {
+    return `${e.name}: ${e.message}`;
+  }
+  return "none";
+}
+
+// Encodings.
+assert.strictEqual(Buffer.from([0x80, 0xe9]).toString("windows-1252"), "€é");
+assert.strictEqual(Buffer.from("€é", "cp1252").toString("hex"), "80e9");
+assert.strictEqual(Buffer.from([0xe9]).toString(" ASCII "), "i");
+assert.strictEqual(Buffer.from([0x61, 0, 0x62]).toString("utf16le"), "a\ufffd");
+assert.strictEqual(failure(() => Buffer.from("a", "nope")), 'Error: The "nope" encoding is not supported');
+assert.strictEqual(failure(() => Buffer.from("abc", "hex")), "Error: HexError");
+assert.strictEqual(failure(() => Buffer.from("AQ*D", "base64")), "Error: Base64Error");
+assert.strictEqual(Buffer.from(" A Q\nI= ", "base64").toString("hex"), "0102");
+assert.strictEqual(atob("AR=="), "\x01");
+assert.strictEqual(
+  failure(() => atob("A")),
+  "InvalidCharacterError: The string to be decoded is not correctly encoded",
+);
+assert.strictEqual(failure(() => btoa("中")), "InvalidCharacterError: String contains an invalid character");
+
+// Memory: shared with a typed array or an `ArrayBuffer`, not with a `Buffer`.
+const bytes = new Uint8Array([1, 2, 3, 4]);
+const shared = Buffer.from(bytes, 1, 2);
+shared[0] = 9;
+assert.strictEqual(bytes[1], 9);
+assert.strictEqual(shared.length, 2);
+const copy = Buffer.from(shared);
+copy[0] = 7;
+assert.strictEqual(shared[0], 9);
+assert.strictEqual(shared.slice(0).fill(0).length, 2);
+assert.strictEqual(shared[0], 9);
+shared.subarray(1).fill(5);
+assert.strictEqual(bytes[2], 5);
+assert.ok(failure(() => Buffer.from([256])).startsWith("TypeError"));
+
+// Sizes, places and values.
+assert.strictEqual(Buffer.concat([Buffer.from("ab")], 5).length, 2);
+assert.strictEqual(JSON.stringify({ b: Buffer.from("ab") }), '{"b":{"0":97,"1":98}}');
+assert.ok(failure(() => Buffer.alloc(2 ** 40)).startsWith("RangeError"));
+const b = Buffer.alloc(4);
+assert.strictEqual(b.write("aé", 2), 1);
+assert.strictEqual(b.toString("latin1"), "\0\0a\0");
+assert.strictEqual(failure(() => b.readUInt16LE(3)), 'RangeError: The value of "offset" is out of range');
+assert.strictEqual(failure(() => b.writeUInt8(256, 0)), "RangeError: Value out of range");
+assert.strictEqual(failure(() => b.writeInt8(-1, 4)), "RangeError: The specified offset is out of range");
+assert.strictEqual(b.copy(b, 1, 2), 2);
+assert.strictEqual(b.toString("latin1"), "\0a\0\0");
+assert.deepStrictEqual(Object.keys(all).filter((k) => k.startsWith("_") || k === "getField"), []);
+"#,
+    );
+}

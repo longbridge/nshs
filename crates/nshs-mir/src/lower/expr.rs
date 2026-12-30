@@ -87,6 +87,7 @@ impl<'a> FnBuilder<'a> {
             | ExprKind::TypeOf(..)
             | ExprKind::ValueEq { .. }
             | ExprKind::NonNull(..)
+            | ExprKind::Impossible(..)
             | ExprKind::Deref { .. } => self.operator_expr(e),
             ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
                 self.assign_expr(e)
@@ -97,6 +98,14 @@ impl<'a> FnBuilder<'a> {
             | ExprKind::CallVirtual { .. }
             | ExprKind::CallClosure { .. }
             | ExprKind::CallIface { .. } => self.call_expr(e),
+            ExprKind::IfOpen {
+                iface,
+                open,
+                closed,
+            } => match self.prog.ifaces[iface.0 as usize].open {
+                true => self.expr(open),
+                false => self.expr(closed),
+            },
             ExprKind::Cond { cond, then, else_ } => {
                 let c = self.expr(cond).expect("condition value");
                 let dst = ty.map(|t| self.new_var(t));
@@ -308,7 +317,7 @@ impl<'a> FnBuilder<'a> {
             }
             // As in TypeScript, `x!` only changes the static type: a later
             // use of the value as an object fails if it is `null`.
-            ExprKind::NonNull(inner) => self.expr(inner),
+            ExprKind::NonNull(inner) | ExprKind::Impossible(inner) => self.expr(inner),
             ExprKind::Deref { expr, access } => {
                 // (No value, or not a reference: unreachable code.)
                 let src = self.expr(expr)?;
@@ -412,14 +421,14 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Calls `func` directly. (A `never` parameter holds an `i32` placeholder,
-    /// see [`Self::copy_to_local`]: so does what is passed for it.)
+    /// Calls `func` directly. (A `never` parameter holds an `any` value, see
+    /// [`Self::copy_to_local`]: so is what is passed for it.)
     fn call(&mut self, dst: Option<Var>, func: FuncId, mut args: Vec<Var>) {
         let callee = &self.prog.funcs[func.0 as usize];
         for (arg, p) in args.iter_mut().zip(&callee.params) {
             let never = mty(callee.locals[p.0 as usize].ty).is_none();
-            if never && self.vars[arg.0 as usize] != MTy::I32 {
-                *arg = self.konst(Const::I32(0), MTy::I32);
+            if never && !self.vars[arg.0 as usize].is_ref() {
+                *arg = self.konst(Const::Undefined, MTy::Ref);
             }
         }
         self.emit(Inst::Call { dst, func, args });

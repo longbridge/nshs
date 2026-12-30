@@ -18,6 +18,9 @@ use crate::{
 pub(crate) enum ResolveState {
     Pending,
     InProgress,
+    /// The fields of a class are known, not yet its methods and constructor,
+    /// whose types may refer to them (`constructor(o: Partial<P>)`).
+    Fields,
     Done,
 }
 
@@ -39,6 +42,7 @@ pub(crate) struct ClassFields {
     pending: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub(crate) struct FieldInfo {
     pub name: String,
     pub ty: Ty,
@@ -594,7 +598,7 @@ impl Checker<'_> {
 
     fn resolve_class_inner(&mut self, idx: usize) {
         match self.classes[idx].state {
-            ResolveState::Done => return,
+            ResolveState::Done | ResolveState::Fields => return,
             ResolveState::InProgress => {
                 let span = self.class_decl(idx).name.span;
                 self.error(
@@ -665,38 +669,30 @@ impl Checker<'_> {
             None => parent.and_then(|p| self.classes[p].index),
         };
 
-        // Constructor signature and parameter properties.
-        let ctor_params: Vec<Ty> = match &decl.ctor {
-            Some(c) => {
-                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
-                let tys = self.waiting_params(decl, |c| c.param_types(&params));
-                for (i, p) in c.params.iter().enumerate() {
-                    if let Some((access, readonly)) = p.property {
-                        add_field(
-                            self,
-                            FieldInfo {
-                                name: p.param.name.name.clone(),
-                                ty: tys[i],
-                                readonly,
-                                access,
-                                owner: idx,
-                                set_by: idx,
-                                narrowed: None,
-                                span: p.param.span,
-                                init: None,
-                                param: Some(i),
-                            },
-                            &mut fields,
-                        );
-                    }
-                }
-                tys
-            }
-            None => match parent {
-                Some(p) => self.funcs[self.classes[p].ctor.0 as usize].params.clone(),
-                None => Vec::new(),
-            },
-        };
+        // Parameter properties.
+        for (i, p) in decl.ctor.iter().flat_map(|c| &c.params).enumerate() {
+            let Some((access, readonly)) = p.property else {
+                continue;
+            };
+            let param = std::slice::from_ref(&p.param);
+            let ty = self.waiting_params(decl, |c| c.param_types(param))[0];
+            add_field(
+                self,
+                FieldInfo {
+                    name: p.param.name.name.clone(),
+                    ty,
+                    readonly,
+                    access,
+                    owner: idx,
+                    set_by: idx,
+                    narrowed: None,
+                    span: p.param.span,
+                    init: None,
+                    param: Some(i),
+                },
+                &mut fields,
+            );
+        }
         self.classes[idx].ctor_access = decl
             .ctor
             .as_ref()
@@ -745,6 +741,21 @@ impl Checker<'_> {
                 &mut fields,
             );
         }
+
+        self.classes[idx].fields = fields.clone();
+        self.classes[idx].state = ResolveState::Fields;
+
+        // Constructor signature.
+        let ctor_params: Vec<Ty> = match &decl.ctor {
+            Some(c) => {
+                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
+                self.waiting_params(decl, |c| c.param_types(&params))
+            }
+            None => match parent {
+                Some(p) => self.funcs[self.classes[p].ctor.0 as usize].params.clone(),
+                None => Vec::new(),
+            },
+        };
 
         // Inherit parent static members (a subclass may override them with
         // its own static declarations of the same name).
@@ -1542,6 +1553,35 @@ impl Checker<'_> {
         self.classes[idx].fields = fields;
     }
 
+    /// The types of the fields of class `idx`, whose other members are not
+    /// known yet, by name: of those without one, of their initializers.
+    pub(crate) fn early_fields(&mut self, idx: usize) -> Vec<(String, Ty)> {
+        let decl = self.class_decl(idx);
+        let env = self.classes[idx].type_args.clone();
+        let ns = self.class_ns(idx);
+        let mut out = Vec::new();
+        for i in 0..self.classes[idx].fields.len() {
+            let f = &self.classes[idx].fields[i];
+            let (name, mut ty) = (f.name.clone(), f.ty);
+            let of = |d: &&ast::FieldDecl| !d.is_static && d.name.name == name;
+            let init = decl.fields.iter().find(of).filter(|d| d.ty.is_none());
+            if let (Ty::Error, Some(init)) = (ty, init.and_then(|d| d.init.as_ref())) {
+                let mut ctx = self.method_ctx(Some(idx), Some(idx), RetMode::Known(Ty::Void));
+                let (t, d) = self.speculate(|c| {
+                    c.with_ns(ns.clone(), |c| {
+                        c.with_type_env(&env, |c| {
+                            let e = c.check_expr(&mut ctx, init, None);
+                            c.storable(e).ty
+                        })
+                    })
+                });
+                ty = if d.has_errors() { Ty::Any } else { t };
+            }
+            out.push((name, ty));
+        }
+        out
+    }
+
     /// Checks the instance field initializers of one class.
     pub(crate) fn check_class_initializers(&mut self, idx: usize) {
         let env = self.classes[idx].type_args.clone();
@@ -1977,6 +2017,34 @@ impl Checker<'_> {
                 .any(|d| d.declared && !d.is_static && d.name.name == f.name)
     }
 
+    /// Whether class `c` is one of the prelude's (not of a module of the
+    /// standard library).
+    fn is_prelude_class(&self, c: usize) -> bool {
+        let c = self.classes[c].template.unwrap_or(c);
+        let known = |b| matches!(b, Some(Binding::Class(p)) if p == c);
+        self.declared_class(c)
+            .is_some_and(|d| self.in_prelude(d.span))
+            && known(self.prelude_get(&self.classes[c].name))
+    }
+
+    /// Whether field `f` is what the standard library keeps in an object:
+    /// no property that JS lists (see `hir::Field::internal`).
+    pub(crate) fn is_internal(&self, f: &FieldInfo) -> bool {
+        self.in_prelude(f.span)
+            && (f.name.starts_with('_')
+                || f.access != Access::Public
+                || self.is_prelude_class(f.owner))
+    }
+
+    /// See `hir::Class::error`.
+    pub(crate) fn known_error(&self, c: usize) -> Option<String> {
+        let chain = || std::iter::successors(Some(c), |&c| self.classes[c].parent);
+        let error = self.error_class()?;
+        chain().find(|&c| c == error)?;
+        let known = chain().find(|&c| self.is_prelude_class(c))?;
+        Some(self.classes[known].name.clone())
+    }
+
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
         let prelude = self.prelude_class_kinds();
         self.classes
@@ -1994,11 +2062,13 @@ impl Checker<'_> {
                         name: f.name.clone(),
                         ty: f.ty,
                         declared: self.is_declared(f),
+                        internal: self.is_internal(f),
                     })
                     .collect(),
                 vtable: c.vtable.clone(),
                 any_methods: (self.any_methods.get(&i)).map_or_else(Vec::new, |m| m.clone()),
                 is_abstract: c.is_abstract,
+                error: self.known_error(i),
                 key: 0,
             })
             .collect()

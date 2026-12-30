@@ -4,7 +4,7 @@
 use nshs_bytecode::{Class, OwnFields};
 use nshs_diagnostics::names::{is_hidden_field, MemberName};
 use nshs_mir::{items::Name, DynParam, ElemKind};
-use nshs_runtime::{array_index, sort_index_names, Heap, Raw, OWN_IF_DEFINED};
+use nshs_runtime::{array_index, sort_index_names, str_ref, Heap, Raw, OWN_IF_DEFINED};
 
 /// Whether `raw`, a field of kind `elem`, holds `undefined`.
 pub(crate) fn is_undefined(elem: ElemKind, raw: Raw) -> bool {
@@ -24,6 +24,27 @@ pub(crate) fn property_of(name: &str) -> Option<&str> {
 /// A field of a class: its name, offset, representation and conversion.
 pub(crate) type Field = (Name, u32, ElemKind, DynParam);
 
+/// Whether field `i` of `raw`, an instance of `class`, is what the standard
+/// library keeps in it: no property that JS lists. (The `name` of an error
+/// is one once it is not that of its class.)
+///
+/// # Safety
+///
+/// `raw` must be a live instance of `class`.
+unsafe fn is_internal(class: &Class, raw: Raw, i: usize) -> bool {
+    if class.internal.get(i) != Some(&true) {
+        return false;
+    }
+    let (field, off, elem, _) = &class.fields[i];
+    let of = class.error.as_ref().filter(|_| **field == *"name");
+    of.is_none_or(|class| {
+        // SAFETY: guaranteed by the caller; the field is a string.
+        let name = unsafe { crate::read::read(raw, *off, *elem) };
+        // SAFETY: as above.
+        name == 0 || **class == *"DOMException" || unsafe { *str_ref(name) == **class }
+    })
+}
+
 /// Calls `f` with the fields of `raw`, an instance of `class`, that are
 /// properties of it, in the order of the properties, and their values.
 ///
@@ -36,6 +57,32 @@ pub(crate) unsafe fn each_own_field<'c>(
     raw: Raw,
     f: &mut dyn FnMut(&'c Field, Raw),
 ) {
+    // (An error's constructor sets its `name` after its fields have their
+    // first values.)
+    let mut error_name = None;
+    let mut each = |i: usize, v: Raw| {
+        // SAFETY: guaranteed by the caller.
+        if unsafe { is_internal(class, raw, i) } {
+            return;
+        }
+        match class.internal.get(i) {
+            Some(true) => error_name = Some((i, v)),
+            _ => f(&class.fields[i], v),
+        }
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { each_field(heap, class, raw, &mut each) };
+    if let Some((i, v)) = error_name {
+        f(&class.fields[i], v);
+    }
+}
+
+/// [`each_own_field`] by the fields' indices, also of the internal ones.
+///
+/// # Safety
+///
+/// As for [`each_own_field`].
+unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usize, Raw)) {
     let fields = &class.fields;
     let scan = class.own.0.get_or_init(|| own_fields_of(class));
     // SAFETY: guaranteed by the caller; the offsets are of its class.
@@ -46,8 +93,8 @@ pub(crate) unsafe fn each_own_field<'c>(
     let mut own: Vec<usize> = Vec::new();
     match list {
         None if !scan.indexed => {
-            for (i, m) in fields.iter().enumerate() {
-                f(m, value(i));
+            for i in 0..fields.len() {
+                f(i, value(i));
             }
             return;
         }
@@ -97,7 +144,7 @@ pub(crate) unsafe fn each_own_field<'c>(
         sort_index_names(&mut own, |&i| index_name(&fields[i].0));
     }
     for i in own {
-        f(&fields[i], value(i));
+        f(i, value(i));
     }
 }
 

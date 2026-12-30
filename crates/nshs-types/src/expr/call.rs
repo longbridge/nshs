@@ -717,7 +717,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let obj = str_literal_as_string(obj);
+        let obj = str_literal_as_string(crate::hir_build::possible(obj));
         // A method of `never` (unreachable code): its arguments are checked,
         // the result is `never`.
         if obj.ty == Ty::Never {
@@ -1395,7 +1395,84 @@ impl Checker<'_> {
         (found == self.prelude_get(&name.name)).then(|| mk(ExprKind::Const(value), ty, span))
     }
 
+    /// Whether `name` is the standard library's here, none of the program's.
+    fn is_of_prelude(&self, ctx: &FnCtx, name: &str) -> bool {
+        let found = self.lookup(ctx, name);
+        found.is_some() && found == self.prelude_get(name)
+    }
+
+    /// The arguments of a call of a function that takes any value, the first
+    /// a property that may hold one of another type than its own (see
+    /// [`Self::as_it_is`]; `Array.isArray(row.tags)`), as an `any`, and the
+    /// interface that has to be open for it.
+    fn any_argument(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+    ) -> Option<(hir::IfaceId, Vec<ast::Expr>)> {
+        let (value, rest) = args.split_first()?;
+        if !matches!(value.kind, ast::ExprKind::Member { .. }) || !type_args.is_empty() {
+            return None;
+        }
+        let (of, name) = match &callee.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } => match &object.kind {
+                ast::ExprKind::Ident(of) => (of, format!("{}.{}", of.name, property.name)),
+                _ => return None,
+            },
+            ast::ExprKind::Ident(of) => (of, of.name.clone()),
+            _ => return None,
+        };
+        let any = [
+            "Array.isArray",
+            "JSON.stringify",
+            "Number.isInteger",
+            "Number.isFinite",
+            "Number.isNaN",
+            "String",
+            "Number",
+            "Boolean",
+        ];
+        if !any.contains(&&*name) || !self.is_of_prelude(ctx, &of.name) {
+            return None;
+        }
+        let (read, _) = self.speculate(|c| {
+            let e = c.check_expr(ctx, value, None);
+            c.read_as_it_is(&e)
+        });
+        let (iface, _) = read?;
+        let any = ast::TypeExpr::Internal(Ty::Any.to_raw(), value.span);
+        let mut given = vec![ast::Expr {
+            kind: ast::ExprKind::As {
+                expr: Box::new(value.clone()),
+                ty: any,
+            },
+            span: value.span,
+        }];
+        given.extend(rest.iter().cloned());
+        Some((iface, given))
+    }
+
     pub(super) fn call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some((iface, given)) = self.any_argument(ctx, callee, type_args, args) else {
+            return self.call_with(ctx, callee, type_args, args, span);
+        };
+        let open = self.call_with(ctx, callee, type_args, &given, span);
+        let closed = self.call_with(ctx, callee, type_args, args, span);
+        Self::if_open(iface, open, closed)
+    }
+
+    fn call_with(
         &mut self,
         ctx: &mut FnCtx,
         callee: &ast::Expr,

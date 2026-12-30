@@ -1,0 +1,13 @@
+P { x: 3, y: 'q', z: undefined } 3
+P { x: 1, y: 'w' } P { x: 1, y: 'q' }
+P { x: 1, y: 'w' } P { x: 1, y: 'q' }
+P { x: 5, y: 'q' } P { x: 1, y: 'k' }
+4 1 q
+P { x: 4, y: 'q', z: 1 } 4 true
+{ x: 4, y: 'q', z: 1, w: [ 1 ] } 1
+true { id: 1 }
+P { x: 3 } 3
+P { x: 3, z: undefined }
+P { x: 3 }
+P { x: 3 } 3
+E 404

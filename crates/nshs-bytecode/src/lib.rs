@@ -1179,6 +1179,11 @@ pub struct Class {
     /// Name, offset, representation and `any` conversion of each field
     /// (for dynamic access).
     pub fields: Items<(Name, u32, nshs_mir::ElemKind, nshs_mir::DynParam)>,
+    /// By field, whether it is one of the standard library's own, not
+    /// listed as a property; empty when none is.
+    pub internal: Box<[bool]>,
+    /// For the class of errors: that of the standard library they are of.
+    pub error: Option<Name>,
     /// Method names and vtable slots (for dynamic calls).
     pub methods: Items<(Name, u32)>,
     /// What listing the own properties of its objects needs, made when it
