@@ -1,26 +1,26 @@
 # Benchmarks
 
-ts-lite (nshs) compared with Go and QuickJS.
+nshs compared with Go and QuickJS.
 
-| Compared with | Date | Machine | ts-lite |
+| Compared with | Date | Machine | nshs |
 |---|---|---|---|
 | [Go](#compared-with-go) | 2026-12-30 | Apple M3 | `74cd1e2` (the same runtime code as `cad3c1b`) |
 | [QuickJS](#compared-with-quickjs) | 2026-12-28 | Apple M4 | `ebb3d3e` |
 
 The two were measured on different machines, with different programs and methods: do not compare numbers across them.
 
-A ratio is the other's time or memory divided by ts-lite's: above 1× ts-lite is faster or smaller, below 1× slower or
+A ratio is the other's time or memory divided by nshs's: above 1× nshs is faster or smaller, below 1× slower or
 larger. Averages are geometric means.
 
 ## Compared with Go
 
 The same algorithms written in TypeScript and in Go; the sources are in [`benchmarks/`](../benchmarks). With the JIT,
-ts-lite is about as fast as Go, 1.08× on average: 7 of 15 benchmarks are faster, 2 within 5% and 6 slower. The
+nshs is about as fast as Go, 1.08× on average: 7 of 15 benchmarks are faster, 2 within 5% and 6 slower. The
 interpreter, used on iOS, takes 4.7 times as long as Go on average.
 
 ### Speed
 
-| Benchmark | What it does | Go | ts-lite JIT | JIT ratio | ts-lite interpreter | Node.js |
+| Benchmark | What it does | Go | nshs JIT | JIT ratio | nshs interpreter | Node.js |
 |---|---|---:|---:|---:|---:|---:|
 | async_pipeline | An `async` / `await` pipeline | 17.6 ms | 5.93 ms | 2.97× | 10.3 ms | 8.15 ms |
 | binary_trees | Allocates many small objects (GC) | 904 ms | 410 ms | 2.20× | 3183 ms | 423 ms |
@@ -48,7 +48,7 @@ interpreter, used on iOS, takes 4.7 times as long as Go on average.
 
 Peak resident memory (RSS) of the process:
 
-| Program | What it does | Go | ts-lite JIT | JIT ratio | ts-lite interpreter | Node.js |
+| Program | What it does | Go | nshs JIT | JIT ratio | nshs interpreter | Node.js |
 |---|---|---:|---:|---:|---:|---:|
 | startup | An empty program | 4.23 MB | 24.6 MB | 0.17× | 24.5 MB | 44.9 MB |
 | arrays | About 40 MB of typed arrays | 43.3 MB | 77.7 MB | 0.56× | 75.5 MB | 88.6 MB |
@@ -64,7 +64,7 @@ Peak resident memory (RSS) of the process:
 
 ### Method
 
-- Apple M3, macOS 27.2, Go 1.26.0, Node.js v24.18.0, a release build of ts-lite.
+- Apple M3, macOS 27.2, Go 1.26.0, Node.js v24.18.0, a release build of nshs.
 - Speed is timed inside the program, without process start and compilation: the best of 7 runs. A second round of the JIT
   and Go gave the same average. Memory is the median of 5 runs.
 - The benchmarks ran one after another, and every runtime printed the same output. Other apps were open on the machine.
@@ -78,7 +78,7 @@ Earlier results on Windows (Go 1.23) are in section 5.3 of [design.md](design.md
 
 ## Compared with QuickJS
 
-NSH on ts-lite against NSH on QuickJS.
+NSH on nshs against NSH on QuickJS.
 
 > [!NOTE]
 > These are the results of `ebb3d3e`. `cad3c1b` then added native code to packages and improved starting, dynamic reads
@@ -101,7 +101,7 @@ animations and swapping two rows are slower, by less than 0.3 ms each time.
 
 The median of 9 runs of the same program on both, then the median of 3 rounds. Both printed the same output.
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | Methods and fields of objects | 29.0 ms | 0.61 ms | 47.5× |
 | `await` | 5.19 ms | 0.28 ms | 18.5× |
@@ -127,7 +127,7 @@ The median of 9 runs of the same program on both, then the median of 3 rounds. B
 
 Loading a package built beforehand, the median of 7 rounds. Single runs vary a lot: within 10% counts as equal.
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | counter | 67.1 ms | 67.3 ms | 1.00× |
 | tasks | 67.8 ms | 68.9 ms | 0.98× |
@@ -139,7 +139,7 @@ Loading a package built beforehand, the median of 7 rounds. Single runs vary a l
 The engine's whole time for one operation, each measured 50 times. Most of the 1.3× average comes from removing all rows,
 where some of the cleanup is left to the garbage collector. The other 5 average 0.96×.
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | Create 1,000 rows | 26.4 ms | 27.8 ms | 0.95× |
 | Append 100 rows | 2.93 ms | 3.22 ms | 0.91× |
@@ -151,10 +151,10 @@ where some of the cleanup is left to the garbage collector. The other 5 average 
 ### Frames
 
 The engine's time per frame, the median of 4 rounds: 15 starts a round for the animations, 240 frames for the others. p95
-is the time that the slowest 5% of the frames exceed; its differences come mostly from garbage collection. Where ts-lite
+is the time that the slowest 5% of the frames exceed; its differences come mostly from garbage collection. Where nshs
 is slower, a frame takes less than 0.2 ms more. A frame at 60 Hz has 16.7 ms.
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | Canvas redrawn, p50 | 0.16 ms | 0.12 ms | 1.32× |
 | Canvas redrawn, p95 | 0.20 ms | 0.33 ms | 0.60× |
@@ -178,7 +178,7 @@ is slower, a frame takes less than 0.2 ms more. A frame at 60 Hz has 16.7 ms.
 A released package, left idle after its start: the median of 7 rounds of the footprint, the memory macOS counts for the
 app.
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | counter | 16.3 MB | 16.0 MB | 1.02× |
 | tasks | 17.2 MB | 17.0 MB | 1.01× |
@@ -189,7 +189,7 @@ app.
 
 One app going through four stages, the median of 3 rounds, footprint.
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | 200,000 objects held | 88 MB | 45 MB | 1.96× |
 | Then released | 37 MB | 17 MB | 2.18× |
@@ -198,9 +198,9 @@ One app going through four stages, the median of 3 rounds, footprint.
 
 ### Costs
 
-Where ts-lite takes more:
+Where nshs takes more:
 
-| | QuickJS | ts-lite | Ratio |
+| | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
 | Size of the released program | 57.3 MB | 76.5 MB | 0.75× |
 | Resident memory after adding and removing 60,000 rows | 334 MB | 533 MB | 0.63× |
@@ -208,6 +208,6 @@ Where ts-lite takes more:
 ### Method
 
 - 2026-12-28, Apple M4, macOS 15. Release builds (LTO) of both, without a window, measured in turns.
-- nsh `72f0e2d04`, ts-lite `ebb3d3e`. QuickJS loads precompiled bytecode, ts-lite a precompiled package.
+- nsh `72f0e2d04`, nshs `ebb3d3e`. QuickJS loads precompiled bytecode, nshs a precompiled package.
 - App memory is measured with released packages, the rest with the development host.
 - For UI updates and frames, a small process kept one core busy so that the CPU's frequency stayed steady.

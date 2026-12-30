@@ -2,7 +2,7 @@
 
 nshs is the TypeScript runtime for [NSH](https://github.com/longbridge/nsh): a type checker, compiler, interpreter,
 JIT, garbage collector and standard library in Rust. The library crate is `ts-lite`, the command is `tsl`, and the
-other crates start with `tsl-`. In the documents "ts-lite" means this project.
+other crates start with `tsl-`. In the documents the project is "nshs"; `ts-lite` is only the crate.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first, above all its scope, before you implement or review a change.
 
