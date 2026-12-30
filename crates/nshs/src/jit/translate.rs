@@ -1117,6 +1117,18 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             };
             c.set(*dst, r);
         }
+        Inst::TypeTest {
+            dst,
+            src,
+            test: TypeTest::RefElems,
+        } => {
+            let array = c.get(*src);
+            let at = crate::runtime::array_layout::PRIM;
+            let prim = c.b.ins().load(types::I8, mem(), array, at);
+            let refs = i64::from(crate::runtime::PRIM_REF as i8);
+            let r = c.b.ins().icmp_imm_s(IntCC::Equal, prim, refs);
+            c.set(*dst, r);
+        }
         Inst::TypeTest { dst, src, test } if c.tid_test(*test).is_some() => {
             let v = c.get(*src);
             let ids = c.tid_test(*test).expect("a test of the type id");
@@ -1126,7 +1138,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         Inst::TypeTest { dst, src, test } => {
             let v = c.get(*src);
             let (code, arg) = match *test {
-                TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish => {
+                TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish | TypeTest::RefElems => {
                     unreachable!("tested inline")
                 }
                 TypeTest::Prim(k) => (tt::PRIM, k.tag() as i64),
@@ -1135,6 +1147,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 TypeTest::Array => (tt::ARRAY, 0),
                 TypeTest::RefArray => (tt::REF_ARRAY, 0),
                 TypeTest::PrimArray(k) => (tt::PRIM_ARRAY, k.tag() as i64),
+                TypeTest::Dict => (tt::DICT, 0),
+                TypeTest::DictOf { ty, prim } => (tt::DICT_OF, (i64::from(ty) << 8) | prim as i64),
                 TypeTest::Function => (tt::FUNCTION, 0),
                 TypeTest::TypeOf(t) => (tt::TYPE_OF, t as i64),
                 TypeTest::FnType(t) => (tt::FN_TYPE, t as i64),
@@ -1244,6 +1258,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         Inst::DictNew {
             dst,
             elem,
+            ty,
             keys,
             values,
         } => {
@@ -1251,9 +1266,11 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let size = c.i32c(elem.size() as i64);
             let is_ref = c.i32c(elem.is_ref() as i64);
             let prim = c.i32c(elem.prim_tag() as i64);
+            let ty = c.i32c(*ty as i64);
             let k = c.i32c(*keys as i64);
             let n = c.i32c(values.len() as i64);
-            let r = c.rt1(Helper::DictNew, &[ctx, size, is_ref, prim, k, addr, n]);
+            let args = [ctx, size, is_ref, prim, ty, k, addr, n];
+            let r = c.rt1(Helper::DictNew, &args);
             c.set(*dst, r);
         }
         Inst::DictGet { dst, dict, key } => {

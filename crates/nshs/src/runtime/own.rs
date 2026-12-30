@@ -10,6 +10,10 @@ use std::collections::HashMap;
 pub use crate::hir::OWN_IF_DEFINED;
 use crate::runtime::{aux_of, Heap, Raw, EXT_BIT};
 
+/// In a list of own properties: a property of the object's dynamic area is
+/// there, the next of them in their order (those left over come last).
+pub const OWN_ADDED: u32 = 1 << 30;
+
 /// The lists of a program, each with the number of its entries up to the
 /// last without [`OWN_IF_DEFINED`] before them.
 pub trait ProgramLists: Send + Sync {
@@ -35,6 +39,20 @@ pub struct OwnLists {
     more: Vec<Box<[u32]>>,
     /// Their numbers, by a hash of each (made when a list is looked for).
     index: Option<HashMap<u64, u32>>,
+    /// What is known by the names (a text of the program), the type of the
+    /// objects and their list.
+    names: HashMap<(Raw, u32, u32), OwnKnown>,
+}
+
+/// What `Intrinsic::AnyOwnAre` found of the objects of a class with a list
+/// of own properties.
+pub enum OwnKnown {
+    /// Their properties are the names, unless one of these fields is
+    /// `undefined`.
+    Are(Box<[u32]>),
+    AreNot,
+    /// It depends on the object.
+    Unknown,
 }
 
 impl std::fmt::Debug for OwnLists {
@@ -113,6 +131,11 @@ impl OwnLists {
 }
 
 impl Heap {
+    /// See [`OwnKnown`].
+    pub(crate) fn own_names(&mut self) -> &mut HashMap<(Raw, u32, u32), OwnKnown> {
+        &mut self.own_lists.names
+    }
+
     /// The list of the own properties of `obj` among the fields of its
     /// class: field numbers, with [`OWN_IF_DEFINED`]; fields that are not in it
     /// are properties (after those) when they are not `undefined`. `None`:

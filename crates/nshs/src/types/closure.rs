@@ -1837,6 +1837,11 @@ impl Checker<'_> {
         }
         let kind = resumable.map_or(hir::FnKind::Function, |r| r.mode.fn_kind());
         self.note_closure(func, spec.value_name, spec.params, kind);
+        if let Some(parent) = self.checking.last() {
+            if self.funcs[parent.0 as usize].name == "__methodOr" {
+                self.note_method_value(func, "");
+            }
+        }
         // Values to store in the closure, evaluated in the enclosing code.
         let mut values = Vec::new();
         for c in &child.captures {
@@ -1920,7 +1925,7 @@ impl Checker<'_> {
         let args = self.with_tuple(params.args(), tuple, span);
         let call = match callee {
             Binding::Func(func) => mk(ExprKind::Call { func, args }, ret, span),
-            Binding::Host(host) => mk(ExprKind::CallHost { host, args }, ret, span),
+            Binding::Host(host) => self.call_host(host, args, ret, span),
             _ => unreachable!(),
         };
         let body = return_call(call, ret);

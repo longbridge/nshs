@@ -1,11 +1,13 @@
 //! Functions as values: their names and lengths.
 
+use std::borrow::Cow;
+
 use crate::{
     bytecode::{Class, Program},
     diagnostics::names::CALL_MEMBER,
     interp::dynamic::dyn_get_field,
     mir::{ClassKind, ClosureInfo, FnKind},
-    runtime::{aux_of, Heap, Raw, ValueKind},
+    runtime::{aux_of, Heap, MethodOf, Raw, ValueKind},
 };
 
 /// What the function `raw` is: a closure, or the function of one with
@@ -19,7 +21,7 @@ pub(crate) unsafe fn function_info<'p>(
     prog: &'p Program,
     first_class: u32,
     raw: Raw,
-) -> Option<&'p ClosureInfo> {
+) -> Option<Cow<'p, ClosureInfo>> {
     // SAFETY: guaranteed by the caller; a closure's word names its function.
     unsafe {
         let raw = heap.function_of(raw);
@@ -27,7 +29,19 @@ pub(crate) unsafe fn function_info<'p>(
             return None;
         };
         if heap.is_closure_type(t) {
-            return Some(&prog.dyn_sigs[aux_of(raw) as usize].closure);
+            let info = &prog.dyn_sigs[aux_of(raw) as usize].closure;
+            return Some(match heap.method_of(raw) {
+                Some((_, Ok(own))) => return function_info(heap, prog, first_class, own),
+                Some((name, Err(MethodOf::Class { func, .. }))) if info.name.is_empty() => {
+                    let mut info = info.clone();
+                    info.name = name;
+                    // (Without its receiver.)
+                    let params = prog.dyn_sigs[func as usize].params.len() as u32;
+                    info.length = params.saturating_sub(1);
+                    Cow::Owned(info)
+                }
+                _ => Cow::Borrowed(info),
+            });
         }
         prog.class_of_type(t, first_class)?;
         let call = dyn_get_field(heap, prog, first_class, raw, CALL_MEMBER, u32::MAX)?;

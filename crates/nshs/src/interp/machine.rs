@@ -447,6 +447,43 @@ pub(crate) fn own_lists(prog: &Program) -> crate::runtime::OwnLists {
     crate::runtime::OwnLists::new(Box::new(OfProgram(prog.own_lists.clone())))
 }
 
+/// The methods of the objects of `prog`, whose class 0 is type
+/// `first_class`.
+struct Methods {
+    prog: std::sync::Arc<Program>,
+    first_class: u32,
+}
+
+impl crate::runtime::ProgramMethods for Methods {
+    fn method(
+        &self,
+        type_id: u32,
+        func: u32,
+        name: &dyn Fn() -> Option<String>,
+    ) -> Option<(String, crate::runtime::MethodOf)> {
+        use crate::runtime::MethodOf;
+        let own = &self.prog.dyn_sigs[func as usize].closure.name;
+        let given = own.is_empty().then(name);
+        let name = match &given {
+            Some(name) => name.as_deref()?,
+            None => own.as_str(),
+        };
+        let class = self.prog.class_of_type(type_id, self.first_class)?;
+        // (An object literal has its functions as properties.)
+        let is = |f: &&crate::interp::own::Field| {
+            f.2.is_ref() && crate::interp::own::property_of(&f.0) == Some(name)
+        };
+        if let Some(f) = class.fields.iter().find(is) {
+            return Some((name.to_string(), MethodOf::Field(f.1)));
+        }
+        let func = (self.prog).method_of_type(type_id, self.first_class, name)?;
+        // (The same after the program is replaced.)
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        let seed = std::hash::BuildHasher::hash_one(&hasher, (&*class.name, name)) as u32;
+        Some((name.to_string(), MethodOf::Class { func, seed }))
+    }
+}
+
 /// The heap's types of a program's classes and closures.
 pub(crate) struct Types {
     /// That of class 0 (the others follow).
@@ -501,6 +538,10 @@ pub(crate) fn link(
     gc_stress: bool,
 ) -> Linked {
     heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
+    heap.methods = Some(Box::new(Methods {
+        prog: prog.clone(),
+        first_class: types.first_class,
+    }));
     let strings = prog.strings.iter().map(|s| heap.alloc_str(s)).collect();
     let ptr_globals = prog
         .globals

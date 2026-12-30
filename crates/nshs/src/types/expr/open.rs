@@ -670,6 +670,9 @@ impl Checker<'_> {
         // name, so copied into a dictionary when read.
         if depth > 0 && matches!(from.kind_ref(), hir::TyKind::Object(..)) {
             if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
+                if self.dict_view(from, Ty::dict(v)) {
+                    return true;
+                }
                 let methods = self.members_of(from).map(|m| m.methods.clone());
                 // (Accessor pairs too: a name used for an accessor anywhere is
                 // one on every object type.)

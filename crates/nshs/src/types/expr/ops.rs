@@ -2,11 +2,7 @@
 
 use super::{coerce::literal_texts, numeric_literal, wants_literal};
 use crate::{
-    diagnostics::{
-        codes,
-        names::{getter, is_hidden_field},
-        Diagnostic, Span,
-    },
+    diagnostics::{codes, names::getter, Diagnostic, Span},
     hir,
     hir::{BinOp, CmpOp, Const, ExprKind, Ty, UnOp},
     syntax::ast,
@@ -672,10 +668,13 @@ impl Checker<'_> {
                             ),
                             _ => unreachable!(),
                         };
+                        let value = dict.ty.dict_value().unwrap_or(Ty::Any);
+                        let by_name = self.entry_fn(PreludeFn::EntryDelete, value, span);
                         return mk(
                             ExprKind::DictDelete {
                                 dict: Box::new(dict),
                                 key: Box::new(key),
+                                by_name,
                             },
                             Ty::Bool,
                             span,
@@ -1338,11 +1337,13 @@ impl Checker<'_> {
             if dict.ty == Ty::Error {
                 return error_expr(span);
             }
-            if dict.ty.dict_value().is_some() {
+            if let Some(value) = dict.ty.dict_value() {
+                let by_name = self.entry_fn(PreludeFn::EntryHas, value, span);
                 return mk(
                     ExprKind::DictHas {
                         dict: Box::new(dict),
                         key: Box::new(key),
+                        by_name,
                     },
                     Ty::Bool,
                     span,
@@ -1366,17 +1367,10 @@ impl Checker<'_> {
                     let all_always = members.iter().all(|&m| {
                         self.type_has_prop(m, k) == crate::types::narrow::PropPresence::Always
                     });
-                    let all_never = members.iter().all(|&m| {
-                        self.type_has_prop(m, k) == crate::types::narrow::PropPresence::Never
-                    });
-                    if all_always || all_never {
+                    if all_always {
                         return seq(
                             vec![hir::Stmt::Expr(dict)],
-                            mk(
-                                ExprKind::Const(hir::Const::Bool(all_always)),
-                                Ty::Bool,
-                                span,
-                            ),
+                            mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span),
                             Ty::Bool,
                             span,
                         );
@@ -1401,13 +1395,13 @@ impl Checker<'_> {
                 }
                 if self.class_index(dict.ty).is_some() || self.members_of(dict.ty).is_some() {
                     let presence = self.type_has_prop(dict.ty, k);
-                    if presence == crate::types::narrow::PropPresence::Maybe {
+                    // (It may have one its type does not tell.)
+                    if presence != crate::types::narrow::PropPresence::Always {
                         return self.has_property(dict, key, span);
                     }
-                    let found = presence == crate::types::narrow::PropPresence::Always;
                     return seq(
                         vec![hir::Stmt::Expr(dict)],
-                        mk(ExprKind::Const(hir::Const::Bool(found)), Ty::Bool, span),
+                        mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span),
                         Ty::Bool,
                         span,
                     );
@@ -1420,37 +1414,10 @@ impl Checker<'_> {
             if objects && key.ty.widened() == Ty::Str {
                 return self.has_property(dict, key, span);
             }
-            // A key computed at run time on an object with known fields:
-            // compared with each field name.
-            if !dict.ty.is_union() && key.ty == Ty::Str {
-                if let Some(fields) = self.static_fields(dict.ty) {
-                    if self.has_optional(dict.ty) {
-                        return self.has_property(dict, key, span);
-                    }
-                    let mut stmts = vec![hir::Stmt::Expr(dict)];
-                    let k = self.bind_temp(ctx, key, &mut stmts);
-                    let ex = |kind| ast::Expr { kind, span };
-                    let test = fields
-                        .into_iter()
-                        .filter(|f| !is_hidden_field(f))
-                        .map(|f| {
-                            ex(ast::ExprKind::Binary {
-                                op: ast::BinaryOp::Eq,
-                                lhs: Box::new(k.clone()),
-                                rhs: Box::new(ex(ast::ExprKind::Str(f))),
-                            })
-                        })
-                        .reduce(|a, b| {
-                            ex(ast::ExprKind::Logical {
-                                op: ast::LogicalOp::Or,
-                                lhs: Box::new(a),
-                                rhs: Box::new(b),
-                            })
-                        })
-                        .unwrap_or_else(|| ex(ast::ExprKind::Bool(false)));
-                    let value = self.check_expr(ctx, &test, None);
-                    return seq(stmts, value, Ty::Bool, span);
-                }
+            // A key computed at run time (the object may have others than its
+            // type tells).
+            if !dict.ty.is_union() && key.ty == Ty::Str && self.static_fields(dict.ty).is_some() {
+                return self.has_property(dict, key, span);
             }
             let primitive = |t: Ty| t.is_numeric() || t.is_nullish() || t.widened() == Ty::Str;
             if dict
@@ -1629,6 +1596,21 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether one of `a` and `b` is a dictionary the other, an object, may be
+    /// used as.
+    fn comparable_dicts(&mut self, a: Ty, b: Ty) -> bool {
+        [(a, b), (b, a)].into_iter().any(|(dict, object)| {
+            Self::dict_member(dict).is_some_and(|d| {
+                let other = |m: Ty| !m.is_nullish() && m != d;
+                object
+                    .members()
+                    .into_iter()
+                    .filter(|&m| other(m))
+                    .any(|m| self.dict_view(m, d))
+            })
+        })
+    }
+
     /// A binary operator on checked operands of static types (after
     /// strings, `never` and dynamic operands are handled).
     fn numeric_binary_hir(
@@ -1651,6 +1633,7 @@ impl Checker<'_> {
             Err((a, b))
                 if equality
                     && (self.comparable_functions(a, b)
+                        || self.comparable_dicts(a, b)
                         || (a.elem().is_some() && b.elem().is_some())) =>
             {
                 let (l, r) = operands;

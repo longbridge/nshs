@@ -59,6 +59,10 @@ const DIFFERENT: &[(&str, &str)] = &[
     ),
     ("run/classes/iface_method_values.ts", BOUND),
     (
+        "run/classes/replace_methods.ts",
+        "methods cannot be replaced at run time",
+    ),
+    (
         "run/functions/function_text.ts",
         "a function's text is its source",
     ),

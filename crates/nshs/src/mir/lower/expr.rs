@@ -26,7 +26,7 @@ impl<'a> FnBuilder<'a> {
                     | ExprKind::CallHost { .. }
                     | ExprKind::CheckedCast(_)
                     | ExprKind::DictGet { .. }
-                    | ExprKind::DictKeys(_)
+                    | ExprKind::DictKeys { .. }
                     | ExprKind::Await { .. }
             )
         {
@@ -140,7 +140,7 @@ impl<'a> FnBuilder<'a> {
             | ExprKind::DictSet { .. }
             | ExprKind::DictDelete { .. }
             | ExprKind::DictHas { .. }
-            | ExprKind::DictKeys(..)
+            | ExprKind::DictKeys { .. }
             | ExprKind::ArrayPop(..)
             | ExprKind::StrIndex { .. } => self.collection_expr(e),
             ExprKind::InstanceOf { .. }
@@ -679,48 +679,60 @@ impl<'a> FnBuilder<'a> {
                 let list: Vec<StrId> = entries.iter().map(|(k, _)| self.tables.intern(k)).collect();
                 self.tables.key_lists.push(list);
                 let keys = self.tables.key_lists.len() as u32 - 1;
-                let elem = elem_kind(e.ty.dict_value().expect("dictionary"));
+                let (elem, ty) = self.dict_values(e.ty);
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::DictNew {
                     dst,
                     elem,
+                    ty,
                     keys,
                     values,
                 });
                 Some(dst)
             }
-            ExprKind::DictGet { dict, key } => {
-                let dict = self.expr(dict).expect("dictionary");
-                let key = self.expr(key).expect("key");
+            ExprKind::DictGet { dict, key, by_name } => {
+                let test = self.dict_of(dict.ty);
+                let vs = self.operands(&[dict, key]);
                 let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DictGet { dst, dict, key });
+                let (dict, key) = (vs[0], vs[1]);
+                let get = Inst::DictGet { dst, dict, key };
+                self.dictionary(dict, test, get, *by_name, Some(dst), vs);
                 Some(dst)
             }
-            ExprKind::DictSet { dict, key, value } => {
-                let dict = self.expr(dict).expect("dictionary");
-                let key = self.expr(key).expect("key");
-                let value = self.expr(value).expect("value");
-                self.emit(Inst::DictSet { dict, key, value });
+            ExprKind::DictSet {
+                dict,
+                key,
+                value,
+                by_name,
+            } => {
+                let test = self.dict_of(dict.ty);
+                let vs = self.operands(&[dict, key, value]);
+                let (dict, key, value) = (vs[0], vs[1], vs[2]);
+                let set = Inst::DictSet { dict, key, value };
+                self.dictionary(dict, test, set, *by_name, None, vs);
                 Some(value)
             }
-            ExprKind::DictDelete { dict, key } => {
-                let dict = self.expr(dict).expect("dictionary");
-                let key = self.expr(key).expect("key");
+            ExprKind::DictDelete { dict, key, by_name } => {
+                let vs = self.operands(&[dict, key]);
                 let dst = self.new_var(MTy::Bool);
-                self.emit(Inst::DictDelete { dst, dict, key });
+                let (dict, key) = (vs[0], vs[1]);
+                let delete = Inst::DictDelete { dst, dict, key };
+                self.dictionary(dict, TypeTest::Dict, delete, *by_name, Some(dst), vs);
                 Some(dst)
             }
-            ExprKind::DictHas { dict, key } => {
-                let dict = self.expr(dict).expect("dictionary");
-                let key = self.expr(key).expect("key");
+            ExprKind::DictHas { dict, key, by_name } => {
+                let vs = self.operands(&[dict, key]);
                 let dst = self.new_var(MTy::Bool);
-                self.emit(Inst::DictHas { dst, dict, key });
+                let (dict, key) = (vs[0], vs[1]);
+                let has = Inst::DictHas { dst, dict, key };
+                self.dictionary(dict, TypeTest::Dict, has, *by_name, Some(dst), vs);
                 Some(dst)
             }
-            ExprKind::DictKeys(dict) => {
+            ExprKind::DictKeys { dict, by_name } => {
                 let dict = self.expr(dict).expect("dictionary");
                 let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DictKeys { dst, dict });
+                let keys = Inst::DictKeys { dst, dict };
+                self.dictionary(dict, TypeTest::Dict, keys, *by_name, Some(dst), vec![dict]);
                 Some(dst)
             }
             ExprKind::ArrayPop(a) => {

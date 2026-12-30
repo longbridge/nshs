@@ -2,9 +2,11 @@
 
 import {
   accessor as __objectAccessor,
+  arrange as __arrange,
   classNames as __classNames,
   define as __objectDefine,
   hasOwn as __hasOwn,
+  ownAre as __ownAre,
   symbolNames as __symbolNames,
 } from "native:object";
 import { fieldNames as __fieldNames } from "reflect";
@@ -31,6 +33,65 @@ function __spreadInto(target: any, src: unknown, skip: string[]): void {
       target[key] = from[key];
     }
   }
+}
+
+/**
+ * Whether a spread of `src` gives the properties its static type says:
+ * `names` (see the intrinsic `AnyOwnAre`).
+ */
+function __spreadIs(src: unknown, names: string): boolean {
+  return __ownAre(src, names);
+}
+
+/**
+ * Gives `target`, an object literal made of the static types of the values
+ * spread in it (`sources`), the properties the values have at run time, in
+ * the order they are written. `parts`: `.name` for a property written, `*`
+ * and the names of `__spreadIs` for the next of the sources.
+ */
+function __spreadAll(target: any, sources: unknown[], parts: string[]): boolean {
+  const order: string[] = [];
+  const own: (string[] | undefined)[] = [];
+  let n = 0;
+  for (const part of parts) {
+    if (!part.startsWith("*")) {
+      own.push(undefined);
+      continue;
+    }
+    const src = sources[n++];
+    own.push(src === null || src === undefined ? [] : __fieldNames(src).concat(__symbolNames(src)));
+  }
+  n = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const names = own[i];
+    if (names === undefined) {
+      const name = parts[i].slice(1);
+      if (!order.includes(name)) {
+        order.push(name);
+      }
+      continue;
+    }
+    const src: any = sources[n++];
+    const given = parts[i].slice(1).split("\0");
+    for (const key of names) {
+      if (given.includes("-" + key)) {
+        continue;
+      }
+      if (!order.includes(key)) {
+        order.push(key);
+      }
+      // (The object has those its type says, or what is written after it.)
+      let has = given.includes("!" + key) || given.includes("*" + key) || given.includes("?" + key);
+      for (let k = i + 1; k < parts.length && !has; k++) {
+        has = own[k]?.includes(key) ?? parts[k] === "." + key;
+      }
+      if (!has) {
+        target[key] = src[key];
+      }
+    }
+  }
+  __arrange(target, order);
+  return true;
 }
 
 /**
@@ -531,4 +592,50 @@ function __anyRest(o: any, taken: string[]): any {
     }
   }
   return rest;
+}
+
+// What dictionaries do, for another object used as one: `{ a: 1 }` as a
+// `Record<string, any>` is the same object, and what is written to one is there
+// in the other (called by the code of `d[k]`, see `ExprKind::DictGet`).
+
+function __entryGet<V>(object: any, key: string): V | undefined {
+  const value = object[key];
+  const entry: V | undefined = value;
+  // (An array made of the value, as from `JSON.parse`, is the entry then.)
+  if (typeof value === "object" && (entry as any) !== value) {
+    object[key] = entry;
+  }
+  return entry;
+}
+
+function __entrySet<V>(object: any, key: string, value: V): void {
+  object[key] = value;
+}
+
+function __entryDelete(object: any, key: string): boolean {
+  return delete object[key];
+}
+
+function __entryHas(object: any, key: string): boolean {
+  return key in object;
+}
+
+function __entryKeys(object: any): string[] {
+  const keys: string[] = [];
+  for (const key in object) {
+    keys.push(key);
+  }
+  return keys;
+}
+
+// `object` as a dictionary, for the host.
+function __entriesCopied<V>(object: any): Record<string, V> | null | undefined {
+  if (object === null || object === undefined) {
+    return object;
+  }
+  const entries: Record<string, V> = {};
+  for (const key in object) {
+    entries[key] = object[key];
+  }
+  return entries;
 }

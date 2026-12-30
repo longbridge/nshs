@@ -2,11 +2,14 @@
 
 use std::rc::Rc;
 
-use super::layout::{elem_kind, mty, prim_kind, ClassIndex};
+use super::{
+    layout::{elem_kind, mty, prim_kind, ClassIndex},
+    tables::Tables,
+};
 use crate::{diagnostics::map::HashMap, hir, hir::Ty, mir::*};
 
 /// The runtime form of a type description.
-pub(super) fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
+pub(super) fn type_desc(t: &hir::TypeDesc, tables: &mut Tables) -> TypeDesc {
     match t {
         hir::TypeDesc::Unknown => TypeDesc::Unknown,
         hir::TypeDesc::Value(t) if t.repr() == Ty::Str => TypeDesc::Str,
@@ -30,6 +33,7 @@ pub(super) fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
         &hir::TypeDesc::Dict { value, value_ty } => TypeDesc::Dict {
             value,
             kind: elem_kind(value_ty),
+            ty: tables.dict_values_type(value_ty),
         },
         hir::TypeDesc::Union(members) => TypeDesc::Union(members.clone()),
         hir::TypeDesc::Object {

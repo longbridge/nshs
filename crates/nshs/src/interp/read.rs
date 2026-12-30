@@ -9,7 +9,7 @@ use crate::{
     diagnostics::names::{is_hidden_field, is_symbol, MemberName},
     interp::{
         fields::field,
-        own::{each_own_field, is_undefined},
+        own::{each_own_field, is_undefined, with_added},
     },
     mir::{items::Name, ClassKind, ElemKind},
     runtime::{
@@ -169,14 +169,15 @@ pub(crate) unsafe fn own_fields(
         // Then the enumerable data properties of its dynamic area (design
         // doc 11.17: `const o: any = {}; o.k = v`), in the order they were
         // added.
-        let mut props: Vec<(String, ElemKind, Raw)> = Vec::new();
-        each_field(&mut |name, elem, v| props.push((name.to_string(), elem, v)));
+        let mut declared: Vec<(String, ElemKind, Raw)> = Vec::new();
+        each_field(&mut |name, elem, v| declared.push((name.to_string(), elem, v)));
+        let mut added = Vec::new();
         heap.each_dyn_data(area, &mut |name, v| {
             if !class.fields.iter().any(|f| f.0 == name) {
-                props.push((name.to_string(), ElemKind::Ref, v));
+                added.push((name.to_string(), ElemKind::Ref, v));
             }
         });
-        sort_index_names(&mut props, |p| array_index(&p.0));
+        let props = with_added(heap, class, raw, declared, added, |p| &p.0);
         for (name, elem, v) in props {
             f(&name, elem, v);
         }

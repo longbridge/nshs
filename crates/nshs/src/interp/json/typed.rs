@@ -4,7 +4,7 @@ use super::parse::{token_kind, Parser};
 use crate::{
     bytecode::Program,
     mir::{table::Table, ClassKind, ElemKind, PrimKind, TypeDesc},
-    runtime::{ErrorKind, Heap, Raw, RuntimeError, NULL},
+    runtime::{ErrorKind, Heap, Raw, RuntimeError, NULL, OWN_ADDED},
 };
 
 fn type_name(types: &Table<TypeDesc>, ty: &TypeDesc) -> String {
@@ -337,7 +337,11 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     }
                 }
             }
-            TypeDesc::Dict { value, kind } => {
+            TypeDesc::Dict {
+                value,
+                kind,
+                ty: values_ty,
+            } => {
                 if c != Some('{') {
                     return self.mismatch(ty);
                 }
@@ -380,6 +384,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 Ok(crate::interp::dynamic::dict_new(
                     self.p.heap,
                     layout,
+                    *values_ty,
                     &keys,
                     &values,
                 ))
@@ -524,34 +529,31 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                     own.push(at as u32);
                                 }
                             }
-                            // One of the index signature: in the dynamic
-                            // area.
-                            None if others.is_some() => {
+                            // One of the index signature, or one the type
+                            // does not have: in the dynamic area.
+                            None => {
                                 let colon = std::mem::replace(&mut self.p.i, key);
                                 let name = self.p.string()?.units().to_string_lossy();
                                 self.p.i = colon;
-                                // SAFETY: guaranteed by the caller.
-                                let v = unsafe { self.union_member(others.expect("checked")) };
-                                let v = v.map_err(|e| self.at(e, || format!(".{name}")))?;
+                                let v = match *others {
+                                    Some(ty) => {
+                                        // SAFETY: guaranteed by the caller.
+                                        let v = unsafe { self.union_member(ty) };
+                                        v.map_err(|e| self.at(e, || format!(".{name}")))?
+                                    }
+                                    None => {
+                                        self.others = true;
+                                        self.p.value()?
+                                    }
+                                };
                                 // SAFETY: a new object, its area and a
                                 // parsed value.
                                 unsafe {
                                     let area = self.p.heap.ext_area_or_new(obj);
                                     let area = area.expect("an object");
-                                    self.p.heap.dyn_put(area, &name, v)?;
-                                }
-                            }
-                            // One the type does not have: there too.
-                            None => {
-                                self.others = true;
-                                let colon = std::mem::replace(&mut self.p.i, key);
-                                let name = self.p.string()?.units().to_string_lossy();
-                                self.p.i = colon;
-                                let v = self.p.value()?;
-                                // SAFETY: as above.
-                                unsafe {
-                                    let area = self.p.heap.ext_area_or_new(obj);
-                                    let area = area.expect("an object");
+                                    if self.p.heap.dyn_prop(area, &name).is_none() {
+                                        own.push(OWN_ADDED);
+                                    }
                                     self.p.heap.dyn_put(area, &name, v)?;
                                 }
                             }
@@ -567,6 +569,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                         }
                     }
                 }
+                crate::interp::own::trim_added(&mut own, meta);
                 if !own.iter().copied().eq(0..meta.fields.len() as u32) {
                     // SAFETY: a new object of the class.
                     unsafe { self.p.heap.set_own_list(obj, &own) };

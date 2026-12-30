@@ -8,6 +8,7 @@ use crate::{
     hir::Ty,
     syntax::ast::{self, EntryKind, ObjEntry},
     types::{
+        destructure::prelude_call,
         hir_build::{error_expr, seq},
         objthis, Checker, FnCtx,
     },
@@ -15,17 +16,6 @@ use crate::{
 
 fn expr(kind: ast::ExprKind, span: Span) -> ast::Expr {
     ast::Expr { kind, span }
-}
-
-fn prelude_call(name: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
-    let callee = ast::ExprKind::Ident(ast::Ident::prelude(name, span));
-    let call = ast::ExprKind::Call {
-        callee: Box::new(expr(callee, span)),
-        type_args: Vec::new(),
-        args,
-        optional: false,
-    };
-    expr(call, span)
 }
 
 /// `value` with the `this` of its own (of a method or an accessor) as the

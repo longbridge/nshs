@@ -458,6 +458,7 @@ impl Checker<'_> {
         let shown = format!("<bound {}.{name}>", self.classes[class].name);
         let w = self.build_func(shown, params, ret, body, &[recv_ty]);
         self.note_function_value(w, func, &name);
+        self.note_method_value(w, &name);
         w
     }
 }

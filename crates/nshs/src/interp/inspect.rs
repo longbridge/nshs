@@ -9,12 +9,12 @@ use crate::{
     interp::{
         fields::field,
         functions::{self, class_value_name, function_info},
-        own::{each_own_field, property_of},
+        own::{each_own_field, property_of, with_added},
     },
     mir::{ClassKind, ElemKind, TypedArrayKind},
     runtime::{
-        array_get, array_index, array_len, array_prim, dict_get, is_nullish, num, sort_index_names,
-        str_ref, DynProp, Heap, Raw, StrBuilder, Units, ValueKind, PRIM_REF,
+        array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, DynProp, Heap, Raw,
+        StrBuilder, Units, ValueKind, PRIM_REF,
     },
 };
 
@@ -309,13 +309,13 @@ impl<'a> Inspector<'a> {
     unsafe fn instance_props(&self, raw: Raw, class: &crate::bytecode::Class) -> Props {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            let mut props = match class.kind {
+            let props = match class.kind {
                 ClassKind::ObjectLiteral => self.literal_props(raw, class),
                 _ => self.class_fields(raw, class),
             };
-            props.extend(self.added_props(raw));
-            sort_index_names(&mut props, |(name, _)| array_index(name));
-            props
+            with_added(self.heap, class, raw, props, self.added_props(raw), |p| {
+                &p.0
+            })
         }
     }
 
@@ -553,7 +553,7 @@ impl<'a> Inspector<'a> {
                             // An object literal's layout.
                             let props = Shape::Props(self.instance_props(raw, class));
                             function = function_info(self.heap, self.prog, self.first_class, raw)
-                                .map(functions::shown);
+                                .map(|i| functions::shown(&i));
                             let prefix = function.as_ref().map(|f| format!("{f} "));
                             (prefix.unwrap_or_default(), props, "Object")
                         } else {
@@ -562,7 +562,7 @@ impl<'a> Inspector<'a> {
                         }
                     } else {
                         let info = function_info(self.heap, self.prog, self.first_class, raw);
-                        return info.map_or_else(String::new, functions::shown);
+                        return info.map_or_else(String::new, |i| functions::shown(&i));
                     }
                 }
                 _ => unreachable!("an array or object"),

@@ -280,10 +280,12 @@ pub enum TypeDesc {
         elem: u32,
         kind: ElemKind,
     },
-    /// A dictionary whose values have representation `kind`.
+    /// A dictionary whose values have representation `kind` and are of the
+    /// elements' type of array type `ty`.
     Dict {
         value: u32,
         kind: ElemKind,
+        ty: u32,
     },
     /// A union value of one of the members (none nullish).
     Union(Vec<u32>),
@@ -388,8 +390,18 @@ pub enum TypeTest {
     Array,
     /// See `crate::hir::TypeTest::RefArray`.
     RefArray,
+    /// The value, an array, has elements that are references.
+    RefElems,
     /// See `crate::hir::TypeTest::PrimArray`.
     PrimArray(PrimKind),
+    /// A dictionary, not another object used as one.
+    Dict,
+    /// One made with values of the elements' type of array type `ty`, stored
+    /// as `prim` says ([`ElemKind::prim_tag`]).
+    DictOf {
+        ty: u32,
+        prim: u8,
+    },
     Function,
     /// See `crate::hir::TypeTest::TypeOf`.
     TypeOf(TypeOfTag),
@@ -415,7 +427,10 @@ impl TypeTest {
             | TypeTest::Str
             | TypeTest::Array
             | TypeTest::RefArray
+            | TypeTest::RefElems
             | TypeTest::PrimArray(_)
+            | TypeTest::Dict
+            | TypeTest::DictOf { .. }
             | TypeTest::Function
             | TypeTest::FnType(_)
             | TypeTest::TypeOf(_)

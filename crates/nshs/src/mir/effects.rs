@@ -138,7 +138,9 @@ impl Inst {
                 }
             }
             Inst::TypeTest { test, .. } => match test {
-                TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish => NONE,
+                TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish | TypeTest::RefElems => {
+                    NONE
+                }
                 // (Through a runtime helper.)
                 _ => Effects {
                     allocates: true,
@@ -223,6 +225,8 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyDefine
         | I::AnyAccessor
         | I::AnyDelete
+        | I::AnyOwnAre
+        | I::AnyArrange
         | I::ClassNames
         | I::ReflectDeepEqual => CALL,
         _ => RUNTIME,

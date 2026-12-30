@@ -820,6 +820,8 @@ impl Heap {
                 | I::AnyDefine
                 | I::AnyAccessor
                 | I::AnyDelete
+                | I::AnyOwnAre
+                | I::AnyArrange
                 | I::ClassNames
                 | I::ArrayMove
                 | I::ArrayAppend

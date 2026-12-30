@@ -94,6 +94,7 @@ pub(crate) fn parse_with_prelude(
     let is_module = module.is_module;
     let mut mods = prelude_mods.into_iter();
     let mut merged = mods.next().expect("the prelude");
+    merged.prelude_parts = prelude_files.len();
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
     merged.types_only = types_only;

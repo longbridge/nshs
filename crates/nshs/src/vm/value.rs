@@ -505,7 +505,7 @@ pub mod __derive {
             is_ref: true,
             prim: PRIM_REF,
         };
-        let d = heap.alloc_dict(layout);
+        let d = heap.alloc_dict(layout, None);
         for &(name, val) in entries {
             let k = heap.alloc_str(name);
             // SAFETY: `d` is a freshly allocated dictionary, `k` a live string,

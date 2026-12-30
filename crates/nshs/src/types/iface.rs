@@ -1137,6 +1137,11 @@ impl Checker<'_> {
                     if ty == Ty::Error || add_call_base(&mut members, ty) {
                         continue;
                     }
+                    // (`Record<string, V>`: an index signature.)
+                    if let Some(value) = ty.dict_value() {
+                        members.index.get_or_insert(value);
+                        continue;
+                    }
                     if let Some(c) = self.class_index(ty) {
                         self.ifaces[idx].class_base.get_or_insert(c);
                     }

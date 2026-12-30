@@ -11,7 +11,7 @@ use crate::{
     syntax::ast,
     types::{
         class::StaticMember,
-        hir_build::{error_expr, mk},
+        hir_build::{error_expr, mk, seq},
         Binding, CheckState, Checker, FnCtx, RetMode,
     },
 };
@@ -108,6 +108,12 @@ pub(crate) enum PreludeFn {
     NamedSymbol,
     SymbolName,
     PropertyKey,
+    EntryGet,
+    EntrySet,
+    EntryDelete,
+    EntryHas,
+    EntryKeys,
+    EntriesCopied,
 }
 
 impl PreludeFn {
@@ -144,6 +150,12 @@ impl PreludeFn {
             Self::NamedSymbol => "__namedSymbol",
             Self::SymbolName => "__symbolName",
             Self::PropertyKey => "__propertyKey",
+            Self::EntryGet => "__entryGet",
+            Self::EntrySet => "__entrySet",
+            Self::EntryDelete => "__entryDelete",
+            Self::EntryHas => "__entryHas",
+            Self::EntryKeys => "__entryKeys",
+            Self::EntriesCopied => "__entriesCopied",
         }
     }
 }
@@ -181,7 +193,7 @@ impl Checker<'_> {
             // MIR lowers the call to the instruction.
             Some(hir::Prim::Inst(_)) => {
                 let host = hir::HostFnId(host.expect("a host") as u32);
-                mk(ExprKind::CallHost { host, args }, ret, span)
+                self.call_host(host, args, ret, span)
             }
             Some(hir::Prim::Math(op)) => mk(ExprKind::Math { op, args }, ret, span),
             // Only meaningful as a method decorator (see `operator`); a
@@ -437,6 +449,49 @@ impl Checker<'_> {
 
     /// Calls a top-level internal prelude function with already-checked HIR
     /// arguments and explicit concrete type arguments (zero AST synthesis).
+    /// The prelude's function that does what `which` does with an object used
+    /// as a dictionary with values of type `value` (see
+    /// [`ExprKind::DictGet`]). (`None`: none is used as one.)
+    pub(crate) fn entry_fn(&mut self, which: PreludeFn, value: Ty, span: Span) -> Option<FuncId> {
+        if !self.used_as_dict(value) {
+            return None;
+        }
+        let Some(Binding::Func(id)) = self.prelude_get(which.symbol()) else {
+            return None;
+        };
+        let func = match self.funcs[id.0 as usize].type_params.is_empty() {
+            true => id,
+            false => self.instantiate_fn(id, vec![value], span)?,
+        };
+        self.method_ret(func, span);
+        Some(func)
+    }
+
+    /// A call of host function `host`. (The host takes dictionaries: of
+    /// another object used as one, a copy.)
+    pub(crate) fn call_host(
+        &mut self,
+        host: hir::HostFnId,
+        mut args: Vec<hir::Expr>,
+        ret: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        for arg in &mut args {
+            let Some(value) = Self::dict_member(arg.ty).and_then(Ty::dict_value) else {
+                continue;
+            };
+            if self.used_as_dict(value) {
+                let (ty, span) = (arg.ty, arg.span);
+                let object = std::mem::replace(arg, error_expr(span));
+                let object = self.coerce(object, Ty::Any);
+                let copied = PreludeFn::EntriesCopied;
+                let copy = self.call_prelude_fn_hir(copied, &[value], vec![object], span);
+                *arg = seq(Vec::new(), copy, ty, span);
+            }
+        }
+        mk(ExprKind::CallHost { host, args }, ret, span)
+    }
+
     pub(crate) fn call_prelude_fn_hir(
         &mut self,
         which: PreludeFn,

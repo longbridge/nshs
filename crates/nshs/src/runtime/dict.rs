@@ -98,10 +98,15 @@ unsafe fn find(d: Raw, key: Units<'_>) -> Result<(u32, u32), u32> {
 }
 
 impl Heap {
-    /// An empty dictionary whose values have `layout`.
-    pub fn alloc_dict(&mut self, layout: ElemLayout) -> Raw {
+    /// An empty dictionary whose values have `layout`, of the elements' type
+    /// of array type `ty` if given.
+    pub fn alloc_dict(&mut self, layout: ElemLayout, ty: Option<u32>) -> Raw {
         let keys = self.alloc_array(KEYS, 0);
         let values = self.alloc_array(layout, 0);
+        if let Some(ty) = ty {
+            // SAFETY: a new array.
+            unsafe { crate::runtime::set_array_type(values, self.array_type_id(ty)) };
+        }
         let index = self.new_index(8);
         let d = self.gc.alloc(self.dict_ty, DICT_SIZE, 0).as_ptr() as Raw;
         // SAFETY: a new dictionary.
@@ -126,6 +131,26 @@ impl Heap {
     pub unsafe fn is_dict(&self, raw: Raw) -> bool {
         // SAFETY: guaranteed by the caller.
         unsafe { crate::runtime::type_id_of(raw) == self.dict_ty.0 }
+    }
+
+    /// Whether the values of `d` are stored with element tag `prim` and are
+    /// of the elements' type of array type `ty` (what is made by the host has
+    /// no type).
+    ///
+    /// # Safety
+    ///
+    /// `d` must be a live dictionary.
+    pub unsafe fn dict_of(&self, d: Raw, ty: u32, prim: u8) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let values = unsafe { parts(d) }.1;
+        // SAFETY: a live array.
+        let (tid, tag) = unsafe {
+            (
+                crate::runtime::type_id_of(values),
+                crate::runtime::array_prim(values),
+            )
+        };
+        tag == prim && (tid == crate::runtime::ARRAY_TY || tid == self.array_type_id(ty))
     }
 
     /// Sets `d[key] = value`.
@@ -183,6 +208,7 @@ impl Heap {
             let layout = crate::runtime::array::layout_of(values);
             let new_keys = self.alloc_array(KEYS, live.len() as u32);
             let new_values = self.alloc_array(layout, live.len() as u32);
+            crate::runtime::set_array_type(new_values, crate::runtime::type_id_of(values));
             let cap = ((live.len() as u32 * 2).max(8)).next_power_of_two();
             let index = self.new_index(cap);
             for (e, (k, v)) in live.iter().enumerate() {

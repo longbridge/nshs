@@ -124,7 +124,6 @@ pub(super) fn needs_store_check(classes: &ClassIndex, t: Ty) -> bool {
         | hir::TyKind::ReadonlyArray(_)
         | hir::TyKind::MatchArray(_)
         | hir::TyKind::MatchIndices(_)
-        | hir::TyKind::Dict(_)
         | hir::TyKind::Func(..) => false,
         hir::TyKind::Class(_) | hir::TyKind::Ext(..) => classes.has_subclass(t.without_ext()),
         _ => true,

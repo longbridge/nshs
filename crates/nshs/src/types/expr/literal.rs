@@ -10,7 +10,7 @@ use crate::{
     hir::{Const, ExprKind, Lit, Ty},
     syntax::ast,
     types::{
-        destructure::e,
+        destructure::{e, Spreads},
         hir_build::{error_expr, mk, seq},
         Binding, Checker, FnCtx,
     },
@@ -385,46 +385,16 @@ impl Checker<'_> {
             expected = self.index_type(ty).map(|_| ty);
         }
         let mut stmts = Vec::new();
-        let mut dynamic = Vec::new();
+        let mut spreads = Spreads::default();
         let Some((plain, names)) =
-            self.expand_object_spread(ctx, props, expected, &mut stmts, &mut dynamic)
+            self.expand_object_spread(ctx, props, expected, &mut stmts, &mut spreads)
         else {
             return error_expr(span);
         };
         let mut value = self.object_literal(ctx, &plain, expected, span);
         self.order_properties(&mut value, &names);
         let ty = value.ty;
-        // The spreads of values of unknown properties: copied into the
-        // object once created (declared fields converted when written).
-        let value = if dynamic.is_empty() || ty == Ty::Error {
-            value
-        } else {
-            let obj = self.bind_temp(ctx, value, &mut stmts);
-            let target = self.check_expr(ctx, &obj, None);
-            for d in dynamic {
-                let src = self.check_expr(ctx, &d.src, None);
-                let skip = mk(
-                    ExprKind::ArrayLit(
-                        d.skip
-                            .iter()
-                            .map(|k| mk(ExprKind::Const(hir::Const::Str(k.clone())), Ty::Str, span))
-                            .collect(),
-                    ),
-                    Ty::array(Ty::Str),
-                    span,
-                );
-                let target = self.coerce(target.clone(), Ty::Any);
-                let src = self.coerce(src, Ty::Unknown);
-                let call = self.call_prelude_fn_hir(
-                    crate::types::prelude::PreludeFn::SpreadInto,
-                    &[],
-                    vec![target, src, skip],
-                    span,
-                );
-                stmts.push(hir::Stmt::Expr(call));
-            }
-            self.check_expr(ctx, &obj, None)
-        };
+        let value = self.settled(ctx, value, &spreads, span);
         seq(stmts, value, ty, span)
     }
 
@@ -440,13 +410,13 @@ impl Checker<'_> {
         if records.count() != 1 {
             return false;
         }
-        let ((plain, dynamic), diags) = self.speculate(|c| {
-            let (mut stmts, mut dynamic) = (Vec::new(), Vec::new());
-            let plain = c.expand_object_spread(ctx, props, None, &mut stmts, &mut dynamic);
-            (plain, dynamic)
+        let ((plain, spreads), diags) = self.speculate(|c| {
+            let (mut stmts, mut spreads) = (Vec::new(), Spreads::default());
+            let plain = c.expand_object_spread(ctx, props, None, &mut stmts, &mut spreads);
+            (plain, spreads)
         });
         match plain {
-            Some((plain, _)) if dynamic.is_empty() && !diags.has_errors() => {
+            Some((plain, _)) if !spreads.unknown && !diags.has_errors() => {
                 self.literal_fits(t, &plain).is_empty()
             }
             _ => false,

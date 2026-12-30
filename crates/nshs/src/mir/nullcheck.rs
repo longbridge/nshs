@@ -59,6 +59,11 @@ pub fn derefs(inst: &Inst, mut f: impl FnMut(Var)) {
         | Inst::ArrayStoreCheck { array, .. }
         | Inst::ArrayPush { array, .. }
         | Inst::ArrayPop { array, .. } => f(*array),
+        Inst::TypeTest {
+            src,
+            test: TypeTest::RefElems,
+            ..
+        } => f(*src),
         Inst::FieldGet { object, .. }
         | Inst::FieldSet { object, .. }
         | Inst::IfaceGet { object, .. }

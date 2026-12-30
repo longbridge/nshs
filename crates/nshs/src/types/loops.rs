@@ -259,30 +259,6 @@ impl<'a> Checker<'a> {
         out.push(hir::Stmt::Block(stmts));
     }
 
-    /// The properties objects of object type `t` may be without: optional
-    /// ones, and methods, which may be those of a class.
-    fn optional_fields(&mut self, t: Ty) -> Vec<String> {
-        if let Some(c) = self.class_index(t) {
-            let fields = self.classes[c].fields.iter();
-            let declared = fields.filter(|f| self.is_declared(f));
-            return declared.map(|f| f.name.clone()).collect();
-        }
-        if t.dict_value().is_some() {
-            return Vec::new();
-        }
-        let fields = self.fields_of(t).unwrap_or_default();
-        (fields.into_iter())
-            .filter(|(_, t)| t.has_member(Ty::Undefined))
-            .map(|(n, _)| n)
-            .chain(self.interface_methods(t))
-            .collect()
-    }
-
-    /// Whether objects of object type `t` may be without some property.
-    pub(super) fn has_optional(&mut self, t: Ty) -> bool {
-        !self.optional_fields(t).is_empty()
-    }
-
     /// The own enumerable keys of `object`, found at run time.
     fn keys_by_name(&mut self, ctx: &mut FnCtx, object: &ast::Expr) -> hir::Expr {
         let value = self.check_expr(ctx, object, None);
@@ -438,8 +414,11 @@ impl<'a> Checker<'a> {
             }
             None if t.dict_value().is_some() => {
                 let obj_hir = self.check_expr(ctx, object, None);
+                let value = t.dict_value().expect("a dictionary type");
+                let by_name = self.entry_fn(prelude::PreludeFn::EntryKeys, value, span);
+                let dict = Box::new(obj_hir);
                 let keys_hir = mk(
-                    ExprKind::DictKeys(Box::new(obj_hir)),
+                    ExprKind::DictKeys { dict, by_name },
                     Ty::array(Ty::Str),
                     span,
                 );

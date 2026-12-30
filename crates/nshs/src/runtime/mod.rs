@@ -18,13 +18,13 @@ mod dynobj;
 mod own;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
-    array_get_unchecked, array_len, array_move, array_pop, array_prim, array_set,
+    array_get_unchecked, array_layout, array_len, array_move, array_pop, array_prim, array_set,
     array_set_u32_unchecked, array_set_u64_unchecked, array_set_u8_unchecked, layout_of,
     set_array_type, ElemLayout, ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_entries, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
-pub use own::{with_split, OwnLists, ProgramLists, OWN_IF_DEFINED};
+pub use own::{with_split, OwnKnown, OwnLists, ProgramLists, OWN_ADDED, OWN_IF_DEFINED};
 
 pub use crate::diagnostics::names::{array_index, sort_index_names};
 
@@ -399,6 +399,8 @@ pub struct Heap {
     closure_types: std::ops::Range<u32>,
     /// How closures are compared (see [`Heap::same_function`]), by type.
     fn_identities: Box<[FnIdentity]>,
+    /// The methods closures call (see [`FnIdentity::Method`]).
+    pub methods: Option<Box<dyn ProgramMethods>>,
     /// What hashes of closures are made with, by type: their type unless it
     /// changed ([`Heap::retype`]).
     fn_seeds: std::collections::HashMap<u32, u32>,
@@ -498,6 +500,29 @@ pub struct ProgramTypes<'a, L> {
     pub closures: Box<[FnIdentity]>,
 }
 
+/// What the method a closure calls of an object is (see
+/// [`FnIdentity::Method`]).
+pub enum MethodOf {
+    /// A method of the object's class: its function, and what hashes of it
+    /// are made with.
+    Class { func: u32, seed: u32 },
+    /// The function in the field at this offset.
+    Field(u32),
+}
+
+/// The methods of a program's objects.
+pub trait ProgramMethods: Send + Sync {
+    /// The method of objects of type `type_id` that has the name of the
+    /// closures of function `func`, or `name` when they have none; and that
+    /// name.
+    fn method(
+        &self,
+        type_id: u32,
+        func: u32,
+        name: &dyn Fn() -> Option<String>,
+    ) -> Option<(String, MethodOf)>;
+}
+
 /// Closures of a type not compared as objects.
 struct IdentityType {
     type_id: u32,
@@ -580,6 +605,7 @@ impl Heap {
             ephemeron_ty,
             array_types: 0..0,
             closure_types: 0..0,
+            methods: None,
             fn_identities: Box::default(),
             fn_seeds: Default::default(),
             single_chars: Box::new([0; 257]),
@@ -690,6 +716,40 @@ impl Heap {
         f
     }
 
+    /// What function `f` calls, when it is of a method (see
+    /// [`FnIdentity::Method`]): the function its object has as a property, or
+    /// the method of the object's class; and the method's name.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be 0 or a live object of the heap.
+    pub(crate) unsafe fn method_of(&self, f: Raw) -> Option<(String, Result<Raw, MethodOf>)> {
+        let ValueKind::Object(t) = self.kind_of(f) else {
+            return None;
+        };
+        self.fn_identity(t)
+            .filter(|e| e.identity == FnIdentity::Method)?;
+        // SAFETY: guaranteed by the caller; it captures an object, then a
+        // name when its function has none.
+        unsafe {
+            let object = first_capture(f);
+            let ValueKind::Object(of) = self.kind_of(object) else {
+                return None;
+            };
+            let methods = self.methods.as_ref()?;
+            let second = || {
+                let name = *((f as *const u8).add(16) as *const Raw);
+                (self.kind_of(name) == ValueKind::Str).then(|| str_ref(name).into_owned())
+            };
+            let (name, found) = methods.method(of, aux_of(f), &second)?;
+            let found = match found {
+                MethodOf::Field(at) => Ok(read_ref_field(object, at as u16)),
+                found => Err(found),
+            };
+            Some((name, found))
+        }
+    }
+
     /// What two functions have in common exactly when they are the same one
     /// (see [`FnIdentity`]); of other objects their address.
     ///
@@ -700,6 +760,19 @@ impl Heap {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let f = self.function_of(f);
+            let f = match self.method_of(f) {
+                Some((_, Ok(own))) => self.function_of(own),
+                Some((_, Err(MethodOf::Class { func, seed }))) => {
+                    let method = IdentityType {
+                        type_id: u32::MAX - func,
+                        seed,
+                        identity: FnIdentity::Method,
+                        captures: false,
+                    };
+                    return (Some(method), 0);
+                }
+                _ => f,
+            };
             let entry = match self.kind_of(f) {
                 ValueKind::Object(t) => self.fn_identity(t),
                 _ => None,

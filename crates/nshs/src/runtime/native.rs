@@ -436,7 +436,7 @@ helpers! {
     DynGet = "nshs_dyn_get"(Ptr, Ptr, I32, I32) -> Ptr;
     /// `(ctx, elem size, elem is ref, elem tag, key list, values, n) ->
     /// dictionary`
-    DictNew = "nshs_dict_new"(Ptr, I32, I32, I32, I32, Ptr, I32) -> Ptr;
+    DictNew = "nshs_dict_new"(Ptr, I32, I32, I32, I32, I32, Ptr, I32) -> Ptr;
     /// `(ctx, dict, key) -> union value`
     DictGet = "nshs_dict_get"(Ptr, Ptr, Ptr) -> Ptr;
     /// `(ctx, dict, key, raw value)`
@@ -469,6 +469,9 @@ pub mod type_test {
     pub const FN_TYPE: u32 = 10;
     pub const TYPE_OF: u32 = 11;
     pub const PRIM_ARRAY: u32 = 12;
+    pub const DICT: u32 = 13;
+    /// (The array type and the element tag, in the low byte.)
+    pub const DICT_OF: u32 = 14;
 }
 
 /// Addresses of the runtime helpers, indexed by [`Helper`].

@@ -861,9 +861,9 @@ impl Checker<'_> {
         seq(stmts, tuple, target, span)
     }
 
-    /// `convert(x)`, which may make a new array or dictionary of an `any`
-    /// value: the variable or property `x` is read from holds that then, so
-    /// that what is written to one is there in the other.
+    /// `convert(x)`, which may make a new array of an `any` value: the variable
+    /// or property `x` is read from holds that then, so that what is written to
+    /// one is there in the other.
     pub(crate) fn converted_in_place(
         &mut self,
         ctx: &mut FnCtx,
@@ -871,10 +871,7 @@ impl Checker<'_> {
         target: Ty,
         convert: impl FnOnce(&mut Self, hir::Expr) -> hir::Expr,
     ) -> hir::Expr {
-        let copies = |t: Ty| {
-            t.dict_value().is_some()
-                || matches!(t.kind_ref(), hir::TyKind::Array(e) if !e.is_reference())
-        };
+        let copies = |t: Ty| matches!(t.kind_ref(), hir::TyKind::Array(e) if !e.is_reference());
         if x.ty != Ty::Any || !target.members().into_iter().any(copies) {
             return convert(self, x);
         }

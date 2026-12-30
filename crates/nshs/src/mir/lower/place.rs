@@ -403,8 +403,53 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// The array type of a site of (array or tuple) type `site` whose
-    /// writes must be checked (see [`Inst::ArrayStoreCheck`]).
+    /// How the values of dictionaries of type `dict` are stored, and the type
+    /// of arrays of them.
+    pub(super) fn dict_values(&mut self, dict: Ty) -> (ElemKind, u32) {
+        let value = dict.dict_value().expect("a dictionary type");
+        (elem_kind(value), self.tables.dict_values_type(value))
+    }
+
+    /// Whether a value is a dictionary made as one of type `dict`.
+    pub(super) fn dict_of(&mut self, dict: Ty) -> TypeTest {
+        let (elem, ty) = self.dict_values(dict);
+        let prim = elem.prim_tag();
+        TypeTest::DictOf { ty, prim }
+    }
+
+    /// Emits `inst`, which works on dictionary `dict`; for a value that does
+    /// not pass `test`, a call of `by_name` with `args` instead (see
+    /// [`hir::ExprKind::DictGet`]).
+    pub(super) fn dictionary(
+        &mut self,
+        dict: Var,
+        test: TypeTest,
+        inst: Inst,
+        by_name: Option<hir::FuncId>,
+        dst: Option<Var>,
+        args: Vec<Var>,
+    ) {
+        let Some(by_name) = by_name else {
+            self.emit(inst);
+            return;
+        };
+        let (then, else_, join) = (self.new_block(), self.new_block(), self.new_block());
+        let cond = self.new_var(MTy::Bool);
+        self.emit(Inst::TypeTest {
+            dst: cond,
+            src: dict,
+            test,
+        });
+        self.terminate(Terminator::Branch { cond, then, else_ });
+        self.switch_to(else_);
+        self.call(dst, FuncId(by_name.0), args);
+        self.jump(join);
+        self.switch_to(then);
+        self.emit(inst);
+        self.jump(join);
+        self.switch_to(join);
+    }
+
     /// Whether arrays of type `array` may hold their elements in another way
     /// (see [`hir::ViewFns`]).
     pub(super) fn is_view(&self, array: Ty) -> bool {
@@ -431,7 +476,7 @@ impl<'a> FnBuilder<'a> {
         self.emit(Inst::TypeTest {
             dst: cond,
             src: array,
-            test: TypeTest::RefArray,
+            test: TypeTest::RefElems,
         });
         self.terminate(Terminator::Branch {
             cond,
@@ -477,6 +522,8 @@ impl<'a> FnBuilder<'a> {
         self.switch_to(join);
     }
 
+    /// The array type of a site of (array or tuple) type `site` whose
+    /// writes must be checked (see [`Inst::ArrayStoreCheck`]).
     pub(super) fn store_check(&mut self, site: Ty) -> Option<u32> {
         let elem = match site.kind() {
             hir::TyKind::Array(e) => e,

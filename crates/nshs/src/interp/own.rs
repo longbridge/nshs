@@ -3,9 +3,12 @@
 
 use crate::{
     bytecode::{Class, OwnFields},
-    diagnostics::names::{is_hidden_field, MemberName},
+    diagnostics::names::{getter, is_hidden_field, MemberName},
     mir::{items::Name, DynParam, ElemKind},
-    runtime::{array_index, sort_index_names, str_ref, Heap, Raw, OWN_IF_DEFINED},
+    runtime::{
+        array_index, sort_index_names, str_ref, ErrorKind, Heap, OwnKnown as Known, Raw,
+        RuntimeError, OWN_ADDED, OWN_IF_DEFINED,
+    },
 };
 
 /// Whether `raw`, a field of kind `elem`, holds `undefined`.
@@ -21,6 +24,30 @@ pub(crate) fn property_of(name: &str) -> Option<&str> {
         Some(m) => Some(m.accessor_of().unwrap_or(m)),
         None => (!is_hidden_field(name)).then_some(name),
     }
+}
+
+/// The classes (`prelude/object.ts`) of the prototypes of classes, and of
+/// what `x.constructor` is.
+const OF_CLASSES: [&str; 2] = ["__Prototype", "__ClassObject"];
+
+/// The error for giving an instance of `class` another property `name`, or
+/// taking it away, when that is a method or an accessor of its own: calls
+/// and reads were compiled for the one it has, and would go on using it.
+pub(crate) fn fixed_member(class: &Class, name: &str) -> Option<RuntimeError> {
+    // (What its objects inherit, too, was compiled for the methods declared.)
+    if OF_CLASSES.contains(&&*class.name) {
+        let text = format!("cannot set `{name}`: a class cannot be modified through its prototype or `constructor`");
+        return Some(RuntimeError::new(ErrorKind::TypeError, text));
+    }
+    let accessor = getter(name);
+    let is_method = class.methods.iter().any(|m| m.0 == name || m.0 == accessor);
+    let of_literal = |f: &Field| f.0.is_compiler_field() && property_of(&f.0) == Some(name);
+    (is_method || class.fields.iter().any(of_literal)).then(|| {
+        let text = format!(
+            "cannot replace or delete `{name}`, a method or an accessor of the object: declare it as a property holding a function"
+        );
+        RuntimeError::new(ErrorKind::TypeError, text)
+    })
 }
 
 /// A field of a class: its name, offset, representation and conversion.
@@ -64,7 +91,7 @@ pub(crate) unsafe fn each_own_field<'c>(
     let mut error_name = None;
     let mut each = |i: usize, v: Raw| {
         // SAFETY: guaranteed by the caller.
-        if unsafe { is_internal(class, raw, i) } {
+        if i == ADDED || unsafe { is_internal(class, raw, i) } {
             return;
         }
         match class.internal.get(i) {
@@ -79,7 +106,49 @@ pub(crate) unsafe fn each_own_field<'c>(
     }
 }
 
-/// [`each_own_field`] by the fields' indices, also of the internal ones.
+/// The index [`each_field`] gives for a property of the dynamic area.
+const ADDED: usize = OWN_ADDED as usize;
+
+/// The properties of `raw`, an instance of `class`: those of its fields,
+/// `declared` (some of [`each_own_field`], in its order), and those of its
+/// dynamic area, `added` (in their order there), as they were written.
+///
+/// # Safety
+///
+/// As for [`each_own_field`].
+pub(crate) unsafe fn with_added<T>(
+    heap: &Heap,
+    class: &Class,
+    raw: Raw,
+    declared: Vec<T>,
+    added: Vec<T>,
+    name: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    // SAFETY: guaranteed by the caller.
+    let list = unsafe { heap.own_list(raw) };
+    let mut out = Vec::with_capacity(declared.len() + added.len());
+    let mut declared = declared.into_iter().peekable();
+    let mut added = added.into_iter();
+    if list.is_some_and(|l| l.contains(&OWN_ADDED)) {
+        let mut each = |i: usize, _| {
+            if i == ADDED {
+                out.extend(added.next());
+                return;
+            }
+            let field = property_of(&class.fields[i].0);
+            out.extend(declared.next_if(|d| field == Some(name(d))));
+        };
+        // SAFETY: as above.
+        unsafe { each_field(heap, class, raw, &mut each) };
+    }
+    out.extend(declared);
+    out.extend(added);
+    sort_index_names(&mut out, |t| array_index(name(t)));
+    out
+}
+
+/// [`each_own_field`] by the fields' indices, also of the internal ones, and
+/// [`ADDED`] where a property of the dynamic area is.
 ///
 /// # Safety
 ///
@@ -88,7 +157,10 @@ unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usi
     let fields = &class.fields;
     let scan = class.own.0.get_or_init(|| own_fields_of(class));
     // SAFETY: guaranteed by the caller; the offsets are of its class.
-    let value = |i: usize| unsafe { crate::interp::read::read(raw, fields[i].1, fields[i].2) };
+    let value = |i: usize| match fields.get(i) {
+        Some(f) => unsafe { crate::interp::read::read(raw, f.1, f.2) },
+        None => 0,
+    };
     let defined = |i: usize| !is_undefined(fields[i].2, value(i));
     // SAFETY: guaranteed by the caller.
     let list = unsafe { heap.own_list_and_split(raw) };
@@ -143,7 +215,7 @@ unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usi
         }
     }
     if scan.indexed {
-        sort_index_names(&mut own, |&i| index_name(&fields[i].0));
+        sort_index_names(&mut own, |&i| fields.get(i).and_then(|f| index_name(&f.0)));
     }
     for i in own {
         f(i, value(i));
@@ -205,5 +277,214 @@ pub(crate) unsafe fn has_own_field(heap: &Heap, class: &Class, raw: Raw, field: 
         };
         list.contains(&(field as u32))
             || !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem))
+    }
+}
+
+/// Marks of the names of `Intrinsic::AnyOwnAre`.
+fn marked(names: &str) -> impl Iterator<Item = (u8, &str)> {
+    let each = names.split_terminator('\0');
+    each.map(|n| (n.as_bytes()[0], &n[1..]))
+}
+
+fn is_marked(names: &str, mark: u8, name: &str) -> bool {
+    marked(names).any(|n| n == (mark, name))
+}
+
+/// Whether it does not matter that property `name` is `undefined`.
+fn may_be_undefined(names: &str, name: &str) -> bool {
+    is_marked(names, b'!', name) || is_marked(names, b'-', name)
+}
+
+/// Whether `own` (names, and whether each is certain to be one) are those
+/// of `names`, in their order.
+fn match_names<'a>(own: impl Iterator<Item = (&'a str, bool)>, names: &str) -> bool {
+    let mut left = marked(names).filter(|n| n.0 != b'-');
+    for (name, certain) in own.filter(|o| !is_marked(names, b'-', o.0)) {
+        loop {
+            match left.next() {
+                Some((mark, n)) if n == name => {
+                    if mark != b'?' && !certain {
+                        return false;
+                    }
+                    break;
+                }
+                Some((b'?', _)) => {}
+                _ => return false,
+            }
+        }
+    }
+    left.all(|(mark, _)| mark == b'?')
+}
+
+/// `Intrinsic::AnyOwnAre` of `raw`, an instance of `class` without a dynamic
+/// area.
+///
+/// # Safety
+///
+/// `raw` must be a live instance of `class` of `heap`, `names` a text of the
+/// program.
+pub(crate) unsafe fn own_are(heap: &mut Heap, class: &Class, raw: Raw, names: Raw) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let list = crate::runtime::aux_of(raw);
+        let key = (names, crate::runtime::type_id_of(raw), list);
+        if !heap.own_names().contains_key(&key) {
+            let found = know(heap, class, raw, &str_ref(names));
+            heap.own_names().insert(key, found);
+        }
+        match &heap.own_names()[&key] {
+            Known::Are(defined) => defined.iter().all(|&i| {
+                let (_, off, elem, _) = &class.fields[i as usize];
+                !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem))
+            }),
+            Known::AreNot => false,
+            Known::Unknown => {
+                let text = str_ref(names);
+                let mut own: Vec<&str> = Vec::new();
+                let mut defined = true;
+                each_own_field(heap, class, raw, &mut |(field, _, elem, _), v| {
+                    let Some(name) = property_of(field).filter(|n| !own.contains(n)) else {
+                        return;
+                    };
+                    defined &= !is_undefined(*elem, v) || may_be_undefined(&text, name);
+                    own.push(name);
+                });
+                defined && match_names(own.into_iter().map(|n| (n, true)), &text)
+            }
+        }
+    }
+}
+
+/// What is known of the objects like `raw` (see [`own_are`]).
+///
+/// # Safety
+///
+/// As for [`own_are`].
+unsafe fn know(heap: &Heap, class: &Class, raw: Raw, names: &str) -> Known {
+    let fields = &class.fields;
+    // (Their order depends on their names; the `name` of an error.)
+    if fields.iter().any(|f| index_name(&f.0).is_some()) || class.error.is_some() {
+        return Known::Unknown;
+    }
+    // SAFETY: guaranteed by the caller.
+    let list = unsafe { heap.own_list(raw) };
+    let mut all: Vec<(u32, bool)> = Vec::with_capacity(fields.len());
+    for &entry in list.into_iter().flatten() {
+        all.push((entry & !OWN_IF_DEFINED, entry & OWN_IF_DEFINED == 0));
+    }
+    let certain = list.is_none();
+    for i in 0..fields.len() as u32 {
+        if !all.iter().any(|a| a.0 == i) {
+            all.push((i, certain));
+        }
+    }
+    let mut own: Vec<(&str, bool)> = Vec::new();
+    let mut defined = Vec::new();
+    for &(i, certain) in &all {
+        if class.internal.get(i as usize) == Some(&true) {
+            continue;
+        }
+        let field = &fields[i as usize];
+        let Some(name) = property_of(&field.0).filter(|n| !own.iter().any(|o| o.0 == *n)) else {
+            continue;
+        };
+        own.push((name, certain));
+        let missing = crate::runtime::missing_value(field.2.prim_tag(), false);
+        if certain && missing.is_some() && !may_be_undefined(names, name) {
+            defined.push(i);
+        }
+    }
+    let fixed = own.iter().all(|o| o.1);
+    match match_names(own.into_iter(), names) {
+        true => Known::Are(defined.into()),
+        false if fixed => Known::AreNot,
+        false => Known::Unknown,
+    }
+}
+
+/// `Intrinsic::AnyArrange`: makes `names` the properties of `raw`, an
+/// instance of `class`.
+///
+/// # Safety
+///
+/// `raw` must be a live instance of `class` of `heap`.
+pub(crate) unsafe fn arrange(heap: &mut Heap, class: &Class, raw: Raw, names: &[String]) {
+    let mut own: Vec<u32> = Vec::with_capacity(names.len());
+    for name in names {
+        let fields = class.fields.iter().zip(0..);
+        let of = |(f, i): (&Field, u32)| (property_of(&f.0) == Some(name)).then_some(i);
+        let before = own.len();
+        own.extend(fields.filter_map(of));
+        if own.len() == before {
+            own.push(OWN_ADDED);
+        }
+    }
+    trim_added(&mut own, class);
+    // SAFETY: guaranteed by the caller; the offsets are of its class.
+    unsafe {
+        for ((field, off, elem, _), i) in class.fields.iter().zip(0..) {
+            let is_property = property_of(field).is_some();
+            if is_property && !own.contains(&i) && class.internal.get(i as usize) != Some(&true) {
+                if let Some(missing) = crate::runtime::missing_value(elem.prim_tag(), false) {
+                    crate::interp::json::write_field(raw, *off, *elem, missing);
+                }
+            }
+        }
+        heap.set_own_list(raw, &own);
+    }
+}
+
+/// Leaves out of `own`, a list for instances of `class`, the properties of
+/// the dynamic area at its end when it has all fields: they come last
+/// anyway.
+pub(crate) fn trim_added(own: &mut Vec<u32>, class: &Class) {
+    let added = own.iter().filter(|e| **e == OWN_ADDED).count();
+    if own.len() - added == class.fields.len() {
+        while own.last() == Some(&OWN_ADDED) {
+            own.pop();
+        }
+    }
+}
+
+/// A property is added to the dynamic area of `raw`, an instance of `class`:
+/// it comes before the declared ones the object does not have yet.
+///
+/// # Safety
+///
+/// `raw` must be a live instance of `class` of `heap`.
+pub(crate) unsafe fn list_added(heap: &mut Heap, class: &Class, raw: Raw) {
+    /// (Not for objects used as tables, whose lists would be many.)
+    const MOST: usize = 32;
+    // SAFETY: guaranteed by the caller; the offsets are of its class.
+    unsafe {
+        let Some(list) = heap.own_list(raw).filter(|l| l.len() < MOST) else {
+            return;
+        };
+        let there = |&entry: &u32| {
+            entry & OWN_IF_DEFINED == 0 || {
+                let (_, off, elem, _) = &class.fields[(entry & !OWN_IF_DEFINED) as usize];
+                !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem))
+            }
+        };
+        let mut own: Vec<u32> = list.iter().copied().filter(there).collect();
+        own.push(OWN_ADDED);
+        heap.set_own_list(raw, &own);
+    }
+}
+
+/// Takes property `at` of the dynamic area of `raw`, a class instance, out
+/// of its list.
+///
+/// # Safety
+///
+/// `raw` must be a live class instance of `heap`.
+pub(crate) unsafe fn unlist_added(heap: &mut Heap, raw: Raw, at: usize) {
+    // SAFETY: guaranteed by the caller.
+    let mut own: Vec<u32> = unsafe { heap.own_list(raw) }.map_or(Vec::new(), <[u32]>::to_vec);
+    let mut added = own.iter().enumerate().filter(|e| *e.1 == OWN_ADDED);
+    if let Some((i, _)) = added.nth(at) {
+        own.remove(i);
+        // SAFETY: as above.
+        unsafe { heap.set_own_list(raw, &own) };
     }
 }

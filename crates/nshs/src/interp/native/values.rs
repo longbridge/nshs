@@ -393,6 +393,11 @@ pub(super) unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, ar
         tt::ARRAY => TypeTest::Array,
         tt::REF_ARRAY => TypeTest::RefArray,
         tt::PRIM_ARRAY => TypeTest::PrimArray(PrimKind::ALL[arg as usize]),
+        tt::DICT => TypeTest::Dict,
+        tt::DICT_OF => TypeTest::DictOf {
+            ty: arg >> 8,
+            prim: arg as u8,
+        },
         tt::FUNCTION => TypeTest::Function,
         tt::FN_TYPE => TypeTest::FnType(arg),
         tt::TYPE_OF => TypeTest::TypeOf(crate::mir::TypeOfTag::ALL[arg as usize]),
@@ -455,6 +460,7 @@ pub(super) unsafe extern "C" fn dict_new(
     size: u32,
     is_ref: u32,
     prim: u32,
+    ty: u32,
     keys: u32,
     values: *const u64,
     n: u32,
@@ -471,7 +477,7 @@ pub(super) unsafe extern "C" fn dict_new(
             .map(|k| e.vm.strings[*k as usize])
             .collect();
         let values = std::slice::from_raw_parts(values, n as usize);
-        let d = crate::interp::dynamic::dict_new(e.heap, layout, &keys, values);
+        let d = crate::interp::dynamic::dict_new(e.heap, layout, ty, &keys, values);
         safepoint(ctx, d)
     }
 }

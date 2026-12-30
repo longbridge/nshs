@@ -664,15 +664,15 @@ impl<'p> Flow<'p> {
                 self.sets.one(Origin::Str)
             }
             Inst::Intrinsic {
-                op: op @ (Intrinsic::AnyDefine | Intrinsic::AnyDelete),
+                op: op @ (Intrinsic::AnyDefine | Intrinsic::AnyDelete | Intrinsic::AnyArrange),
                 args,
                 ..
             } => {
                 // (A declared property deleted is `undefined`.)
-                if *op == Intrinsic::AnyDelete {
-                    self.rewrite(at(&args[0]));
-                } else {
+                if *op == Intrinsic::AnyDefine {
                     self.extend(at(&args[0]));
+                } else {
+                    self.rewrite(at(&args[0]));
                 }
                 self.lose_all(vars, &args[1..]);
                 Sets::EMPTY
@@ -890,7 +890,8 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::BytesSetF64
         | I::BytesSetI64
         | I::BytesElemIndex
-        | I::BytesElemSlot => Keeps::Nothing,
+        | I::BytesElemSlot
+        | I::AnyOwnAre => Keeps::Nothing,
         I::AnyKeys
         | I::AnySymbols
         | I::ClassNames

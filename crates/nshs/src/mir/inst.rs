@@ -504,6 +504,8 @@ pub enum Inst {
     DictNew {
         dst: Var,
         elem: ElemKind,
+        /// The type of arrays of its values.
+        ty: u32,
         keys: u32,
         values: Vec<Var>,
     },

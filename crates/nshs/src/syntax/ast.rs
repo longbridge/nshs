@@ -22,6 +22,9 @@ pub struct Module {
     pub default_exports: Vec<(String, String)>,
     /// The files of the prelude (set by the driver).
     pub prelude_files: Vec<FileId>,
+    /// How many of them, the first, are the prelude itself: the others are
+    /// modules the host provides.
+    pub prelude_parts: usize,
     /// The global declaration files (a project's `files`): a module's own
     /// top-level declarations hide theirs.
     pub global_files: Vec<FileId>,

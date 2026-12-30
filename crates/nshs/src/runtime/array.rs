@@ -91,6 +91,12 @@ struct ArrayObj {
 
 const _: () = assert!(std::mem::offset_of!(ArrayObj, extra) == 24);
 
+/// Where compiled code finds the parts of an array.
+pub mod array_layout {
+    /// See [`super::ElemLayout::prim`].
+    pub const PRIM: i32 = std::mem::offset_of!(super::ArrayObj, prim) as i32;
+}
+
 fn obj(arr: Raw) -> *mut ArrayObj {
     arr as *mut ArrayObj
 }
@@ -584,6 +590,32 @@ impl Heap {
             }
             array_truncate(target, len);
             Ok(())
+        }
+    }
+
+    /// Gives `arr` these elements, stored as `layout` says.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap whose users take elements
+    /// stored so, `elems` values of the layout (live objects or 0 for
+    /// references).
+    pub unsafe fn set_elements(&mut self, arr: Raw, layout: ElemLayout, elems: &[Raw]) {
+        let len = elems.len() as u32;
+        let from = self.alloc_array(layout, len);
+        // SAFETY: a new array of the length, with a buffer of its own.
+        unsafe {
+            for (i, &x) in elems.iter().enumerate() {
+                self.array_set_shaded(from, i as i64, x);
+            }
+            let (a, from) = (&mut *obj(arr), &mut *obj(from));
+            a.buffer = std::mem::take(&mut from.buffer);
+            a.cap = std::mem::take(&mut from.cap);
+            a.header.aux = std::mem::take(&mut from.header.aux);
+            (a.elem_size, a.is_ref, a.prim) = (from.elem_size, from.is_ref, from.prim);
+            if a.buffer != 0 {
+                self.gc.write_barrier(arr, a.buffer);
+            }
         }
     }
 

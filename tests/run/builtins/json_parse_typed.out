@@ -14,5 +14,5 @@ console.log: string number boolean {"name":"n","price":2} [ 3 ]
 console.log: 1 1
 console.log: [ 'b', 'a' ] 2
 console.log: TypeError: JSON.parse: expected a number, got a boolean at $[1][0]
-console.log: TypeError: JSON.parse: expected a number, got a string at $.b
-console.log: TypeError: JSON.parse: expected an object, got an array at $
+console.log: {"a":1,"b":"2"} 1
+console.log: TypeError: cannot convert a string to `number`

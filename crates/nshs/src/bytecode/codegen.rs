@@ -72,7 +72,11 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         })
         .collect();
     let array_checks: Vec<_> = (prog.array_types.iter())
-        .map(|t| (t.check, t.index_checks.clone()))
+        .map(|t| crate::mir::ArrayChecks {
+            elem: t.check,
+            by_index: t.index_checks.clone(),
+            either: t.either,
+        })
         .collect();
     let dyn_sigs: Vec<_> = prog.funcs.iter().map(|f| f.dyn_sig.clone()).collect();
     let closures: Vec<_> = prog.funcs.iter().zip(0..).filter_map(closure).collect();
@@ -1405,6 +1409,7 @@ impl Emitter<'_> {
             Inst::DictNew {
                 dst,
                 elem,
+                ty,
                 keys,
                 values,
             } => {
@@ -1416,6 +1421,7 @@ impl Emitter<'_> {
                         size: elem.size(),
                         is_ref: elem.is_ref(),
                         prim: elem.prim_tag(),
+                        ty: *ty,
                         keys: *keys,
                         args,
                         n: fit(f, values.len(), "dictionary entries")?,

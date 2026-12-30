@@ -126,9 +126,10 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 }
             }
         }
-        // A method of a dynamic object is a function-valued property.
+        // A method of a dynamic object or a dictionary is a function-valued
+        // property.
         if let (Some(n), ValueKind::Object(_)) = (name, kind) {
-            if e.heap.is_dyn(callee) {
+            if e.heap.is_dyn(callee) || e.heap.is_dict(callee) {
                 match crate::interp::dynamic::dyn_get(
                     e.heap,
                     prog,

@@ -9,7 +9,10 @@ use crate::{
         functions::{class_value_name, function_info},
         inspect::Inspector,
         json,
-        own::{each_own_field, has_own_field, property_of, Field},
+        own::{
+            arrange, each_own_field, fixed_member, has_own_field, own_are, property_of,
+            unlist_added, with_added, Field,
+        },
         views::View,
     },
     mir::{ClassKind, PrimKind},
@@ -30,7 +33,7 @@ unsafe fn elems_alike(heap: &Heap, prog: &Program, arr: Raw) -> bool {
     // SAFETY: guaranteed by the caller.
     let k = heap.array_type_index(unsafe { type_id_of(arr) });
     let checks = k.and_then(|k| prog.array_checks.get(k as usize));
-    checks.is_none_or(|(_, by_index)| by_index.is_empty())
+    checks.is_none_or(|c| c.by_index.is_empty())
 }
 
 /// The functions that need the program: `None` for the others.
@@ -73,10 +76,11 @@ pub(crate) unsafe fn program_intrinsic(
             }
             Intrinsic::FnName => {
                 let name = match function_info(heap, prog, first_class, a[0]) {
-                    Some(info) => &info.name,
+                    Some(info) => info.name.clone(),
                     None => class_of(heap, a[0])
                         .and_then(class_value_name)
-                        .unwrap_or(""),
+                        .unwrap_or("")
+                        .to_string(),
                 };
                 Ok(heap.alloc_str(name))
             }
@@ -123,7 +127,22 @@ pub(crate) unsafe fn program_intrinsic(
                 };
                 Ok(string_array(heap, names))
             }
-            Intrinsic::AnyDelete => delete(heap, class_of(heap, a[0]), a[0], a[1]),
+            Intrinsic::AnyDelete => delete(heap, prog, class_of(heap, a[0]), a[0], a[1]),
+            Intrinsic::AnyOwnAre => Ok(u64::from(are_own(
+                heap,
+                prog,
+                class_of(heap, a[0]),
+                a[0],
+                a[1],
+            ))),
+            Intrinsic::AnyArrange => {
+                if let Some(class) = class_of(heap, a[0]).filter(|_| !heap.is_dyn(a[0])) {
+                    let name = |i| str_ref(array_get(a[1], i).unwrap_or(0)).into_owned();
+                    let names: Vec<String> = (0..array_len(a[1]) as i64).map(name).collect();
+                    arrange(heap, class, a[0], &names);
+                }
+                Ok(0)
+            }
             _ => return None,
         })
     }
@@ -227,16 +246,44 @@ pub(crate) unsafe fn own_keys(
             }
             // (Then the properties of its dynamic area, design doc 11.17.)
             if let Some(d) = heap.ext_area(raw) {
-                let declared = keys.len();
-                for name in dyn_keys(heap, d) {
-                    if !keys[..declared].contains(&name) {
-                        keys.push(name);
-                    }
-                }
-                crate::runtime::sort_index_names(&mut keys, |k| crate::runtime::array_index(k));
+                let added = dyn_keys(heap, d).filter(|name| !keys.contains(name));
+                let added = added.collect();
+                keys = with_added(heap, class, raw, keys, added, |k| k);
             }
         }
         keys
+    }
+}
+
+/// `Intrinsic::AnyOwnAre` of any value.
+///
+/// # Safety
+///
+/// As for [`own_keys`]; `names` must be a text of the program.
+unsafe fn are_own(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+    names: Raw,
+) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match class {
+            Some(class)
+                if !heap.is_dyn(raw)
+                    && !heap.is_dict(raw)
+                    && View::of(prog, class, raw).is_none()
+                    && heap.ext_area(raw).is_none() =>
+            {
+                own_are(heap, class, raw, names)
+            }
+            _ => {
+                let keys = own_keys(heap, prog, class, raw);
+                let lacks = |n: &str| !n.starts_with(['!', '*']);
+                keys.is_empty() && str_ref(names).split_terminator('\0').all(lacks)
+            }
+        }
     }
 }
 
@@ -382,7 +429,12 @@ unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Ra
                     "cannot redefine property `{key}` declared by the class"
                 )));
             }
-            ValueKind::Object(_) | ValueKind::Array => heap.ext_area_or_new(obj),
+            ValueKind::Object(_) | ValueKind::Array => {
+                if let Some(err) = class.and_then(|c| fixed_member(c, &key)) {
+                    return Err(err);
+                }
+                heap.ext_area_or_new(obj)
+            }
             _ => None,
         };
         let Some(d) = area else {
@@ -446,6 +498,7 @@ unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Ra
 /// As for [`has_own`].
 unsafe fn delete(
     heap: &mut Heap,
+    prog: &Program,
     class: Option<&Class>,
     obj: Raw,
     key: Raw,
@@ -461,8 +514,18 @@ unsafe fn delete(
                 delete_field(heap, class.expect("a class"), obj, &name)?;
             }
             ValueKind::Object(_) | ValueKind::Array => {
+                // (A method of a class is no property of its objects.)
+                let own = has_own(heap, prog, class, obj, key);
+                if let Some(err) = class.filter(|_| own).and_then(|c| fixed_member(c, &name)) {
+                    return Err(err);
+                }
                 if let Some(d) = heap.ext_area(obj) {
-                    heap.dyn_delete(d, &name);
+                    let at = dyn_keys(heap, d).position(|n| n == name);
+                    if heap.dyn_delete(d, &name) {
+                        if let Some(at) = at.filter(|_| class.is_some()) {
+                            unlist_added(heap, obj, at);
+                        }
+                    }
                 }
             }
             _ => {}

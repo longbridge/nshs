@@ -1159,6 +1159,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         size,
                         is_ref,
                         prim,
+                        ty,
                         keys,
                         args,
                         n,
@@ -1171,7 +1172,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                             .map(|i| r!(func.arg_pool[args as usize + i]))
                             .collect();
                         let layout = ElemLayout { size, is_ref, prim };
-                        let dict = dynamic::dict_new(heap, layout, &keys, &values);
+                        let dict = dynamic::dict_new(heap, layout, ty, &keys, &values);
                         set!(d, dict);
                         safepoint!();
                     }

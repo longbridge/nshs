@@ -278,6 +278,10 @@ pub(crate) unsafe fn type_test(
         TypeTest::Str => kind == ValueKind::Str,
         TypeTest::Array => kind == ValueKind::Array,
         // SAFETY: an array of the heap.
+        TypeTest::RefElems => {
+            (unsafe { crate::runtime::array_prim(v) }) == crate::runtime::PRIM_REF
+        }
+        // SAFETY: as above.
         TypeTest::RefArray => {
             kind == ValueKind::Array
                 && unsafe { crate::runtime::array_prim(v) } == crate::runtime::PRIM_REF
@@ -285,6 +289,12 @@ pub(crate) unsafe fn type_test(
         // SAFETY: as above.
         TypeTest::PrimArray(p) => {
             kind == ValueKind::Array && unsafe { crate::runtime::array_prim(v) } == p.tag()
+        }
+        // SAFETY: an object of the heap.
+        TypeTest::Dict => is_object && unsafe { heap.is_dict(v) },
+        // SAFETY: as above.
+        TypeTest::DictOf { ty, prim } => {
+            is_object && unsafe { heap.is_dict(v) && heap.dict_of(v, ty, prim) }
         }
         TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
         TypeTest::TypeOf(t) => typeof_tag(prog, first_class, kind, closures) == t.name(),

@@ -126,6 +126,9 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             },
         })
         .collect();
+    let types = (prog.types.iter())
+        .map(|t| type_desc(t, &mut tables))
+        .collect();
     let itables = part("lower: untyped array rows", || {
         untyped_array_rows(itables, classes.len() as u32, &tables.array_types)
     });
@@ -172,7 +175,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             false => prog.globals.iter().map(|g| g.key).collect(),
         },
         casts: tables.casts.list,
-        types: prog.types.iter().map(type_desc).collect(),
+        types,
         n_ics: tables.n_ics,
         key_lists: std::mem::take(&mut tables.key_lists),
         own_lists: std::mem::take(&mut tables.own_lists),

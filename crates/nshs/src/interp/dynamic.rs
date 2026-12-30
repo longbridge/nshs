@@ -141,7 +141,8 @@ pub(crate) unsafe fn array_store_check(
     let Some(k) = heap.array_type_index(tid) else {
         return Ok(());
     };
-    let Some((elem, by_index)) = prog.array_checks.get(k as usize) else {
+    let Some(crate::mir::ArrayChecks { elem, by_index, .. }) = prog.array_checks.get(k as usize)
+    else {
         return Ok(());
     };
     let check = usize::try_from(index)
@@ -204,28 +205,30 @@ pub(crate) unsafe fn checked_cast(
     }
 }
 
-/// Why a value does not convert.
-enum CastError<'p> {
-    /// A value of this kind is none of this type.
-    Mismatch(ValueKind, &'p CastTarget),
-    /// Reading the value failed.
-    Failed(RuntimeError),
-}
+/// A value of this kind is none of this type.
+struct CastError<'p>(ValueKind, &'p CastTarget);
 
 impl CastError<'_> {
     fn error(self, prog: &Program) -> RuntimeError {
-        match self {
-            Self::Failed(e) => e,
-            Self::Mismatch(kind, target) => {
-                let name = target_name(prog, target);
-                let name = crate::diagnostics::without_modules(&name).unwrap_or(name);
-                let kind = describe(kind);
-                RuntimeError::new(
-                    ErrorKind::TypeError,
-                    format!("cannot convert {kind} to `{name}`"),
-                )
-            }
-        }
+        let Self(kind, target) = self;
+        let name = target_name(prog, target);
+        let name = crate::diagnostics::without_modules(&name).unwrap_or(name);
+        let kind = describe(kind);
+        RuntimeError::new(
+            ErrorKind::TypeError,
+            format!("cannot convert {kind} to `{name}`"),
+        )
+    }
+}
+
+/// Whether values of type `t`, which are references, may be numbers or
+/// booleans with element tag `tag`.
+fn takes_prim(t: &CastTarget, tag: u8) -> bool {
+    match t {
+        CastTarget::Prim(p) => p.tag() == tag,
+        CastTarget::OrNullish { inner, .. } => takes_prim(inner, tag),
+        CastTarget::Union(ts) => ts.iter().any(|t| takes_prim(t, tag)),
+        _ => false,
     }
 }
 
@@ -246,7 +249,7 @@ unsafe fn cast<'p>(
 ) -> Result<Raw, CastError<'p>> {
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(v) };
-    let fail = || CastError::Mismatch(kind, target);
+    let fail = || CastError(kind, target);
     if crate::runtime::is_nullish(v) {
         // Every slot but an integer one holds `undefined` and `null` (as
         // in JavaScript, where the conversion does nothing).
@@ -268,12 +271,6 @@ unsafe fn cast<'p>(
             _ => {}
         }
     }
-    let literal = |kind| match kind {
-        ValueKind::Object(t) => prog
-            .class_of_type(t, first_class)
-            .filter(|c| c.kind == ClassKind::ObjectLiteral),
-        _ => None,
-    };
     match target {
         // SAFETY: as above.
         CastTarget::Rec(i) => unsafe {
@@ -303,7 +300,15 @@ unsafe fn cast<'p>(
             Ok(v)
         }
         CastTarget::Union(members) => {
+            // (An array or a function is of another member.)
+            let object = match kind {
+                ValueKind::Object(t) => !heap.is_closure_type(t),
+                _ => false,
+            };
             for m in members {
+                if matches!(m, CastTarget::Dict(_)) && !object {
+                    continue;
+                }
                 // SAFETY: as above.
                 if let Ok(raw) = unsafe { cast(heap, prog, first_class, v, m, lenient) } {
                     return Ok(match m {
@@ -388,156 +393,50 @@ unsafe fn cast<'p>(
                 Ok(from_f64(want, to_f64(k, raw)))
             }
         }
+        // The same array: it is stored in another way when its elements
+        // convert to others (and code that has it as one of more types works
+        // on both, see `crate::hir::ViewFns`).
         CastTarget::Array(elem) if kind == ValueKind::Array => {
             // SAFETY: an array of the heap.
-            let tag = unsafe { array_prim(v) };
+            let (tag, len) = unsafe { (array_prim(v), array_len(v)) };
             match elem.as_deref() {
-                None if tag == PRIM_REF => Ok(v),
-                // An array of numbers (or booleans) as `any[]`: a new array
-                // of the boxed elements.
-                None => {
-                    // SAFETY: a live array.
-                    let n = unsafe { array_len(v) } as i64;
-                    let mut items = Vec::with_capacity(n as usize);
-                    for i in 0..n {
-                        // SAFETY: `i` is in bounds.
-                        let x = unsafe { array_get(v, i) }.unwrap_or(0);
-                        items.push(heap.alloc_prim(tag, x));
-                    }
-                    let arr = heap.alloc_array(elem_layout(None), n as u32);
-                    for (i, y) in items.into_iter().enumerate() {
-                        // SAFETY: `arr` was just allocated with this length.
-                        unsafe { crate::runtime::array_set(arr, i as i64, y) };
-                    }
-                    Ok(arr)
-                }
-                Some(CastTarget::Prim(p)) if tag == p.tag() => Ok(v),
-                // The elements of an `any[]` (boxed, or objects of another
-                // representation, as from `JSON.parse`) convert into a new
-                // array of the target's representation.
-                Some(t) if tag == PRIM_REF => {
-                    // SAFETY: a live array.
-                    let n = unsafe { array_len(v) } as i64;
-                    let mut items = Vec::with_capacity(n as usize);
-                    let mut same = !matches!(t, CastTarget::Prim(_));
-                    for i in 0..n {
-                        // SAFETY: `i` is in bounds; elements are 0 or live
-                        // objects.
-                        let x = unsafe { array_get(v, i) }.unwrap_or(0);
-                        // SAFETY: as above.
-                        let y = unsafe { cast(heap, prog, first_class, x, t, lenient) }
-                            .map_err(|_| fail())?;
-                        same &= y == x;
-                        items.push(y);
-                    }
-                    if same {
-                        return Ok(v);
-                    }
-                    let arr = heap.alloc_array(elem_layout(Some(t)), n as u32);
-                    for (i, y) in items.into_iter().enumerate() {
-                        // SAFETY: `arr` was just allocated with this length.
-                        unsafe { crate::runtime::array_set(arr, i as i64, y) };
-                    }
-                    Ok(arr)
-                }
-                _ => Err(fail()),
+                None => return Ok(v),
+                Some(CastTarget::Prim(p)) if tag == p.tag() => return Ok(v),
+                Some(t) if tag != PRIM_REF && takes_prim(t, tag) => return Ok(v),
+                Some(_) if tag != PRIM_REF && len > 0 => return Err(fail()),
+                _ => {}
             }
-        }
-        // A dynamic object (as from `JSON.parse`) converts into a new
-        // dictionary of its (enumerable data) properties.
-        // SAFETY: an object of the heap.
-        CastTarget::Dict(value) if unsafe { heap.is_dyn(v) } => {
-            // SAFETY: a live dynamic object.
-            let props = unsafe { heap.dyn_props(v, false) };
-            let mut keys = Vec::with_capacity(props.len());
-            let mut values = Vec::with_capacity(props.len());
-            for (name, p) in props {
-                if !matches!(p, crate::runtime::DynProp::Data(_)) {
-                    return Err(fail());
-                }
+            let to = elem_layout(elem.as_deref());
+            let mut items = Vec::with_capacity(len as usize);
+            let mut same = to.prim == tag;
+            for i in 0..len as i64 {
+                // SAFETY: `i` is in bounds; elements are 0 or live objects.
+                let x = unsafe { array_get(v, i) }.unwrap_or(0);
+                let t = elem.as_deref().expect("the type of the elements");
                 // SAFETY: as above.
-                let x = unsafe { heap.dyn_slot_value(v, &name) }.unwrap_or(UNDEFINED);
-                let y = match value.as_deref() {
-                    None => x,
-                    // SAFETY: `x` is 0 or a live object.
-                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient) }
-                        .map_err(|_| fail())?,
-                };
-                keys.push(heap.alloc_str(&name));
-                values.push(y);
+                let y =
+                    unsafe { cast(heap, prog, first_class, x, t, lenient) }.map_err(|_| fail())?;
+                same &= y == x;
+                items.push(y);
             }
-            Ok(dict_new(
-                heap,
-                elem_layout(value.as_deref()),
-                &keys,
-                &values,
-            ))
-        }
-        // SAFETY: an object of the heap.
-        CastTarget::Dict(value) if unsafe { heap.is_dict(v) } => {
-            // SAFETY: a live dictionary; its arrays are live.
-            let (keys, values) = unsafe { crate::runtime::dict_entries(v) };
-            let tag = unsafe { array_prim(values) };
-            let ok = match value.as_deref() {
-                None => tag == PRIM_REF,
-                Some(CastTarget::Prim(p)) => tag == p.tag(),
-                Some(t) => {
-                    tag == PRIM_REF && (0..unsafe { array_len(values) } as i64).all(|i| {
-                        // SAFETY: `i` is in bounds of both arrays;
-                        // elements are 0 or live objects.
-                        if unsafe { array_get(keys, i) }.unwrap_or(0) == 0 {
-                            return true;
-                        }
-                        let x = unsafe { array_get(values, i) }.unwrap_or(0);
-                        matches!(unsafe { cast(heap, prog, first_class, x, t, lenient) }, Ok(y) if y == x)
-                    })
-                }
+            if same {
+                return Ok(v);
+            }
+            // SAFETY: a live array.
+            let tid = unsafe { crate::runtime::type_id_of(v) };
+            let either = match heap.array_type_index(tid) {
+                Some(k) => (prog.array_checks.get(k as usize)).is_some_and(|c| c.either),
+                None => true,
             };
-            if ok {
-                Ok(v)
-            } else {
-                Err(fail())
-            }
+            let arr = if either { v } else { heap.alloc_array(to, 0) };
+            // SAFETY: a live array; the elements are of its new layout.
+            unsafe { heap.set_elements(arr, to, &items) };
+            Ok(arr)
         }
-        // An object literal (of an object type converted to an interface
-        // with a dictionary property, read by name) converts into a new
-        // dictionary of its properties.
-        CastTarget::Dict(value) if literal(kind).is_some() => {
-            let class = literal(kind).expect("an object literal");
-            let mut names: Vec<String> = Vec::with_capacity(class.fields.len());
-            // SAFETY: a live object of the class, and its dynamic area.
-            unsafe {
-                crate::interp::own::each_own_field(heap, class, v, &mut |field, _| {
-                    if crate::interp::own::property_of(&field.0) == Some(&field.0) {
-                        names.push(field.0.to_string());
-                    }
-                });
-                if let Some(area) = heap.ext_area(v) {
-                    names.extend(heap.dyn_props(area, false).into_iter().map(|p| p.0));
-                }
-            }
-            let mut keys = Vec::with_capacity(names.len());
-            let mut values = Vec::with_capacity(names.len());
-            for name in &names {
-                // SAFETY: a live object of the heap.
-                let x = unsafe { dyn_get(heap, prog, first_class, v, name, u32::MAX) }
-                    .map_err(CastError::Failed)?;
-                let y = match value.as_deref() {
-                    None => x,
-                    // SAFETY: `x` is 0 or a live object.
-                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient) }
-                        .map_err(|_| fail())?,
-                };
-                keys.push(heap.alloc_str(name));
-                values.push(y);
-            }
-            Ok(dict_new(
-                heap,
-                elem_layout(value.as_deref()),
-                &keys,
-                &values,
-            ))
-        }
+        // Any object is used as a dictionary as it is: what is no dictionary
+        // of the type is read and written by name (see
+        // `crate::hir::ExprKind::DictGet`), its values converted when read.
+        CastTarget::Dict(_) if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
         CastTarget::Iface(i, _)
             if matches!(
                 kind,
@@ -895,7 +794,11 @@ pub(crate) unsafe fn dyn_set(
         if heap.is_dict(obj) {
             let key = heap.alloc_str(name);
             let v = match crate::runtime::dict_value_prim(obj) {
-                PRIM_REF => value,
+                PRIM_REF => {
+                    let (_, values) = crate::runtime::dict_entries(obj);
+                    array_store_check(heap, prog, first_class, values, 0, value, None)?;
+                    value
+                }
                 tag => checked_cast(
                     heap,
                     prog,
@@ -939,6 +842,9 @@ pub(crate) unsafe fn dyn_set(
                         }
                         return Ok(SetOutcome::Done);
                     }
+                    if let Some(err) = crate::interp::own::fixed_member(class, name) {
+                        return Err(err);
+                    }
                 }
             }
             match heap.ext_area_or_new(obj) {
@@ -960,7 +866,14 @@ pub(crate) unsafe fn dyn_set(
             Some(crate::runtime::DynProp::Accessor { set: None, .. }) => type_error(format!(
                 "cannot set property `{name}`, which has only a getter"
             )),
-            _ => {
+            prop => {
+                let class = match kind {
+                    ValueKind::Object(t) if prop.is_none() => prog.class_of_type(t, first_class),
+                    _ => None,
+                };
+                if let Some(class) = class.filter(|_| area != obj) {
+                    crate::interp::own::list_added(heap, class, obj);
+                }
                 heap.dyn_put(area, name, value)?;
                 Ok(SetOutcome::Done)
             }
@@ -1147,10 +1060,11 @@ fn elem_layout(elem: Option<&CastTarget>) -> crate::runtime::ElemLayout {
 pub(crate) fn dict_new(
     heap: &mut Heap,
     layout: crate::runtime::ElemLayout,
+    ty: u32,
     keys: &[Raw],
     values: &[Raw],
 ) -> Raw {
-    let d = heap.alloc_dict(layout);
+    let d = heap.alloc_dict(layout, Some(ty));
     for (k, v) in keys.iter().zip(values) {
         // SAFETY: a new dictionary; `k` is a live string; `v` a value of
         // the value type.

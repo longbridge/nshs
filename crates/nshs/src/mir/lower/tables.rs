@@ -135,6 +135,7 @@ impl Tables {
         self.array_types.push(crate::mir::ArrayType {
             name,
             elem: elem_kind(elem),
+            either: elem.holds_prims(),
             check: None,
             index_checks: Vec::new(),
             key: 0,
@@ -171,6 +172,7 @@ impl Tables {
                     .join(", ")
             ),
             elem: elem_kind(arr.elem().expect("array type")),
+            either: false,
             check: None,
             index_checks: Vec::new(),
             key: 0,
@@ -178,6 +180,13 @@ impl Tables {
         self.array_tys.push(t);
         self.tuple_index.insert(t, i);
         i
+    }
+
+    /// The type of arrays of the values of dictionaries with values of type
+    /// `value`.
+    pub(crate) fn dict_values_type(&mut self, value: Ty) -> u32 {
+        // (`unknown` and `any` are the same values.)
+        self.array_type_of(Ty::array(if value.is_dynamic() { Ty::Any } else { value }))
     }
 
     /// Sets the checks of writes to arrays of each type through sites of

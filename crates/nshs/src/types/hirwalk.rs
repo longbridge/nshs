@@ -53,7 +53,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::UnboxValue(x)
         | E::CheckedCast(x)
         | E::Impossible(x)
-        | E::DictKeys(x)
+        | E::DictKeys { dict: x, .. }
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
         | E::NonNull(x)
@@ -91,10 +91,14 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
             v
         }
         E::DictNew(fields) => fields.iter_mut().map(|f| &mut f.1).collect(),
-        E::DictGet { dict, key } | E::DictDelete { dict, key } | E::DictHas { dict, key } => {
+        E::DictGet { dict, key, .. }
+        | E::DictDelete { dict, key, .. }
+        | E::DictHas { dict, key, .. } => {
             vec![&mut **dict, &mut **key]
         }
-        E::DictSet { dict, key, value } => vec![&mut **dict, &mut **key, &mut **value],
+        E::DictSet {
+            dict, key, value, ..
+        } => vec![&mut **dict, &mut **key, &mut **value],
         E::Seq { value, .. } => vec![&mut **value],
         E::CellLet { value, .. } => vec![&mut **value],
         E::ObjectLit { fields, .. } => fields.iter_mut().map(|f| &mut f.1).collect(),
@@ -140,7 +144,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::UnboxValue(x)
         | E::CheckedCast(x)
         | E::Impossible(x)
-        | E::DictKeys(x)
+        | E::DictKeys { dict: x, .. }
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
         | E::NonNull(x)
@@ -178,10 +182,14 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
             v
         }
         E::DictNew(fields) => fields.iter().map(|f| &f.1).collect(),
-        E::DictGet { dict, key } | E::DictDelete { dict, key } | E::DictHas { dict, key } => {
+        E::DictGet { dict, key, .. }
+        | E::DictDelete { dict, key, .. }
+        | E::DictHas { dict, key, .. } => {
             vec![&**dict, &**key]
         }
-        E::DictSet { dict, key, value } => vec![&**dict, &**key, &**value],
+        E::DictSet {
+            dict, key, value, ..
+        } => vec![&**dict, &**key, &**value],
         E::Seq { value, .. } => vec![&**value],
         E::CellLet { value, .. } => vec![&**value],
         E::ObjectLit { fields, .. } => fields.iter().map(|f| &f.1).collect(),

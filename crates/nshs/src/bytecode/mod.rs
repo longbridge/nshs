@@ -1017,6 +1017,8 @@ pub enum ExtOp {
         size: u8,
         is_ref: bool,
         prim: u8,
+        /// The type of arrays of its values.
+        ty: u32,
         keys: u32,
         args: u32,
         n: u16,
@@ -1276,9 +1278,8 @@ pub struct Program {
     /// `crate::mir::Program::array_types`).
     pub array_types: Texts,
     /// By array type: the checks of values written to its arrays through
-    /// sites of other types (see `crate::mir::ArrayType::check`), and of its
-    /// elements by index (tuples).
-    pub array_checks: Table<(Option<u32>, Vec<Option<u32>>)>,
+    /// sites of other types.
+    pub array_checks: Table<crate::mir::ArrayChecks>,
     /// 64-bit constants as raw bits.
     pub consts: Vec<u64>,
     pub strings: Texts,

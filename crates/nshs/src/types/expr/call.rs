@@ -952,6 +952,12 @@ impl Checker<'_> {
                 }
                 false => obj,
             };
+            // (One of an object used as a dictionary may be its class's.)
+            if v.is_dynamic() {
+                let obj = seq(Vec::new(), obj, Ty::Any, span);
+                let method = Some(Ok((&*method.name, method.span)));
+                return self.any_call(ctx, obj, method, args, span);
+            }
             let key = Self::str_const(&method.name, method.span);
             let entry = self.dict_read(obj, key, v, false, method.span);
             return self.call_value(ctx, entry, args, span);
@@ -1028,7 +1034,7 @@ impl Checker<'_> {
         let rest = self.check_args(ctx, &method.name, &sig.params[1..], args, span);
         let mut all = vec![obj];
         all.extend(rest);
-        mk(ExprKind::CallHost { host: m, args: all }, sig.ret, span)
+        self.call_host(m, all, sig.ret, span)
     }
 
     /// Calls `method` on a union, dispatching on what the object is
@@ -1669,7 +1675,7 @@ impl Checker<'_> {
             Some(Binding::Host(id)) => {
                 let sig = self.hosts[id.0 as usize].clone();
                 let args = self.check_args(ctx, &name.name, &sig.params, args, span);
-                mk(ExprKind::CallHost { host: id, args }, sig.ret, span)
+                self.call_host(id, args, sig.ret, span)
             }
             Some(
                 Binding::Interface(_)
@@ -1986,7 +1992,7 @@ impl Checker<'_> {
             };
             let sig = self.hosts[ctor.0 as usize].clone();
             let args = self.check_args(ctx, &class.name, &sig.params, args, span);
-            return mk(ExprKind::CallHost { host: ctor, args }, sig.ret, span);
+            return self.call_host(ctor, args, sig.ret, span);
         }
         // A variable / parameter / member holding a class value (`new Ctor(x)`
         // or `new obj.Ctor(x)`).

@@ -1002,7 +1002,9 @@ impl Checker<'_> {
                             }
                         };
                         let ty = self.with_type_env(&env, |this| this.resolve_type(&named));
-                        if ty == Ty::Error {
+                        // (`Record<string, V>`: the members have such values,
+                        // as its own index signature says.)
+                        if ty == Ty::Error || ty.dict_value().is_some() {
                             continue;
                         }
                         ty

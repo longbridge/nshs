@@ -743,8 +743,6 @@ struct Checker<'a> {
     rec_guess: HashSet<FuncId>,
     /// Nesting of `speculate`.
     spec_depth: u32,
-    /// Whether an array of numbers is used as one of more types.
-    prim_views: std::cell::Cell<bool>,
     /// Lambdas whose `void` return type is their context's (see
     /// `FnCtx::void_from_context`).
     contextual_void: HashSet<Span>,
@@ -1312,7 +1310,6 @@ impl<'a> Checker<'a> {
             expando_fns: HashMap::default(),
             rec_guess: HashSet::default(),
             spec_depth: 0,
-            prim_views: Default::default(),
             contextual_void: HashSet::default(),
             body_diags: Vec::new(),
             typeof_waits: None,

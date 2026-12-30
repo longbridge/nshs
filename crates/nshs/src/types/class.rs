@@ -2082,8 +2082,9 @@ impl Checker<'_> {
     fn is_prelude_class(&self, c: usize) -> bool {
         let c = self.classes[c].template.unwrap_or(c);
         let known = |b| matches!(b, Some(Binding::Class(p)) if p == c);
+        let prelude = &self.module.prelude_files[..self.module.prelude_parts];
         self.declared_class(c)
-            .is_some_and(|d| self.in_prelude(d.span))
+            .is_some_and(|d| prelude.contains(&d.span.file))
             && known(self.prelude_get(&self.classes[c].name))
     }
 

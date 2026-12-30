@@ -42,7 +42,7 @@ pub(super) fn may_assign_local(e: &hir::Expr) -> bool {
         | ExprKind::DictSet { .. }
         | ExprKind::DictDelete { .. }
         | ExprKind::DictHas { .. }
-        | ExprKind::DictKeys(_) => true,
+        | ExprKind::DictKeys { .. } => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

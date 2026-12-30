@@ -85,6 +85,16 @@ impl Checker<'_> {
         }
     }
 
+    /// Records that the closures of `value` call method `name` (or, when
+    /// empty, the one their second capture names) of their first capture.
+    pub(crate) fn note_method_value(&mut self, value: FuncId, name: &str) {
+        let info = self.closures.iter_mut().rev().find(|c| c.0 == value);
+        if let Some((_, info)) = info {
+            info.name = name.to_string();
+            info.identity = FnIdentity::Method;
+        }
+    }
+
     /// `f.name` and `f.length` of a function, or of one with properties
     /// that has none of the name.
     pub(crate) fn function_property(

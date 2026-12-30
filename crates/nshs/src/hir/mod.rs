@@ -402,6 +402,9 @@ pub enum FnIdentity {
     /// It is made where it is read, of a declared function, or a method and
     /// the object it captures: the same with the same capture.
     Value,
+    /// It calls a method, its name or (when it has none) its second capture,
+    /// of its first capture: the same as another of that method.
+    Method,
 }
 
 impl FnIdentity {
@@ -410,7 +413,8 @@ impl FnIdentity {
         match number {
             0 => Self::Object,
             1 => Self::Captured,
-            _ => Self::Value,
+            2 => Self::Value,
+            _ => Self::Method,
         }
     }
 }
@@ -453,7 +457,6 @@ pub struct Program {
     pub exports: Vec<Export>,
     pub hosts: Vec<HostSig>,
     pub errors: Option<ErrorClasses>,
-    /// When arrays of numbers or booleans are used as arrays of more types.
     pub views: Option<ViewFns>,
     /// Static types described for the runtime library (see [`TypeDesc`]).
     pub types: Vec<TypeDesc>,
@@ -1036,6 +1039,17 @@ pub enum Intrinsic {
     /// from the object; a `TypeError` for a declared field that cannot be
     /// `undefined`.
     AnyDelete,
+    /// `AnyOwnAre(obj, names)` (`native:object`): whether the own properties
+    /// of `obj` are those of `names` in their order, so that a spread of it
+    /// gives just what its static type says. Each name follows a mark and
+    /// ends with `\0`: `!`, the object must have it; `*`, and not
+    /// `undefined`; `?`, it may lack it; `-`,
+    /// it does not matter.
+    AnyOwnAre,
+    /// `AnyArrange(obj, names)` (`native:object`): makes `names` the own
+    /// properties of `obj`, in this order; its other declared fields are
+    /// none.
+    AnyArrange,
     /// `ClassNames(obj)` (`native:object`): the names of the object's class
     /// and of its base classes, without type arguments, as a `string[]`.
     ClassNames,
@@ -1176,7 +1190,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 89] = {
+    pub const ALL: [Intrinsic; 91] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1226,6 +1240,8 @@ impl Intrinsic {
             AnyDefine,
             AnyAccessor,
             AnyDelete,
+            AnyOwnAre,
+            AnyArrange,
             ClassNames,
             DateNow,
             PerfNow,
@@ -1489,28 +1505,39 @@ pub enum ExprKind {
     DictNew(Vec<(String, Expr)>),
     /// `dict[key]`: the value, or `null` when there is no such key (the
     /// expression's type is `T | null`).
+    ///
+    /// `by_name`, for these too, is the prelude's function doing the same to
+    /// an object that is no dictionary of the type: `{ a: 1 }` used as a
+    /// `Record<string, any>` is the same object. (`None`: `dict` is one.)
     DictGet {
         dict: Box<Expr>,
         key: Box<Expr>,
+        by_name: Option<FuncId>,
     },
     /// `dict[key] = value`; the value of the expression is `value`.
     DictSet {
         dict: Box<Expr>,
         key: Box<Expr>,
         value: Box<Expr>,
+        by_name: Option<FuncId>,
     },
     /// `delete dict[key]` (`true`).
     DictDelete {
         dict: Box<Expr>,
         key: Box<Expr>,
+        by_name: Option<FuncId>,
     },
     /// `key in dict`
     DictHas {
         dict: Box<Expr>,
         key: Box<Expr>,
+        by_name: Option<FuncId>,
     },
     /// `Object.keys(dict)`: the keys in insertion order.
-    DictKeys(Box<Expr>),
+    DictKeys {
+        dict: Box<Expr>,
+        by_name: Option<FuncId>,
+    },
     /// Tests the runtime type of a union value.
     TypeTest {
         expr: Box<Expr>,

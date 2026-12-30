@@ -13,6 +13,7 @@ use crate::{
         evolve,
         hir_build::{error_expr, mk, seq},
         narrow::NKey,
+        prelude::PreludeFn,
         Binding, Checker, FnCtx,
     },
 };
@@ -928,11 +929,13 @@ impl Checker<'_> {
                     };
                     let value = self.check_expr_coerce(ctx, value, v);
                     self.perf(codes::PERF_DICT, "dictionary update".into(), span, "");
+                    let by_name = self.entry_fn(PreludeFn::EntrySet, v, span);
                     return mk(
                         ExprKind::DictSet {
                             dict: Box::new(dict),
                             key: Box::new(key),
                             value: Box::new(value),
+                            by_name,
                         },
                         v,
                         span,

@@ -974,10 +974,12 @@ impl Checker<'_> {
         // TypeScript without `noUncheckedIndexedAccess` (a missing entry is
         // `undefined` in the representation of `T`). The extension types
         // (`i32`, ...) cannot hold it and keep `T | undefined`.
+        let by_name = self.entry_fn(PreludeFn::EntryGet, value, span);
         let get = mk(
             ExprKind::DictGet {
                 dict: Box::new(dict),
                 key: Box::new(key),
+                by_name,
             },
             Ty::union([value, Ty::Undefined]),
             span,

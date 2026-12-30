@@ -105,6 +105,9 @@ impl Checker<'_> {
             span,
         };
         let value = self.check_lambda_with(ctx, &lam, Some(params), Some(ret));
+        if let ExprKind::Closure { func, .. } = &value.kind {
+            self.note_method_value(*func, &name.name);
+        }
         let ty = value.ty;
         seq(stmts, value, ty, span)
     }
@@ -134,6 +137,37 @@ impl Checker<'_> {
         let other = (members.iter())
             .any(|&m| m.is_structural() && self.conversion_mismatch(from, m) == Some(None));
         (!other).then_some(dict)
+    }
+
+    /// Whether an object may be used as a dictionary with values of type
+    /// `value` as it is: what is read of it by name converts to the type.
+    pub(crate) fn used_as_dict(&self, value: Ty) -> bool {
+        value.is_dynamic() || self.castable(value) || value.non_null().signature().is_some()
+    }
+
+    /// Whether `from`, an object or dictionary type, is used as a dictionary
+    /// of type `to`: the same object (see [`ExprKind::DictGet`]).
+    pub(crate) fn dict_view(&mut self, from: Ty, to: Ty) -> bool {
+        let Some(want) = to.dict_value().filter(|&v| self.used_as_dict(v)) else {
+            return false;
+        };
+        if let Some(have) = from.dict_value() {
+            return self.can_coerce_to(have, want);
+        }
+        if want.is_dynamic() {
+            return self.is_non_primitive(from);
+        }
+        let Some(members) = self.members_of(from) else {
+            return false;
+        };
+        if members.methods.iter().any(|m| !m.0.is_accessor()) {
+            return false;
+        }
+        let Some(fields) = self.fields_of(from) else {
+            return false;
+        };
+        let types: Vec<Ty> = (fields.iter().map(|f| f.1)).chain(members.index).collect();
+        types.into_iter().all(|t| self.can_coerce_to(t, want))
     }
 
     /// `x`, of an object type whose properties all convert to `dict`'s

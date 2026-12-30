@@ -706,9 +706,6 @@ impl Checker<'_> {
             let span = e.span;
             // (The array type of the values, for the itables of `arr`'s
             // interfaces.)
-            if Self::prim_view(view_from, arr) {
-                self.prim_views.set(true);
-            }
             let own = match view_from.tuple_fields() {
                 Some(es) if es.iter().all(|&x| x == es[0]) => Ty::array(es[0]),
                 Some(_) => view_from.tuple_array().expect("tuple stored as an array"),
@@ -733,10 +730,16 @@ impl Checker<'_> {
             return self.coerce(e, target);
         }
         // A value of an object type as a dictionary (`{ a: string }` for
-        // `Record<string, string> | null`): a copy (TypeScript's implicit
-        // index signature of object types).
-        if matches!(e.ty.kind_ref(), hir::TyKind::Object(..)) || self.index_type(e.ty).is_some() {
-            if let Some(d) = self.dict_for(e.ty, target) {
+        // `Record<string, string> | null`; TypeScript's implicit index
+        // signature of object types): the same object, or a copy when its
+        // properties have to be converted.
+        if self.is_non_primitive(e.ty) {
+            if let Some(d) = self.dict_for(e.ty, target).filter(|&d| d != e.ty) {
+                if self.dict_view(e.ty, d) {
+                    let span = e.span;
+                    let object = self.coerce(e, Ty::Any);
+                    return self.coerce(seq(Vec::new(), object, d, span), target);
+                }
                 if let Some(x) = self.dict_copy(&e, d) {
                     return self.coerce(x, target);
                 }
@@ -1204,7 +1207,6 @@ impl Checker<'_> {
         // `hir::ViewFns`).
         if let (Some(fe), Some(te)) = (from.elem(), to.elem()) {
             if !to.is_union() && Self::prim_in(fe, te) {
-                self.prim_views.set(true);
                 return true;
             }
         }
@@ -1325,15 +1327,6 @@ impl Checker<'_> {
         None
     }
 
-    /// Whether `from`, used as an array of type `to`, may hold its elements
-    /// in another way than `to` says.
-    fn prim_view(from: Ty, to: Ty) -> bool {
-        let prim = |t: Ty| t.elem().is_some_and(Ty::is_prim_elem);
-        let tuple = |t: Ty| t.tuple_array().is_some_and(prim);
-        to.elem().is_some_and(Ty::holds_prims)
-            && from.members().into_iter().any(|t| prim(t) || tuple(t))
-    }
-
     /// Whether an array of numbers or booleans of type `from` is used as an
     /// array of `to`, whose values are references, as it is.
     fn prim_in(from: Ty, to: Ty) -> bool {
@@ -1344,11 +1337,8 @@ impl Checker<'_> {
     }
 
     /// The prelude's functions for arrays used in another way than they are
-    /// stored, if the program has any.
+    /// stored.
     pub(crate) fn view_fns(&self) -> Option<hir::ViewFns> {
-        if !self.prim_views.get() {
-            return None;
-        }
         let id = |name: &str| match self.prelude_get(name) {
             Some(crate::types::Binding::Func(id)) => Some(id),
             _ => None,
@@ -1403,6 +1393,7 @@ impl Checker<'_> {
                 t == m
                     || m.lit_within(t)
                     || self.upcasts_to(m, t)
+                    || (t.dict_value().is_some() && self.dict_view(m, t))
                     || (t.is_structural()
                         && m.is_reference()
                         && !m.is_nullish()
@@ -1436,8 +1427,7 @@ impl Checker<'_> {
 
     /// Whether writes to arrays of `te` are checked at run time (see
     /// `crate::mir::Inst::ArrayStoreCheck`), so that an array of subtypes
-    /// may be used as one: not numbers, strings, arrays, functions or
-    /// dictionaries.
+    /// may be used as one: not numbers, strings, arrays or functions.
     fn store_target(&self, te: Ty) -> bool {
         te.is_reference()
             && !te.is_nullish()
@@ -1447,7 +1437,6 @@ impl Checker<'_> {
                     | TyKind::ReadonlyArray(_)
                     | TyKind::MatchArray(_)
                     | TyKind::MatchIndices(_)
-                    | TyKind::Dict(_)
                     | TyKind::Func(..)
             )
     }
@@ -1456,8 +1445,8 @@ impl Checker<'_> {
     /// supertype with the same representation): writes through it are
     /// checked at run time against `fe` (see
     /// `crate::mir::Inst::ArrayStoreCheck`), so `fe` must be checkable, and
-    /// `te` a type whose arrays are checked (not numbers, arrays,
-    /// functions or dictionaries; strings are, as an array of string
+    /// `te` a type whose arrays are checked (not numbers, arrays or
+    /// functions; strings are, as an array of string
     /// literals may be used as one of `string`).
     pub(crate) fn store_covariant(&self, fe: Ty, te: Ty) -> bool {
         self.store_target(te)

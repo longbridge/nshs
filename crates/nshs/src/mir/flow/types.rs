@@ -59,10 +59,14 @@ impl<'p> Types<'p> {
             TypeTest::Prim(p) if boxed(p) == Origin::Int && o == Origin::Int => return None,
             TypeTest::Prim(p) => o == boxed(p),
             TypeTest::Array => matches!(o, Origin::Array(_)),
-            TypeTest::RefArray | TypeTest::PrimArray(_) if matches!(o, Origin::Array(_)) => {
+            TypeTest::RefArray | TypeTest::RefElems | TypeTest::PrimArray(_)
+                if matches!(o, Origin::Array(_)) =>
+            {
                 return None
             }
-            TypeTest::RefArray | TypeTest::PrimArray(_) => false,
+            TypeTest::RefArray | TypeTest::RefElems | TypeTest::PrimArray(_) => false,
+            // (Dictionaries are of any origin.)
+            TypeTest::Dict | TypeTest::DictOf { .. } => false,
             TypeTest::Function => matches!(o, Origin::Func(_)),
             TypeTest::Class(of) => match o {
                 Origin::Class(k) => self.instances.get(of as usize)?.binary_search(&k).is_ok(),
@@ -207,11 +211,10 @@ impl<'p> Types<'p> {
                 (_, Origin::Array(_)) => ANY,
                 _ => FAILS,
             },
-            CastTarget::Dict(_) => match class {
-                Some(k) if self.plain(k) => MADE,
-                Some(_) => ANY,
-                None => FAILS,
-            },
+            CastTarget::Dict(_) => when(!matches!(
+                o,
+                Origin::Str | Origin::Num | Origin::Int | Origin::Bool
+            )),
             CastTarget::Iface(i, _) => match class {
                 Some(k) => {
                     let open = self.prog.ifaces.get(*i as usize).is_none_or(|m| m.open);

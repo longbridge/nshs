@@ -181,8 +181,22 @@ pub struct ArrayType {
     /// index (`check` beyond them).
     #[serde(default)]
     pub index_checks: Vec<Option<u32>>,
+    /// Whether its elements may also be numbers or booleans stored as they are
+    /// (see `crate::hir::ViewFns`).
+    pub either: bool,
     /// As [`ClassLayout::key`].
     pub key: u64,
+}
+
+/// What the runtime checks of the values written to arrays of a type.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ArrayChecks {
+    /// See [`ArrayType::check`].
+    pub elem: Option<u32>,
+    /// See [`ArrayType::index_checks`].
+    pub by_index: Vec<Option<u32>>,
+    /// See [`ArrayType::either`].
+    pub either: bool,
 }
 
 /// Rows of the itable index after those of the classes, before one row per
