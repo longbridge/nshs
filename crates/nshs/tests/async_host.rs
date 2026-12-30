@@ -217,3 +217,33 @@ fn declarations_show_promises() {
         "{decl}"
     );
 }
+
+/// An embedder without `tokio` drives host futures and timers itself.
+#[test]
+fn an_embedder_polls_host_futures_itself() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = vm_with_host(log.clone());
+    vm.load(
+        "io.ts",
+        r#"
+import { slowDouble, readText, log } from "host:io";
+setTimeout(() => log("timer"), 0);
+slowDouble(4, 2).then((v: number): void => log("doubled " + v));
+readText("missing").catch((e: Error): void => log("caught " + e.message));
+log("loaded");
+"#,
+    )
+    .unwrap();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut settled = 0;
+    for _ in 0..5 {
+        vm.run_microtasks().unwrap();
+        settled += u32::from(vm.poll_async(&mut cx).unwrap());
+    }
+    assert_eq!(settled, 2);
+    assert_eq!(*log.borrow(), ["loaded", "caught no file missing", "doubled 8"]);
+    assert!(vm.next_timer().is_some());
+    vm.run_timers(std::time::Instant::now() + std::time::Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(log.borrow().last().unwrap(), "timer");
+}

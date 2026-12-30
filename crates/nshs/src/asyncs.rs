@@ -76,6 +76,31 @@ pub(crate) struct AsyncQueue {
     cancelled: Vec<f64>,
 }
 
+impl AsyncQueue {
+    /// Polls the futures of those `which` picks and takes out the finished.
+    fn finished(
+        &mut self,
+        cx: &mut Context<'_>,
+        which: impl Fn(&Waiting) -> bool,
+    ) -> Vec<Finished> {
+        let mut finished = Vec::new();
+        self.pending.retain_mut(|p| {
+            if !which(&p.waiting) {
+                return true;
+            }
+            match p.future.as_mut().poll(cx) {
+                Poll::Ready(out) => {
+                    let waiting = p.waiting.clone();
+                    finished.push(Finished { out, waiting });
+                    false
+                }
+                Poll::Pending => true,
+            }
+        });
+        finished
+    }
+}
+
 /// Rust closures returning futures, usable as async host functions. `M`
 /// distinguishes the signatures; it is inferred.
 pub trait IntoAsyncHostFn<M> {
@@ -249,19 +274,26 @@ impl Vm {
         if queue.pending.is_empty() {
             return Ok(None);
         }
-        let mut finished = Vec::new();
-        queue
-            .pending
-            .retain_mut(|p| match p.future.as_mut().poll(cx) {
-                Poll::Ready(out) => {
-                    let waiting = p.waiting.clone();
-                    finished.push(Finished { out, waiting });
-                    false
-                }
-                Poll::Pending => true,
-            });
+        let mut finished = queue.finished(cx, |_| true);
         finished.sort_by_key(|f| f.waiting.order());
         Ok(Some(finished))
+    }
+
+    /// Polls the started host futures other than timers and settles the
+    /// promises of those that finished, without running the microtasks that
+    /// queues; `true` when there were any. With [`Vm::run_timers`], this is
+    /// an embedder's event loop in place of [`Vm::poll_pending`]: it needs
+    /// no `tokio` runtime. A host future starts when it is polled first, so
+    /// call this after code has run too, not only when `cx`'s waker is woken.
+    pub fn poll_async(&mut self, cx: &mut Context<'_>) -> Result<bool> {
+        self.machine_mut()?;
+        let Some(queue) = self.data::<AsyncQueue>() else {
+            return Ok(false);
+        };
+        let finished = queue.finished(cx, |waiting| waiting.timer.is_none());
+        let any = !finished.is_empty();
+        self.settle_with(finished, |_| Ok(()))?;
+        Ok(any)
     }
 
     /// Settles the promises of finished host futures and calls the due
