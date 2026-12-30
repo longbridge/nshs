@@ -480,7 +480,9 @@ impl<'p> Flow<'p> {
             (CastTarget::Str | CastTarget::StrIn(_), t) => {
                 matches!(t, CastTarget::Str | CastTarget::StrIn(_))
             }
-            (CastTarget::Array(_), t) => matches!(t, CastTarget::Array(_)),
+            (CastTarget::Array(_) | CastTarget::ArrayTuple { .. }, t) => {
+                matches!(t, CastTarget::Array(_) | CastTarget::ArrayTuple { .. })
+            }
             _ => true,
         }
     }

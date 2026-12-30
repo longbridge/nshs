@@ -123,6 +123,15 @@ function __elementIndex(key: unknown): number {
   throw new TypeError(`"${String(key)}" is no index of an array`);
 }
 
+/**
+ * The elements that a tuple `xs` whose elements from `required` on are
+ * optional has, made of parameters: without the `undefined` ones at the end.
+ */
+function __withoutMissing<T>(xs: T[], required: number): T[] {
+  while (xs.length > required && xs[xs.length - 1] === undefined) xs.pop();
+  return xs;
+}
+
 /** What `valueOf` of object `x` gives, `x` when it has none. */
 function __ownValue(x: unknown): unknown {
   const of: any = x;

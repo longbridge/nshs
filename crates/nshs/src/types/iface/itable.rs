@@ -677,6 +677,7 @@ impl Checker<'_> {
             // all: made when first needed.)
             let mut absent: Vec<Option<hir::FuncId>> = vec![None; members.methods.len()];
             let iface = k as u32;
+            let implementing: Vec<usize> = classes.iter().map(|c| c.0).collect();
             for (class, own) in classes {
                 let generic: Vec<hir::FuncId> = insts
                     .iter()
@@ -764,6 +765,22 @@ impl Checker<'_> {
                 }
             }
             itables_of.push(first_itable..itables.len());
+            for (class, entries) in self.viewed_implementors(*ty, &implementing) {
+                let names = members.methods.iter().map(|m| &m.0);
+                let names = names.chain(insts.iter().map(|i| &i.0));
+                let methods = names
+                    .map(|name| match entries.iter().find(|e| e.0 == *name) {
+                        Some(&(_, f)) => f,
+                        None => self.mismatch_entry(name),
+                    })
+                    .collect();
+                itables.push(hir::ITable {
+                    class: hir::Implementor::Class(hir::ClassId(class as u32)),
+                    iface: hir::IfaceId(iface),
+                    fields: vec![hir::ABSENT_FIELD; members.fields.len()],
+                    methods,
+                });
+            }
         }
         // (The functions made call more: usually none.)
         while let Some(more) = called.add(self) {

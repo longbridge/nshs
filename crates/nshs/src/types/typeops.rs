@@ -673,6 +673,8 @@ impl Checker<'_> {
             }),
             ast::TypeExpr::Tuple(elems, _) => {
                 let mut fixed: Vec<Ty> = Vec::new();
+                // (From which element on they may be missing.)
+                let mut required = None;
                 let mut rest_elems: Vec<Ty> = Vec::new();
                 for el in elems {
                     match el {
@@ -688,6 +690,7 @@ impl Checker<'_> {
                             if ty == Ty::Error {
                                 return Ty::Error;
                             }
+                            required.get_or_insert(fixed.len());
                             fixed.push(Ty::union([ty, Ty::Undefined]));
                         }
                         ast::TupleElem::Rest(e) => {
@@ -696,6 +699,9 @@ impl Checker<'_> {
                                 return Ty::Error;
                             }
                             if let Some(inner) = tuple_elems(ty) {
+                                if let Some(n) = ty.tuple_required().filter(|n| *n < inner.len()) {
+                                    required.get_or_insert(fixed.len() + n);
+                                }
                                 fixed.extend(inner);
                             } else if let Some(arr_elem) = ty.elem() {
                                 rest_elems.push(arr_elem);
@@ -721,7 +727,10 @@ impl Checker<'_> {
                     self.variadic_tuples.insert(Ty::array(common));
                     return Ty::array(common);
                 }
-                tuple_type(fixed)
+                match required {
+                    Some(n) => Ty::optional_tuple(fixed, n),
+                    None => tuple_type(fixed),
+                }
             }
             ast::TypeExpr::KeyOf(inner, _) => {
                 let t = self.resolve_type(inner);
@@ -784,14 +793,11 @@ impl Checker<'_> {
                         self.ensure_checked(f, Some(name.span));
                     }
                     // (A rest parameter kept, as for the function's value.)
-                    let decls = self.param_decls(f);
+                    let rest = self.func_shape(f).rest;
+                    let (params, _) = self.value_params(f);
                     let info = &self.funcs[f.0 as usize];
-                    let rest =
-                        decls.len() == info.params.len() && decls.last().is_some_and(|p| p.rest);
                     match info.ret {
-                        Some(r) if info.type_params.is_empty() => {
-                            Ty::func_rest(info.params.clone(), r, rest)
-                        }
+                        Some(r) if info.type_params.is_empty() => Ty::func_rest(params, r, rest),
                         _ => {
                             self.error(
                                 codes::NEEDS_RETURN_TYPE,
@@ -1584,7 +1590,7 @@ impl Checker<'_> {
                         let p_ty = if ps.is_empty() {
                             Ty::array(Ty::Never)
                         } else {
-                            tuple_type(ps)
+                            self.arguments_type(&ps, 0)
                         };
                         return self.match_infer(p0, p_ty, bindings);
                     }
@@ -2145,7 +2151,7 @@ impl Checker<'_> {
                         let _ = p;
                         r
                     }
-                    Some((p, _)) => tuple_type(p),
+                    Some((p, _)) => self.arguments_type(&p, 0),
                     None => {
                         self.error(
                             codes::TYPE_MISMATCH,

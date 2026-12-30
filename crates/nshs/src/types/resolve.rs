@@ -66,11 +66,21 @@ impl<'a> Checker<'a> {
                 return Ty::union(tys);
             }
             ast::TypeExpr::Func {
-                params, ret, rest, ..
+                params,
+                ret,
+                rest,
+                required,
+                ..
             } => {
                 let mut ps: Vec<Ty> = params.iter().map(|p| self.resolve_type(p)).collect();
                 let r = self.resolve_type(ret);
+                // (A rest parameter that is a tuple: as many as it has.)
+                let required = match ps.last().and_then(|t| t.tuple_required()) {
+                    Some(n) if *rest => ps.len() - 1 + n,
+                    _ => *required,
+                };
                 let rest = *rest && !self.spread_rest_tuple(params, &mut ps, &[]);
+                self.note_required(&ps, required, rest);
                 return Ty::func_rest(ps, r, rest);
             }
             ast::TypeExpr::Ctor {
@@ -285,6 +295,32 @@ impl<'a> Checker<'a> {
             }
         }
         locals
+    }
+
+    /// Notes that a function of parameters `params` can be called with
+    /// `required` of them (see [`Checker::required_params`]).
+    pub(crate) fn note_required(&mut self, params: &[Ty], required: usize, rest: bool) {
+        let optional = |t: &Ty| t.has_member(Ty::Undefined);
+        if rest || !params.last().is_some_and(optional) {
+            return;
+        }
+        let noted = self
+            .required_params
+            .entry(params.to_vec())
+            .or_insert(required);
+        if *noted != required {
+            *noted = params.len();
+        }
+    }
+
+    /// The tuple type of the arguments that a function of parameters
+    /// `params` is called with, from the one at `from` on.
+    pub(crate) fn arguments_type(&self, params: &[Ty], from: usize) -> Ty {
+        let tail = params.get(from..).unwrap_or(&[]).to_vec();
+        match self.required_params.get(params) {
+            Some(&n) if n < params.len() => Ty::optional_tuple(tail, n.saturating_sub(from)),
+            _ => crate::types::typeops::tuple_type(tail),
+        }
     }
 
     /// The parameters `ps` of a function type whose rest parameter is a

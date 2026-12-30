@@ -6,6 +6,7 @@
 //! handles and are used like enum variants: `Ty::F64`, `Ty::Str`, ...
 
 use std::{
+    cell::Cell,
     fmt,
     sync::{
         atomic::{AtomicPtr, Ordering},
@@ -18,6 +19,62 @@ use crate::diagnostics::map::HashMap;
 /// An nshs type.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ty(u32);
+
+/// What the fields of an object type are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ObjectKind {
+    /// The properties of an object type.
+    Object,
+    /// The elements of a tuple.
+    Tuple,
+    /// Those of a tuple stored as an array although their representations
+    /// differ.
+    ArrayTuple,
+    /// Those of a tuple whose elements from this one on may be missing
+    /// (`[A, B?]`): always stored as an array, of the ones there are.
+    OptionalTuple(u32),
+}
+
+impl ObjectKind {
+    pub fn is_tuple(self) -> bool {
+        self != ObjectKind::Object
+    }
+
+    /// A number for it, another for each kind.
+    pub fn code(self) -> u64 {
+        match self {
+            ObjectKind::Object => 0,
+            ObjectKind::Tuple => 1,
+            ObjectKind::ArrayTuple => 2,
+            ObjectKind::OptionalTuple(n) => 3 + u64::from(n),
+        }
+    }
+
+    /// Whether it is of tuples stored as arrays whatever their elements are.
+    pub fn is_array_tuple(self) -> bool {
+        matches!(self, ObjectKind::ArrayTuple | ObjectKind::OptionalTuple(_))
+    }
+}
+
+thread_local! {
+    static TUPLES_AS_ARRAYS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`, in which every tuple type made is one of tuples stored as arrays:
+/// for a program that uses tuples of a number and a string as arrays of
+/// both, or as tuples of wider types (`[string, number]` as `[string,
+/// unknown]`), which objects with a number in them are not.
+pub fn with_tuples_as_arrays<R>(f: impl FnOnce() -> R) -> R {
+    let outer = TUPLES_AS_ARRAYS.replace(true);
+    let result = f();
+    TUPLES_AS_ARRAYS.set(outer);
+    result
+}
+
+/// Whether tuple types are made as [`with_tuples_as_arrays`] says.
+pub fn tuples_as_arrays() -> bool {
+    TUPLES_AS_ARRAYS.get()
+}
 
 /// The structure of a type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,7 +122,8 @@ pub enum TyKind {
     /// with it is structural.
     Interface(ClassUid),
     /// An object type literal: properties sorted by name. Structural.
-    Object(Vec<(String, Ty)>, bool),
+    /// Or a tuple's: its elements by index.
+    Object(Vec<(String, Ty)>, ObjectKind),
     /// A function type: parameters, return type, and whether the last
     /// parameter is a rest parameter (an array of the remaining
     /// arguments).
@@ -310,7 +368,8 @@ impl Ty {
                 matches!(e.kind_ref(), TyKind::Union(_))
             }
             // `type F = () => F | null`, `type L = [number, L | null]`.
-            TyKind::Func(..) | TyKind::Object(_, true) => true,
+            TyKind::Func(..) => true,
+            TyKind::Object(_, kind) => kind.is_tuple(),
             _ => false,
         };
         if body == self || !shape {
@@ -397,15 +456,55 @@ impl Ty {
     /// An object type with the given properties (any order).
     pub fn object(mut fields: Vec<(String, Ty)>) -> Ty {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
-        Ty::intern(TyKind::Object(fields, false))
+        Ty::intern(TyKind::Object(fields, ObjectKind::Object))
     }
 
     /// The tuple type `[A, B]` of the element types `elems` (at least one).
+    /// (While [`with_tuples_as_arrays`], one stored as an array.)
     pub fn tuple(elems: Vec<Ty>) -> Ty {
+        match TUPLES_AS_ARRAYS.get() {
+            true => Ty::array_tuple(elems),
+            false => Ty::tuple_of(elems, ObjectKind::Tuple),
+        }
+    }
+
+    /// The tuple type `[A, B]` whose tuples are arrays of values of either
+    /// type, however those are represented (see [`Ty::tuple_array`]).
+    pub fn array_tuple(elems: Vec<Ty>) -> Ty {
+        let plain = Ty::tuple_of(elems.clone(), ObjectKind::Tuple);
+        let none = |e: &Ty| matches!(*e, Ty::Error | Ty::Never | Ty::Void);
+        if plain.tuple_array().is_some() || elems.iter().any(none) {
+            return plain;
+        }
+        match Ty::union(elems.iter().copied()).is_reference() {
+            true => Ty::tuple_of(elems, ObjectKind::ArrayTuple),
+            false => plain,
+        }
+    }
+
+    /// The tuple type of `elems` of which those from `required` on may be
+    /// missing (their types have `undefined`).
+    pub fn optional_tuple(elems: Vec<Ty>, required: usize) -> Ty {
+        if required >= elems.len() || elems.contains(&Ty::Error) {
+            return Ty::tuple(elems);
+        }
+        Ty::tuple_of(elems, ObjectKind::OptionalTuple(required as u32))
+    }
+
+    /// How many elements a value of this tuple type has at least.
+    pub fn tuple_required(self) -> Option<usize> {
+        let elems = self.tuple_fields()?.len();
+        Some(match self.kind_ref() {
+            TyKind::Object(_, ObjectKind::OptionalTuple(n)) => *n as usize,
+            _ => elems,
+        })
+    }
+
+    fn tuple_of(elems: Vec<Ty>, kind: ObjectKind) -> Ty {
         let elems = elems.into_iter().enumerate();
         let mut fields: Vec<(String, Ty)> = elems.map(|(i, t)| (i.to_string(), t)).collect();
         fields.sort_by(|a, b| a.0.cmp(&b.0));
-        Ty::intern(TyKind::Object(fields, true))
+        Ty::intern(TyKind::Object(fields, kind))
     }
 
     /// An object type with `fields`, made of those of this one: a tuple type
@@ -418,7 +517,13 @@ impl Ty {
                     fields.iter().find(|f| f.0 == name).map(|f| f.1)
                 };
                 match (0..elems.len()).map(of).collect() {
-                    Some(elems) => Ty::tuple(elems),
+                    Some(elems) => match self.kind_ref() {
+                        TyKind::Object(_, ObjectKind::ArrayTuple) => Ty::array_tuple(elems),
+                        TyKind::Object(_, ObjectKind::OptionalTuple(n)) => {
+                            Ty::optional_tuple(elems, *n as usize)
+                        }
+                        _ => Ty::tuple(elems),
+                    },
                     None => Ty::object(fields),
                 }
             }
@@ -800,9 +905,12 @@ impl Ty {
     /// The element types of a tuple type `[A, B]` (its fields are `"0"` ..
     /// `"n-1"`, `n > 0`; not those of an object type `{ 0: A }`).
     pub fn tuple_fields(self) -> Option<Vec<Ty>> {
-        let TyKind::Object(fields, true) = self.kind_ref() else {
+        let TyKind::Object(fields, kind) = self.kind_ref() else {
             return None;
         };
+        if !kind.is_tuple() {
+            return None;
+        }
         let elem = |i: usize| {
             let name = i.to_string();
             fields.iter().find(|f| f.0 == name).map(|f| f.1)
@@ -815,9 +923,13 @@ impl Ty {
     /// numeric type or `boolean`) is an array of the union of its element
     /// types, so that it is also used as an array without a copy (as in
     /// JavaScript, where a tuple is an array). Other tuples are objects
-    /// with fields `0`, `1`, ...
+    /// with fields `0`, `1`, ..., or arrays too where a program uses them as
+    /// ones (see [`with_tuples_as_arrays`]).
     pub fn tuple_array(self) -> Option<Ty> {
         let elems = self.tuple_fields()?;
+        if matches!(self.kind_ref(), TyKind::Object(_, kind) if kind.is_array_tuple()) {
+            return Some(Ty::array(Ty::union(elems)));
+        }
         if elems
             .iter()
             .any(|e| matches!(*e, Ty::Error | Ty::Never | Ty::Void))
@@ -1004,17 +1116,22 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
-            TyKind::Object(_, true) => {
+            TyKind::Object(_, kind) if kind.is_tuple() => {
                 f.write_str("[")?;
                 for (i, ty) in self.tuple_fields().unwrap_or_default().iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{ty}")?;
+                    match kind {
+                        ObjectKind::OptionalTuple(n) if i >= n as usize => {
+                            write!(f, "({ty})?")?;
+                        }
+                        _ => write!(f, "{ty}")?,
+                    }
                 }
                 f.write_str("]")
             }
-            TyKind::Object(fields, false) => {
+            TyKind::Object(fields, _) => {
                 f.write_str("{ ")?;
                 for (i, (name, ty)) in fields.iter().enumerate() {
                     if i > 0 {
@@ -1061,7 +1178,8 @@ enum Shape {
     Class(String),
     Interface(String),
     Object(Vec<(String, u32)>),
-    Tuple(Vec<u32>),
+    /// (And whether they are stored as arrays whatever their elements.)
+    Tuple(Vec<u32>, ObjectKind),
     Ext(u32, Vec<(String, u32)>),
     Func(Vec<u32>, u32, bool),
     Dict(u32),
@@ -1095,11 +1213,11 @@ impl TypeTable {
                 TyKind::TemplateStrings => Shape::TemplateStrings,
                 TyKind::Class(uid) => Shape::Class(named(uid)),
                 TyKind::Interface(uid) => Shape::Interface(named(uid)),
-                TyKind::Object(_, true) => {
+                TyKind::Object(_, kind) if kind.is_tuple() => {
                     let elems = ty.tuple_fields().unwrap_or_default();
-                    Shape::Tuple(elems.iter().map(at).collect())
+                    Shape::Tuple(elems.iter().map(at).collect(), *kind)
                 }
-                TyKind::Object(fields, false) => {
+                TyKind::Object(fields, _) => {
                     Shape::Object(fields.iter().map(|(n, t)| (n.clone(), at(t))).collect())
                 }
                 TyKind::Ext(base, fields) => {
@@ -1174,7 +1292,7 @@ impl TypeTable {
             Shape::Class(name) => class(name).unwrap_or_else(|| Ty::new_class(name)),
             Shape::Interface(name) => Ty::new_interface(name),
             Shape::Object(list) => Ty::object(fields(list, &mut at)?),
-            Shape::Tuple(elems) => Ty::tuple(all(elems, &mut at)?),
+            Shape::Tuple(elems, kind) => Ty::tuple_of(all(elems, &mut at)?, *kind),
             Shape::Ext(base, list) => Ty::ext(at(*base)?, fields(list, &mut at)?),
             Shape::Func(params, ret, rest) => {
                 Ty::func_rest(all(params, &mut at)?, at(*ret)?, *rest)

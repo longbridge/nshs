@@ -8,7 +8,7 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, possible, seq},
-        Checker, FnCtx,
+        ArrayTuples, Checker, FnCtx,
     },
 };
 
@@ -488,6 +488,16 @@ impl Checker<'_> {
                 y.ty = target;
             }
             return y;
+        }
+        if let Some(class) = self.class_index(e.ty.non_null()) {
+            if self.classes[class].template.is_some() && self.probing == 0 {
+                let ifaces = target.members().into_iter().filter(|m| m.is_structural());
+                self.views.as_ifaces.extend(ifaces.map(|m| (class, m)));
+            }
+        }
+        if let Some(view) = self.read_only_view(e.ty, target, e.span) {
+            let e = self.convert(e, view);
+            return self.convert(e, target);
         }
         // (Strings all, as TypeScript has it.)
         if e.ty.is_match()
@@ -1085,6 +1095,9 @@ impl Checker<'_> {
         if e.ty.signature().is_some_and(|(_, r)| r == Ty::Error) {
             return error_expr(e.span);
         }
+        if self.has_object_tuples(e.ty, 3) || self.has_object_tuples(target, 3) {
+            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
+        }
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("expected `{target}`, found `{}`", e.ty),
@@ -1229,7 +1242,7 @@ impl Checker<'_> {
 
     /// Whether `from` is a subclass type of class type `to`.
     pub(crate) fn upcasts_to(&self, from: Ty, to: Ty) -> bool {
-        if Self::match_array_upcast(from, to) {
+        if Self::match_array_upcast(from, to) || self.tuple_upcasts(from, to) {
             return true;
         }
         // An array of numbers as an array of more types (see
@@ -1268,6 +1281,53 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether there are tuples stored as objects in values of `ty` (as its
+    /// type, looked into `depth` deep, says).
+    pub(crate) fn has_object_tuples(&self, ty: Ty, depth: u32) -> bool {
+        ty.members().into_iter().any(|m| {
+            if m.tuple_fields().is_some() && m.tuple_array().is_none() {
+                return true;
+            }
+            let Some(depth) = depth.checked_sub(1) else {
+                return false;
+            };
+            let has = |t: Ty| self.has_object_tuples(t, depth);
+            if let Some((params, ret)) = m.signature() {
+                return params.into_iter().any(has) || has(ret);
+            }
+            if let Some(t) = m.elem().or(m.dict_value()) {
+                return has(t);
+            }
+            match m.kind_ref() {
+                TyKind::Object(fields, _) => fields.iter().any(|f| has(f.1)),
+                TyKind::Class(_) => (self.class_index(m))
+                    .is_some_and(|c| self.classes[c].type_args.iter().any(|a| has(a.1))),
+                TyKind::Interface(_) => (self.iface_index(m))
+                    .is_some_and(|i| self.ifaces[i].type_args.iter().any(|a| has(a.1))),
+                _ => false,
+            }
+        })
+    }
+
+    /// Whether tuples of type `from` are used as those of `to`, both stored
+    /// as arrays, as they are: `[string, number]` as `[string, unknown]`.
+    /// What is written through it is checked against the tuple's own types.
+    fn tuple_upcasts(&self, from: Ty, to: Ty) -> bool {
+        let (Some(have), Some(want)) = (from.tuple_fields(), to.tuple_fields()) else {
+            return false;
+        };
+        // (What may be missing of one may be of the other.)
+        let least = |t: Ty| t.tuple_required().unwrap_or_default();
+        from != to
+            && have.len() <= want.len()
+            && (least(to)..=have.len()).contains(&least(from))
+            && (have.len() == want.len() || least(to) < want.len())
+            && from.tuple_array().is_some()
+            && to.tuple_array().is_some()
+            && (have.into_iter().zip(want))
+                .all(|(x, y)| Self::prim_in(x, y) || self.same_repr_subtype(x, y))
+    }
+
     /// The array type (`target` or one of its members) that a value of
     /// `from`, an array or a tuple stored as an array, is used as without a
     /// copy: its elements are of supertypes with the same representation
@@ -1283,6 +1343,9 @@ impl Checker<'_> {
             return None;
         }
         let elems = match from.kind() {
+            TyKind::Object(_, kind) if kind.is_array_tuple() => {
+                vec![from.tuple_array()?.elem()?]
+            }
             TyKind::Object(..) => {
                 from.tuple_array()?;
                 from.tuple_fields()?
@@ -1417,13 +1480,15 @@ impl Checker<'_> {
         }
         let targets = te.members();
         // (Two unions box the same values: numbers and booleans.)
-        let boxed = x.is_union() && te.is_union();
+        // (Those of `unknown` too.)
+        let boxed = x.is_union() && (te.is_union() || te.is_dynamic());
         if !boxed && !targets.iter().all(|t| t.is_reference()) {
             return false;
         }
         for m in x.members() {
             let fits = targets.iter().any(|&t| {
                 t == m
+                    || (t.is_dynamic() && (boxed || m.is_reference()))
                     || m.lit_within(t)
                     || self.upcasts_to(m, t)
                     || (t.dict_value().is_some() && self.dict_view(m, t))

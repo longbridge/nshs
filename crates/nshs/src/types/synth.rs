@@ -77,6 +77,11 @@ impl Params {
         }
     }
 
+    /// How many there are, what is called included.
+    pub fn count(&self) -> usize {
+        self.locals.len()
+    }
+
     /// The same, of a function written at `span`.
     pub fn at(self, span: Span) -> Params {
         Params { span, ..self }

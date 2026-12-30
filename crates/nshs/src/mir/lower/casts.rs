@@ -26,9 +26,14 @@ pub(super) fn type_desc(t: &hir::TypeDesc, tables: &mut Tables) -> TypeDesc {
             null,
             undefined,
         },
-        &hir::TypeDesc::Array { elem, elem_ty } => TypeDesc::Array {
+        hir::TypeDesc::Array {
             elem,
-            kind: elem_kind(elem_ty),
+            elem_ty,
+            tuple,
+        } => TypeDesc::Array {
+            elem: *elem,
+            kind: elem_kind(*elem_ty),
+            tuple: tuple.clone(),
         },
         &hir::TypeDesc::Dict { value, value_ty } => TypeDesc::Dict {
             value,
@@ -152,17 +157,19 @@ fn cast_target_in(
                 undefined: t.members().contains(&Ty::Undefined),
             }
         }
-        t if t.tuple_array().is_some() => {
-            return cast_target_in(prog, t.tuple_array().expect("tuple"), seen, casts);
-        }
-        // A tuple stored as an object: an array converts into one.
         t if t.tuple_fields().is_some() => {
-            let class = prog
-                .classes
-                .iter()
-                .position(|c| c.tuple_type() == Some(t))? as u32;
             let fields = t.tuple_fields().expect("tuple");
+            let array = t.tuple_array();
+            if let Some(array) = array.filter(|_| fields.iter().all(|&e| e == fields[0])) {
+                return cast_target_in(prog, array, seen, casts);
+            }
+            // (One stored as an object: an array converts into one.)
+            let class = prog.classes.iter().position(|c| c.tuple == Some(t));
             return recursive(t, seen, casts, |seen, casts| {
+                let array = match array {
+                    Some(array) => Some(Box::new(cast_target_in(prog, array, seen, casts)?)),
+                    None => None,
+                };
                 let elems = fields
                     .into_iter()
                     .map(|e| {
@@ -176,7 +183,13 @@ fn cast_target_in(
                         }
                     })
                     .collect::<Option<Vec<_>>>()?;
-                Some(CastTarget::Tuple { class, elems })
+                Some(match array {
+                    Some(array) => CastTarget::ArrayTuple { array, elems },
+                    None => CastTarget::Tuple {
+                        class: class? as u32,
+                        elems,
+                    },
+                })
             });
         }
         // A function: a closure of the same calling convention.

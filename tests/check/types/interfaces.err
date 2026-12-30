@@ -24,13 +24,17 @@ error[NSHS2001]: expected `number`, found `string`
 13 | const c: P = { x: "1", y: 2 };
    |                   ^^^
 
-error[NSHS2001]: an object literal is not an instance of class `K`
+error[NSHS2010]: property `x` is missing in an object of type `K`
   --> interfaces.ts:17:14
    |
-17 | const d: K = { x: 1 };
+17 | const d: K = { y: 1 };
    |              ^^^^^^^^
+
+error[NSHS2010]: type `K` has no property `y`
+  --> interfaces.ts:17:16
    |
-   = help: create it with `new K(...)`
+17 | const d: K = { y: 1 };
+   |                ^
 
 error[NSHS3001]: cannot assign to `id` because it is read-only
   --> interfaces.ts:22:3

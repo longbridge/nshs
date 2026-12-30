@@ -1280,9 +1280,7 @@ impl Checker<'_> {
                 }
                 ty
             }
-            (None, Some(c)) if !c.rest => {
-                crate::types::typeops::tuple_type(c.params.get(at..).unwrap_or(&[]).to_vec())
-            }
+            (None, Some(c)) if !c.rest => self.arguments_type(&c.params, at),
             // (Of a function with other parameters before its rest: an array
             // of them all.)
             (None, Some(c)) if at + 1 < c.params.len() => {
@@ -1335,6 +1333,9 @@ impl Checker<'_> {
             kind: ast::ExprKind::Array(args),
             span,
         };
+        let missing = (rest.pattern.is_none())
+            .then(|| ty.tuple_required().filter(|n| *n < elems.len()))
+            .flatten();
         let ty = Some(ast::TypeExpr::Internal(ty.to_raw(), span));
         let packed = ast::Stmt {
             kind: match &rest.pattern {
@@ -1354,7 +1355,27 @@ impl Checker<'_> {
             span,
         };
         let to_void = context.is_some_and(|c| c.ret == Some(Ty::Void));
-        out.body = with_prologue(&lam.body, vec![packed], to_void && lam.ret.is_none());
+        let mut prologue = vec![packed];
+        if let Some(n) = missing {
+            let n = ast::ExprKind::Number {
+                value: n as f64,
+                is_int: true,
+            };
+            let args = vec![
+                name_expr(&rest.name.name, span),
+                ast::Expr { kind: n, span },
+            ];
+            let call = crate::types::destructure::prelude_call(
+                crate::types::prelude::PreludeFn::WithoutMissing.symbol(),
+                args,
+                span,
+            );
+            prologue.push(ast::Stmt {
+                kind: ast::StmtKind::Expr(call),
+                span,
+            });
+        }
+        out.body = with_prologue(&lam.body, prologue, to_void && lam.ret.is_none());
         Some(out)
     }
 
@@ -2286,6 +2307,11 @@ impl Checker<'_> {
                 defaults.push(None);
                 tys.push(ty);
             }
+        }
+        // (One without types is of the context's function type.)
+        if params.iter().all(|p| p.ty.is_some() || p.default.is_some()) {
+            let rest = params.last().is_some_and(|p| p.rest);
+            self.note_required(&tys, ast::required_params(params), rest);
         }
         (tys, defaults)
     }

@@ -425,7 +425,7 @@ GC 只有单线程增量标记一种实现，没有对应的 feature（后台并
 | 一般联合 / `unknown` | 见 3.3 | 16 |
 | 函数类型 | `GcRef<Closure>`（函数指针 + 捕获环境） | 8 |
 | 接口类型 | 胖指针：`(data: GcRef, itable: *const ITable)` | 16 |
-| 元组 `[A, B]` | 元素表示相同（全是引用，或全是同一数值/布尔类型）时是数组（当作数组不复制，见 11.18）；否则堆上定长结构体；不可逃逸时都拆成标量 | — |
+| 元组 `[A, B]` | 元素表示相同（全是引用，或全是同一数值/布尔类型）时是数组（当作数组不复制，见 11.18）；否则堆上定长结构体，程序把这种元组当数组用时改为引用数组（数值、布尔装箱）；带可选元素的总是数组；不可逃逸时都拆成标量 | — |
 | 对象字面量类型 `{x: number}` | 匿名结构体（等价于编译器生成的类） | 8 |
 
 ### 3.2 对象布局
@@ -1892,13 +1892,13 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 动机：TS 允许 `Dog[]` 当 `Animal[]`、元组当数组（nsh 中如 `MotionTransform` 元组赋给 `TransformStep[]`），两者都是同一个数组。nshs 原先只允许只读协变、元组是结构体，这类代码要求改写。共享后若经宽类型写入别的值（`xs[0] = cat`），再按窄类型读（`t[0]` 是 `Dog`）：TS/JS 读到错类型的对象，nshs 按固定偏移取字段会读错内存，所以共享必须配检查。
 
-**元组的表示**：`Ty::tuple_array`——元素表示相同（全是引用，或全是同一种数值 / 布尔）的元组运行时是数组（元素类型为各元素类型的联合）。MIR 中元组类（`ClassKind::Tuple`）的字面量降为 `ArrayNew`，元组接口字段 `IfaceField` 降为常量下标的 `ArrayGet` / `ArraySet`（有越界检查），`CastTarget` 与 `JSON.parse<T>` 的类型描述按数组处理；表示不同的元组仍是结构体。逃逸分析新增定长数组：只在常量下标读写、读 `length` 的不逃逸数组拆成标量（`escape.rs` 的 `AllocKind::Array`），元组在循环中的性能不变。
+**元组的表示**：`Ty::tuple_array`——元素表示相同（全是引用，或全是同一种数值 / 布尔）的元组运行时是数组（元素类型为各元素类型的联合）。MIR 中元组类（`ClassKind::Tuple`）的字面量降为 `ArrayNew`，元组接口字段 `IfaceField` 降为常量下标的 `ArrayGet` / `ArraySet`（有越界检查），`CastTarget` 与 `JSON.parse<T>` 的类型描述按数组处理；表示不同的元组默认是结构体（`ObjectKind::Tuple`，读写不装箱）；检查时若发现程序需要它是数组（当数组或更宽的元组用、调用修改数组的方法，`Checker::array_tuples`），整个程序在 `with_tuples_as_arrays` 中重新检查一遍，这些元组改为引用数组（`ObjectKind::ArrayTuple`，数值与布尔装箱）。带可选元素的元组（`[A, B?]`，`ObjectKind::OptionalTuple(n)`）总是引用数组，长度即实有的元素数，读缺少的元素得 `undefined`。逃逸分析新增定长数组：只在常量下标读写、读 `length` 的不逃逸数组拆成标量（`escape.rs` 的 `AllocKind::Array`），元组在循环中的性能不变。
 
-**数组的真实类型与写入检查**：数组头里本来就有它的数组类型号（`Inst::ArrayNew` / `ArrayTag`）。元素各位置类型不同的元组有自己的数组类型（`Strings::array_type_of`，名字如 `[Dog, Cat]`），带逐位置的检查。`ArrayType::check` / `index_checks` 是写入值须满足的 `CastTarget`（引用元素才有）。新指令 `Inst::ArrayStoreCheck { array, index, value, ty }`（`ty` 为写入处的静态数组类型）放在下标写入与 `push` 之前；前导库的 `unshift` / `splice` / `fill` / `sort` / `reverse` 等都是泛型 TS，单态化后经同一路径。运行时（`interp` 的 `array_store_check`，解释器与 JIT helper 共用）先比较数组的类型号与 `ty`：相同、或数组还没有类型时直接通过，否则按真实元素类型（元组按下标，超出部分按联合）检查值，要求不转换、表示相同，不符抛 ``TypeError: cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``。只有元素类型可能有更窄真实类型的写入处才插入检查（`needs_store_check`：联合、接口 / 对象类型、有子类的类、`unknown` / `object`）；字符串元素也检查（字符串字面量数组可当作更宽的字符串数组，值按 `CastTarget::StrIn` 检查）；数值、布尔、叶子类、数组、函数、字典元素的写入不检查。
+**数组的真实类型与写入检查**：数组头里本来就有它的数组类型号（`Inst::ArrayNew` / `ArrayTag`）。元素各位置类型不同的元组有自己的数组类型（`Strings::array_type_of`，名字如 `[Dog, Cat]`），带逐位置的检查。`ArrayType::check` / `index_checks` 是写入值须满足的 `CastTarget`（引用元素才有，元组中装箱的数值与布尔也有）。新指令 `Inst::ArrayStoreCheck { array, index, value, ty }`（`ty` 为写入处的静态数组类型）放在下标写入与 `push` 之前；前导库的 `unshift` / `splice` / `fill` / `sort` / `reverse` 等都是泛型 TS，单态化后经同一路径。运行时（`interp` 的 `array_store_check`，解释器与 JIT helper 共用）先比较数组的类型号与 `ty`：相同、或数组还没有类型时直接通过，否则按真实元素类型（元组按下标，超出部分按联合）检查值，要求不转换、表示相同，不符抛 ``TypeError: cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``。只有元素类型可能有更窄真实类型的写入处才插入检查（`needs_store_check`：联合、接口 / 对象类型、有子类的类、`unknown` / `object`）；字符串元素也检查（字符串字面量数组可当作更宽的字符串数组，值按 `CastTarget::StrIn` 检查）；数值、布尔、叶子类、数组、函数、字典元素的写入不检查。
 
-**检查器**：`array_view` 决定数组或同表示元组能否当作某个数组类型（含联合中的数组成员）使用而不复制：元素须是目标元素类型的同表示子类型（子类、联合成员、结构匹配的接口 / 对象类型，或经按名读取的开放接口，P2005）。可变目标还要求目标元素类型受检查（`store_target`）、源元素可检查（`castable`，并为其中的对象类型登记接口）；只读目标不需要检查。`upcasts_to` 对只按类判断的数组协变同样放开（`store_covariant`），`note_array_upcast` 为接口表登记子类型数组。表示不同（`string[]` 当 `(string | number)[]`、`[number, string]` 当数组）仍报错，提示用 `[...t]` 复制。
+**检查器**：`array_view` 决定数组或同表示元组能否当作某个数组类型（含联合中的数组成员）使用而不复制：元素须是目标元素类型的同表示子类型（子类、联合成员、结构匹配的接口 / 对象类型，或经按名读取的开放接口，P2005）。可变目标还要求目标元素类型受检查（`store_target`）、源元素可检查（`castable`，并为其中的对象类型登记接口）；只读目标不需要检查。`upcasts_to` 对只按类判断的数组协变同样放开（`store_covariant`），`note_array_upcast` 为接口表登记子类型数组。元组中有表示不同的元素时见上文“元组的表示”。
 
-与 TS 的差异：TS 静默写入错类型的值，nshs 在写入时抛 `TypeError`；修改长度或顺序的方法直接对元组调用仍是编译错误。JIT 内联快路径：读数组头的类型号，等于 `ARRAY_TY` 或 `VmCtx::array_types + ty`（`ctx_offset::ARRAY_TYPES`）时直接通过，否则在冷块中调用 helper。
+与 TS 的差异：TS 静默写入错类型的值，nshs 在写入时抛 `TypeError`；JIT 内联快路径：读数组头的类型号，等于 `ARRAY_TY` 或 `VmCtx::array_types + ty`（`ctx_offset::ARRAY_TYPES`）时直接通过，否则在冷块中调用 helper。
 
 ### 11.19 所有值都可以是 `undefined`（2026-12-23，已实现）
 

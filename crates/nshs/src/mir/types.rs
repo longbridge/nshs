@@ -276,9 +276,11 @@ pub enum TypeDesc {
         undefined: bool,
     },
     /// An array whose elements have representation `kind`.
+    /// (`tuple`: those of its elements by index, of a tuple stored as one.)
     Array {
         elem: u32,
         kind: ElemKind,
+        tuple: Vec<u32>,
     },
     /// A dictionary whose values have representation `kind` and are of the
     /// elements' type of array type `ty`.
@@ -351,6 +353,12 @@ pub enum CastTarget {
     /// elements convert to `elems` (`None`: `any`), into a new instance.
     Tuple {
         class: u32,
+        elems: Vec<Option<CastTarget>>,
+    },
+    /// A tuple stored as an array (see `Ty::tuple_array`): one that `array`
+    /// takes, whose elements each have the target of `elems`.
+    ArrayTuple {
+        array: Box<CastTarget>,
         elems: Vec<Option<CastTarget>>,
     },
     /// The program's cast target `0` (an array or dictionary target, of

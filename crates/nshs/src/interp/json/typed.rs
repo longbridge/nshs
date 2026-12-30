@@ -64,7 +64,9 @@ fn unparsable(types: &Table<TypeDesc>, t: u32) -> Option<(&str, &str)> {
         match &types[t as usize] {
             TypeDesc::Other { name, why } => return Some((name, why)),
             TypeDesc::OrNullish { inner, .. } => stack.push(*inner),
-            TypeDesc::Array { elem, .. } => stack.push(*elem),
+            TypeDesc::Array { elem, tuple, .. } => {
+                stack.extend(tuple.iter().copied().chain([*elem]));
+            }
             TypeDesc::Dict { value, .. } => stack.push(*value),
             TypeDesc::Union(members) => stack.extend(members),
             TypeDesc::Object { fields, others, .. } => {
@@ -389,7 +391,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     &values,
                 ))
             }
-            TypeDesc::Array { elem, kind } => {
+            TypeDesc::Array { elem, kind, tuple } => {
                 if c != Some('[') {
                     return self.mismatch(ty);
                 }
@@ -400,9 +402,12 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.p.i += 1;
                 } else {
                     loop {
-                        // SAFETY: guaranteed by the caller.
-                        let v = unsafe { self.value(*elem) };
                         let n = items.len();
+                        // SAFETY: guaranteed by the caller.
+                        let v = match tuple.get(n) {
+                            Some(&t) if kind.is_ref() => unsafe { self.union_member(t) },
+                            _ => unsafe { self.value(*elem) },
+                        };
                         items.push(v.map_err(|e| self.at(e, || format!("[{n}]")))?);
                         self.p.ws();
                         match self.p.peek() {

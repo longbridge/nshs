@@ -34,6 +34,11 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
     use crate::diagnostics::timing::part;
     let index = Rc::new(ClassIndex::new(prog));
     let mut tables = Tables::new(index.clone());
+    let literal = |c: &hir::Class| c.parent.is_some() && c.kind == hir::ClassKind::ObjectLiteral;
+    let classes = (0..).map(hir::ClassId).zip(&prog.classes);
+    tables.literal_classes = (classes.filter(|(_, c)| literal(c)))
+        .map(|(i, _)| i)
+        .collect();
     let mut classes = part("lower: layouts", || layouts(prog));
     part("lower: field casts", || {
         for (c, l) in classes.iter_mut().enumerate() {

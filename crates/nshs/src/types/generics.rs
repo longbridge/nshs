@@ -2225,7 +2225,7 @@ impl Checker<'_> {
                         self.unify_te(p, t, vars, bindings);
                     }
                     if let (true, Some(p)) = (*rest, params.last()) {
-                        if let Some(t) = rest_type(&sig, fixed) {
+                        if let Some(t) = rest_type(self, &sig, fixed) {
                             self.unify_te(p, t, vars, bindings);
                         }
                     }
@@ -3313,11 +3313,11 @@ fn count_outcome(what: &'static str, d: &crate::diagnostics::Diagnostics) {
 /// The type of a rest parameter that takes the parameters of `sig` from the
 /// one at `from` on: a tuple, or the array of its own rest parameter. `None`
 /// for some of both, which no type here is.
-fn rest_type(sig: &crate::types::signature::Signature, from: usize) -> Option<Ty> {
+fn rest_type(c: &Checker<'_>, sig: &crate::types::signature::Signature, from: usize) -> Option<Ty> {
     let tail = sig.params.get(from..).unwrap_or(&[]);
     match (sig.rest, tail) {
         (true, [all]) => Some(*all),
         (true, [_, ..]) => None,
-        _ => Some(crate::types::typeops::tuple_type(tail.to_vec())),
+        _ => Some(c.arguments_type(&sig.params, from)),
     }
 }

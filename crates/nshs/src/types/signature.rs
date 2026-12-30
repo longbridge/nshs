@@ -154,7 +154,11 @@ impl Checker<'_> {
             let last = args.split_off(args.len() - elems.len());
             let values = last.into_iter().enumerate();
             let values = values.map(|(i, a)| (i.to_string(), a)).collect();
-            args.push(self.shape_object(tuple, values, &[], span));
+            let mut made = self.shape_object(tuple, values, &[], span);
+            if let Some(n) = tuple.tuple_required().filter(|n| *n < elems.len()) {
+                made = self.without_missing(made, n);
+            }
+            args.push(made);
         }
         args
     }
@@ -167,7 +171,7 @@ impl Checker<'_> {
 
     /// The signature of `f` used as a value, and what its calls pass: a
     /// parameter with a default value takes `undefined`.
-    pub(crate) fn value_params(&self, f: FuncId) -> (Vec<Ty>, Given) {
+    pub(crate) fn value_params(&mut self, f: FuncId) -> (Vec<Ty>, Given) {
         let shape = self.func_shape(f);
         let mut given = Given::first(shape.fixed);
         let defaulted = self.defaulted(f);
@@ -175,7 +179,16 @@ impl Checker<'_> {
         for (i, _) in defaulted.filter(|(_, d)| **d) {
             given.set_maybe(i);
         }
-        (self.given_params(f, Some(given)), given)
+        let params = self.given_params(f, Some(given));
+        let decls = self.param_decls(f);
+        if decls.len() == params.len() {
+            self.note_required(
+                &params,
+                crate::syntax::ast::required_params(&decls),
+                shape.rest,
+            );
+        }
+        (params, given)
     }
 
     /// `f`, or what calls it for the arguments `given`.
@@ -566,14 +579,44 @@ impl Checker<'_> {
             .expect("the default values of a method that fits");
         let call = mk(ExprKind::Call { func, args }, given_ret, Span::default());
         let call = self.narrow_expr(call, have.ret);
-        let body = match self.return_converted(call.clone(), want.ret) {
+        let mut body = match self.return_converted(call.clone(), want.ret) {
             Some(body) => body,
             None => return_call(self.narrowed_result(call, want.ret), want.ret),
         };
+        if !want.params.is_empty() {
+            let without = self.without_key(m, &params.arg(0), want.ret);
+            body.splice(0..0, without);
+        }
         let name = format!("{}#as", self.funcs[m.func.0 as usize].name);
         let id = self.build_func(name, params, want.ret, body, &[]);
         self.method_thunks.insert(key, id);
         id
+    }
+
+    /// What calls method `m` of the objects of other instances used as those
+    /// of `class` (see `views`), for calls made with signature `want`.
+    pub(crate) fn viewed_method(
+        &mut self,
+        class: usize,
+        m: &MethodInfo,
+        want: &Signature,
+    ) -> Option<FuncId> {
+        let have = self.func_signature(m.func);
+        let params = Params::method(class, self.classes[class].ty, &want.params);
+        let (given, mut args) = self.method_args(&params, &have, want, Some(m))?;
+        if self.method_callee(class, m, given)? != m.func {
+            return None;
+        }
+        args.insert(0, params.this());
+        let slot = m.slot;
+        let call = ExprKind::CallVirtual { slot, args };
+        let call = mk(call, have.ret, Span::default());
+        let body = self.return_converted(call, want.ret)?;
+        let name = format!("{}#view", self.funcs[m.func.0 as usize].name);
+        let id = self.build_func(name, params, want.ret, body, &[]);
+        // (Its `this` is not of the class: a use of a view.)
+        self.funcs[id.0 as usize].this_class = None;
+        Some(id)
     }
 
     /// Builds what calls through `any` call for the functions taking

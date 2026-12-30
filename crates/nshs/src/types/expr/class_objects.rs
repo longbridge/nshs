@@ -5,7 +5,7 @@
 //! per class, made when first asked for.
 
 use crate::{
-    diagnostics::Span,
+    diagnostics::{names::MemberName, Span},
     hir::{self as hir, Ty},
     syntax::ast,
     types::{
@@ -25,6 +25,12 @@ const BUILTIN_CLASSES: [&str; 8] = [
 /// generic class are one class at run time.
 fn untyped_name(name: &str) -> String {
     name.split('<').next().unwrap_or(name).to_string()
+}
+
+/// `...e` in an object literal.
+fn spread(e: &ast::Expr) -> (ast::Ident, ast::Expr) {
+    let name = "...".to_string();
+    (ast::Ident { name, span: e.span }, e.clone())
 }
 
 impl Checker<'_> {
@@ -373,6 +379,38 @@ impl Checker<'_> {
         ))
     }
 
+    /// `Object.assign({ ... }, a, ...)` where a class type is expected:
+    /// `{ ..., ...a, ... }`, an object literal of that type.
+    pub(super) fn assigned_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        function: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let (_, expected) = self.call_expected.filter(|(at, _)| *at == span)?;
+        self.class_index(expected.non_null())?;
+        let [ast::Expr {
+            kind: ast::ExprKind::Object(props),
+            ..
+        }, sources @ ..] = args
+        else {
+            return None;
+        };
+        let spreads = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::Spread(_));
+        let is_assign = function.name == "Object.assign" && !self.in_prelude(span);
+        if !is_assign
+            || sources.iter().any(spreads)
+            || props.iter().any(|(k, _)| k.name.accessor_of().is_some())
+        {
+            return None;
+        }
+        let mut props = props.clone();
+        props.extend(sources.iter().map(spread));
+        let kind = ast::ExprKind::Object(props);
+        Some(self.check_expr(ctx, &ast::Expr { kind, span }, Some(expected)))
+    }
+
     /// `Object.assign(target, a, ...)`, `a` an instance of a class `target` is
     /// not of: `Object.assign(target, { ...a }, ...)`. (The type of `a` stands
     /// for more than its properties, which `target` does not get.)
@@ -406,10 +444,8 @@ impl Checker<'_> {
                 continue;
             }
             changed = true;
-            let name = "...".to_string();
-            let own = (ast::Ident { name, span: e.span }, e.clone());
             args.push(ast::Expr {
-                kind: ast::ExprKind::Object(vec![own]),
+                kind: ast::ExprKind::Object(vec![spread(e)]),
                 span: e.span,
             });
         }

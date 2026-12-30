@@ -115,6 +115,62 @@ fn check_named(
     hosts: &[HostSig],
     link: Option<&LinkInput>,
 ) -> (hir::Program, Diagnostics) {
+    // (`NSHS_ARRAY_TUPLES`: to test the second way with any program.)
+    let (checker, diags) = match std::env::var_os("NSHS_ARRAY_TUPLES") {
+        Some(_) => return check_array_tuples(module, hosts, link),
+        None => check_layouts(module, hosts, link),
+    };
+    // Tuples used as other types than theirs, which only arrays can be:
+    // checked again with all of them stored so.
+    let errors = |d: &Diagnostics| {
+        let errors = d.iter();
+        let errors = errors.filter(|x| x.severity == crate::diagnostics::Severity::Error);
+        errors.count()
+    };
+    let again = match checker.array_tuples {
+        ArrayTuples::Unused => false,
+        ArrayTuples::Mismatched => diags.has_errors(),
+        ArrayTuples::Viewed => true,
+    };
+    if again {
+        let (program, diags2) = check_array_tuples(module, hosts, link);
+        let fixed = errors(&diags2) < errors(&diags);
+        if fixed || !diags2.has_errors() {
+            return (program, diags2);
+        }
+    }
+    (finish(checker), diags)
+}
+
+/// [`check_layouts`] with the tuples stored as arrays.
+fn check_array_tuples(
+    module: &ast::Module,
+    hosts: &[HostSig],
+    link: Option<&LinkInput>,
+) -> (hir::Program, Diagnostics) {
+    hir::with_tuples_as_arrays(|| {
+        let (checker, diags) = check_layouts(module, hosts, link);
+        (finish(checker), diags)
+    })
+}
+
+/// Whether a program uses its tuples as what only arrays are.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ArrayTuples {
+    Unused,
+    /// Types with tuples in them did not convert.
+    Mismatched,
+    /// A value of a generic class with tuples is used as one of another
+    /// instance: what of it does not convert is found when it runs.
+    Viewed,
+}
+
+/// Checks `module` with the constants in the layouts that suit their uses.
+fn check_layouts<'a>(
+    module: &'a ast::Module,
+    hosts: &[HostSig],
+    link: Option<&'a LinkInput>,
+) -> (Checker<'a>, Diagnostics) {
     let check_with = |module, hosts, hints, note| check_with(module, hosts, link, hints, note);
     let note = if module.items.len() > LARGE_MODULE {
         NoteLayouts::Failing
@@ -132,7 +188,7 @@ fn check_named(
     let noted = !found.is_empty();
     let hints = literal_layouts(found);
     if !noted || !diags.has_errors() {
-        return (finish(program), diags);
+        return (program, diags);
     }
     if std::env::var_os("NSHS_TIMINGS").is_some() {
         let errors: Vec<_> = diags
@@ -160,15 +216,15 @@ fn check_named(
             check_with(module, hosts, HashMap::default(), NoteLayouts::Never);
         if layouts_help(&diags, &diags4) {
             chosen(4);
-            return (finish(program4), diags4);
+            return (program4, diags4);
         }
         chosen(1);
-        return (finish(program), diags);
+        return (program, diags);
     }
     let (program2, diags2, _) = check_with(module, hosts, hints.clone(), NoteLayouts::Never);
     if layouts_help(&diags, &diags2) {
         chosen(2);
-        return (finish(program2), diags2);
+        return (program2, diags2);
     }
     drop(program2);
     // Then the layouts of the files where they removed errors without
@@ -221,17 +277,17 @@ fn check_named(
         let (program3, diags3, _) = check_with(module, hosts, kept, NoteLayouts::Never);
         if layouts_help(&diags, &diags3) {
             chosen(3);
-            return (finish(program3), diags3);
+            return (program3, diags3);
         }
     }
     // Then none: the constants read by name what they lack.
     let (program4, diags4, _) = check_with(module, hosts, HashMap::default(), NoteLayouts::Never);
     if layouts_help(&diags, &diags4) {
         chosen(4);
-        return (finish(program4), diags4);
+        return (program4, diags4);
     }
     chosen(1);
-    (finish(program), diags)
+    (program, diags)
 }
 
 fn check_with<'a>(
@@ -626,6 +682,8 @@ struct Checker<'a> {
     layout_hints: HashMap<Span, String>,
     /// Which object literal constants note the layout they would need.
     note_layouts: NoteLayouts,
+    /// Whether tuples have to be stored as arrays (see `check_named`).
+    pub(crate) array_tuples: ArrayTuples,
     /// The pairs of types `open_fit` is checking (assumed to fit inside).
     open_fit_assumed: Vec<(Ty, Ty)>,
     /// The constants an object literal constant (by its declaration's
@@ -703,6 +761,8 @@ struct Checker<'a> {
     runs: Vec<(crate::diagnostics::FileId, GlobalId)>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// What the object literals of a class type are made with, by class.
+    class_literals: HashMap<usize, Option<iface::class_literal::ClassLiteral>>,
     /// Static types described for the runtime library
     /// (`hir::Program::types`), and their indices by type.
     types: Vec<hir::TypeDesc>,
@@ -958,6 +1018,11 @@ struct Checker<'a> {
     any_instances: HashSet<Ty>,
     /// See [`stdlib::global_aliases`].
     global_aliases: Vec<String>,
+    /// By the parameters of a function type whose last may be `undefined`,
+    /// how many of them its functions have to be called with. (Function
+    /// types do not tell `b?: T` from `b: T | undefined`: all of them where
+    /// a program has both of the same types.)
+    pub(crate) required_params: HashMap<Vec<Ty>, usize>,
     /// The array types that tuple types with rest elements are.
     variadic_tuples: HashSet<Ty>,
     /// The types of namespaces as values (`None`: not known, or being found).
@@ -1281,6 +1346,7 @@ impl<'a> Checker<'a> {
             type_lookup: std::cell::Cell::new(false),
             layout_hints: HashMap::default(),
             note_layouts: NoteLayouts::ByName,
+            array_tuples: ArrayTuples::Unused,
             open_fit_assumed: Vec::new(),
             literal_spreads: HashMap::default(),
             found_layouts: Vec::new(),
@@ -1309,6 +1375,7 @@ impl<'a> Checker<'a> {
             lambda_parents: HashMap::default(),
             runs: Vec::new(),
             shape_classes: HashMap::default(),
+            class_literals: HashMap::default(),
             types: Vec::new(),
             type_descs: HashMap::default(),
             ctor_ifaces: HashMap::default(),
@@ -1406,6 +1473,7 @@ impl<'a> Checker<'a> {
             const_globals: HashMap::default(),
             any_instances: HashSet::default(),
             global_aliases: stdlib::global_aliases(module),
+            required_params: HashMap::default(),
             variadic_tuples: HashSet::default(),
             namespace_types: HashMap::default(),
             mapped_keys: Vec::new(),

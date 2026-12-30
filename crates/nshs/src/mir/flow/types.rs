@@ -206,7 +206,7 @@ impl<'p> Types<'p> {
                 (_, Origin::Array(_)) => MADE,
                 _ => FAILS,
             },
-            CastTarget::Array(_) => match (class, o) {
+            CastTarget::Array(_) | CastTarget::ArrayTuple { .. } => match (class, o) {
                 (Some(k), _) if !self.plain(k) => ANY,
                 (_, Origin::Array(_)) => ANY,
                 _ => FAILS,
@@ -264,6 +264,7 @@ pub(super) fn inner_cast(to: &CastTarget) -> (&CastTarget, bool) {
             | CastTarget::Class(_)
             | CastTarget::Tuple { .. }
             | CastTarget::Array(_)
+            | CastTarget::ArrayTuple { .. }
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
             | CastTarget::Object
@@ -301,6 +302,10 @@ pub(super) fn tuple_classes(t: &CastTarget, out: &mut Vec<u32>) {
         CastTarget::Union(ts) => ts.iter().for_each(|t| tuple_classes(t, out)),
         CastTarget::Tuple { class, elems } => {
             out.push(*class);
+            elems.iter().flatten().for_each(|e| tuple_classes(e, out));
+        }
+        CastTarget::ArrayTuple { array, elems } => {
+            tuple_classes(array, out);
             elems.iter().flatten().for_each(|e| tuple_classes(e, out));
         }
         _ => {}
@@ -344,6 +349,10 @@ pub(super) fn array_elements<'p>(
         CastTarget::Dict(Some(e)) => array_elements(prog, e, out),
         CastTarget::Union(ts) => ts.iter().for_each(|t| array_elements(prog, t, out)),
         CastTarget::Tuple { elems, .. } => {
+            (elems.iter().flatten()).for_each(|t| array_elements(prog, t, out));
+        }
+        CastTarget::ArrayTuple { array, elems } => {
+            array_elements(prog, array, out);
             (elems.iter().flatten()).for_each(|t| array_elements(prog, t, out));
         }
         // (One of a recursive type: its array's elements are again.)

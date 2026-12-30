@@ -394,14 +394,19 @@ impl Lowerer {
                 let name = match (dotted(base), base) {
                     (Some(name), _) => self.reference(&name, base.span()),
                     // (See `Module::mixed_bases`.)
-                    (None, o::Expression::CallExpression(_)) => {
-                        let call = self.expr(base)?;
-                        let name = format!("#base{}x{}", self.file.0, base.span().start);
-                        self.mixed_bases.push(MixedBase {
-                            name: name.clone(),
-                            call,
-                        });
-                        self.ident(&name, base.span())
+                    (None, base) if is_class_made_here(base) => {
+                        let value = self.expr(base)?;
+                        // (`extends (class { ... })`: that class.)
+                        if let ExprKind::ClassExpr { qualified, .. } = &value.kind {
+                            self.ident(qualified, base.span())
+                        } else {
+                            let name = format!("#base{}x{}", self.file.0, base.span().start);
+                            self.mixed_bases.push(MixedBase {
+                                name: name.clone(),
+                                call: value,
+                            });
+                            self.ident(&name, base.span())
+                        }
                     }
                     (None, _) => {
                         self.not_implemented("this base class expression", base.span());
@@ -1490,4 +1495,14 @@ fn getter_type(g: &MethodDecl, fields: &[FieldDecl]) -> Option<TypeExpr> {
         name: name.into(),
         span: property.span,
     }))
+}
+
+/// Whether base class `e` is a class made where it is extended: what a
+/// function returns, or a class expression.
+fn is_class_made_here(e: &o::Expression<'_>) -> bool {
+    match e {
+        o::Expression::ParenthesizedExpression(p) => is_class_made_here(&p.expression),
+        o::Expression::CallExpression(_) | o::Expression::ClassExpression(_) => true,
+        _ => false,
+    }
 }

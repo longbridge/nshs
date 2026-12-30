@@ -96,6 +96,7 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/types/spread_object.ts", CHECKS),
     ("run/types/string_literal_array_covariance.ts", CHECKS),
     ("run/types/this_types_and_ambient.ts", HOST),
+    ("run/types/tuple_writes.ts", CHECKS),
 ];
 
 /// What the test harness gives programs: `print`, and in `tests/run` a

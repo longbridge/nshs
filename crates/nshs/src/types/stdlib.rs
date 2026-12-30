@@ -384,9 +384,11 @@ impl Checker<'_> {
         } else if let Some(arr) = ty.tuple_array() {
             // (A tuple stored as an array.)
             let elem = arr.elem().expect("array type");
+            let elems = ty.tuple_fields().unwrap_or_default();
             hir::TypeDesc::Array {
                 elem: self.type_desc(elem),
                 elem_ty: elem,
+                tuple: elems.into_iter().map(|e| self.type_desc(e)).collect(),
             }
         } else if ty.is_nullable() {
             let inner = ty.non_null();
@@ -434,6 +436,7 @@ impl Checker<'_> {
                 hir::TyKind::Array(elem) | hir::TyKind::ReadonlyArray(elem) => hir::TypeDesc::Array {
                     elem: self.type_desc(elem),
                     elem_ty: elem,
+                    tuple: Vec::new(),
                 },
                 hir::TyKind::Dict(value) => hir::TypeDesc::Dict {
                     value: self.type_desc(value),
@@ -478,6 +481,16 @@ impl Checker<'_> {
                                 }
                             }
                         }
+                    }
+                }
+                hir::TyKind::Class(_) if self.literals_of_type(ty).is_some() => {
+                    let (class, fields) = self.literals_of_type(ty).expect("checked above");
+                    hir::TypeDesc::Object {
+                        others: None,
+                        class,
+                        fields: (fields.into_iter())
+                            .map(|(name, ty)| (name, self.type_desc(ty)))
+                            .collect(),
                     }
                 }
                 _ => other(

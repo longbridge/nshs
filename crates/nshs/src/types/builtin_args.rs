@@ -6,9 +6,14 @@
 
 use crate::{
     diagnostics::Span,
-    hir::{self as hir, Ty},
+    hir::{self as hir, ExprKind, Ty, TypeTest},
     syntax::ast,
-    types::{hir_build::seq, prelude::PreludeFn, Checker, FnCtx},
+    types::{
+        class::MethodInfo,
+        hir_build::{mk, seq},
+        prelude::PreludeFn,
+        Binding, Checker, FnCtx,
+    },
 };
 
 /// Whether `ty`, as declared, takes a primitive value: not one of a type
@@ -170,6 +175,75 @@ impl Checker<'_> {
         let value = self.check_expr(ctx, &choice, None);
         let ty = value.ty;
         Ok(seq(stmts, value, ty, span))
+    }
+
+    /// What a function that calls method `m` with its own argument `key`,
+    /// of more types than `m` takes, does first where `m` looks for a key of
+    /// a `Map` or `Set`: returns what there is for one that is not there.
+    pub(crate) fn without_key(
+        &mut self,
+        m: &MethodInfo,
+        key: &hir::Expr,
+        ret: Ty,
+    ) -> Option<hir::Stmt> {
+        let missing = match m.name.as_str() {
+            "get" => hir::Const::Undefined,
+            "has" | "delete" => hir::Const::Bool(false),
+            _ => return None,
+        };
+        let owner = &self.classes[m.owner];
+        let template = owner.template?;
+        let collections = ["Map", "Set", "WeakMap", "WeakSet"].into_iter();
+        let mut collections = collections.filter_map(|name| self.prelude_get(name));
+        if !collections.any(|b| matches!(b, Binding::Class(c) if c == template)) {
+            return None;
+        }
+        let of = owner.type_args.first()?.1;
+        if of.is_dynamic() || !(key.ty.is_dynamic() || key.ty.is_union()) {
+            return None;
+        }
+        let members = of.members();
+        if key.ty.members().iter().all(|t| members.contains(t)) {
+            return None;
+        }
+        let span = key.span;
+        let tests: Vec<TypeTest> = (members.into_iter())
+            .map(|t| match t.widened() {
+                Ty::Str => TypeTest::Str,
+                Ty::Bool => TypeTest::Prim(Ty::Bool),
+                Ty::Null => TypeTest::Null,
+                Ty::Undefined => TypeTest::Undefined,
+                t if t.is_numeric() => TypeTest::Number,
+                t if t.elem().is_some() => TypeTest::Array,
+                t if t.signature().is_some() => TypeTest::Function,
+                t => match self.class_index(t) {
+                    Some(c) => TypeTest::Class(hir::ClassId(c as u32)),
+                    None => TypeTest::Object,
+                },
+            })
+            .collect();
+        let tests = tests.into_iter().map(|test| {
+            let expr = Box::new(key.clone());
+            mk(ExprKind::TypeTest { expr, test }, Ty::Bool, span)
+        });
+        let cond = tests.reduce(|lhs, rhs| {
+            let kind = ExprKind::Logical {
+                and: false,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+            mk(kind, Ty::Bool, span)
+        })?;
+        let ty = match missing {
+            hir::Const::Undefined => Ty::Undefined,
+            _ => Ty::Bool,
+        };
+        let missing = self.coerce(mk(ExprKind::Const(missing), ty, span), ret);
+        Some(hir::Stmt::If {
+            cond,
+            then: Vec::new(),
+            else_: vec![hir::Stmt::Return(Some(missing))],
+        })
     }
 
     /// The `any[]` spread as the last arguments, `tail`, of a function that

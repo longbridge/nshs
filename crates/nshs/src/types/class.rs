@@ -2123,11 +2123,15 @@ impl Checker<'_> {
 
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
         let prelude = self.prelude_class_kinds();
+        let shapes = self.shape_classes.iter();
+        let tuples = shapes.filter(|(shape, _)| shape.tuple_fields().is_some());
+        let tuples: HashMap<usize, Ty> = tuples.map(|(&shape, &c)| (c, shape)).collect();
         self.classes
             .iter()
             .enumerate()
             .map(|(i, c)| hir::Class {
                 kind: self.class_kind(i, &prelude),
+                tuple: tuples.get(&i).copied(),
                 name: c.name.clone(),
                 ty: c.ty,
                 parent: c.parent.map(|p| hir::ClassId(p as u32)),

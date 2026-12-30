@@ -6,7 +6,9 @@
 
 mod ty;
 
-pub use ty::{ClassUid, Lit, Ty, TyKind, TypeTable};
+pub use ty::{
+    tuples_as_arrays, with_tuples_as_arrays, ClassUid, Lit, ObjectKind, Ty, TyKind, TypeTable,
+};
 
 use crate::diagnostics::Span;
 
@@ -117,7 +119,12 @@ pub enum TypeDesc {
         undefined: bool,
     },
     /// An array with elements of type `elem_ty`.
-    Array { elem: u32, elem_ty: Ty },
+    /// (`tuple`: those of its elements by index, of a tuple stored as one.)
+    Array {
+        elem: u32,
+        elem_ty: Ty,
+        tuple: Vec<u32>,
+    },
     /// `Record<string, T>`: a dictionary with values of type `value_ty`.
     Dict { value: u32, value_ty: Ty },
     /// A union of non-nullish members (a union value: primitives boxed);
@@ -154,23 +161,11 @@ pub struct Class {
     /// itself or the nearest one it extends).
     pub error: Option<String>,
     pub kind: ClassKind,
+    /// The tuple type whose tuples are its objects.
+    pub tuple: Option<Ty>,
     /// What it is, in a program that others can go on from (else 0): that
     /// of the same class in each.
     pub key: u64,
-}
-
-impl Class {
-    /// The tuple type whose objects are of this class.
-    pub fn tuple_type(&self) -> Option<Ty> {
-        let elem = |i: usize| {
-            let name = i.to_string();
-            self.fields.iter().find(|f| f.name == name).map(|f| f.ty)
-        };
-        let elems: Option<Vec<Ty>> = (0..self.fields.len()).map(elem).collect();
-        elems
-            .filter(|_| self.kind == ClassKind::Tuple)
-            .map(Ty::tuple)
-    }
 }
 
 /// What the runtime treats instances of a class as (for `typeof`,

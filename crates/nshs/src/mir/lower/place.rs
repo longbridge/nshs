@@ -1,7 +1,7 @@
 //! Places read and written.
 
 use super::{
-    layout::{elem_kind, mty, needs_store_check},
+    layout::{elem_kind, mty, needs_store_check, prim_kind},
     FnBuilder,
 };
 use crate::{
@@ -56,6 +56,12 @@ pub(super) enum PlaceRef {
         /// Whether the array may be stored in another way (see
         /// [`FnBuilder::view`]).
         view: bool,
+        /// The primitive type the element is of, where the array holds
+        /// values of any kind (a tuple stored as one).
+        boxed: Option<PrimKind>,
+        /// Whether the array may be shorter, the element then `undefined`
+        /// (see [`Ty::optional_tuple`]).
+        optional: bool,
     },
 }
 
@@ -141,6 +147,8 @@ impl<'a> FnBuilder<'a> {
                     check,
                     site: self.tables.array_type_of(array.ty),
                     view: self.is_view(array.ty),
+                    boxed: None,
+                    optional: false,
                 }
             }
             Place::Field {
@@ -183,15 +191,25 @@ impl<'a> FnBuilder<'a> {
                     );
                     let check =
                         needs_store_check(self.index, ty).then(|| self.tables.array_type_of(it.ty));
+                    let elem = arr.elem().expect("array type");
+                    let boxed = elem.is_reference() && !ty.is_reference();
+                    let array_tuple = matches!(
+                        it.ty.kind_ref(),
+                        hir::TyKind::Object(_, kind) if kind.is_array_tuple()
+                    );
+                    let required = it.ty.tuple_required().unwrap_or_default();
                     return PlaceRef::Elem {
                         array: object,
                         index,
                         key,
-                        elem: elem_kind(arr.elem().expect("array type")),
+                        boxed: boxed.then(|| prim_kind(ty)),
+                        elem: elem_kind(elem),
                         ty: m,
                         check,
                         site: self.tables.array_type_of(it.ty),
-                        view: false,
+                        // (`[number, number]` as `[number, unknown]`.)
+                        view: array_tuple && self.is_view(arr),
+                        optional: i as usize >= required,
                     };
                 }
                 let name = self.prog.ifaces[iface.0 as usize].fields[*member as usize]
@@ -220,6 +238,23 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// The classes of the object literals of class type `class`, and of the
+    /// types of its subclasses.
+    pub(super) fn literals_of(&self, class: hir::ClassId) -> Vec<hir::ClassId> {
+        let classes = &self.prog.classes;
+        let of = |mut c: hir::ClassId| loop {
+            match classes[c.0 as usize].parent {
+                Some(p) if p == class => return true,
+                Some(p) => c = p,
+                None => return false,
+            }
+        };
+        (self.tables.literal_classes.iter())
+            .copied()
+            .filter(|&c| of(c))
+            .collect()
+    }
+
     /// Before a write to `p`: an optional property of an object
     /// literal, which it may not have yet, is one of its own from then on.
     pub(super) fn note_written(&mut self, p: &PlaceRef) {
@@ -229,8 +264,9 @@ impl<'a> FnBuilder<'a> {
                 field: (class, field),
                 ..
             } => {
+                let literals = !self.literals_of(hir::ClassId(class)).is_empty();
                 let class = &self.prog.classes[class as usize];
-                if class.kind != hir::ClassKind::ObjectLiteral {
+                if class.kind != hir::ClassKind::ObjectLiteral && !literals {
                     return;
                 }
                 (object, &class.fields[field as usize])
@@ -284,9 +320,12 @@ impl<'a> FnBuilder<'a> {
                 elem,
                 ty,
                 view,
+                boxed,
+                optional,
                 ..
             } => {
-                let dst = self.new_var(ty);
+                let dst = self.new_var(if boxed.is_some() { MTy::Ref } else { ty });
+                let join = optional.then(|| self.missing_element(dst, array, index));
                 let get = Inst::ArrayGet {
                     dst,
                     array,
@@ -297,7 +336,17 @@ impl<'a> FnBuilder<'a> {
                 self.view(view, array, Some(index), get, |this, fns| {
                     this.call(Some(dst), FuncId(fns.get.0), vec![array, index]);
                 });
-                dst
+                if let Some(join) = join {
+                    self.jump(join);
+                    self.switch_to(join);
+                }
+                if boxed.is_none() {
+                    return dst;
+                }
+                let value = self.new_var(ty);
+                let src = dst;
+                self.emit(Inst::UnboxPrim { dst: value, src });
+                value
             }
             PlaceRef::Field {
                 object,
@@ -352,6 +401,13 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// The primitive value `src` as one of any type.
+    pub(super) fn box_prim(&mut self, kind: PrimKind, src: Var) -> Var {
+        let dst = self.new_var(MTy::Ref);
+        self.emit(Inst::BoxPrim { dst, kind, src });
+        dst
+    }
+
     /// Assigns `v` to the local variable `dst`. A `never` local holds an
     /// `any` value (`hir::ExprKind::Impossible`), `undefined` for what has
     /// none.
@@ -384,8 +440,13 @@ impl<'a> FnBuilder<'a> {
                 check,
                 site,
                 view,
+                boxed,
                 ..
             } => {
+                let v = match boxed {
+                    Some(kind) => self.box_prim(kind, v),
+                    None => v,
+                };
                 let set = Inst::ArraySet {
                     array,
                     index,
@@ -493,6 +554,35 @@ impl<'a> FnBuilder<'a> {
         self.switch_to(join);
     }
 
+    /// Makes `dst` `undefined` when `array` has no element `index`, going on
+    /// at the block returned, and goes on here when it has.
+    fn missing_element(&mut self, dst: Var, array: Var, index: Var) -> BlockId {
+        let (there, missing, join) = (self.new_block(), self.new_block(), self.new_block());
+        let len = self.new_var(MTy::I32);
+        self.emit(Inst::ArrayLen { dst: len, array });
+        let cond = self.new_var(MTy::Bool);
+        self.emit(Inst::Compare {
+            dst: cond,
+            op: CmpOp::Lt,
+            ty: MTy::I32,
+            lhs: index,
+            rhs: len,
+        });
+        self.terminate(Terminator::Branch {
+            cond,
+            then: there,
+            else_: missing,
+        });
+        self.switch_to(missing);
+        self.emit(Inst::Const {
+            dst,
+            value: Const::Undefined,
+        });
+        self.jump(join);
+        self.switch_to(there);
+        join
+    }
+
     /// Whether arrays of type `array` may hold their elements in another way
     /// (see [`hir::ViewFns`]).
     pub(super) fn is_view(&self, array: Ty) -> bool {
@@ -578,8 +668,6 @@ impl<'a> FnBuilder<'a> {
     /// The array type of the tuples of class `class` when they are stored
     /// as arrays (see [`Ty::tuple_array`]).
     pub(super) fn tuple_class_array(&self, class: u32) -> Option<Ty> {
-        self.prog.classes[class as usize]
-            .tuple_type()?
-            .tuple_array()
+        self.prog.classes[class as usize].tuple?.tuple_array()
     }
 }

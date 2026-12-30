@@ -6,6 +6,7 @@
 //! Values stay plain object references; member access goes through the
 //! itable of the object's class for that interface.
 
+pub(crate) mod class_literal;
 pub(crate) mod conform;
 pub(crate) mod generic;
 pub(crate) mod itable;

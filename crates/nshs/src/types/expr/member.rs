@@ -249,6 +249,13 @@ impl Checker<'_> {
                     return self.field_read(ctx, obj, class, property, span);
                 }
                 if property.name == "length" {
+                    // (One stored as an array may be used as one of any
+                    // length: `const xs: number[] = pair; xs.push(3)`.)
+                    if let Some(array) = obj.ty.tuple_array() {
+                        let mut obj = obj;
+                        obj.ty = array;
+                        return mk(ExprKind::ArrayLen(Box::new(obj)), Ty::I32, span);
+                    }
                     if let Some(elems) = crate::types::typeops::tuple_elems(obj.ty) {
                         let n = mk(
                             ExprKind::Const(hir::Const::I32(elems.len() as i32)),
@@ -823,6 +830,10 @@ impl Checker<'_> {
             let missing_ok = std::mem::take(&mut self.dict_missing_ok);
             let key = self.check_dict_key(ctx, index);
             return self.index_read(obj, key, value, missing_ok, span);
+        }
+        let mut obj = obj;
+        if let Some(array) = obj.ty.tuple_array() {
+            obj.ty = array;
         }
         // `t[i]` on a tuple with an index known only at run time: the
         // element at `i` (a union of the element types), a `RangeError`

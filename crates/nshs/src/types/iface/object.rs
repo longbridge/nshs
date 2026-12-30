@@ -322,6 +322,11 @@ impl Checker<'_> {
     ) -> hir::Expr {
         // (`{}` takes any properties, as in TypeScript.)
         let expected = expected.filter(|t| t.non_null() != Ty::object(Vec::new()));
+        if let Some(t) = expected.filter(|t| !t.is_structural()) {
+            if let Some(object) = self.literal_of_class(ctx, props, t, span) {
+                return object;
+            }
+        }
         // The functions of a function with properties made from an
         // expando refer to it by a hidden name (see
         // `crate::syntax::expando`), bound as `this` is below.
@@ -446,7 +451,7 @@ impl Checker<'_> {
             Some(members)
         };
         let members = of(self, guess)?;
-        let (idx, ty) = self.literal_interface(members);
+        let (idx, ty) = self.literal_interface("{ ... }", members);
         for _ in 0..3 {
             let mut found = Ty::Error;
             self.probe(ctx, Some(span), |this, ctx| {
@@ -463,11 +468,11 @@ impl Checker<'_> {
     }
 
     /// An interface with these members, not declared.
-    fn literal_interface(&mut self, members: Members) -> (usize, Ty) {
+    pub(super) fn literal_interface(&mut self, name: &str, members: Members) -> (usize, Ty) {
         let idx = self.ifaces.len();
-        let ty = Ty::new_interface("{ ... }");
+        let ty = Ty::new_interface(name);
         self.ifaces.push(IfaceInfo {
-            name: "{ ... }".into(),
+            name: name.into(),
             ty,
             sigs: Vec::new(),
             extends: Vec::new(),

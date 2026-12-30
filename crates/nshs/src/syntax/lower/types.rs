@@ -151,6 +151,7 @@ impl Lowerer {
                         // property of type `(x?: T, ...r: U[]) => R`
                         // (optional parameters as in function types).
                         let rest = params.last().is_some_and(|p| p.rest);
+                        let required = crate::syntax::ast::required_params(&params);
                         let mut types = Vec::new();
                         for p in params {
                             let Some(t) = p.ty else {
@@ -177,6 +178,7 @@ impl Lowerer {
                             name,
                             ty: TypeExpr::Func {
                                 params: types,
+                                required,
                                 rest,
                                 ret: Box::new(ret),
                                 span: self.span(m.span),
@@ -848,6 +850,7 @@ impl Lowerer {
         if untyped.is_none() && !type_params.is_empty() {
             return Some(self.generic_function(type_params, params, ret, span));
         }
+        let required = crate::syntax::ast::required_params(&params);
         let mut tys = Vec::new();
         for p in params {
             match p.ty {
@@ -878,6 +881,7 @@ impl Lowerer {
         }
         Some(TypeExpr::Func {
             params: tys,
+            required,
             rest,
             ret: Box::new(ret),
             span: self.span(span),

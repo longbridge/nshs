@@ -821,6 +821,13 @@ impl Checker<'_> {
         if self.structural_mismatch(from, target) == Some(None) {
             return true;
         }
+        // (One of the two is an array.)
+        if from.tuple_fields().is_some()
+            && target.tuple_fields().is_some()
+            && from.tuple_array().is_some() != target.tuple_array().is_some()
+        {
+            return false;
+        }
         // (Recursive types, `content?: J[]` for `content?: DocNode[]`: fits
         // when the rest does.)
         if self.open_fit_assumed.contains(&(from, target)) {

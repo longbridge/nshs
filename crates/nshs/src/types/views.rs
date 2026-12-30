@@ -23,7 +23,7 @@ use crate::{
         hirwalk::{children, seq_stmts, stmt_parts, visit_stmt, visit_stmt_mut},
         prelude::PreludeClass,
         synth::{Params, SynthFunc},
-        Checker,
+        ArrayTuples, Checker,
     },
 };
 
@@ -82,6 +82,14 @@ pub(crate) struct Views {
     uses: Vec<(usize, Access)>,
     looked: HashSet<FuncId>,
     exact: HashMap<FuncId, Exact>,
+    /// The interfaces the objects of generic classes' instances are used
+    /// as.
+    pub(crate) as_ifaces: HashSet<(usize, Ty)>,
+    /// By those that are views too: the entries of the interface's methods
+    /// for the objects of instances that do not implement it themselves
+    /// (a `Set<number>` used as a `Set<unknown>`, as a
+    /// `ReadonlySet<unknown>`).
+    iface_entries: HashMap<(usize, Ty), Vec<(String, FuncId)>>,
     /// How many functions, classes and views were looked at.
     seen: (usize, usize, usize),
 }
@@ -353,6 +361,37 @@ impl Checker<'_> {
         Ok(x)
     }
 
+    /// The type a `Map` or `Set` of type `from` is seen as first where
+    /// `to` is a `ReadonlyMap` or `ReadonlySet` of other type arguments:
+    /// the `Map` or `Set` of those (reading only gives what is there).
+    pub(crate) fn read_only_view(&mut self, from: Ty, to: Ty, span: Span) -> Option<Ty> {
+        self.class_index(from.non_null())?;
+        for m in to.members() {
+            let Some(iface) = self.iface_index(m) else {
+                continue;
+            };
+            let Some(template) = self.ifaces[iface].template else {
+                continue;
+            };
+            for (read, class) in [("ReadonlyMap", "Map"), ("ReadonlySet", "Set")] {
+                let (Some(super::Binding::Interface(i)), Some(super::Binding::Class(c))) =
+                    (self.prelude_get(read), self.prelude_get(class))
+                else {
+                    continue;
+                };
+                if i != template {
+                    continue;
+                }
+                let args = self.ifaces[iface].type_args.iter().map(|a| a.1).collect();
+                let seen = self.instantiate_class(c, args, span)?;
+                let ty = self.classes[seen].ty;
+                let (a, b) = self.view_classes(from.non_null(), ty)?;
+                return (self.view_fits(a, b)).then(|| Ty::union([ty, from.nullish_part()]));
+            }
+        }
+        None
+    }
+
     /// Notes that a value not known to be an instance of a class is checked
     /// to be a `to` (in a program: the prelude knows its objects).
     pub(crate) fn note_checked_instance(&mut self, to: Ty, span: Span) {
@@ -431,10 +470,12 @@ impl Checker<'_> {
         if !self.views.open.is_empty() || !self.views.open_from.is_empty() {
             self.use_open_views();
         }
-        let now = (self.funcs.len(), self.classes.len(), self.views.used.len());
-        if now.2 == 0 || now == self.views.seen {
+        let now = |c: &Self| (c.funcs.len(), c.classes.len(), c.views.used.len());
+        if self.views.used.is_empty() || now(self) == self.views.seen {
             return false;
         }
+        self.build_iface_entries();
+        let now = now(self);
         self.views.seen = now;
         // (The uses of generic classes' objects in the functions checked
         // since the last time: which are views may only be known later.)
@@ -473,6 +514,58 @@ impl Checker<'_> {
             self.build_dispatcher(class, access);
         }
         true
+    }
+
+    /// Makes the entries of interfaces for the objects of views (see
+    /// [`Views::iface_entries`]).
+    fn build_iface_entries(&mut self) {
+        let mut wanted: Vec<(usize, Ty)> = (self.views.as_ifaces.iter().copied())
+            .filter(|k| self.views.has(k.0) && !self.views.iface_entries.contains_key(k))
+            .collect();
+        wanted.sort_by_cached_key(|k| (k.0, k.1.to_string()));
+        for (class, iface) in wanted {
+            let Some(members) = self.members_of(iface) else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            for (i, (name, ..)) in members.methods.iter().enumerate() {
+                if let Some(m) = self.classes[class].method(name).cloned() {
+                    let entry = self.viewed_method(class, &m, &members.signature(i));
+                    entries.extend(entry.map(|f| (name.clone(), f)));
+                }
+            }
+            self.views.iface_entries.insert((class, iface), entries);
+        }
+    }
+
+    /// The classes besides `classes`, which implement interface `iface`,
+    /// whose objects are used as those of one of them, and the entries for
+    /// its methods.
+    pub(crate) fn viewed_implementors(
+        &self,
+        iface: Ty,
+        classes: &[usize],
+    ) -> Vec<(usize, Vec<(String, FuncId)>)> {
+        let mut out: Vec<(usize, Vec<(String, FuncId)>)> = Vec::new();
+        if self.views.iface_entries.is_empty() {
+            return out;
+        }
+        for &to in classes {
+            let Some(entries) = self.views.iface_entries.get(&(to, iface)) else {
+                continue;
+            };
+            let viewed = self.views.seen_as(to);
+            // (And those that extend them.)
+            let from =
+                (0..self.classes.len()).filter(|&c| viewed.iter().any(|&v| self.is_subclass(c, v)));
+            for class in from {
+                let known = classes.contains(&class) || out.iter().any(|o| o.0 == class);
+                if !known && !self.classes[class].is_abstract {
+                    out.push((class, entries.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Finds what is [`Exact`] in the functions not `looked` at. A closure
@@ -851,9 +944,14 @@ impl Checker<'_> {
         ret: Ty,
     ) -> Option<Vec<hir::Stmt>> {
         let span = Span::default();
+        let mut without = None;
         let access = match access {
             Access::Call(slot) if own != class => {
                 let method = self.slot_method(class, slot)?;
+                let known = self.classes[own].method(method.name()).cloned();
+                if let Some(m) = known.filter(|_| params.count() > 1) {
+                    without = self.without_key(&m, &params.arg(1), ret);
+                }
                 Access::Call(self.method_slot(own, method)?)
             }
             Access::Compound(field, op, value) if own != class => {
@@ -902,16 +1000,20 @@ impl Checker<'_> {
             Access::Is(_) | Access::Cast(..) => return None,
         };
         let done = mk(kind, given, span);
-        self.return_converted(done.clone(), ret).or_else(|| {
+        let body = self.return_converted(done.clone(), ret).or_else(|| {
             // (Another object used so, `finally` of a `Promise<A | B>` that
             // is a `Promise<A>`: as this one is.)
             let done = match self.cast_view(done, ret) {
                 Ok(viewed) => return Some(vec![hir::Stmt::Return(Some(viewed))]),
                 Err(done) => done,
             };
+            if self.has_object_tuples(done.ty, 2) || self.has_object_tuples(ret, 2) {
+                self.array_tuples = ArrayTuples::Viewed;
+            }
             let any = self.coerce(done, Ty::Any);
             self.return_converted(any, ret)
-        })
+        })?;
+        Some(without.into_iter().chain(body).collect())
     }
 
     /// `arg`, as a `ty`: converted, or checked at run time.

@@ -34,7 +34,10 @@ pub(super) fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
     let sized: Vec<Ty> = tuples
         .iter()
         .copied()
-        .filter(|&m| crate::types::typeops::tuple_elems(m).is_some_and(|es| es.len() == n))
+        .filter(|&m| {
+            crate::types::typeops::tuple_elems(m)
+                .is_some_and(|es| (m.tuple_required().unwrap_or(es.len())..=es.len()).contains(&n))
+        })
         .collect();
     if sized.is_empty() && tuples.len() == 1 {
         tuples
@@ -206,7 +209,11 @@ impl Checker<'_> {
         }
         // (The optional elements it leaves out.)
         let mut omitted = Vec::new();
+        let required = target.and_then(Ty::tuple_required);
         for (i, &elem) in elems.iter().flatten().enumerate().skip(items.len()) {
+            if required.is_some_and(|n| i >= n && n < elems.iter().flatten().count()) {
+                break;
+            }
             if !elem.is_nullable() {
                 let t = target.expect("a tuple type");
                 let message = format!("property `{i}` is missing in an object of type `{t}`");
@@ -758,10 +765,14 @@ impl Checker<'_> {
         })
     }
 
-    /// A tuple read as an array (to iterate or spread it): a new array of
-    /// its elements, of their common type. Other values are returned as
-    /// they are.
-    pub(crate) fn tuple_as_array(&mut self, ctx: &mut FnCtx, value: hir::Expr) -> hir::Expr {
+    /// A tuple read as an array (to iterate or spread it): itself when it is
+    /// stored as one, otherwise a new array of its elements, of their common
+    /// type. Other values are returned as they are.
+    pub(crate) fn tuple_as_array(&mut self, ctx: &mut FnCtx, mut value: hir::Expr) -> hir::Expr {
+        if let Some(elem) = value.ty.tuple_array().and_then(Ty::elem) {
+            value.ty = Ty::readonly_array(elem);
+            return value;
+        }
         let (Some(elems), Some(elem)) = (
             crate::types::typeops::tuple_elems(value.ty),
             crate::types::typeops::tuple_union(value.ty),

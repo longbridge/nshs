@@ -88,6 +88,16 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
             }
             s
         }
+        CastTarget::ArrayTuple { elems, .. } => {
+            let name = |t: &Option<CastTarget>| match t {
+                Some(t) => target_name(prog, t),
+                None => "any".into(),
+            };
+            format!(
+                "[{}]",
+                elems.iter().map(name).collect::<Vec<_>>().join(", ")
+            )
+        }
         CastTarget::Array(None) => "any[]".into(),
         CastTarget::Dict(None) => "Record<string, any>".into(),
         CastTarget::Dict(Some(v)) => format!("Record<string, {}>", target_name(prog, v)),
@@ -263,6 +273,7 @@ unsafe fn cast<'p>(
             | CastTarget::Class(_)
             | CastTarget::Tuple { .. }
             | CastTarget::Array(_)
+            | CastTarget::ArrayTuple { .. }
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
             | CastTarget::Object => {
@@ -431,6 +442,25 @@ unsafe fn cast<'p>(
             let arr = if either { v } else { heap.alloc_array(to, 0) };
             // SAFETY: a live array; the elements are of its new layout.
             unsafe { heap.set_elements(arr, to, &items) };
+            Ok(arr)
+        }
+        CastTarget::ArrayTuple { array, elems } => {
+            // SAFETY: as above.
+            let arr = unsafe { cast(heap, prog, first_class, v, array, lenient) }?;
+            // SAFETY: a live array.
+            let (tag, len) = unsafe { (array_prim(arr), array_len(arr)) };
+            // (All of one primitive type: so are its elements.)
+            for (i, t) in elems.iter().enumerate().take(len as usize) {
+                let Some(t) = t.as_ref().filter(|_| tag == PRIM_REF) else {
+                    continue;
+                };
+                // SAFETY: `i` is in bounds; its elements are 0 or live
+                // objects.
+                unsafe {
+                    let x = array_get(arr, i as i64).unwrap_or(0);
+                    cast(heap, prog, first_class, x, t, lenient).map_err(|_| fail())?;
+                }
+            }
             Ok(arr)
         }
         // Any object is used as a dictionary as it is: what is no dictionary
@@ -634,6 +664,12 @@ pub(crate) unsafe fn dyn_get(
             let n = unsafe { array_len(obj) };
             Ok(number(heap, n as f64))
         }
+        // (`{ 1: string }`, which a `[string, string]` is.)
+        ValueKind::Array if crate::runtime::array_index(name).is_some() => {
+            let i = crate::runtime::array_index(name).expect("checked above");
+            // SAFETY: a live array.
+            unsafe { dyn_element(heap, obj, i) }.expect("of an array")
+        }
         ValueKind::Object(t) if prog.class_of_type(t, first_class).is_some() => {
             let class = prog.class_of_type(t, first_class).expect("a class");
             if let Some(short) = class_value_name(class).filter(|_| name == "name") {
@@ -814,6 +850,10 @@ pub(crate) unsafe fn dyn_set(
             let number = CastTarget::Prim(PrimKind::F64);
             let len = checked_cast(heap, prog, first_class, value, &number)?;
             heap.set_length(obj, f64::from_bits(len))?;
+            return Ok(SetOutcome::Done);
+        }
+        if let Some(i) = crate::runtime::array_index(name).filter(|_| kind == ValueKind::Array) {
+            dyn_set_element(heap, prog, first_class, obj, i, value)?;
             return Ok(SetOutcome::Done);
         }
         let area = if heap.is_dyn(obj) {

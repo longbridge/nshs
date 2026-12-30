@@ -11,7 +11,7 @@ use crate::{
         hir_build::{error_expr, mk, seq},
         narrow::NKey,
         overriding::MethodRef,
-        Binding, Checker, FnCtx,
+        ArrayTuples, Binding, Checker, FnCtx,
     },
 };
 
@@ -156,7 +156,7 @@ impl Checker<'_> {
         let spread = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Spread(_));
         if args.iter().any(spread) {
             let mut stmts = Vec::new();
-            let args = self.unpacked_args(ctx, args, &mut stmts);
+            let args = self.unpacked_args(ctx, args, false, &mut stmts);
             let new = self.new_object(ctx, class, type_args, &args, expected, span);
             let new = self.stage_captures(ctx, new);
             let ty = new.ty;
@@ -328,7 +328,7 @@ impl Checker<'_> {
     /// An array method on a tuple (a fixed-length struct): the methods
     /// that do not modify the receiver run on an array of its elements
     /// (`[#t[0], .., #t[n-1]].m(args)`, the same result as in JS); those
-    /// that modify it are errors.
+    /// that modify it are for one stored as an array.
     #[allow(clippy::too_many_arguments)]
     fn tuple_method(
         &mut self,
@@ -340,27 +340,26 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let name = method.name.as_str();
-        if is_array_mutator(name) {
-            let ty = obj.ty;
-            self.diags.push(
-                Diagnostic::error(
-                    codes::TYPE_MISMATCH,
-                    format!(
-                        "`{name}` would change tuple `{ty}`, which has a fixed length and layout"
-                    ),
-                )
-                .with_span(method.span)
-                .with_help(format!("copy it into an array first: `[...t].{name}(...)`")),
-            );
-            return self.failed_call(ctx, args, span);
-        }
+        let mutates = is_array_mutator(&method.name);
         // A tuple stored as an array: read as an array of the union of its
-        // elements (literal types kept: `(["a", "b"] as const).map(...)`).
+        // elements (literal types kept: `(["a", "b"] as const).map(...)`),
+        // and changed as one (the values written are checked at run time).
         if let Some(arr) = obj.ty.tuple_array() {
             let mut obj = obj;
-            obj.ty = Ty::readonly_array(arr.elem().expect("array type"));
+            obj.ty = match mutates {
+                true => arr,
+                false => Ty::readonly_array(arr.elem().expect("array type")),
+            };
             return self.method_call_on(ctx, obj, method, type_args, args, span);
+        }
+        if mutates {
+            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
+            let (name, ty) = (&method.name, obj.ty);
+            let message = format!("`{name}` changes `{ty}`, which is not stored as an array");
+            let error = Diagnostic::error(codes::TYPE_MISMATCH, message).with_span(method.span);
+            let help = format!("copy it into an array first: `[...t].{name}(...)`");
+            self.diags.push(error.with_help(help));
+            return self.failed_call(ctx, args, span);
         }
         let elem_union = Ty::union(obj.ty.tuple_fields().unwrap_or_default());
         let span0 = obj.span;
@@ -763,6 +762,46 @@ impl Checker<'_> {
             Ok(found) => return found,
             Err(obj) => obj,
         };
+        // (`pairs.concat([["a", 1]])`: the literal is an array of what the
+        // array is of.)
+        let joined = (obj.ty.elem()).filter(|t| {
+            method.name == "concat" && t.members().iter().any(|m| m.tuple_fields().is_some())
+        });
+        if let Some(elem) = joined {
+            let array = Ty::array(elem);
+            let typed = args.iter().map(|a| match &a.kind {
+                ast::ExprKind::Array(_) => {
+                    let ty = ast::TypeExpr::Internal(array.to_raw(), a.span);
+                    let as_array = ast::ExprKind::As {
+                        expr: Box::new(a.clone()),
+                        ty,
+                    };
+                    let (e, d) = self.speculate(|c| c.check_expr(ctx, a, Some(array)).ty);
+                    match !d.has_errors() && e == array {
+                        true => ast::Expr {
+                            kind: as_array,
+                            span: a.span,
+                        },
+                        false => a.clone(),
+                    }
+                }
+                _ => a.clone(),
+            });
+            let typed: Vec<ast::Expr> = typed.collect();
+            return self.method_call_typed(ctx, obj, method, type_args, &typed, span);
+        }
+        self.method_call_typed(ctx, obj, method, type_args, args, span)
+    }
+
+    fn method_call_typed(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         let obj = self.as_one_array(obj);
         let obj = self.as_one_promise(obj);
         // (`string | string[]`: the method of the one it is.)
@@ -1374,8 +1413,10 @@ impl Checker<'_> {
                 }
             }
         }
+        let to_console =
+            matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name.starts_with("console."));
         let mut stmts = Vec::new();
-        let new_args = self.unpacked_args(ctx, args, &mut stmts);
+        let new_args = self.unpacked_args(ctx, args, to_console, &mut stmts);
         let value = self.call(ctx, callee, type_args, &new_args, span);
         if value.ty == Ty::Error {
             return value;
@@ -1390,6 +1431,7 @@ impl Checker<'_> {
         &mut self,
         ctx: &mut FnCtx,
         args: &[ast::Expr],
+        to_console: bool,
         stmts: &mut Vec<hir::Stmt>,
     ) -> Vec<ast::Expr> {
         let mut new_args = Vec::new();
@@ -1407,10 +1449,15 @@ impl Checker<'_> {
                 });
                 continue;
             };
-            let v = self.check_expr(ctx, inner, None);
+            let mut v = self.check_expr(ctx, inner, None);
+            // (A tuple whose elements may be missing is printed as an array.)
+            let elems = v.ty.tuple_fields().map(|es| es.len());
+            if to_console && v.ty.tuple_required() < elems {
+                v.ty = v.ty.tuple_array().expect("stored as an array");
+            }
             let ty = v.ty;
             self.temps += 1;
-            let name = format!("#spread{}", self.temps);
+            let name = format!("{}{}", crate::types::defaults::SPREAD_TEMP, self.temps);
             let local = ctx.add_local(&name, ty);
             stmts.push(hir::Stmt::Let { local, init: v });
             ctx.scopes.last_mut().expect("scope").insert(
@@ -1684,6 +1731,9 @@ impl Checker<'_> {
                 }
             }
             if let Some(e) = self.symbol_for_call(ctx, name, args, span) {
+                return e;
+            }
+            if let Some(e) = self.assigned_literal(ctx, name, args, span) {
                 return e;
             }
             if let Some(args) = self.assign_instances(ctx, name, args, span) {

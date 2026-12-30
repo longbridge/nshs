@@ -42,7 +42,7 @@ struct Mixin {
 
 /// Replaces the calls of the mixins of `module` by the classes they give.
 pub(crate) fn expand(module: &mut Module) {
-    members_of_objects(module);
+    classes_of_constants(module);
     if module.generic_ctors {
         class_makers(module);
     }
@@ -219,13 +219,15 @@ fn class_makers(module: &mut Module) {
     module.items.extend(made);
 }
 
-/// `class B extends M.A {}` with `const M = { A: class { ... } }`: that class.
-fn members_of_objects(module: &mut Module) {
-    let dotted = |item: &Item| matches!(item, Item::Class(c) if c.extends.as_ref().is_some_and(|b| b.0.name.contains('.')));
-    if !module.items.iter().any(dotted) {
+/// `class B extends M.A {}` with `const M = { A: class { ... } }`, and `class
+/// B extends A {}` with `const A = class C { ... }`: that class.
+fn classes_of_constants(module: &mut Module) {
+    let extends = |item: &Item| matches!(item, Item::Class(c) if c.extends.is_some());
+    if !module.items.iter().any(extends) {
         return;
     }
     let mut members: HashMap<String, String> = HashMap::new();
+    let mut constants: HashMap<String, String> = HashMap::new();
     let ns: HashMap<usize, &String> = module.stmt_ns.iter().map(|(i, ns)| (*i, ns)).collect();
     for (i, item) in module.items.iter().enumerate() {
         let Item::Stmt(Stmt {
@@ -245,12 +247,16 @@ fn members_of_objects(module: &mut Module) {
         while let ExprKind::As { expr, .. } | ExprKind::ConstAssert(expr) = &init.kind {
             init = expr;
         }
-        let ExprKind::Object(entries) = &init.kind else {
-            continue;
-        };
         let object = match ns.get(&i) {
             Some(ns) => join(ns, &name.name),
             None => name.name.clone(),
+        };
+        if let ExprKind::ClassExpr { qualified, .. } = &init.kind {
+            constants.insert(object, qualified.clone());
+            continue;
+        }
+        let ExprKind::Object(entries) = &init.kind else {
+            continue;
         };
         for (key, value) in entries {
             let class = match &value.kind {
@@ -272,11 +278,13 @@ fn members_of_objects(module: &mut Module) {
             continue;
         };
         let ns = namespace(&name.name);
-        if names.find(ns, &base.name).is_none() {
-            let written = join(ns, &base.name);
-            if let Some(class) = members.get(&written).or_else(|| members.get(&base.name)) {
-                base.name.clone_from(class);
-            }
+        let classes = match names.find(ns, &base.name) {
+            Some(_) => &constants,
+            None => &members,
+        };
+        let written = join(ns, &base.name);
+        if let Some(class) = classes.get(&written).or_else(|| classes.get(&base.name)) {
+            base.name.clone_from(class);
         }
     }
 }

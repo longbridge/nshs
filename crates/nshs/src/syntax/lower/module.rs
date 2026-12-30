@@ -305,6 +305,7 @@ impl Lowerer {
                             let any = || TypeExpr::Named(self.ident("any", f.span));
                             let ty = TypeExpr::Func {
                                 rest: params.last().is_some_and(|p| p.rest),
+                                required: params.len(),
                                 params: (params.iter())
                                     .map(|p| p.ty.clone().unwrap_or_else(any))
                                     .collect(),

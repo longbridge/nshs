@@ -778,6 +778,26 @@ impl<'a> FnBuilder<'a> {
                     object,
                     class: class.0,
                 });
+                // (Not the object literals of the class's type.)
+                for class in self.literals_of(*class) {
+                    let (literal, no) = (self.new_var(MTy::Bool), self.new_block());
+                    self.emit(Inst::InstanceOf {
+                        dst: literal,
+                        object,
+                        class: class.0,
+                    });
+                    let join = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: literal,
+                        then: no,
+                        else_: join,
+                    });
+                    self.switch_to(no);
+                    let value = Const::Bool(false);
+                    self.emit(Inst::Const { dst, value });
+                    self.terminate(Terminator::Jump(join));
+                    self.switch_to(join);
+                }
                 Some(dst)
             }
             ExprKind::Closure { func, captures } => {
@@ -876,6 +896,14 @@ impl<'a> FnBuilder<'a> {
                 let vs = self.operands(&refs);
                 if let Some(arr) = self.tuple_class_array(class.0) {
                     // A tuple stored as an array: its elements in order.
+                    let elem_ty = arr.elem().expect("array type");
+                    let vs = (fields.iter().zip(vs)).map(|((_, e), v)| {
+                        match elem_ty.is_reference() && !e.ty.is_reference() {
+                            true => self.box_prim(prim_kind(e.ty), v),
+                            false => v,
+                        }
+                    });
+                    let vs: Vec<Var> = vs.collect();
                     let c = &self.prog.classes[class.0 as usize];
                     let mut items: Vec<(usize, Var)> = fields
                         .iter()
@@ -887,8 +915,8 @@ impl<'a> FnBuilder<'a> {
                         .collect();
                     items.sort_by_key(|(i, _)| *i);
                     let dst = self.new_var(MTy::Ref);
-                    let elem = elem_kind(arr.elem().expect("array type"));
-                    let shape = c.tuple_type().expect("a tuple's class");
+                    let elem = elem_kind(elem_ty);
+                    let shape = c.tuple.expect("a tuple's class");
                     let ty = self.tables.array_type_of(shape);
                     self.emit(Inst::ArrayNew {
                         dst,

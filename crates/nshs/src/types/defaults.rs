@@ -15,9 +15,13 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk},
+        prelude::PreludeFn,
         Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
     },
 };
+
+/// What the names of the locals that hold spread arguments start with.
+pub(crate) const SPREAD_TEMP: &str = "#spread-";
 
 /// Which arguments a call passes: the first `count` parameters', without the
 /// rest parameter.
@@ -541,6 +545,58 @@ impl Checker<'_> {
 
     /// [`Self::rest_array`] with some arguments already checked.
     pub(crate) fn rest_array_checked(
+        &mut self,
+        ctx: &mut FnCtx,
+        tail: &[ast::Expr],
+        checked: Vec<Option<hir::Expr>>,
+        array_ty: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        let optional = self.optional_spread(ctx, tail);
+        let array = self.rest_array_of(ctx, tail, checked, array_ty, span);
+        match optional {
+            0 => array,
+            n => self.without_missing(array, tail.len() - n),
+        }
+    }
+
+    /// How many of `args`, at their end, are the elements of a spread tuple
+    /// that may be missing (see `unpacked_args`).
+    fn optional_spread(&self, ctx: &FnCtx, args: &[ast::Expr]) -> usize {
+        let Some(ast::ExprKind::Index { object, .. }) = args.last().map(|a| &a.kind) else {
+            return 0;
+        };
+        let ast::ExprKind::Ident(id) = &object.kind else {
+            return 0;
+        };
+        if !id.name.starts_with(SPREAD_TEMP) {
+            return 0;
+        }
+        let Some(Binding::Local { id, .. }) = self.lookup(ctx, &id.name) else {
+            return 0;
+        };
+        let ty = ctx.locals[id.0 as usize].ty;
+        let elems = ty.tuple_fields().map_or(0, |es| es.len());
+        (elems - ty.tuple_required().unwrap_or(elems)).min(args.len())
+    }
+
+    /// `array`, an array or a tuple stored as one, without the `undefined`
+    /// elements at its end from `required` on.
+    pub(crate) fn without_missing(&mut self, mut array: hir::Expr, required: usize) -> hir::Expr {
+        let (ty, span) = (array.ty, array.span);
+        let stored = ty.tuple_array().unwrap_or(ty);
+        let Some(elem) = stored.elem().filter(|e| e.is_reference()) else {
+            return array;
+        };
+        array.ty = Ty::array(elem);
+        let required = ExprKind::Const(hir::Const::F64(required as f64));
+        let args = vec![array, mk(required, Ty::F64, span)];
+        let mut out = self.call_prelude_fn_hir(PreludeFn::WithoutMissing, &[elem], args, span);
+        out.ty = ty;
+        out
+    }
+
+    fn rest_array_of(
         &mut self,
         ctx: &mut FnCtx,
         tail: &[ast::Expr],

@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use super::{
-    casts::{cast_slot, Casts},
-    layout::{elem_kind, ClassIndex},
+    casts::{cast_slot, intern_cast, Casts},
+    layout::{elem_kind, prim_kind, ClassIndex},
 };
 use crate::{
     diagnostics::{
@@ -20,6 +20,8 @@ use crate::{
 pub(super) struct Tables {
     /// Functions of closures whose type has a rest parameter.
     pub(super) rest_funcs: Vec<u32>,
+    /// The classes of object literals of class types: subclasses of these.
+    pub(super) literal_classes: Vec<crate::hir::ClassId>,
     /// Functions of closures, and the closures' types ([`Self::fn_types`]).
     pub(super) closure_types: Vec<(u32, u32)>,
     /// The index of each function type of a closure or a type test.
@@ -68,6 +70,7 @@ impl Tables {
     pub(crate) fn new(classes: Rc<ClassIndex>) -> Self {
         Self {
             rest_funcs: Vec::new(),
+            literal_classes: Vec::new(),
             closure_types: Vec::new(),
             fn_types: HashMap::default(),
             strings: Vec::new(),
@@ -203,10 +206,22 @@ impl Tables {
             // (An array of tuples has the tuple as `t` too: its elements'.)
             let tuple = self.tuple_index.get(&t) == Some(&(i as u32));
             let (elem, index) = match t.tuple_fields().filter(|_| tuple) {
-                Some(elems) => (
-                    Ty::union(elems.iter().copied()),
-                    elems.iter().map(|&e| check(&mut self.casts, e)).collect(),
-                ),
+                Some(elems) => {
+                    let all = Ty::union(elems.iter().copied());
+                    let mut index = Vec::new();
+                    for e in elems {
+                        // (A number or boolean among others is boxed.)
+                        let boxed = all.is_reference() && !e.is_reference();
+                        index.push(if boxed && e != Ty::Never {
+                            let of = CastTarget::Prim(prim_kind(e));
+                            let boxed = CastTarget::Union(vec![of]);
+                            Some(intern_cast(&mut self.casts, boxed))
+                        } else {
+                            check(&mut self.casts, e)
+                        });
+                    }
+                    (all, index)
+                }
                 None => (t, Vec::new()),
             };
             self.array_types[i].check = check(&mut self.casts, elem);

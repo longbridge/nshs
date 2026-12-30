@@ -143,8 +143,8 @@ impl<'k, 'a> Keys<'k, 'a> {
                 }
                 None => Key::new("iface").str(&unnumbered(&t.to_string())),
             },
-            TyKind::Object(fields, tuple) => {
-                let mut key = Key::new("object").num(tuple.into());
+            TyKind::Object(fields, kind) => {
+                let mut key = Key::new("object").num(kind.code());
                 for (name, ty) in fields {
                     key = key.str(&name).num(self.ty(ty));
                 }

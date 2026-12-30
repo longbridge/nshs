@@ -11,7 +11,7 @@ use crate::{
     hir,
     hir::{ExprKind, Ty},
     syntax::ast,
-    types::{class::MethodInfo, prof, signature::Signature, Binding, Checker},
+    types::{class::MethodInfo, prof, signature::Signature, ArrayTuples, Binding, Checker},
 };
 
 /// Whether an interface field of type `t` may be missing from a class
@@ -745,9 +745,18 @@ impl Checker<'_> {
     /// Whether a value of type `from` may be used where `to` (an
     /// interface-like type) is expected; the reason when it may not.
     pub(crate) fn structural_mismatch(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
-        prof("structural_mismatch", || {
+        let mismatch = prof("structural_mismatch", || {
             self.structural_mismatch_(from, to)
-        })
+        });
+        let tuples = from.tuple_fields().is_some() && to.tuple_fields().is_some();
+        if mismatch == Some(None)
+            && tuples
+            && from.tuple_array().is_some() != to.tuple_array().is_some()
+        {
+            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
+            return Some(Some("their elements are stored in different ways".into()));
+        }
+        mismatch
     }
 
     fn structural_mismatch_(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {

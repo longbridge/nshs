@@ -583,6 +583,14 @@ pub struct Param {
     pub span: Span,
 }
 
+/// How many arguments a function of `params` needs: those up to the last
+/// without a default value that is not optional.
+pub fn required_params(params: &[Param]) -> usize {
+    let optional = |p: &Param| p.optional || p.default.is_some() || p.rest;
+    let last = params.iter().rposition(|p| !optional(p));
+    last.map_or(0, |i| i + 1)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     /// A named type: keywords (`number`, `boolean`, ...) are lowered to
@@ -604,11 +612,13 @@ pub enum TypeExpr {
     Union(Vec<TypeExpr>, Span),
     /// `A & B`.
     Intersection(Vec<TypeExpr>, Span),
-    /// `(a: A, b: B) => R` (optional parameters have type `T | undefined`;
-    /// with `rest`, the last parameter is a rest parameter). `<T>(a: T) =>
-    /// R` is an object type with the generic method [`CALL_METHOD`].
+    /// `(a: A, b: B) => R` (optional parameters, those from `required` on,
+    /// have type `T | undefined`; with `rest`, the last parameter is a rest
+    /// parameter). `<T>(a: T) => R` is an object type with the generic
+    /// method [`CALL_METHOD`].
     Func {
         params: Vec<TypeExpr>,
+        required: usize,
         rest: bool,
         ret: Box<TypeExpr>,
         span: Span,

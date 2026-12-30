@@ -2017,6 +2017,11 @@ impl Checker<'_> {
                 );
             }
         }
+        if let Some(array) = e.ty.tuple_array() {
+            let mut e = e;
+            e.ty = Ty::readonly_array(array.elem().expect("array type"));
+            return self.stringify(ctx, e);
+        }
         // A tuple: its elements joined with `,` (`null` / `undefined` as
         // empty strings), as for arrays.
         if let Some(elems) = crate::types::typeops::tuple_elems(e.ty) {
