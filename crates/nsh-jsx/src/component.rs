@@ -1,6 +1,6 @@
 //! Component calls and control flow (`<If>`, `<Each>`).
 
-use tsl_syntax::{ast::*, jsx_text};
+use nshs_syntax::{ast::*, jsx_text};
 
 use super::{
     dynamic::{is_dynamic, is_function, spread_source},

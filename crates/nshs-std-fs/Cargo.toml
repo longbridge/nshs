@@ -1,0 +1,16 @@
+[package]
+name = "nshs-std-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nshs-native.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "macros"] }
+notify = "7"
+
+[dev-dependencies]
+nshs.workspace = true
+nshs-std-os = { path = "../nshs-std-os" }
+nshs-std-path = { path = "../nshs-std-path" }

@@ -1,7 +1,7 @@
 //! The text of generated code: literals, keys, constants.
 
-use tsl_diagnostics::{names::MemberName, Span};
-use tsl_syntax::ast::*;
+use nshs_diagnostics::{names::MemberName, Span};
+use nshs_syntax::ast::*;
 
 /// A string literal.
 pub(super) fn quote(s: &str) -> String {

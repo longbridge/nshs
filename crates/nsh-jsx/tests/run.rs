@@ -4,7 +4,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_jsx::{Global, Mentioned, Moved, NshJsx};
-use ts_lite::{Project, Transforms, Vm};
+use nshs::{Project, Transforms, Vm};
 
 /// Runs `app` (a `.tsx` module) and returns what it logs.
 fn run(app: &str) -> Result<String, String> {

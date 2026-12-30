@@ -1,0 +1,153 @@
+//! Copy propagation.
+//!
+//! Lowering and inlining leave many copies between variables (an argument
+//! copied into a parameter, `s += x` computed into a temporary then copied
+//! back). Native code does not mind (Cranelift sees through them), but the
+//! interpreter spends a dispatch on each. Three steps, repeated while they
+//! change something:
+//!
+//! 1. Within a block and those only it leads to, a read of `d` after `d = s` (a
+//!    copy) reads `s` instead, as long as neither has been written since.
+//! 2. What only sets a variable nothing reads is removed.
+//! 3. `t = op(...); v = t` where `t` is written and read only there becomes `v
+//!    = op(...)`.
+
+use nshs_diagnostics::map::{HashMap, HashSet};
+
+use crate::{
+    cfg::{def_counts, trees, use_counts},
+    effects::Effects,
+    par, Function, Inst, Program, Var,
+};
+
+/// Propagates copies in every function.
+pub fn propagate_copies(prog: &mut Program) {
+    par::map_mut(&mut prog.funcs, |_, f| propagate(f));
+}
+
+/// [`propagate_copies`] in one.
+pub(crate) fn propagate(f: &mut Function) {
+    loop {
+        forward(f);
+        let removed = remove_dead(f);
+        let coalesced = coalesce(f);
+        if !removed && !coalesced {
+            break;
+        }
+    }
+}
+
+/// Step 1.
+fn forward(f: &mut Function) {
+    let mut leads = vec![false; f.blocks.len()];
+    let trees = trees(f);
+    trees
+        .iter()
+        .filter_map(|t| t.1)
+        .for_each(|b| leads[b] = true);
+    let mut after: HashMap<usize, HashMap<Var, Var>> = HashMap::default();
+    let vars = &f.vars;
+    for (b, from) in trees {
+        let block = &mut f.blocks[b];
+        // (Those of the block before are kept only where there are any.)
+        let mut alias = from
+            .and_then(|b| after.get(&b).cloned())
+            .unwrap_or_default();
+        for inst in &mut block.insts {
+            if !alias.is_empty() {
+                inst.uses_mut(|v| {
+                    if let Some(&s) = alias.get(v) {
+                        *v = s;
+                    }
+                });
+            }
+            if let Some(d) = inst.def() {
+                alias.retain(|&k, &mut s| k != d && s != d);
+                if let Inst::Copy { dst, src } = *inst {
+                    if dst != src && vars[dst.0 as usize] == vars[src.0 as usize] {
+                        alias.insert(dst, src);
+                    }
+                }
+            }
+        }
+        if !alias.is_empty() {
+            block.term.uses_mut(|v| {
+                if let Some(&s) = alias.get(v) {
+                    *v = s;
+                }
+            });
+            if leads[b] {
+                after.insert(b, alias);
+            }
+        }
+    }
+}
+
+/// Step 2.
+pub(crate) fn remove_dead(f: &mut Function) -> bool {
+    let uses = use_counts(f);
+    let refs: Vec<bool> = f.vars.iter().map(|t| t.is_ref()).collect();
+    let mut changed = false;
+    for block in &mut f.blocks {
+        changed |= block.retain(|_, inst| match (inst, inst.def()) {
+            (Inst::Copy { dst, src }, _) if dst == src => false,
+            (_, Some(d)) if uses[d.0 as usize] == 0 => {
+                // (What has no other effect: a check is an instruction of
+                // its own.)
+                inst.effects_by(|v| refs[v.0 as usize]) != Effects::default()
+            }
+            _ => true,
+        });
+    }
+    changed
+}
+
+/// Step 3.
+fn coalesce(f: &mut Function) -> bool {
+    let uses = use_counts(f);
+    let defs = def_counts(f);
+    let vars = &f.vars;
+    let mut changed = false;
+    for block in &mut f.blocks {
+        let mut gone: HashSet<usize> = HashSet::default();
+        for i in 1..block.insts.len() {
+            let Inst::Copy { dst: v, src: t } = block.insts[i] else {
+                continue;
+            };
+            let prev = &block.insts[i - 1];
+            if gone.contains(&(i - 1))
+                || t == v
+                || prev.def() != Some(t)
+                || defs[t.0 as usize] != 1
+                || uses[t.0 as usize] != 1
+                || vars[t.0 as usize] != vars[v.0 as usize]
+            {
+                continue;
+            }
+            // An instruction reading the variable it writes must read all
+            // its operands first: only simple ones are known to.
+            let mut reads_v = false;
+            prev.uses(|u| reads_v |= u == v);
+            let simple = matches!(
+                prev,
+                Inst::Const { .. }
+                    | Inst::Copy { .. }
+                    | Inst::Unary { .. }
+                    | Inst::Binary { .. }
+                    | Inst::Compare { .. }
+                    | Inst::Convert { .. }
+                    | Inst::Math { .. }
+            );
+            if reads_v && !simple {
+                continue;
+            }
+            *block.insts[i - 1].def_mut().expect("writes t") = v;
+            gone.insert(i);
+        }
+        if !gone.is_empty() {
+            block.retain(|i, _| !gone.contains(&i));
+            changed = true;
+        }
+    }
+    changed
+}

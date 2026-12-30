@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the benchmarks across ts-lite (JIT and interpreter), Node.js, Go, and Python.
+"""Runs the benchmarks across nshs (JIT and interpreter), Node.js, Go, and Python.
 
 Usage:
     python benchmarks/run.py [name ...] [--runs N] [--py-runs M] [--targets list] [--no-build]
@@ -131,12 +131,12 @@ def main():
 
     if ("jit" in targets or "interp" in targets) and not no_build:
         subprocess.run(
-            ["cargo", "build", "-q", "--release", "-p", "tsl-cli"],
+            ["cargo", "build", "-q", "--release", "-p", "nshs-cli"],
             cwd=REPO,
             check=True,
         )
-    tsl = REPO / "target" / "release" / f"tsl{EXE}"
-    bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="tsl-bench-"))
+    nshs = REPO / "target" / "release" / f"nshs{EXE}"
+    bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="nshs-bench-"))
 
     versions = []
     if "node" in targets:
@@ -161,10 +161,10 @@ def main():
 
         ts_path = str(ROOT / "ts" / f"{name}.ts")
         if "jit" in targets:
-            outputs["jit"], times["jit"] = best([tsl, "run", "--time", ts_path], runs)
+            outputs["jit"], times["jit"] = best([nshs, "run", "--time", ts_path], runs)
         if "interp" in targets:
             outputs["interp"], times["interp"] = best(
-                [tsl, "run", "--no-jit", "--time", ts_path], runs, slow_cap_ms=2000.0
+                [nshs, "run", "--no-jit", "--time", ts_path], runs, slow_cap_ms=2000.0
             )
         if "node" in targets:
             node_path = str(ROOT / "node" / f"{name}.mjs")
@@ -198,8 +198,8 @@ def main():
 
     # Print Markdown comparison table
     labels = {
-        "jit": "ts-lite JIT",
-        "interp": "ts-lite interp",
+        "jit": "nshs JIT",
+        "interp": "nshs interp",
         "node": "Node.js",
         "go": "Go",
         "python": "Python",

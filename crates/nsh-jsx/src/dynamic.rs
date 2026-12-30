@@ -1,6 +1,6 @@
 //! Which expressions may change.
 
-use tsl_syntax::{ast::*, visit, visit::VisitMut};
+use nshs_syntax::{ast::*, visit, visit::VisitMut};
 
 use super::Gen;
 

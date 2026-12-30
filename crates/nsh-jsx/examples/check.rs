@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use nsh_jsx::NshJsx;
-use ts_lite::{Project, Severity, Transforms, Vm};
+use nshs::{Project, Severity, Transforms, Vm};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

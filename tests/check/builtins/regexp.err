@@ -1,10 +1,10 @@
-error[TSL2001]: expected `string[]`, found `RegExpExecArray`
+error[NSHS2001]: expected `string[]`, found `RegExpExecArray`
  --> regexp.ts:7:22
   |
 7 | const xs: string[] = r!;
   |                      ^^
 
-error[TSL2001]: the replacement must be a string or a function, found `number`
+error[NSHS2001]: the replacement must be a string or a function, found `number`
  --> regexp.ts:8:28
   |
 8 | const k = "x".replace(/x/, 5);

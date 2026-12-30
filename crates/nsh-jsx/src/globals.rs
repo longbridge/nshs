@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use tsl_syntax::{ast::*, visit, visit::VisitMut};
+use nshs_syntax::{ast::*, visit, visit::VisitMut};
 
 use crate::{scopes::declares, text::quote};
 
@@ -211,7 +211,7 @@ mod tests {
                 export: String::new(),
             },
         ];
-        let (mut module, diags) = tsl_syntax::parse(tsl_diagnostics::FileId(0), text);
+        let (mut module, diags) = nshs_syntax::parse(nshs_diagnostics::FileId(0), text);
         assert!(!diags.has_errors());
         let out = imports(&globals, text, &mut module);
         (out, module)

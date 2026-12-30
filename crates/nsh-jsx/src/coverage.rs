@@ -6,8 +6,8 @@
 
 use std::collections::HashSet;
 
-use tsl_diagnostics::{Diagnostics, Span};
-use tsl_syntax::{
+use nshs_diagnostics::{Diagnostics, Span};
+use nshs_syntax::{
     ast::{COUNTER as HIT, *},
     visit,
     visit::VisitMut,
@@ -73,7 +73,7 @@ impl SyntaxTransform for Coverage {
             quote(&format!("[{}]", points.join(",")))
         );
         let (mut prologue, diags) =
-            tsl_syntax::parse_in(module.file, &text, module.module_ns().unwrap_or(""));
+            nshs_syntax::parse_in(module.file, &text, module.module_ns().unwrap_or(""));
         crate::at_the_start(&mut prologue, module.file);
         module.prepend(prologue);
         diags

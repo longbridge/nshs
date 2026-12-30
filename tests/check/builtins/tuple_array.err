@@ -1,4 +1,4 @@
-error[TSL2001]: `push` would change tuple `[number, string]`, which has a fixed length and layout
+error[NSHS2001]: `push` would change tuple `[number, string]`, which has a fixed length and layout
  --> tuple_array.ts:6:3
   |
 6 | t.push(2);
@@ -6,7 +6,7 @@ error[TSL2001]: `push` would change tuple `[number, string]`, which has a fixed 
   |
   = help: copy it into an array first: `[...t].push(...)`
 
-error[TSL2001]: `sort` would change tuple `[number, string]`, which has a fixed length and layout
+error[NSHS2001]: `sort` would change tuple `[number, string]`, which has a fixed length and layout
  --> tuple_array.ts:7:3
   |
 7 | t.sort();
@@ -14,7 +14,7 @@ error[TSL2001]: `sort` would change tuple `[number, string]`, which has a fixed 
   |
   = help: copy it into an array first: `[...t].sort(...)`
 
-error[TSL2001]: expected `(number | string)[]`, found `[number, string]`
+error[NSHS2001]: expected `(number | string)[]`, found `[number, string]`
  --> tuple_array.ts:8:33
   |
 8 | const xs: (number | string)[] = t;
@@ -22,7 +22,7 @@ error[TSL2001]: expected `(number | string)[]`, found `[number, string]`
   |
   = help: a tuple of elements of different representations is a fixed-length struct, not an array; copy it into one with `[...t]`
 
-error[TSL2001]: expected `(number | string)[]`, found `[number, number]`
+error[NSHS2001]: expected `(number | string)[]`, found `[number, number]`
   --> tuple_array.ts:14:33
    |
 14 | const ws: (number | string)[] = n;

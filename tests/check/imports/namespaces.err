@@ -1,22 +1,22 @@
-error[TSL2003]: cannot find function `N.g` in this scope
+error[NSHS2003]: cannot find function `N.g` in this scope
   --> namespaces.ts:10:11
    |
 10 | const b = N.g();
    |           ^^^
 
-error[TSL2001]: expected `string`, found `number`
+error[NSHS2001]: expected `string`, found `number`
   --> namespaces.ts:11:19
    |
 11 | const c: string = N.Inner.k;
    |                   ^^^^^^^^^
 
-error[TSL2002]: cannot find type `N.Missing`
+error[NSHS2002]: cannot find type `N.Missing`
   --> namespaces.ts:12:10
    |
 12 | const d: N.Missing = 1;
    |          ^^^^^^^^^
 
-error[TSL3001]: cannot assign to `N.Inner.k` because it is a constant
+error[NSHS3001]: cannot assign to `N.Inner.k` because it is a constant
   --> namespaces.ts:13:1
    |
 13 | N.Inner.k = 3;

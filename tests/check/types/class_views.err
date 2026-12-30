@@ -1,22 +1,22 @@
-error[TSL2001]: expected `Map<string, Dog>`, found `Map<string, Animal>`
+error[NSHS2001]: expected `Map<string, Dog>`, found `Map<string, Animal>`
   --> class_views.ts:13:29
    |
 13 | const m: Map<string, Dog> = new Map<string, Animal>();
    |                             ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2001]: expected `Box<Animal>`, found `Box<Dog>`
+error[NSHS2001]: expected `Box<Animal>`, found `Box<Dog>`
   --> class_views.ts:14:24
    |
 14 | const b: Box<Animal> = new Box<Dog>(new Dog("a"));
    |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2001]: expected `Promise<number>`, found `Promise<string>`
+error[NSHS2001]: expected `Promise<number>`, found `Promise<string>`
   --> class_views.ts:15:28
    |
 15 | const p: Promise<number> = Promise.resolve("a");
    |                            ^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2001]: expected `Set<string>`, found `Set<number | string>`
+error[NSHS2001]: expected `Set<string>`, found `Set<number | string>`
   --> class_views.ts:16:24
    |
 16 | const s: Set<string> = new Set<string | number>();

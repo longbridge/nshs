@@ -1,0 +1,13 @@
+[package]
+name = "nshs-std-os"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nshs-native.workspace = true
+sysinfo = "0.33"
+
+[dev-dependencies]
+nshs.workspace = true

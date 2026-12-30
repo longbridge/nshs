@@ -1,4 +1,4 @@
-error[TSL2001]: the return type of a generator function must be a `Generator`
+error[NSHS2001]: the return type of a generator function must be a `Generator`
  --> generator_return_type.ts:1:12
   |
 1 | const g1 = function* (): number {
@@ -6,7 +6,7 @@ error[TSL2001]: the return type of a generator function must be a `Generator`
   |
   = help: write the type of the values it yields, e.g. `: Generator<number>`
 
-error[TSL2001]: the return type of an `async` generator function must be an `AsyncGenerator`
+error[NSHS2001]: the return type of an `async` generator function must be an `AsyncGenerator`
  --> generator_return_type.ts:4:12
   |
 4 | const g2 = async function* (): Generator<number> {

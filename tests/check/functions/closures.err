@@ -1,4 +1,4 @@
-error[TSL1008]: parameter `x` needs a type annotation
+error[NSHS1008]: parameter `x` needs a type annotation
  --> closures.ts:1:12
   |
 1 | const f = (x) => x;
@@ -6,37 +6,37 @@ error[TSL1008]: parameter `x` needs a type annotation
   |
   = help: implicit `any` is not supported; write the type
 
-error[TSL2001]: expected `(number) => number`, found `(string) => number`
+error[NSHS2001]: expected `(number) => number`, found `(string) => number`
  --> closures.ts:2:34
   |
 2 | const g: (x: number) => number = (x: string) => 1;
   |                                  ^^^^^^^^^^^^^^^^
 
-error[TSL2001]: expected `string`, found `number`
+error[NSHS2001]: expected `string`, found `number`
  --> closures.ts:4:19
   |
 4 | const s: string = h();
   |                   ^^^
 
-error[TSL2005]: a value of type `number` is not callable
+error[NSHS2005]: a value of type `number` is not callable
  --> closures.ts:6:1
   |
 6 | n(1);
   | ^
 
-error[TSL2007]: function `self` needs an explicit return type: every `return` calls it recursively
+error[NSHS2007]: function `self` needs an explicit return type: every `return` calls it recursively
  --> closures.ts:8:13
   |
 8 |   const r = function self() {
   |             ^^^^^^^^^^^^^^^^^
 
-error[TSL3001]: cannot assign to `c` because it is a constant
+error[NSHS3001]: cannot assign to `c` because it is a constant
   --> closures.ts:15:5
    |
 15 |     c = 2;
    |     ^
 
-error[TSL2001]: expected `(number) => void`, found `(number, number) => void`
+error[NSHS2001]: expected `(number) => void`, found `(number, number) => void`
   --> closures.ts:18:36
    |
 18 | const wrong: (a: number) => void = (a: number, b: number) => {};

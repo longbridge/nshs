@@ -1,6 +1,6 @@
-//! nsh's JSX compiler as a ts-lite [`SyntaxTransform`]: lowers JSX to calls
+//! nsh's JSX compiler as an nshs [`SyntaxTransform`]: lowers JSX to calls
 //! of nsh's renderer (`nsh:rt`). A port of `nsh-bundler/src/jsx.rs` from
-//! the oxc AST to the ts-lite AST (an experiment kept in ts-lite for now;
+//! the oxc AST to the nshs AST (an experiment kept in nshs for now;
 //! it belongs to nsh). The generated code is TypeScript, checked with the
 //! app's own.
 //!
@@ -36,10 +36,10 @@
 //! (`{...props()}`) is passed as a function.
 //!
 //! The code is generated as text with holes, parsed
-//! ([`tsl_syntax::parse_expr`]), given the JSX element's span, and the
+//! ([`nshs_syntax::parse_expr`]), given the JSX element's span, and the
 //! app's own expressions are moved into the holes (keeping their spans).
 //!
-//! **`import.meta.url`** is the module's `file:` URL, as ts-lite gives it;
+//! **`import.meta.url`** is the module's `file:` URL, as nshs gives it;
 //! with [`NshJsx::app_root`], what the runtime makes of the module's path
 //! in the app (`metaUrl("src/App.tsx")`).
 
@@ -55,8 +55,8 @@ mod text;
 
 use std::{cell::Cell, collections::HashMap};
 
-use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Span};
-use tsl_syntax::{ast::*, jsx_text, visit, visit::VisitMut, SyntaxTransform};
+use nshs_diagnostics::{Diagnostic, Diagnostics, FileId, Span};
+use nshs_syntax::{ast::*, jsx_text, visit, visit::VisitMut, SyntaxTransform};
 
 pub use self::{
     coverage::Coverage,
@@ -203,10 +203,10 @@ fn at_the_start(module: &mut Module, file: FileId) {
                     StmtKind::Let { name, init, .. } => {
                         name.span = at;
                         if let Some(e) = init {
-                            tsl_syntax::set_spans(e, at);
+                            nshs_syntax::set_spans(e, at);
                         }
                     }
-                    StmtKind::Expr(e) => tsl_syntax::set_spans(e, at),
+                    StmtKind::Expr(e) => nshs_syntax::set_spans(e, at),
                     _ => {}
                 }
             }
@@ -219,7 +219,7 @@ impl NshJsx {
     /// The path in the app of the module at `path`.
     fn path_in_app(&self, path: &str) -> Option<String> {
         let root = self.app_root.as_ref()?.replace('\\', "/");
-        let path = tsl_diagnostics::shown_name(path).replace('\\', "/");
+        let path = nshs_diagnostics::shown_name(path).replace('\\', "/");
         if root.is_empty() {
             // (An app of no directory: its modules' paths are relative,
             // `app.tsx`; `nsh:types` is none of them.)
@@ -371,7 +371,7 @@ impl SyntaxTransform for NshJsx {
         for (i, desc) in c.templates.iter().enumerate() {
             text.push_str(&format!("const {HOLE}t{i} = _$template({desc});\n"));
         }
-        let (mut prologue, more) = tsl_syntax::parse_in(file, &text, ns.as_deref().unwrap_or(""));
+        let (mut prologue, more) = nshs_syntax::parse_in(file, &text, ns.as_deref().unwrap_or(""));
         if more.has_errors() {
             diags.push(
                 Diagnostic::error(
@@ -504,7 +504,7 @@ impl Compiler<'_> {
     /// What tag `name` names (reporting what is wrong with it).
     fn tag(&mut self, name: &JsxName) -> Option<Tag> {
         match name {
-            JsxName::Ident(id) if tsl_syntax::jsx::is_intrinsic(&id.name) => {
+            JsxName::Ident(id) if nshs_syntax::jsx::is_intrinsic(&id.name) => {
                 let hint = self.hint(&id.name);
                 self.error(
                     format!(
@@ -554,9 +554,9 @@ impl Compiler<'_> {
 
     /// Parses generated code, gives it `span` and moves the holes in.
     fn parse(&mut self, text: &str, holes: Vec<Expr>, span: Span) -> Expr {
-        match tsl_syntax::parse_expr(self.file, text) {
+        match nshs_syntax::parse_expr(self.file, text) {
             Ok(mut e) => {
-                tsl_syntax::set_spans(&mut e, span);
+                nshs_syntax::set_spans(&mut e, span);
                 if self.narrowing.last() != Some(&span) {
                     self.narrowing.push(span);
                 }

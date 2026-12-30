@@ -1,0 +1,298 @@
+/**
+ * Core runtime helpers and tagged template literal support
+ * ({@link TemplateStringsArray}).
+ *
+ * @remarks
+ * Tagged template literals pass a {@link TemplateStringsArray} as the first
+ * argument to the tag function, followed by each interpolated expression value.
+ * Indexing `strings[i]` returns the cooked string segment (escape sequences
+ * interpreted), while `strings.raw[i]` preserves escape sequences verbatim.
+ *
+ * @example
+ * ```ts
+ * function rawTag(strings: TemplateStringsArray, value: number): string {
+ *   return strings.raw[0] + value + strings.raw[1];
+ * }
+ * console.log(rawTag`a\n${1}b`); // "a\\n1b"
+ * ```
+ *
+ * @module
+ */
+
+declare module "native:operator" {
+  /**
+   * Operator overloading (prelude only): `@operator("+")` on an instance
+   * method makes `a + b` call it for instances of its class (see the
+   * checker's `operator` module for the operators and their methods).
+   */
+  export function operator(op: string): void;
+}
+import { operator as __operator } from "native:operator";
+
+/** Any function. */
+type Function = (...args: any[]) => any;
+
+/** `Number(x)` of a value whose kind is known only at run time. */
+function __toNumber(x: unknown): number {
+  if (typeof x === "number") {
+    return x;
+  }
+  if (typeof x === "string") {
+    return Number(x);
+  }
+  if (typeof x === "boolean") {
+    return x ? 1 : 0;
+  }
+  if (x === null) {
+    return 0;
+  }
+  if (typeof x === "object") {
+    const own = __ownValue(x);
+    return typeof own === "object" ? Number(`${x}`) : __toNumber(own);
+  }
+  return NaN;
+}
+
+/** What `valueOf` of object `x` gives, `x` when it has none. */
+function __ownValue(x: unknown): unknown {
+  const of: any = x;
+  return typeof of.valueOf === "function" ? of.valueOf() : x;
+}
+
+/** What `x` is in `x + y`: an object's own value, but a date as it is (for
+ * its text). */
+function __added(x: unknown): unknown {
+  if (typeof x !== "object" || x === null) {
+    return x;
+  }
+  const of: any = x;
+  return typeof of.toISOString === "function" ? x : __ownValue(x);
+}
+
+/** `a + b` of values whose kinds are known only at run time (`any`):
+ * strings (and objects, as their strings) concatenated, otherwise numbers
+ * added. */
+function __anyAdd(a: unknown, b: unknown): unknown {
+  a = __added(a);
+  b = __added(b);
+  const text = (x: unknown): boolean => typeof x === "string" || (typeof x === "object" && x !== null);
+  if (text(a) || text(b)) {
+    return `${a}${b}`;
+  }
+  return __toNumber(a) + __toNumber(b);
+}
+
+/** Element `i` of the rest arguments of a call, for a parameter a function
+ * called with them has. */
+function __restItem<T>(rest: readonly T[], i: number): T | undefined {
+  return i < rest.length ? rest[i] : undefined;
+}
+
+/** The rest arguments after the first `n`. */
+function __restFrom<T>(rest: readonly T[], n: number): T[] {
+  return rest.slice(n);
+}
+
+/** The rest arguments `first`, then `rest`. */
+function __restWith<T>(first: readonly T[], rest: readonly T[]): T[] {
+  return [...first, ...rest];
+}
+
+/** The rest arguments `given`, those from `least` on being optional ones:
+ * the last, where they are `undefined`, were left out. */
+function __restGiven<T>(given: T[], least: number): T[] {
+  while (given.length > least && given[given.length - 1] === undefined) given.pop();
+  return given;
+}
+
+/** Writes through an interface to a property with only a getter. */
+function __noSetter(name: string): void {
+  throw new TypeError(`Cannot set property ${name} which has only a getter`);
+}
+
+/** A method an interface calls that is not the one it declares. */
+function __signatureMismatch(message: string): void {
+  throw new TypeError(message);
+}
+
+/** The methods of arrays and of strings, for `typeof x.m`. */
+const __ARRAY_METHODS =
+  " at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toLocaleString toReversed toSorted toSpliced toString unshift values with @@iterator ";
+const __STRING_METHODS =
+  " at charAt charCodeAt codePointAt concat endsWith includes indexOf isWellFormed lastIndexOf localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search slice split startsWith substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimStart valueOf @@iterator ";
+const __NUMBER_METHODS = " toExponential toFixed toLocaleString toPrecision toString valueOf ";
+
+/** `typeof o.name` (`optional`: `typeof o?.name`): a method reads
+ * `undefined` from an `any` value, and is a function all the same. */
+function __typeofMember(o: any, name: string, optional: boolean): string {
+  if (optional && (o === null || o === undefined)) return "undefined";
+  const v: any = o[name];
+  if (v !== undefined) return typeof v;
+  let methods = "";
+  switch (typeof o) {
+    case "string":
+      methods = __STRING_METHODS;
+      break;
+    case "number":
+      methods = __NUMBER_METHODS;
+      break;
+    case "object":
+    case "function":
+      if (Array.isArray(o)) methods = __ARRAY_METHODS;
+      else if (name in o) {
+        // (A property or a getter that gives `undefined`, or a method.)
+        const read = Object.keys(o).includes(name) || `get#${name}` in o;
+        return read ? "undefined" : "function";
+      }
+      break;
+  }
+  return methods.includes(` ${name} `) ? "function" : "undefined";
+}
+
+/** The elements `for...of` visits in an `any` value (design doc 11.17):
+ * the characters of a string, the elements of an array (or of an
+ * array-like object, for `Array.from`), what an iterable object gives. */
+function __anyElems(x: any): any[] {
+  const out: any[] = [];
+  if (typeof x === "string") {
+    for (const c of x) {
+      out.push(c);
+    }
+    return out;
+  }
+  if (!__isArray(x)) {
+    if (typeof x !== "object" || x === null) {
+      throw new TypeError("the value is not iterable");
+    }
+    if (Symbol.iterator in x) {
+      for (const v of x as Iterable<any>) out.push(v);
+      return out;
+    }
+    if (typeof x.length !== "number") {
+      throw new TypeError("the value is not iterable");
+    }
+  }
+  const n: number = x.length;
+  for (let i = 0; i < n; i++) {
+    out.push(x[i]);
+  }
+  return out;
+}
+
+/** The order of values whose kinds are known only at run time (`any`):
+ * strings by their code units, otherwise as numbers; `NaN` when they are
+ * not ordered (so that every comparison is `false`). */
+function __anyCompare(a: unknown, b: unknown): number {
+  if (typeof a === "string" && typeof b === "string") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const x = __toNumber(a);
+  const y = __toNumber(b);
+  return x < y ? -1 : x > y ? 1 : x === y ? 0 : NaN;
+}
+
+/**
+ * Immutable array-like object passed as the first argument to a tagged template
+ * literal function.
+ *
+ * Indexed elements yield the cooked template segments (with escape sequences
+ * such as `\n` and `\t` processed), while {@link raw} exposes the raw,
+ * unescaped source segments exactly as written in the template literal.
+ *
+ * @remarks
+ * A template with `N` interpolated `${...}` expressions always produces
+ * `N + 1` string segments in both the cooked elements and {@link raw} (even
+ * when an expression appears at the very start or end of the template, in
+ * which case the boundary segment is `""`).
+ *
+ * @example
+ * Building a simple SQL-style parameterized query tag:
+ * ```ts
+ * function sql(strings: TemplateStringsArray, ...params: unknown[]): { text: string; params: unknown[] } {
+ *   let text = strings[0];
+ *   for (let i = 0; i < params.length; i++) {
+ *     text += "$" + (i + 1) + strings[i + 1];
+ *   }
+ *   return { text, params };
+ * }
+ * const q = sql`SELECT * FROM users WHERE id = ${42} AND active = ${true}`;
+ * // q.text === "SELECT * FROM users WHERE id = $1 AND active = $2"
+ * ```
+ *
+ * @example
+ * Inspecting raw escape sequences with `strings.raw`:
+ * ```ts
+ * function inspect(strings: TemplateStringsArray): string {
+ *   return strings.raw[0];
+ * }
+ * console.log(inspect`line1\nline2`); // "line1\\nline2"
+ * ```
+ */
+class TemplateStringsArray {
+  /**
+   * Creates a `TemplateStringsArray` from cooked and raw template segments.
+   *
+   * @param __cooked - Cooked template string segments with escape sequences interpreted.
+   * @param raw - Raw template string segments as written in source code.
+   */
+  constructor(readonly __cooked: string[], readonly raw: string[]) {}
+  /**
+   * The number of template string segments in this array.
+   *
+   * Always equals the number of interpolated expressions plus one, and matches
+   * `this.raw.length`.
+   *
+   * @returns Segment count as a 32-bit integer.
+   *
+   * @example
+   * ```ts
+   * function countSegments(strings: TemplateStringsArray, ..._vals: unknown[]): number {
+   *   return strings.length;
+   * }
+   * console.log(countSegments`a${1}b${2}c`); // 3
+   * ```
+   */
+  get length(): i32 {
+    return this.__cooked.length;
+  }
+}
+
+/** What the call being made is given as `this` (`f.call(x)`), for functions with a `this` parameter. */
+let __receiver: any = undefined;
+
+/** Leaves `x` as `this` for the function called next. */
+function __giveReceiver(x: any): void {
+  __receiver = x;
+}
+
+/** The `this` a method of the object `self` was called with: another object, or `self`. */
+function __receiverOr<T>(self: T): T {
+  const x = __receiver;
+  if (x === undefined) return self;
+  __receiver = undefined;
+  // @nshs-allow NSHS-P2005
+  return x as T;
+}
+
+/**
+ * The object whose method `name` runs for `of.name.call(self)`: `of` when the function is its own (it
+ * takes `self`), or `self` when both are of one class.
+ */
+function __lender(of: any, self: any, name: string): any {
+  if (self === undefined || self === null || Object.hasOwn(of, name)) return of;
+  if (of.constructor === self.constructor) return self;
+  throw new TypeError(`cannot call the method "${name}" of a class on an object that is not of the class`);
+}
+
+/** `read`, what the property `name` of `of` reads as: a method of its class as a function of its own. */
+function __methodOr(read: any, of: any, name: string): any {
+  if (read !== undefined || __typeofMember(of, name, true) !== "function") return read;
+  return (...args: any[]): any => of[name](...args);
+}
+
+/** The `this` a function was called with. */
+function __takeReceiver(): any {
+  const x = __receiver;
+  __receiver = undefined;
+  return x;
+}

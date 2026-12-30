@@ -1,5 +1,5 @@
 // Typed declarations of nsh's renderer functions (`nsh:rt`) that the
-// compiled JSX calls: a draft, for checking compiled code with ts-lite.
+// compiled JSX calls: a draft, for checking compiled code with nshs.
 import type { JSX, ViewRef } from "nsh/types";
 
 type Element = JSX.Element;

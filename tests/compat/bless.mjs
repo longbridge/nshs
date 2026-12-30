@@ -2,8 +2,8 @@
 // TypeScript compiler and Node.js: `tests/compat/**/*.ts` is type checked
 // with `tsc --strict` (a case must have no errors), compiled to JavaScript
 // and run with node; its standard output (and an `uncaught Name: message`
-// line for an uncaught error) becomes `*.out`. ts-lite must print the same
-// (`crates/ts-lite/tests/lang.rs`, `compat_programs`).
+// line for an uncaught error) becomes `*.out`. nshs must print the same
+// (`crates/nshs/tests/lang.rs`, `compat_programs`).
 //
 //   node tests/compat/bless.mjs [substring]
 //
@@ -36,7 +36,7 @@ const options = {
   noEmitOnError: true,
 };
 
-// Reports an uncaught error the way the ts-lite test harness does.
+// Reports an uncaught error the way the nshs test harness does.
 const prologue = `"use strict";
 const __report = (e) => {
   const name = e && typeof e === "object" && "name" in e ? e.name : "Error";
@@ -58,7 +58,7 @@ function cases(dir, out) {
 }
 
 const filter = process.argv[2];
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tsl-compat-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nshs-compat-"));
 let failed = 0;
 for (const file of cases(here, [])) {
   if (filter && !file.includes(filter)) continue;

@@ -1,4 +1,4 @@
-error[TSL1008]: a call signature needs a return type
+error[NSHS1008]: a call signature needs a return type
  --> call_signatures.ts:5:19
   |
 5 | interface NoRet { (x: number) }

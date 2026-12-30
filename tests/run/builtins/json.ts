@@ -1,6 +1,6 @@
 // JSON and Object (standard library S5).
-// @tsl-allow-file TSL-P2001
-// @tsl-allow-file TSL-P2003
+// @nshs-allow-file NSHS-P2001
+// @nshs-allow-file NSHS-P2003
 
 class Address {
   constructor(public city: string, public zip: number) {}

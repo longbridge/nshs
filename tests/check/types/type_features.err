@@ -1,4 +1,4 @@
-error[TSL2001]: cannot convert `string` to `number` with `as`
+error[NSHS2001]: cannot convert `string` to `number` with `as`
  --> type_features.ts:1:11
   |
 1 | const s = <number>"text";
@@ -6,19 +6,19 @@ error[TSL2001]: cannot convert `string` to `number` with `as`
   |
   = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
 
-error[TSL2010]: property `age` is missing in an object of type `Person`
+error[NSHS2010]: property `age` is missing in an object of type `Person`
  --> type_features.ts:5:25
   |
 5 | const partial: Person = { name: "x" };
   |                         ^^^^^^^^^^^^^
 
-error[TSL2010]: type `Shape` has no property `w`
+error[NSHS2010]: type `Shape` has no property `w`
   --> type_features.ts:15:22
    |
 15 | const w: number = sh.w;
    |                      ^
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
   --> type_features.ts:17:7
    |
 17 | e **= "3";

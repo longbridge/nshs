@@ -3,7 +3,7 @@
 use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
 
 use nsh_jsx::Coverage;
-use ts_lite::{HostModule, Project, Transforms, Vm};
+use nshs::{HostModule, Project, Transforms, Vm};
 
 /// `nsh:coverage`, over the test's counters.
 const RUNTIME: &str = r#"

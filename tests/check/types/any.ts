@@ -1,5 +1,5 @@
 // `unknown` is usable only after narrowing; `any` is checked at run time
-// and each use warns (TSL-P2001..P2006, design doc 11.17).
+// and each use warns (NSHS-P2001..P2006, design doc 11.17).
 function f(u: unknown, a: any): void {
   const n: number = u;
   const m = u + 1;

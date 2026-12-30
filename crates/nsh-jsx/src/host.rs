@@ -1,7 +1,7 @@
 //! Host elements (`View`, `Text`, …), made in place: their static parts by
 //! a template, the rest by statements on the nodes they are about.
 
-use tsl_syntax::{ast::*, jsx_text};
+use nshs_syntax::{ast::*, jsx_text};
 
 use super::{
     dynamic::{is_dynamic, is_function, makes_object, spread_source},

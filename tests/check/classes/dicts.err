@@ -1,10 +1,10 @@
-error[TSL0900]: dictionary keys other than `string`, `number` or `symbol` are not implemented yet
+error[NSHS0900]: dictionary keys other than `string`, `number` or `symbol` are not implemented yet
  --> dicts.ts:4:10
   |
 4 | const e: Record<boolean, number> = {};
   |          ^^^^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> dicts.ts:6:40
   |
 6 | const g: Record<string, number> = { a: "x" };

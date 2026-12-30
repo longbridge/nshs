@@ -1,4 +1,4 @@
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
   --> call_signature_base.ts:14:9
    |
 14 |   s.set("x");

@@ -1,7 +1,7 @@
 //! Modules that take the place of an earlier version of theirs while the
 //! app runs (development): a port of `nsh-bundler/src/hot.rs`. The app is
 //! compiled again with the new versions beside the old ones
-//! (`tsl_driver::Linking`), and the runtime (`nsh:hot`) has the new take
+//! (`nshs_driver::Linking`), and the runtime (`nsh:hot`) has the new take
 //! over from the old.
 //!
 //! The transform makes top-level components (functions with a capitalized
@@ -20,8 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tsl_diagnostics::{FileId, Span};
-use tsl_syntax::{ast::*, visit, visit::VisitMut};
+use nshs_diagnostics::{FileId, Span};
+use nshs_syntax::{ast::*, visit, visit::VisitMut};
 
 use crate::text::quote;
 
@@ -318,7 +318,7 @@ fn at(text: &str, s: Span) -> &str {
 /// Whether module `text` at `path` takes the place of its version before by
 /// itself: it has components, and all it exports are components.
 pub fn accepts(path: &str, text: &str) -> bool {
-    let (module, diags) = tsl_syntax::parse_file(FileId(0), path, text, "#m1", None);
+    let (module, diags) = nshs_syntax::parse_file(FileId(0), path, text, "#m1", None);
     if diags.has_errors() {
         return false;
     }
@@ -383,7 +383,7 @@ fn types_of(module: &Module) -> Vec<(String, Span)> {
 /// the same: with the same words, of which none is a name of the module's
 /// that may not be the same.
 fn same_types(module: &Module, text: &str, before: &str, path: &str) -> HashSet<String> {
-    let (old, diags) = tsl_syntax::parse_file(FileId(0), path, before, "#m1", None);
+    let (old, diags) = nshs_syntax::parse_file(FileId(0), path, before, "#m1", None);
     if diags.has_errors() {
         return HashSet::new();
     }
@@ -488,8 +488,8 @@ pub(crate) fn transform(module: &mut Module, path: &str, text: &str, hot: &HotMo
                 };
                 let key = quote(&format!("{}:{name}", hot.id));
                 let call = format!("_$hot_{render}({key}, {}{args})", own(&name));
-                let mut call = tsl_syntax::parse_expr(file, &call).expect("a call");
-                tsl_syntax::set_spans(&mut call, span);
+                let mut call = nshs_syntax::parse_expr(file, &call).expect("a call");
+                nshs_syntax::set_spans(&mut call, span);
                 f.body.stmts = vec![Stmt {
                     kind: StmtKind::Return(Some(call)),
                     span,
@@ -537,8 +537,8 @@ pub(crate) fn transform(module: &mut Module, path: &str, text: &str, hot: &HotMo
                 };
                 let key = quote(&format!("{}:mount#{n}", hot.id));
                 let call = format!("_$hot_mounted({key}, {}, null)", quote(&signature(span)));
-                let mut call = tsl_syntax::parse_expr(file, &call).expect("a call");
-                tsl_syntax::set_spans(&mut call, span);
+                let mut call = nshs_syntax::parse_expr(file, &call).expect("a call");
+                nshs_syntax::set_spans(&mut call, span);
                 if let ExprKind::Call { args: given, .. } = &mut call.kind {
                     given[2] = std::mem::replace(&mut args[0], call_placeholder(span));
                 }
@@ -610,7 +610,7 @@ pub(crate) fn transform(module: &mut Module, path: &str, text: &str, hot: &HotMo
         hot.forced,
     );
     let parsed = |text: &str| {
-        let (mut m, diags) = tsl_syntax::parse_in(file, text, &ns);
+        let (mut m, diags) = nshs_syntax::parse_in(file, text, &ns);
         assert!(
             !diags.has_errors(),
             "nsh compiler: generated invalid code: {text}"
@@ -676,8 +676,8 @@ fn rename(
         init: Some(init), ..
     } = &mut s.kind
     {
-        let mut e = tsl_syntax::parse_expr(file, call).expect("a call");
-        tsl_syntax::set_spans(&mut e, init.span);
+        let mut e = nshs_syntax::parse_expr(file, call).expect("a call");
+        nshs_syntax::set_spans(&mut e, init.span);
         *init = e;
     }
     more.push((index, Item::Stmt(of)));

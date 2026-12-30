@@ -1,0 +1,48 @@
+[package]
+name = "nshs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nshs-diagnostics.workspace = true
+nshs-driver.workspace = true
+nshs-syntax.workspace = true
+nshs-hir.workspace = true
+nshs-interp.workspace = true
+nshs-jit = { workspace = true, optional = true }
+nshs-js = { workspace = true, optional = true }
+nshs-macros.workspace = true
+nshs-abi.workspace = true
+libloading = { workspace = true, optional = true }
+nshs-mir.workspace = true
+nshs-mem.workspace = true
+nshs-bytecode.workspace = true
+nshs-runtime.workspace = true
+tokio.workspace = true
+serde.workspace = true
+url = "2"
+idna = "1"
+encoding_rs = "0.8"
+base64 = "0.22"
+
+# Compiled modules kept in files.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+memmap2.workspace = true
+
+[dev-dependencies]
+nshs-native-example = { path = "../nshs-native-example" }
+
+[features]
+default = ["jit", "native-dylib"]
+# Native code generation with Cranelift; without it everything is interpreted.
+jit = ["dep:nshs-jit", "nshs-runtime/jit"]
+# JavaScript output (`Vm::compile_js`), for programs a JavaScript engine runs.
+js = ["dep:nshs-js"]
+# Loading native extensions (cdylib) at run time with `Vm::load_native`.
+native-dylib = ["dep:libloading"]
+
+[[test]]
+name = "js"
+required-features = ["js"]

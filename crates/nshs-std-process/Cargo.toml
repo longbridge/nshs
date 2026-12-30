@@ -1,0 +1,14 @@
+[package]
+name = "nshs-std-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nshs-native.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "rt-multi-thread", "time", "macros"] }
+sysinfo = "0.33"
+
+[dev-dependencies]
+nshs.workspace = true

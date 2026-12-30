@@ -1,4 +1,4 @@
-error[TSL2001]: a value of type `unknown` cannot be used as `number`
+error[NSHS2001]: a value of type `unknown` cannot be used as `number`
  --> any.ts:4:21
   |
 4 |   const n: number = u;
@@ -6,7 +6,7 @@ error[TSL2001]: a value of type `unknown` cannot be used as `number`
   |
   = help: narrow it first, e.g. with `typeof` or `instanceof`
 
-error[TSL2004]: operator `+` cannot be applied to `unknown`
+error[NSHS2004]: operator `+` cannot be applied to `unknown`
  --> any.ts:5:13
   |
 5 |   const m = u + 1;
@@ -14,7 +14,7 @@ error[TSL2004]: operator `+` cannot be applied to `unknown`
   |
   = help: narrow the value first, e.g. with `typeof`
 
-error[TSL2010]: `length` cannot be read from `unknown`
+error[NSHS2010]: `length` cannot be read from `unknown`
  --> any.ts:6:15
   |
 6 |   const l = u.length;
@@ -22,12 +22,12 @@ error[TSL2010]: `length` cannot be read from `unknown`
   |
   = help: narrow the value first, e.g. with `typeof` or `instanceof`
 
-warning[TSL-P2003]: `any` value checked and converted to `number` at run time
+warning[NSHS-P2003]: `any` value checked and converted to `number` at run time
 
-warning[TSL-P2001]: property `name` of an `any` value read at run time
+warning[NSHS-P2001]: property `name` of an `any` value read at run time
 
-warning[TSL-P2001]: property of an `any` value written at run time
+warning[NSHS-P2001]: property of an `any` value written at run time
 
-warning[TSL-P2002]: method `run` of an `any` value called at run time
+warning[NSHS-P2002]: method `run` of an `any` value called at run time
 
-warning[TSL-P2006]: operator `+` on an `any` value at run time
+warning[NSHS-P2006]: operator `+` on an `any` value at run time

@@ -1,4 +1,4 @@
-error[TSL0900]: a `Record<string, number>` holds values, not accessors
+error[NSHS0900]: a `Record<string, number>` holds values, not accessors
  --> dictionary_accessors.ts:1:67
   |
 1 | const k = "z" + 1; const r: Record<string, number> = { a: 1, get [k]() { return 3; } }; console.log(r[k]);
@@ -6,7 +6,7 @@ error[TSL0900]: a `Record<string, number>` holds values, not accessors
   |
   = help: give the object the type `any`, or an object type that names the property
 
-error[TSL0900]: a `Record<string, number>` holds values, not accessors
+error[NSHS0900]: a `Record<string, number>` holds values, not accessors
  --> dictionary_accessors.ts:2:41
   |
 2 | const q: Record<string, number> = { get x() { return 3; } };

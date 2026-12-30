@@ -1,0 +1,10 @@
+[package]
+name = "nshs-hir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nshs-diagnostics.workspace = true
+serde.workspace = true

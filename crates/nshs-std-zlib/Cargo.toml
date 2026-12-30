@@ -1,0 +1,15 @@
+[package]
+name = "nshs-std-zlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nshs-native.workspace = true
+flate2 = "1"
+brotli = "7"
+crc32fast = "1"
+
+[dev-dependencies]
+nshs.workspace = true

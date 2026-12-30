@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use tsl_syntax::{ast::*, visit, visit::VisitMut};
+use nshs_syntax::{ast::*, visit, visit::VisitMut};
 
 use super::{text::quote, Compiler};
 

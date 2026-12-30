@@ -1,28 +1,28 @@
-error[TSL3003]: enum member `A` is declared more than once
+error[NSHS3003]: enum member `A` is declared more than once
  --> enums.ts:3:3
   |
 3 |   A,
   |   ^
 
-error[TSL2001]: enum member `Y` needs an initializer
+error[NSHS2001]: enum member `Y` needs an initializer
  --> enums.ts:8:3
   |
 8 |   Y,
   |   ^
 
-error[TSL2010]: enum `Ok` has no member `Two`
+error[NSHS2010]: enum `Ok` has no member `Two`
   --> enums.ts:18:14
    |
 18 | const m = Ok.Two;
    |              ^^^
 
-error[TSL2010]: method `g` is missing in an object of type `I`
+error[NSHS2010]: method `g` is missing in an object of type `I`
   --> enums.ts:23:14
    |
 23 | const i: I = {
    |              ^
 
-error[TSL2001]: expected `() => number`, found `() => string`
+error[NSHS2001]: expected `() => number`, found `() => string`
   --> enums.ts:29:3
    |
 29 |   f(): string {

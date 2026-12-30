@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures Peak RSS memory usage across ts-lite (JIT, interp),
+"""Measures Peak RSS memory usage across nshs (JIT, interp),
 Node.js, Go, and Python.
 
 Usage:
@@ -179,13 +179,13 @@ def main():
 
     if ("jit" in targets or "interp" in targets) and not no_build:
         subprocess.run(
-            ["cargo", "build", "-q", "--release", "-p", "tsl-cli"],
+            ["cargo", "build", "-q", "--release", "-p", "nshs-cli"],
             cwd=REPO,
             check=True,
         )
-    tsl = REPO / "target" / "release" / f"tsl{EXE}"
+    nshs = REPO / "target" / "release" / f"nshs{EXE}"
 
-    bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="tsl-mem-bench-"))
+    bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="nshs-mem-bench-"))
 
     versions = []
     if "node" in targets:
@@ -210,10 +210,10 @@ def main():
 
         ts_path = str(ROOT / "ts" / f"{name}.ts")
         if "jit" in targets:
-            outputs["jit"], mems["jit"] = measure([str(tsl), "run", ts_path], runs)
+            outputs["jit"], mems["jit"] = measure([str(nshs), "run", ts_path], runs)
         if "interp" in targets:
             outputs["interp"], mems["interp"] = measure(
-                [str(tsl), "run", "--no-jit", ts_path], runs
+                [str(nshs), "run", "--no-jit", ts_path], runs
             )
         if "node" in targets:
             node_path = str(ROOT / "node" / f"{name}.mjs")
@@ -243,8 +243,8 @@ def main():
         print(f"{name}: {summary}", file=sys.stderr)
 
     labels = {
-        "jit": "ts-lite JIT",
-        "interp": "ts-lite interp",
+        "jit": "nshs JIT",
+        "interp": "nshs interp",
         "node": "Node.js",
         "go": "Go",
         "python": "Python",

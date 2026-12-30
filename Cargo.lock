@@ -1696,9 +1696,370 @@ dependencies = [
 name = "nsh-jsx"
 version = "0.1.0"
 dependencies = [
- "ts-lite",
- "tsl-diagnostics",
- "tsl-syntax",
+ "nshs",
+ "nshs-diagnostics",
+ "nshs-syntax",
+]
+
+[[package]]
+name = "nshs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "encoding_rs",
+ "idna",
+ "libloading",
+ "memmap2",
+ "nshs-abi",
+ "nshs-bytecode",
+ "nshs-diagnostics",
+ "nshs-driver",
+ "nshs-hir",
+ "nshs-interp",
+ "nshs-jit",
+ "nshs-js",
+ "nshs-macros",
+ "nshs-mem",
+ "nshs-mir",
+ "nshs-native-example",
+ "nshs-runtime",
+ "nshs-syntax",
+ "serde",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "nshs-abi"
+version = "0.1.0"
+
+[[package]]
+name = "nshs-bytecode"
+version = "0.1.0"
+dependencies = [
+ "nshs-diagnostics",
+ "nshs-mir",
+ "nshs-runtime",
+ "serde",
+]
+
+[[package]]
+name = "nshs-cli"
+version = "0.1.0"
+dependencies = [
+ "nshs",
+ "nshs-doc",
+ "nshs-std-crypto",
+ "nshs-std-fs",
+ "nshs-std-net",
+ "nshs-std-os",
+ "nshs-std-path",
+ "nshs-std-process",
+ "nshs-std-zlib",
+]
+
+[[package]]
+name = "nshs-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+]
+
+[[package]]
+name = "nshs-doc"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+]
+
+[[package]]
+name = "nshs-driver"
+version = "0.1.0"
+dependencies = [
+ "nshs-bytecode",
+ "nshs-diagnostics",
+ "nshs-hir",
+ "nshs-mir",
+ "nshs-syntax",
+ "nshs-types",
+ "serde",
+]
+
+[[package]]
+name = "nshs-gc"
+version = "0.1.0"
+dependencies = [
+ "nshs-mem",
+]
+
+[[package]]
+name = "nshs-hir"
+version = "0.1.0"
+dependencies = [
+ "nshs-diagnostics",
+ "serde",
+]
+
+[[package]]
+name = "nshs-interp"
+version = "0.1.0"
+dependencies = [
+ "nshs-bytecode",
+ "nshs-diagnostics",
+ "nshs-mem",
+ "nshs-mir",
+ "nshs-runtime",
+ "stacker",
+]
+
+[[package]]
+name = "nshs-jit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+ "nshs-diagnostics",
+ "nshs-gc",
+ "nshs-mem",
+ "nshs-mir",
+ "nshs-runtime",
+ "region",
+ "serde",
+]
+
+[[package]]
+name = "nshs-js"
+version = "0.1.0"
+dependencies = [
+ "nshs-syntax",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_codegen",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_sourcemap",
+ "oxc_span",
+ "oxc_syntax",
+ "oxc_transformer",
+]
+
+[[package]]
+name = "nshs-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "nshs-mem"
+version = "0.1.0"
+
+[[package]]
+name = "nshs-mir"
+version = "0.1.0"
+dependencies = [
+ "nshs-diagnostics",
+ "nshs-hir",
+ "nshs-mem",
+ "serde",
+]
+
+[[package]]
+name = "nshs-native"
+version = "0.1.0"
+dependencies = [
+ "nshs-abi",
+ "nshs-macros",
+]
+
+[[package]]
+name = "nshs-native-example"
+version = "0.1.0"
+dependencies = [
+ "nshs-native",
+]
+
+[[package]]
+name = "nshs-regex"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+]
+
+[[package]]
+name = "nshs-runtime"
+version = "0.1.0"
+dependencies = [
+ "icu_normalizer",
+ "libc",
+ "nshs-diagnostics",
+ "nshs-gc",
+ "nshs-hir",
+ "nshs-mem",
+ "nshs-regex",
+ "ryu-js",
+]
+
+[[package]]
+name = "nshs-std-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "aes-kw",
+ "blake2",
+ "camellia",
+ "cbc",
+ "ccm",
+ "cfb-mode",
+ "cfb8",
+ "chacha20",
+ "chacha20poly1305",
+ "cipher",
+ "ctr",
+ "der",
+ "des",
+ "digest",
+ "ecb",
+ "ed25519-dalek",
+ "getrandom",
+ "hkdf",
+ "hmac",
+ "k256",
+ "md-5",
+ "nshs",
+ "nshs-native",
+ "ocb3",
+ "ofb",
+ "p256",
+ "p384",
+ "p521",
+ "pbkdf2",
+ "pkcs8",
+ "rand_core",
+ "ripemd",
+ "rsa",
+ "scrypt",
+ "sha1",
+ "sha2",
+ "sha3",
+ "signature",
+ "sm3",
+ "sm4",
+ "subtle",
+ "x25519-dalek",
+ "xts-mode",
+]
+
+[[package]]
+name = "nshs-std-fs"
+version = "0.1.0"
+dependencies = [
+ "notify",
+ "nshs",
+ "nshs-native",
+ "nshs-std-os",
+ "nshs-std-path",
+ "tokio",
+]
+
+[[package]]
+name = "nshs-std-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hickory-resolver",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nshs",
+ "nshs-native",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "nshs-std-os"
+version = "0.1.0"
+dependencies = [
+ "nshs",
+ "nshs-native",
+ "sysinfo",
+]
+
+[[package]]
+name = "nshs-std-path"
+version = "0.1.0"
+dependencies = [
+ "nshs",
+ "nshs-native",
+]
+
+[[package]]
+name = "nshs-std-process"
+version = "0.1.0"
+dependencies = [
+ "nshs",
+ "nshs-native",
+ "sysinfo",
+ "tokio",
+]
+
+[[package]]
+name = "nshs-std-zlib"
+version = "0.1.0"
+dependencies = [
+ "brotli",
+ "crc32fast",
+ "flate2",
+ "nshs",
+ "nshs-native",
+]
+
+[[package]]
+name = "nshs-syntax"
+version = "0.1.0"
+dependencies = [
+ "nshs-diagnostics",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+]
+
+[[package]]
+name = "nshs-types"
+version = "0.1.0"
+dependencies = [
+ "nshs-diagnostics",
+ "nshs-hir",
+ "nshs-syntax",
 ]
 
 [[package]]
@@ -3173,367 +3534,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "ts-lite"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "encoding_rs",
- "idna",
- "libloading",
- "memmap2",
- "serde",
- "tokio",
- "tsl-abi",
- "tsl-bytecode",
- "tsl-diagnostics",
- "tsl-driver",
- "tsl-hir",
- "tsl-interp",
- "tsl-jit",
- "tsl-js",
- "tsl-macros",
- "tsl-mem",
- "tsl-mir",
- "tsl-native-example",
- "tsl-runtime",
- "tsl-syntax",
- "url",
-]
-
-[[package]]
-name = "tsl-abi"
-version = "0.1.0"
-
-[[package]]
-name = "tsl-bytecode"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsl-diagnostics",
- "tsl-mir",
- "tsl-runtime",
-]
-
-[[package]]
-name = "tsl-cli"
-version = "0.1.0"
-dependencies = [
- "ts-lite",
- "tsl-doc",
- "tsl-std-crypto",
- "tsl-std-fs",
- "tsl-std-net",
- "tsl-std-os",
- "tsl-std-path",
- "tsl-std-process",
- "tsl-std-zlib",
-]
-
-[[package]]
-name = "tsl-diagnostics"
-version = "0.1.0"
-dependencies = [
- "rustc-hash",
-]
-
-[[package]]
-name = "tsl-doc"
-version = "0.1.0"
-dependencies = [
- "oxc_allocator",
- "oxc_ast",
- "oxc_parser",
- "oxc_span",
-]
-
-[[package]]
-name = "tsl-driver"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsl-bytecode",
- "tsl-diagnostics",
- "tsl-hir",
- "tsl-mir",
- "tsl-syntax",
- "tsl-types",
-]
-
-[[package]]
-name = "tsl-gc"
-version = "0.1.0"
-dependencies = [
- "tsl-mem",
-]
-
-[[package]]
-name = "tsl-hir"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsl-diagnostics",
-]
-
-[[package]]
-name = "tsl-interp"
-version = "0.1.0"
-dependencies = [
- "stacker",
- "tsl-bytecode",
- "tsl-diagnostics",
- "tsl-mem",
- "tsl-mir",
- "tsl-runtime",
-]
-
-[[package]]
-name = "tsl-jit"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "region",
- "serde",
- "tsl-diagnostics",
- "tsl-gc",
- "tsl-mem",
- "tsl-mir",
- "tsl-runtime",
-]
-
-[[package]]
-name = "tsl-js"
-version = "0.1.0"
-dependencies = [
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_codegen",
- "oxc_diagnostics",
- "oxc_parser",
- "oxc_semantic",
- "oxc_sourcemap",
- "oxc_span",
- "oxc_syntax",
- "oxc_transformer",
- "tsl-syntax",
-]
-
-[[package]]
-name = "tsl-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "tsl-mem"
-version = "0.1.0"
-
-[[package]]
-name = "tsl-mir"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsl-diagnostics",
- "tsl-hir",
- "tsl-mem",
-]
-
-[[package]]
-name = "tsl-native"
-version = "0.1.0"
-dependencies = [
- "tsl-abi",
- "tsl-macros",
-]
-
-[[package]]
-name = "tsl-native-example"
-version = "0.1.0"
-dependencies = [
- "tsl-native",
-]
-
-[[package]]
-name = "tsl-regex"
-version = "0.1.0"
-dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
-]
-
-[[package]]
-name = "tsl-runtime"
-version = "0.1.0"
-dependencies = [
- "icu_normalizer",
- "libc",
- "ryu-js",
- "tsl-diagnostics",
- "tsl-gc",
- "tsl-hir",
- "tsl-mem",
- "tsl-regex",
-]
-
-[[package]]
-name = "tsl-std-crypto"
-version = "0.1.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "aes-kw",
- "blake2",
- "camellia",
- "cbc",
- "ccm",
- "cfb-mode",
- "cfb8",
- "chacha20",
- "chacha20poly1305",
- "cipher",
- "ctr",
- "der",
- "des",
- "digest",
- "ecb",
- "ed25519-dalek",
- "getrandom",
- "hkdf",
- "hmac",
- "k256",
- "md-5",
- "ocb3",
- "ofb",
- "p256",
- "p384",
- "p521",
- "pbkdf2",
- "pkcs8",
- "rand_core",
- "ripemd",
- "rsa",
- "scrypt",
- "sha1",
- "sha2",
- "sha3",
- "signature",
- "sm3",
- "sm4",
- "subtle",
- "ts-lite",
- "tsl-native",
- "x25519-dalek",
- "xts-mode",
-]
-
-[[package]]
-name = "tsl-std-fs"
-version = "0.1.0"
-dependencies = [
- "notify",
- "tokio",
- "ts-lite",
- "tsl-native",
- "tsl-std-os",
- "tsl-std-path",
-]
-
-[[package]]
-name = "tsl-std-net"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "hickory-resolver",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rcgen",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "ts-lite",
- "tsl-native",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "tsl-std-os"
-version = "0.1.0"
-dependencies = [
- "sysinfo",
- "ts-lite",
- "tsl-native",
-]
-
-[[package]]
-name = "tsl-std-path"
-version = "0.1.0"
-dependencies = [
- "ts-lite",
- "tsl-native",
-]
-
-[[package]]
-name = "tsl-std-process"
-version = "0.1.0"
-dependencies = [
- "sysinfo",
- "tokio",
- "ts-lite",
- "tsl-native",
-]
-
-[[package]]
-name = "tsl-std-zlib"
-version = "0.1.0"
-dependencies = [
- "brotli",
- "crc32fast",
- "flate2",
- "ts-lite",
- "tsl-native",
-]
-
-[[package]]
-name = "tsl-syntax"
-version = "0.1.0"
-dependencies = [
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_diagnostics",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "tsl-diagnostics",
-]
-
-[[package]]
-name = "tsl-types"
-version = "0.1.0"
-dependencies = [
- "tsl-diagnostics",
- "tsl-hir",
- "tsl-syntax",
-]
 
 [[package]]
 name = "typenum"
