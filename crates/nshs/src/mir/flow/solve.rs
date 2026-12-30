@@ -891,7 +891,8 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::BytesSetI64
         | I::BytesElemIndex
         | I::BytesElemSlot
-        | I::AnyOwnAre => Keeps::Nothing,
+        | I::AnyOwnAre
+        | I::OwnWritten => Keeps::Nothing,
         I::AnyKeys
         | I::AnySymbols
         | I::ClassNames

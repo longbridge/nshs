@@ -191,6 +191,9 @@ impl Checker<'_> {
         if bound.is_dynamic() {
             return true;
         }
+        if self.is_empty_object(bound) {
+            return !t.is_nullable() && t != Ty::Void;
+        }
         // (`T extends readonly unknown[] | []`: any member; `unknown[]`
         // takes every array and tuple.)
         if bound.is_union() && !t.is_union() {

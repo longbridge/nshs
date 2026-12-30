@@ -417,6 +417,18 @@ impl Checker<'_> {
             if self.generator_elem(call.ty).is_none()
                 && self.async_generator_elem(call.ty).is_none()
             {
+                // (`next: () => i < n ? { value: i++, done: false } : { value:
+                // undefined as any, done: true }`: of a result that is not one
+                // of the two an iterator gives, read as it is.)
+                let fits = !self
+                    .speculate(|c| c.coerce(call.clone(), protocol))
+                    .1
+                    .has_errors();
+                let by_name = iterated == PreludeFn::Iterated && self.has_method(call.ty, "next");
+                let (iterated, protocol) = match !fits && by_name {
+                    true => (PreludeFn::IteratedByName, Ty::Any),
+                    false => (iterated, protocol),
+                };
                 let it = self.coerce(call, protocol);
                 return self.call_prelude_fn_hir(iterated, &[elem], vec![it], span);
             }

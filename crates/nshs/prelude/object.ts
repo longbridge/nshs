@@ -304,6 +304,13 @@ function __assign(target: any, source: any): void {
   }
 }
 
+/** `{ ...source }`, of a value whose properties are known only at run time. */
+function __asRecord(source: any): Record<string, any> {
+  const out: Record<string, any> = {};
+  __assign(out, source);
+  return out;
+}
+
 namespace Object {
   /** The prototype of objects: its methods through `call` / `apply`. */
   export const prototype: __ObjectPrototype = {

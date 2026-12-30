@@ -220,6 +220,49 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Before a write to `p`: an optional property of an object
+    /// literal, which it may not have yet, is one of its own from then on.
+    pub(super) fn note_written(&mut self, p: &PlaceRef) {
+        let (object, field) = match *p {
+            PlaceRef::Field {
+                object,
+                field: (class, field),
+                ..
+            } => {
+                let class = &self.prog.classes[class as usize];
+                if class.kind != hir::ClassKind::ObjectLiteral {
+                    return;
+                }
+                (object, &class.fields[field as usize])
+            }
+            PlaceRef::IfaceField {
+                object,
+                iface,
+                member,
+                ..
+            } => {
+                let iface = &self.prog.ifaces[iface as usize];
+                (object, &iface.fields[member as usize])
+            }
+            _ => return,
+        };
+        // (The type of the write may be narrower.)
+        if !field.ty.has_member(Ty::Undefined) {
+            return;
+        }
+        let name = self.tables.intern(&field.name);
+        if let Some((src, key)) = p.deref() {
+            let op = NullOp::Write;
+            self.emit(Inst::CheckNonNull { src, op, key });
+        }
+        let name = self.konst(Const::Str(name), MTy::Str);
+        self.emit(Inst::Intrinsic {
+            dst: None,
+            op: hir::Intrinsic::OwnWritten,
+            args: vec![object, name],
+        });
+    }
+
     pub(super) fn load(&mut self, p: &PlaceRef) -> Var {
         if let Some((src, key)) = p.deref() {
             self.emit(Inst::CheckNonNull {

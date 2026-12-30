@@ -42,6 +42,20 @@ pub struct OwnLists {
     /// What is known by the names (a text of the program), the type of the
     /// objects and their list.
     names: HashMap<(Raw, u32, u32), OwnKnown>,
+    /// The list after a field is written, by the number of the one before,
+    /// the field and whether the object had it.
+    written: HashMap<(u32, u32, bool), u32>,
+    /// Of lists, the types of the objects and the names (texts of the
+    /// program) of fields: some that are in the list whatever they hold.
+    certain: Vec<(u32, u32, Raw)>,
+}
+
+/// How many [`OwnLists::certain`] keeps.
+const CERTAIN: usize = 64;
+
+/// Where it keeps those of a list and a name.
+fn certain_at(list: u32, name: Raw) -> usize {
+    (list as usize ^ (name >> 4) as usize) % CERTAIN
 }
 
 /// What `Intrinsic::AnyOwnAre` found of the objects of a class with a list
@@ -115,6 +129,39 @@ impl OwnLists {
         n
     }
 
+    /// The number of list `from` once `field` is written, which the object
+    /// had (`there`: it is not `undefined`) or not.
+    pub fn after_write(&mut self, from: u32, field: u32, there: bool) -> u32 {
+        if let Some(&to) = self.written.get(&(from, field, there)) {
+            return to;
+        }
+        let mut list = self.list(from).to_vec();
+        let at = list.iter().position(|e| e & !OWN_IF_DEFINED == field);
+        match at {
+            Some(i) if list[i] == field || there => list[i] = field,
+            _ => {
+                if let Some(i) = at {
+                    list.remove(i);
+                }
+                list.push(field);
+            }
+        }
+        let to = self.number(&list);
+        self.written.insert((from, field, there), to);
+        to
+    }
+
+    /// Whether field `name` of objects of type `of` is known to be in
+    /// `list`, whatever it holds.
+    pub fn has_certainly(&self, list: u32, of: u32, name: Raw) -> bool {
+        self.certain.get(certain_at(list, name)) == Some(&(list, of, name))
+    }
+
+    pub fn set_certainly(&mut self, list: u32, of: u32, name: Raw) {
+        self.certain.resize(CERTAIN, (0, 0, 0));
+        self.certain[certain_at(list, name)] = (list, of, name);
+    }
+
     /// The number of `list` in `index`, or where to put it.
     fn find(&self, index: &HashMap<u64, u32>, list: &[u32]) -> Result<u32, u64> {
         use std::hash::BuildHasher;
@@ -158,8 +205,18 @@ impl Heap {
     /// As for [`Heap::own_list`].
     pub unsafe fn own_list_and_split(&self, obj: Raw) -> Option<(&[u32], usize)> {
         // SAFETY: guaranteed by the caller.
+        unsafe { self.own_list_number(obj) }.map(|n| self.own_lists.get(n))
+    }
+
+    /// The number of [`Heap::own_list`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`Heap::own_list`].
+    pub unsafe fn own_list_number(&self, obj: Raw) -> Option<u32> {
+        // SAFETY: guaranteed by the caller.
         let n = unsafe { aux_of(obj) } & !EXT_BIT;
-        (n != 0).then(|| self.own_lists.get(n))
+        (n != 0).then_some(n)
     }
 
     /// Makes `list` the list of the own properties of `obj`.

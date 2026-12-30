@@ -88,9 +88,45 @@ impl Checker<'_> {
     /// here (see [`Checker::local_instance`]).
     pub(crate) fn bind_class_captures(&mut self, ctx: &mut FnCtx, class: usize) {
         let decl = self.class_decl(class);
+        // (The object with the static members of a class: their initializers
+        // may make instances of that, `static RED = new Color()`.)
+        let of = decl.name.name.strip_suffix(ast::STATICS_CLASS);
+        if let Some(&Binding::Class(of)) = of.and_then(|of| self.module_scope.get(of)) {
+            let of_decl = self.class_decl(of);
+            if of_decl.type_params.is_empty() && !of_decl.captures.is_empty() {
+                let vars = self.captured_vars(ctx, of_decl);
+                self.bind_captures(of, &vars);
+            }
+        }
         self.note_typeof_params(ctx, &decl.type_params);
-        let vars: Vec<OuterVar> = decl
-            .captures
+        let vars = self.captured_vars(ctx, decl);
+        if decl.type_params.is_empty() {
+            if !decl.captures.is_empty() {
+                self.bind_captures(class, &vars);
+                self.settle_captures(class);
+            }
+            return;
+        }
+        if let Some(key) = self.implicit_args(class) {
+            self.template_captures.insert((class, key), vars);
+        }
+        // (Those named before its declaration, as the class another one
+        // extends.)
+        for made in 0..self.classes.len() {
+            let of_it = self.classes[made].template == Some(class);
+            if of_it && !self.class_captures.contains_key(&made) && self.has_captured_fields(made) {
+                self.bind_instance_captures(made, class);
+            }
+        }
+        if decl.type_params.iter().all(|p| p.implicit) {
+            self.instantiate_class(class, Vec::new(), decl.name.span);
+        }
+    }
+
+    /// The variables that the local class `decl` captures, where it is
+    /// declared.
+    fn captured_vars(&mut self, ctx: &mut FnCtx, decl: &ast::ClassDecl) -> Vec<OuterVar> {
+        decl.captures
             .iter()
             .filter_map(|name| {
                 let (ty, boxed, function) = match self.resolve_name(ctx, name)? {
@@ -124,27 +160,7 @@ impl Checker<'_> {
                     function,
                 })
             })
-            .collect();
-        if decl.type_params.is_empty() {
-            if !decl.captures.is_empty() {
-                self.bind_captures(class, &vars);
-            }
-            return;
-        }
-        if let Some(key) = self.implicit_args(class) {
-            self.template_captures.insert((class, key), vars);
-        }
-        // (Those named before its declaration, as the class another one
-        // extends.)
-        for made in 0..self.classes.len() {
-            let of_it = self.classes[made].template == Some(class);
-            if of_it && !self.class_captures.contains_key(&made) && self.has_captured_fields(made) {
-                self.bind_instance_captures(made, class);
-            }
-        }
-        if decl.type_params.iter().all(|p| p.implicit) {
-            self.instantiate_class(class, Vec::new(), decl.name.span);
-        }
+            .collect()
     }
 
     /// Notes the types of the variables that the implicit type parameters
@@ -192,6 +208,7 @@ impl Checker<'_> {
         let vars = key.and_then(|k| self.template_captures.get(&(template, k)).cloned());
         if let Some(vars) = vars {
             self.bind_captures(class, &vars);
+            self.settle_captures(class);
         }
     }
 
@@ -296,6 +313,10 @@ impl Checker<'_> {
             });
         }
         self.class_captures.insert(class, bound);
+    }
+
+    /// Checks what of `class` may use its captured variables.
+    fn settle_captures(&mut self, class: usize) {
         self.settle_defaults(Some(class));
         self.check_class_initializers(class);
         self.refresh_subclass_fields(class);

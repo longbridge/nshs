@@ -777,14 +777,19 @@ impl Lowerer {
         of_object: bool,
     ) -> Block {
         let outer = std::mem::take(&mut self.static_this);
+        let describes = std::mem::take(&mut self.describes);
         let outer_this = std::mem::replace(&mut self.fn_this, this.map(|t| (t, false)));
         let of_ctor = self.ctor_body.take();
         let outer_ctor = std::mem::replace(&mut self.in_ctor, of_ctor);
         let mut block = self.body_with_this(body, false);
         self.in_ctor = outer_ctor;
         self.static_this = outer;
+        self.describes = describes;
         let this = std::mem::replace(&mut self.fn_this, outer_this);
-        if matches!(this, Some((_, true))) {
+        let uses_this = matches!(this, Some((_, true)));
+        // (`this` is the object described, a variable around it.)
+        self.described |= uses_this && describes;
+        if uses_this && !describes {
             self.receivers = true;
             let span = self.span(oxc_span::Span::empty(body.span.start));
             let e = |kind| Expr { kind, span };
@@ -882,7 +887,11 @@ impl Lowerer {
             return self.generic_fn_value(f);
         }
         let of_object = std::mem::take(&mut self.of_object);
-        let this = self.this_param(f)?.and_then(|p| p.ty);
+        let any = std::mem::take(&mut self.any_this) && f.this_param.is_none();
+        let this = match any {
+            true => Some(super::class::named("any", span)),
+            false => self.this_param(f)?.and_then(|p| p.ty),
+        };
         let params = self.params(&f.params)?;
         let mut ret = match &f.return_type {
             Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),

@@ -6,6 +6,8 @@
 //! - `get#x`, `set#x`: the accessors of property `x`, methods of a class;
 //! - `m#fn`: the field with the function of method `m` of an object literal
 //!   (`get#x#fn` for an accessor);
+//! - `static#x`: that the class value has the static field `x` (its getter
+//!   under another name), in the order the fields were declared;
 //! - `x#cap`: the field with variable `x` captured by a local class;
 //! - `#x`: a private field, or one the compiler adds ([`CALL_MEMBER`]).
 
@@ -70,6 +72,7 @@ fn without_local_ns(text: &str) -> String {
 
 const GETTER: &str = "get#";
 const SETTER: &str = "set#";
+const STATIC: &str = "static#";
 const METHOD: &str = "#fn";
 const CAPTURED: &str = "#cap";
 const CAPTURED_SETTER: &str = "#capset";
@@ -82,6 +85,11 @@ pub fn getter(name: &str) -> String {
 /// The setter of property `name`.
 pub fn setter(name: &str) -> String {
     format!("{SETTER}{name}")
+}
+
+/// What says that a class value has the static field `name`.
+pub fn static_field(name: &str) -> String {
+    format!("{STATIC}{name}")
 }
 
 /// The property name that number `n` is.
@@ -117,6 +125,8 @@ pub trait MemberName {
     fn getter_of(&self) -> Option<&str>;
     /// The property this is the setter of.
     fn setter_of(&self) -> Option<&str>;
+    /// The static field this says a class value has.
+    fn static_of(&self) -> Option<&str>;
     /// The method (or accessor) of an object literal this field has the
     /// function of.
     fn method_of(&self) -> Option<&str>;
@@ -153,6 +163,9 @@ impl MemberName for str {
         self.strip_prefix(SETTER)
     }
 
+    fn static_of(&self) -> Option<&str> {
+        self.strip_prefix(STATIC)
+    }
     fn method_of(&self) -> Option<&str> {
         self.strip_suffix(METHOD)
     }

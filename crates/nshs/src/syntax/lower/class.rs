@@ -1,6 +1,7 @@
 //! Classes, interfaces, enums and type aliases.
 
 use oxc_ast::ast as o;
+use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
 
 use super::{
@@ -47,8 +48,24 @@ pub(super) fn class_binding<'a, 'b>(
     else {
         return None;
     };
-    (d.kind == o::VariableDeclarationKind::Const && decl.type_annotation.is_none())
+    // (One known inside by another name of its own is a value of that class.)
+    let own_name = c.id.as_ref().filter(|own| own.name != id.name);
+    let is_plain = d.kind == o::VariableDeclarationKind::Const && decl.type_annotation.is_none();
+    (is_plain && own_name.is_none_or(|own| !mentions(c, own.name.as_str())))
         .then_some((&**id, &**c))
+}
+
+/// Whether the body of `c` uses `name`.
+fn mentions(c: &o::Class<'_>, name: &str) -> bool {
+    struct Mentions<'n>(&'n str, bool);
+    impl<'a> Visit<'a> for Mentions<'_> {
+        fn visit_identifier_reference(&mut self, id: &o::IdentifierReference<'a>) {
+            self.1 |= id.name == self.0;
+        }
+    }
+    let mut found = Mentions(name, false);
+    found.visit_class_body(&c.body);
+    found.1
 }
 
 /// The members of a class body, collected by `Lowerer::class_named`.
@@ -1175,7 +1192,10 @@ impl Lowerer {
         self.local_count += 1;
         let synth_name = match &c.id {
             Some(id) => self.ident(id.name.as_str(), id.span),
-            None => self.ident(&format!("#class{}", self.local_count), c.span),
+            None => match self.class_name.take() {
+                Some(name) => self.ident(&name, c.span),
+                None => self.ident(&format!("#class{}", self.local_count), c.span),
+            },
         };
         let mut before = Vec::new();
         let class = self.local_class(c, Some(synth_name), &mut before)?;

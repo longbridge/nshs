@@ -152,6 +152,14 @@ pub(super) unsafe extern "C" fn array_tag(ctx: *mut VmCtx, arr: u64, ty: u32) {
     }
 }
 
+pub(super) unsafe extern "C" fn own_written(ctx: *mut VmCtx, object: u64, name: u64) {
+    unsafe {
+        let e = env(ctx);
+        let first_class = e.vm.first_class;
+        crate::interp::own::note_written(e.heap, &e.vm.prog, first_class, object, name);
+    }
+}
+
 pub(super) unsafe extern "C" fn array_store_check(
     ctx: *mut VmCtx,
     arr: u64,

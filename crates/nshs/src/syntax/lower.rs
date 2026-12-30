@@ -73,6 +73,18 @@ pub(crate) struct Lowerer {
     /// Lowering a function that is a property of an object literal, whose
     /// `this` is the object.
     of_object: bool,
+    /// Lowering a function whose `this` is an `any` value: one assigned to a
+    /// member (`o.f = function () { ... }`).
+    any_this: bool,
+    /// Lowering a description of a property (`Object.defineProperty(o, "x",
+    /// { get() { ... } })`), whose functions' `this` is an `any` value.
+    describes: bool,
+    /// Whether such a function used it: as the variable `#this`, which
+    /// `Lowerer::described_call` declares.
+    described: bool,
+    /// The name an expression gives the class it is, of a property or a
+    /// variable (`{ k: class {} }`).
+    class_name: Option<String>,
     /// Lowering a function declared inside a function.
     local_fn: bool,
     /// In static members of a class, where `this` is the class.
@@ -152,6 +164,10 @@ impl Lowerer {
             receivers: false,
             calls_values: false,
             of_object: false,
+            any_this: false,
+            describes: false,
+            described: false,
+            class_name: None,
             local_fn: false,
             static_this: false,
             static_this_used: false,

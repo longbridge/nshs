@@ -367,6 +367,8 @@ helpers! {
     /// Gives an array a type unless it has one: `(ctx, array, array type)`
     /// (`crate::mir::Inst::ArrayTag`).
     ArrayTag = "nshs_array_tag"(Ptr, Ptr, I32) -> Void;
+    /// `Intrinsic::OwnWritten`: `(ctx, object, name)`.
+    OwnWritten = "nshs_own_written"(Ptr, Ptr, Ptr) -> Void;
     /// Checks a write to an array through a site of another array type:
     /// `(ctx, array, index, value, site array type)`
     /// (`crate::mir::Inst::ArrayStoreCheck`).

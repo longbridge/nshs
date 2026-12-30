@@ -10,8 +10,8 @@ use crate::{
         inspect::Inspector,
         json,
         own::{
-            arrange, each_own_field, fixed_member, has_own_field, own_are, property_of,
-            unlist_added, with_added, Field,
+            arrange, each_own_field, fixed_member, has_own_field, note_written, own_are,
+            property_of, unlist_added, with_added, Field,
         },
         views::View,
     },
@@ -136,6 +136,10 @@ pub(crate) unsafe fn program_intrinsic(
                 a[0],
                 a[1],
             ))),
+            Intrinsic::OwnWritten => {
+                note_written(heap, prog, first_class, a[0], a[1]);
+                Ok(0)
+            }
             Intrinsic::AnyArrange => {
                 if let Some(class) = class_of(heap, a[0]).filter(|_| !heap.is_dyn(a[0])) {
                     let name = |i| str_ref(array_get(a[1], i).unwrap_or(0)).into_owned();
@@ -234,6 +238,10 @@ pub(crate) unsafe fn own_keys(
             _ => {}
         }
         let mut keys: Vec<String> = Vec::new();
+        if let Some(class) = class.filter(|c| c.kind == ClassKind::ClassValue) {
+            let fields = class.methods.iter().filter_map(|m| m.0.static_of());
+            keys.extend(fields.map(str::to_owned));
+        }
         if let Some(class) = class {
             // (The fields of a built-in class are none.)
             match View::of(prog, class, raw) {
@@ -338,6 +346,9 @@ unsafe fn has_own(
         };
         if let Some((view, i)) = crate::interp::dynamic::view_element(prog, class, raw, name) {
             return i < view.len;
+        }
+        if (class.methods.iter()).any(|m| m.0.static_of() == Some(name)) {
+            return true;
         }
         let is_own = |(i, f): (usize, &Field)| {
             property_of(&f.0) == Some(name) && has_own_field(heap, class, raw, i)

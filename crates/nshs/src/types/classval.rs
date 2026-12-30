@@ -15,7 +15,7 @@ use crate::{
     diagnostics::{
         codes,
         map::HashSet,
-        names::{getter, setter, MemberName, MAKER, NEW_MEMBER},
+        names::{getter, setter, static_field, MemberName, MAKER, NEW_MEMBER},
         Span,
     },
     hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty},
@@ -34,6 +34,16 @@ use crate::{
 pub(crate) fn short_class_name(name: &str) -> &str {
     let name = name.split('<').next().unwrap_or(name);
     name.rsplit('.').next().unwrap_or(name)
+}
+
+/// The `name` programs see of class `name`: none for a class expression
+/// without one.
+pub(crate) fn name_of_class(name: &str) -> &str {
+    let name = short_class_name(name);
+    match name.starts_with("#class") {
+        true => "",
+        false => name,
+    }
 }
 
 /// The method of a class value telling whether what it holds of the class's
@@ -575,15 +585,17 @@ impl Checker<'_> {
         let statics = self.own_statics(class);
 
         let mut has_name = false;
+        // The static fields, by when they were declared.
+        let mut fields: Vec<(u32, (String, u32))> = Vec::new();
         for (name, member) in statics {
             match member {
                 StaticMember::Field {
                     global,
                     readonly,
                     access,
-                    ..
+                    owner,
                 } => {
-                    if access != Access::Public {
+                    if name.starts_with('#') {
                         continue;
                     }
                     if name == "name" {
@@ -601,7 +613,11 @@ impl Checker<'_> {
                         false,
                         vec![hir::Stmt::Return(Some(load))],
                     );
-                    if !readonly {
+                    if owner == class {
+                        let getter = methods.last().expect("the getter").slot;
+                        fields.push((global.0, (static_field(&name), getter)));
+                    }
+                    if !readonly && access == Access::Public {
                         let assign = mk(
                             ExprKind::Assign {
                                 place: Place::Global(global),
@@ -654,6 +670,8 @@ impl Checker<'_> {
                 }
             }
         }
+        fields.sort_by_key(|f| f.0);
+        let mut fields: Vec<(String, u32)> = fields.into_iter().map(|f| f.1).collect();
         for (name, member) in self.statics_members(class) {
             let Some(i) = held.statics else { break };
             if name.getter_of().unwrap_or(&name) == "name" {
@@ -665,6 +683,10 @@ impl Checker<'_> {
                 object: Box::new(object.clone()),
                 class: hir::ClassId(holder as u32),
                 field: i as u32,
+            };
+            let field_name = match member {
+                HeldStatic::Get(..) => name.getter_of().map(static_field),
+                _ => None,
             };
             let (params, ret, rest, body) = match member {
                 HeldStatic::Get(i, ty) => {
@@ -699,10 +721,14 @@ impl Checker<'_> {
                 rest,
                 body,
             );
+            if let Some(name) = field_name {
+                fields.push((name, methods.last().expect("the getter").slot));
+            }
         }
+        self.any_methods.insert(comp, fields);
         if !has_name {
             let name_lit = mk(
-                ExprKind::Const(hir::Const::Str(short)),
+                ExprKind::Const(hir::Const::Str(name_of_class(&short).to_string())),
                 Ty::Str,
                 Span::default(),
             );
@@ -780,11 +806,12 @@ impl Checker<'_> {
         let public = |n: &str| !n.starts_with('#') && !statics.hidden.iter().any(|h| h == n);
         let mut members = Vec::new();
         for (i, f) in self.classes[holder].fields.iter().enumerate() {
-            if !public(&f.name) || f.name.is_captured() {
+            if f.name.starts_with('#') || f.name.is_captured() {
                 continue;
             }
+            // (A `private` one is a property too.)
             members.push((getter(&f.name), HeldStatic::Get(i, f.ty)));
-            if !f.readonly {
+            if !f.readonly && public(&f.name) {
                 members.push((setter(&f.name), HeldStatic::Set(i, f.ty)));
             }
         }
@@ -1168,6 +1195,14 @@ impl Checker<'_> {
                 lhs.span,
             );
             return error_expr(span);
+        }
+        if rhs.ty == Ty::Any {
+            // (The class found at run time.)
+            let name = "#hasInstance";
+            self.any_called.insert(name.to_string());
+            let args = vec![rhs, Self::str_const(name, span), lhs];
+            let is = self.any_prim(hir::InstPrim::ReflectCall, args, span);
+            return self.cast_dynamic(is, Ty::Bool);
         }
         let Some(members) = self.members_of(rhs.ty) else {
             self.error(

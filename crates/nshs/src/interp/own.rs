@@ -2,7 +2,7 @@
 //! (see `crate::runtime::OwnLists`).
 
 use crate::{
-    bytecode::{Class, OwnFields},
+    bytecode::{Class, OwnFields, Program},
     diagnostics::names::{getter, is_hidden_field, MemberName},
     mir::{items::Name, DynParam, ElemKind},
     runtime::{
@@ -435,6 +435,61 @@ pub(crate) unsafe fn arrange(heap: &mut Heap, class: &Class, raw: Raw, names: &[
             }
         }
         heap.set_own_list(raw, &own);
+    }
+}
+
+/// `Intrinsic::OwnWritten`: see [`written`]; for objects of any kind.
+///
+/// # Safety
+///
+/// `raw` must be a live object of `heap`, `name` a text of the program.
+pub(crate) unsafe fn note_written(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    raw: Raw,
+    name: Raw,
+) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        // (Most objects have all properties of their class.)
+        let list = crate::runtime::aux_of(raw);
+        if list == 0 {
+            return;
+        }
+        let of = crate::runtime::type_id_of(raw);
+        if heap.own_lists.has_certainly(list, of, name) || heap.is_dyn(raw) {
+            return;
+        }
+        if let Some(class) = prog.class_of_type(of, first_class) {
+            written(heap, class, raw, &str_ref(name));
+            if let Some(list) = heap.own_list_number(raw) {
+                heap.own_lists.set_certainly(list, of, name);
+            }
+        }
+    }
+}
+
+/// The declared property `name` of `raw`, an instance of `class`, is about to
+/// be written: when the object does not have it yet, it comes after those it
+/// has.
+///
+/// # Safety
+///
+/// `raw` must be a live instance of `class` of `heap`.
+pub(crate) unsafe fn written(heap: &mut Heap, class: &Class, raw: Raw, name: &str) {
+    // SAFETY: guaranteed by the caller; the offset is of its class.
+    unsafe {
+        let Some(from) = heap.own_list_number(raw) else {
+            return;
+        };
+        let Some(field) = class.fields.iter().position(|f| *f.0 == *name) else {
+            return;
+        };
+        let (_, off, elem, _) = &class.fields[field];
+        let there = !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem));
+        let to = heap.own_lists.after_write(from, field as u32, there);
+        heap.set_own_list_number(raw, to);
     }
 }
 

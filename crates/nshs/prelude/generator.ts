@@ -634,6 +634,22 @@ function* __iterated<T>(it: Iterator<T>): Generator<T> {
   }
 }
 
+/** As {@link __iterated}, of an iterator whose results have another type. */
+function* __iteratedByName<T>(it: any): Generator<T> {
+  let open = false;
+  try {
+    for (;;) {
+      const r = it.next();
+      if (r.done) return;
+      open = true;
+      yield r.value as T;
+      open = false;
+    }
+  } finally {
+    if (open && it.return !== undefined) it.return();
+  }
+}
+
 /** As {@link __iterated}, for an {@link AsyncIterable}. */
 async function* __asyncIterated<T>(it: AsyncIterator<T>): AsyncGenerator<T> {
   let open = false;

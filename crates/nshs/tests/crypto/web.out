@@ -1,5 +1,5 @@
 digest b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
-hmac 0ba06f1f9a6300461e43454535dc3c4223e47b1d357073d7536eae90ec095be1 true {"key_ops":["sign","verify"],"ext":true,"alg":"HS256","k":"a2V5","kty":"oct"}
+hmac 0ba06f1f9a6300461e43454535dc3c4223e47b1d357073d7536eae90ec095be1 true {"key_ops":["sign","verify"],"ext":true,"kty":"oct","alg":"HS256","k":"a2V5"}
 AES-CBC 16 hello world
 AES-GCM 27 hello world
 AES-CTR 11 hello world

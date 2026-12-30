@@ -4,7 +4,7 @@ use crate::{
     diagnostics::{
         codes,
         names::{getter, setter, MemberName},
-        Diagnostic, Span,
+        Span,
     },
     hir,
     hir::{Const, ExprKind, Lit, Ty},
@@ -1051,19 +1051,8 @@ impl Checker<'_> {
                 None if self.literal_to_any || matches!(expected, Some(Ty::Unknown | Ty::Any)) => {
                     mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Unknown), span)
                 }
-                None => {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::CANNOT_INFER,
-                            "cannot infer the element type of an empty array",
-                        )
-                        .with_span(span)
-                        .with_help(
-                            "add a type annotation (`let a: number[] = [];`), or put values into the array later in the same block (`a.push(x)`)",
-                        ),
-                    );
-                    error_expr(span)
-                }
+                // (`{ list: [] }`: nothing says what is put into it.)
+                None => mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Any), span),
             };
         }
         let mut out: Vec<hir::Expr> = Vec::new();

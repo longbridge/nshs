@@ -369,12 +369,9 @@ impl Checker<'_> {
             // An interface or object type: by the return types of its
             // `[Symbol.iterator]()` or `next()`.
             let m = self.members_of(ty)?;
-            if let Some(ret) = returned_by(&m, "@@iterator") {
-                return if ret == ty {
-                    None
-                } else {
-                    self.iter_elem(ret, span)
-                };
+            // (`[Symbol.iterator]() { return this; }`: by its `next()`.)
+            if let Some(ret) = returned_by(&m, "@@iterator").filter(|&ret| ret != ty) {
+                return self.iter_elem(ret, span);
             }
             let result = self.structural_next(ty)?;
             if self.promise_elem(result).is_some() {
@@ -385,13 +382,18 @@ impl Checker<'_> {
         let c = self.resolved_class_index(ty)?;
         if let Some(m) = self.classes[c].method("@@iterator") {
             let ret = self.method_ret(m.func, span);
-            if ret == ty {
-                return None;
+            if ret != ty {
+                return self.iter_elem(ret, span);
             }
-            return self.iter_elem(ret, span);
         }
-        let next = self.classes[c].method("next")?.func;
-        let result = self.method_ret(next, span);
+        let result = match self.classes[c].method("next") {
+            Some(next) => {
+                let next = next.func;
+                self.method_ret(next, span)
+            }
+            // (A property of an object literal, `{ next: () => ... }`.)
+            None => self.classes[c].field("next")?.1.ty.signature()?.1,
+        };
         // (An async iterator's `next()` gives a promise.)
         if self.promise_elem(result).is_some() {
             return None;
@@ -475,8 +477,13 @@ impl Checker<'_> {
         let yielded = self
             .discriminate(result, "done", &hir::Const::Bool(false), true)
             .unwrap_or(result);
-        let fields = self.fields_of(yielded)?;
-        fields.into_iter().find(|f| f.0 == "value").map(|f| f.1)
+        // (`{ value: T, done: boolean } | { value: any, done: boolean }`: of
+        // either.)
+        let values = yielded.members().into_iter().map(|m| {
+            let fields = self.fields_of(m)?;
+            fields.into_iter().find(|f| f.0 == "value").map(|f| f.1)
+        });
+        Some(Ty::union(values.collect::<Option<Vec<Ty>>>()?))
     }
 
     /// A hidden variable of the function being checked, in the current

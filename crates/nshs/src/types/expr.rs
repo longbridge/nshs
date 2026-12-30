@@ -293,6 +293,11 @@ impl Checker<'_> {
             ast::ExprKind::As { expr, ty } => self.check_as(ctx, expr, ty, span),
             ast::ExprKind::Satisfies { expr, ty } => {
                 let target = self.resolve_type_in(ctx, ty);
+                if matches!(expr.kind, ast::ExprKind::ConstAssert(_)) {
+                    let x = self.check_expr(ctx, expr, None);
+                    let _ = self.coerce(x.clone(), target);
+                    return x;
+                }
                 // An object literal: checked against the type, of which its
                 // properties keep their own types (as in TypeScript, where
                 // `satisfies` only gives the context).
@@ -768,6 +773,8 @@ impl Checker<'_> {
                 self.diags.extend(diags);
                 x
             }
+        } else if let Some(class) = self.constructor_as(ctx, expr, target) {
+            class
         } else {
             self.check_expr(ctx, expr, Some(target))
         };
@@ -1027,7 +1034,7 @@ impl Checker<'_> {
         }
         let x = self.check_expr(ctx, expr, None);
         let direct_class = if !class.name.contains('.') {
-            match self.lookup(ctx, &class.name) {
+            match self.resolve_name(ctx, &class.name) {
                 Some(Binding::Class(c)) => Some(c),
                 Some(Binding::Local { .. } | Binding::Captured(_) | Binding::Global { .. }) => {
                     let rhs = Self::dotted_to_expr(class);

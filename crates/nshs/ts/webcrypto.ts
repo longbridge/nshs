@@ -350,22 +350,28 @@ function jwkAlgorithm(algorithm: KeyAlgorithm): string | undefined {
   }
 }
 
+/** (The members in the order LLRT gives them.) */
 function toJwk(key: CryptoKey): JsonWebKey {
   const algorithm = key.algorithm;
   const out: JsonWebKey = { key_ops: key.usages.slice(), ext: key.extractable };
   if (key.type === "secret") {
     out.kty = "oct";
-    out.k = toBase64url(key.__bytes);
-    out.alg = jwkAlgorithm(algorithm);
+    if (isAes(algorithm.name)) {
+      out.k = toBase64url(key.__bytes);
+      out.alg = jwkAlgorithm(algorithm);
+    } else {
+      out.alg = jwkAlgorithm(algorithm);
+      out.k = toBase64url(key.__bytes);
+    }
     return out;
   }
   const isPrivate = key.type === "private";
   const n = unpacked(attempt(() => native.keyNumbers(key.__bytes, isPrivate))).map(toBase64url);
   if (isRsa(algorithm.name)) {
     out.kty = "RSA";
-    out.alg = jwkAlgorithm(algorithm);
     out.n = n[0];
     out.e = n[1];
+    out.alg = jwkAlgorithm(algorithm);
     if (isPrivate) {
       out.d = n[2];
       out.p = n[3];
@@ -378,6 +384,7 @@ function toJwk(key: CryptoKey): JsonWebKey {
     out.kty = "OKP";
     out.crv = algorithm.name;
     out.x = n[0];
+    if (algorithm.name === "Ed25519") out.alg = jwkAlgorithm(algorithm);
     if (isPrivate) out.d = n[1];
   } else {
     out.kty = "EC";

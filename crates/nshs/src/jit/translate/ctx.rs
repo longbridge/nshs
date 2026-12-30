@@ -1099,8 +1099,6 @@ impl Ctx<'_, '_> {
         self.b.ins().uload8(types::I32, mem(), at, BODY)
     }
 
-    /// Whether `index` (an `I32`) is outside `0..length` of a string or
-    /// array.
     /// A `Bytes*` intrinsic inline: a bounds check (the runtime reports a
     /// range outside the array), then an unaligned load or store of the
     /// value, byte-swapped when big endian.
@@ -1188,6 +1186,8 @@ impl Ctx<'_, '_> {
         }
     }
 
+    /// Whether `index` (an `I32`) is outside `0..length` of a string or
+    /// array.
     pub(crate) fn out_of_bounds(&mut self, obj: Value, index: Value) -> Value {
         let len = self.b.ins().load(types::I32, mem(), obj, AUX);
         self.b

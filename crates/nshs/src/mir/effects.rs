@@ -194,9 +194,13 @@ impl Inst {
 pub fn intrinsic_effects(op: Intrinsic) -> Effects {
     use Intrinsic as I;
     match op {
-        I::HashStr | I::HashRef | I::FnLength | I::ParseInt | I::ArrayExtra | I::ArraySetExtra => {
-            NONE
-        }
+        I::HashStr
+        | I::HashRef
+        | I::FnLength
+        | I::ParseInt
+        | I::ArrayExtra
+        | I::ArraySetExtra
+        | I::OwnWritten => NONE,
         // Byte memory: a range outside the bytes is a `RangeError`.
         I::BytesGetI8
         | I::BytesGetU8

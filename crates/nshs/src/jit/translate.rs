@@ -448,6 +448,23 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let v = c.b.ins().select(ok, i, none);
             c.set(*d, v);
         }
+        Inst::Intrinsic {
+            op: mir::Intrinsic::OwnWritten,
+            args,
+            ..
+        } => {
+            let object = c.get(args[0]);
+            let name = c.get(args[1]);
+            // (Without a list of its own, it has all properties.)
+            let list = c.b.ins().load(types::I32, mem(), object, AUX);
+            let listed = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.ins().brif(list, listed, NO_ARGS, join, NO_ARGS);
+            c.b.switch_to_block(listed);
+            c.rt(Helper::OwnWritten, &[ctx, object, name]);
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(join);
+        }
         Inst::Intrinsic { dst, op, args } if is_bytes_op(*op) => {
             c.bytes_op(ctx, *op, args, *dst);
         }

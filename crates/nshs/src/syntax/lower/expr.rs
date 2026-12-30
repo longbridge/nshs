@@ -502,6 +502,11 @@ impl Lowerer {
                 });
             }
         };
+        let of_member = matches!(
+            target.kind,
+            ExprKind::Member { .. } | ExprKind::Index { .. }
+        );
+        self.any_this = of_member && matches!(a.right, o::Expression::FunctionExpression(_));
         let value = self.boxed(&a.right)?;
         let asserted = matches!(a.left, o::AssignmentTarget::TSNonNullExpression(_));
         let (op, value) = match op {
@@ -688,8 +693,16 @@ impl Lowerer {
     }
 
     /// The value of a property: a function's `this` is the object.
-    fn property_value(&mut self, value: &o::Expression<'_>) -> Option<Expr> {
+    fn property_value(
+        &mut self,
+        key: &o::PropertyKey<'_>,
+        value: &o::Expression<'_>,
+    ) -> Option<Expr> {
+        if matches!(value, o::Expression::ClassExpression(c) if c.id.is_none()) {
+            self.class_name = self.static_property_key(key).map(|k| k.name);
+        }
         self.of_object = matches!(value, o::Expression::FunctionExpression(_));
+        self.any_this = self.of_object && self.describes;
         self.expr(value)
     }
 
@@ -697,6 +710,7 @@ impl Lowerer {
     fn method_with_this(&mut self, f: &o::Function<'_>) -> Option<Expr> {
         let span = self.span(f.span);
         self.of_object = true;
+        self.any_this = self.describes;
         let kind = self.lower_function_expr(f, span)?;
         Some(Expr { kind, span })
     }
@@ -724,8 +738,15 @@ impl Lowerer {
         let mut entries = Vec::new();
         for p in &a.properties {
             match p {
+                // (`__proto__: null`: no property.)
+                o::ObjectPropertyKind::ObjectProperty(p) if gives_prototype(p) => {
+                    if !is_null(&p.value) {
+                        self.not_implemented("the prototype of an object literal", p.span);
+                        return None;
+                    }
+                }
                 o::ObjectPropertyKind::ObjectProperty(p) => {
-                    let value = self.property_value(&p.value)?;
+                    let value = self.property_value(&p.key, &p.value)?;
                     if self.static_property_key(&p.key).is_none() {
                         let Some(ke) = p.key.as_expression() else {
                             self.not_implemented("this computed property key", p.key.span());
@@ -744,7 +765,8 @@ impl Lowerer {
                         entries.push(self.method_entry(&m.key, value)?);
                         continue;
                     }
-                    if f.this_param.is_some() {
+                    let is_method = matches!(m.kind, o::ObjectMethodKind::Method);
+                    if f.this_param.is_some() || self.describes && is_method {
                         let value = self.method_with_this(f)?;
                         entries.push(self.method_entry(&m.key, value)?);
                         continue;
@@ -810,9 +832,16 @@ impl Lowerer {
         let mut props = Vec::new();
         for p in &a.properties {
             match p {
+                // (`__proto__: null`: no property.)
+                o::ObjectPropertyKind::ObjectProperty(p) if gives_prototype(p) => {
+                    if !is_null(&p.value) {
+                        self.not_implemented("the prototype of an object literal", p.span);
+                        return None;
+                    }
+                }
                 o::ObjectPropertyKind::ObjectProperty(p) => {
                     let name = self.property_key(&p.key)?;
-                    let value = self.property_value(&p.value)?;
+                    let value = self.property_value(&p.key, &p.value)?;
                     props.push((name, value));
                 }
                 // `m(x) { ... }`: a property holding a function.
@@ -824,7 +853,8 @@ impl Lowerer {
                         props.push((name, value));
                         continue;
                     }
-                    if f.this_param.is_some() {
+                    let is_method = matches!(m.kind, o::ObjectMethodKind::Method);
+                    if f.this_param.is_some() || self.describes && is_method {
                         let name = self.property_key(&m.key)?;
                         props.push((name, self.method_with_this(f)?));
                         continue;
@@ -907,7 +937,16 @@ impl Lowerer {
             };
             self.calls_values |= is_value && matches!(how, "call" | "apply" | "bind");
         }
-        let type_args = self.type_args(c.type_arguments.as_deref())?;
+        let mut type_args = self.type_args(c.type_arguments.as_deref())?;
+        if let ([value], true) = (&mut type_args[..], gives_values(&c.callee)) {
+            // (`Object.entries<V>(o)`: of an object with values `V`.)
+            let span = self.span(c.span);
+            *value = TypeExpr::Generic {
+                name: self.ident("Record", c.span),
+                args: vec![super::class::named("string", span), value.clone()],
+                span,
+            };
+        }
         let callee = match c.callee.without_parentheses() {
             o::Expression::ArrowFunctionExpression(a) if a.type_parameters.is_some() => {
                 self.local_count += 1;
@@ -936,20 +975,30 @@ impl Lowerer {
             _ => self.boxed(&c.callee)?,
         };
         let mut args = Vec::new();
+        let described = described_argument(&c.callee).unwrap_or(usize::MAX);
         for a in &c.arguments {
             match a {
                 o::Argument::SpreadElement(s) => args.push(Expr {
                     kind: ExprKind::Spread(self.boxed(&s.argument)?),
                     span: self.span(s.span),
                 }),
-                other => args.push(self.expr(other.to_expression())?),
+                other => {
+                    self.describes = args.len() == described;
+                    let arg = self.expr(other.to_expression());
+                    self.describes = false;
+                    args.push(arg?);
+                }
             }
         }
-        Some(ExprKind::Call {
+        let call = ExprKind::Call {
             optional: c.optional,
             callee,
             type_args,
             args,
+        };
+        Some(match std::mem::take(&mut self.described) {
+            true => described_call(call, self.span(c.span)),
+            false => call,
         })
     }
 
@@ -1231,5 +1280,75 @@ fn string(units: impl Iterator<Item = u16>, span: Span) -> ExprKind {
         callee: Box::new(callee),
         type_args: Vec::new(),
         args: units.into_iter().map(number).collect(),
+    }
+}
+
+/// `call` of `Object.defineProperty(o, ...)` with functions that use `this`:
+/// `(() => { const #this = o; return Object.defineProperty(#this, ...); })()`.
+fn described_call(mut call: ExprKind, span: Span) -> ExprKind {
+    let name = Ident {
+        name: "#this".into(),
+        span,
+    };
+    let mut stmts = Vec::new();
+    if let ExprKind::Call { args, .. } = &mut call {
+        let this = Expr {
+            kind: ExprKind::Ident(name.clone()),
+            span,
+        };
+        let object = std::mem::replace(&mut args[0], this);
+        stmts.push(StmtKind::Let {
+            kind: LetKind::Const,
+            name,
+            ty: None,
+            init: Some(object),
+        });
+    }
+    stmts.push(StmtKind::Return(Some(Expr { kind: call, span })));
+    let stmts: Vec<Stmt> = stmts.into_iter().map(|kind| Stmt { kind, span }).collect();
+    let stmts = stmts.into();
+    super::class::run(Block { stmts, span }, None).kind
+}
+
+/// Whether `p` of an object literal is its prototype, `__proto__: x`.
+fn gives_prototype(p: &o::ObjectProperty<'_>) -> bool {
+    let named = match &p.key {
+        o::PropertyKey::StaticIdentifier(id) => id.name == "__proto__",
+        o::PropertyKey::StringLiteral(s) => s.value == "__proto__",
+        _ => false,
+    };
+    named && !p.shorthand
+}
+
+/// Whether `e` is `null`, of whatever type.
+fn is_null(e: &o::Expression<'_>) -> bool {
+    match e {
+        o::Expression::NullLiteral(_) => true,
+        o::Expression::TSAsExpression(a) => is_null(&a.expression),
+        o::Expression::ParenthesizedExpression(a) => is_null(&a.expression),
+        _ => false,
+    }
+}
+
+/// The name of the function of `Object` that `callee` is.
+fn of_object<'a>(callee: &'a o::Expression<'_>) -> Option<&'a str> {
+    let o::Expression::StaticMemberExpression(m) = callee else {
+        return None;
+    };
+    let of_object = matches!(&m.object, o::Expression::Identifier(id) if id.name == "Object");
+    of_object.then_some(m.property.name.as_str())
+}
+
+/// Whether `callee` gives the values of an object: `Object.values`, `entries`.
+fn gives_values(callee: &o::Expression<'_>) -> bool {
+    matches!(of_object(callee), Some("values" | "entries"))
+}
+
+/// Which argument of a call of `callee` describes properties.
+fn described_argument(callee: &o::Expression<'_>) -> Option<usize> {
+    match of_object(callee)? {
+        "defineProperty" => Some(2),
+        "defineProperties" => Some(1),
+        _ => None,
     }
 }

@@ -189,6 +189,7 @@ pub(super) fn helper_may_collect(h: Helper) -> bool {
             Helper::StrCodeUnit
                 | Helper::NullFail
                 | Helper::ArrayIndexFail
+                | Helper::OwnWritten
                 | Helper::Tick
                 | Helper::Shade
         )

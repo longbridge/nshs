@@ -548,6 +548,14 @@ impl Checker<'_> {
         self.param_list_types(params)
     }
 
+    /// Whether `ty` is an object type without members (`{}`), which every
+    /// value but `null` and `undefined` is.
+    pub(crate) fn is_empty_object(&mut self, ty: Ty) -> bool {
+        ty.is_structural()
+            && ty.dict_value().is_none()
+            && (self.members_of(ty)).is_some_and(|m| m.fields.is_empty() && m.methods.is_empty())
+    }
+
     /// Whether every value of `ty` is an object, array or function: a value
     /// of type `object` (not a primitive, including `bigint` and `symbol`,
     /// and not `null` / `undefined`).

@@ -51,6 +51,52 @@ pub(crate) fn ident(name: &str, span: Span) -> ast::Ident {
     }
 }
 
+/// `init` of a declaration of the object `pattern`, when what it may be is
+/// `{}` (`re.exec(s) ?? {}`): with the properties read, which are
+/// `undefined`, in that object.
+fn with_missing(pattern: &ast::Pattern, init: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Pattern::Object {
+        props, rest: None, ..
+    } = pattern
+    else {
+        return None;
+    };
+    let fill = |x: &ast::Expr| {
+        let empty = matches!(&x.kind, ast::ExprKind::Object(have) if have.is_empty());
+        empty.then(|| {
+            let missing = |p: &(ast::Ident, _)| (p.0.clone(), name_expr("undefined", x.span));
+            let object = ast::ExprKind::Object(props.iter().map(missing).collect());
+            // (Of a type of its own, not that of the other value.)
+            let own = ast::ExprKind::ConstAssert(Box::new(e(object, x.span)));
+            let own = ast::ExprKind::Satisfies {
+                expr: Box::new(e(own, x.span)),
+                ty: ast::TypeExpr::Internal(Ty::Unknown.to_raw(), x.span),
+            };
+            Box::new(e(own, x.span))
+        })
+    };
+    let kind = match &init.kind {
+        ast::ExprKind::Logical { op, lhs, rhs } => ast::ExprKind::Logical {
+            op: *op,
+            lhs: lhs.clone(),
+            rhs: fill(rhs)?,
+        },
+        ast::ExprKind::Cond { cond, then, else_ } => {
+            let (a, b) = (fill(then), fill(else_));
+            if a.is_none() && b.is_none() {
+                return None;
+            }
+            ast::ExprKind::Cond {
+                cond: cond.clone(),
+                then: a.unwrap_or_else(|| then.clone()),
+                else_: b.unwrap_or_else(|| else_.clone()),
+            }
+        }
+        _ => return None,
+    };
+    Some(e(kind, init.span))
+}
+
 /// `part === undefined ? default : part`.
 fn or_default(part: ast::Expr, default: &ast::Expr) -> ast::Expr {
     let span = part.span;
@@ -242,8 +288,22 @@ impl Checker<'_> {
         init: &ast::Expr,
         out: &mut Vec<hir::Stmt>,
     ) {
-        let (src, src_ty) = self.pattern_temp(ctx, init, ty, out);
-        self.destructure(ctx, Mode::Declare(kind), pattern, &src, src_ty, out);
+        let check = |c: &mut Self, ctx: &mut FnCtx, init: &ast::Expr, out: &mut Vec<hir::Stmt>| {
+            let (src, src_ty) = c.pattern_temp(ctx, init, ty, out);
+            c.destructure(ctx, Mode::Declare(kind), pattern, &src, src_ty, out);
+        };
+        let Some(filled) = ty.map_or_else(|| with_missing(pattern, init), |_| None) else {
+            return check(self, ctx, init, out);
+        };
+        let (before, len) = (ctx.clone(), out.len());
+        let ((), d) = self.speculate(|c| check(c, ctx, init, out));
+        if !d.has_errors() {
+            self.diags.extend(d);
+            return;
+        }
+        *ctx = before;
+        out.truncate(len);
+        check(self, ctx, &filled, out);
     }
 
     /// `[a, b] = value` as an expression (its value is `value`).
@@ -254,10 +314,30 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
-        let mut stmts = Vec::new();
         if let Some(x) = self.assign_array_literal(ctx, pattern, value, span) {
             return x;
         }
+        if let Some(filled) = with_missing(pattern, value) {
+            let before = ctx.clone();
+            let (x, d) = self.speculate(|c| c.assign_pattern(ctx, pattern, value, span));
+            if !d.has_errors() {
+                self.diags.extend(d);
+                return x;
+            }
+            *ctx = before;
+            return self.assign_pattern(ctx, pattern, &filled, span);
+        }
+        self.assign_pattern(ctx, pattern, value, span)
+    }
+
+    fn assign_pattern(
+        &mut self,
+        ctx: &mut FnCtx,
+        pattern: &ast::Pattern,
+        value: &ast::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
         let (src, ty) = self.pattern_temp(ctx, value, None, &mut stmts);
         self.destructure(ctx, Mode::Assign, pattern, &src, ty, &mut stmts);
         let value = self.check_expr(ctx, &src, None);
@@ -592,7 +672,15 @@ impl Checker<'_> {
             ast::Pattern::Object { props, rest, span } => {
                 let span = *span;
                 for (key, el) in props {
-                    let item = member(src, &key.name, key.span);
+                    // (`{ 0: first }` of an array.)
+                    let element = key.name.parse::<usize>().ok().filter(|_| {
+                        src_ty.elem().is_some()
+                            || crate::types::typeops::tuple_elems(src_ty).is_some()
+                    });
+                    let item = match element {
+                        Some(i) => index(src, number(i, key.span), key.span),
+                        None => member(src, &key.name, key.span),
+                    };
                     let value = match &el.default {
                         Some(d) => or_default(item, d),
                         None => item,
@@ -1403,7 +1491,13 @@ impl Checker<'_> {
                     evals.push(EvalEntry::SpreadParts(parts, spreads));
                 }
                 ast::ObjEntry::Spread(v) => {
-                    let (src, ty) = self.pattern_temp(ctx, v, None, &mut stmts);
+                    let (mut src, mut ty) = self.pattern_temp(ctx, v, None, &mut stmts);
+                    // (What it has is known when it runs.)
+                    let dynamic = |m: Ty| m.is_dynamic() || m == Ty::AnyObject;
+                    if ty.members().into_iter().any(dynamic) {
+                        let record = prelude_call("__asRecord", vec![src], v.span);
+                        (src, ty) = self.pattern_temp(ctx, &record, None, &mut stmts);
+                    }
                     let nullable = ty.is_nullable() && ty.dict_value().is_none();
                     let dict = if nullable {
                         ty.non_null().dict_value()

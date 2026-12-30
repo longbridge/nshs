@@ -441,6 +441,28 @@ impl Checker<'_> {
         self.cast_dynamic(any, Ty::readonly_array(elem))
     }
 
+    /// `obj`, when its type is a union of promises, as the promise of any of
+    /// their values it can be used as (`Promise<A | B>`): the object may have
+    /// been made as another instance, which says nothing of the member it is.
+    pub(super) fn as_one_promise(&mut self, obj: hir::Expr) -> hir::Expr {
+        if !obj.ty.is_union() {
+            return obj;
+        }
+        let promises = obj.ty.members().into_iter().map(|m| self.promise_elem(m));
+        let Some(elems) = promises.collect::<Option<Vec<Ty>>>() else {
+            return obj;
+        };
+        let one = self.promise_of(Ty::union(elems), obj.span);
+        let (promise, d) = self.speculate(|c| c.coerce(obj.clone(), one));
+        match d.has_errors() {
+            true => obj,
+            false => {
+                self.diags.extend(d);
+                promise
+            }
+        }
+    }
+
     /// `access` to what the members of union type of `obj` have in common,
     /// `length` and elements, when they are of different kinds (`string |
     /// Uint8Array`): that of the one it is. `Err` gives `obj` back.
@@ -1306,7 +1328,7 @@ impl Checker<'_> {
             }
             None if property.name == "name" => {
                 let short =
-                    crate::types::classval::short_class_name(&self.classes[c].name).to_string();
+                    crate::types::classval::name_of_class(&self.classes[c].name).to_string();
                 mk(ExprKind::Const(Const::Str(short)), Ty::Str, span)
             }
             None if self.is_json(c) && matches!(&property.name[..], "stringify" | "parse") => {

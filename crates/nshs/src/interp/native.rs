@@ -19,9 +19,9 @@ use values::{
     array_index_fail, array_new, array_pop_h, array_push, array_set_slow, array_store_check,
     array_tag, box_new, box_prim, checked_cast, concat, dict_delete_h, dict_get_h, dict_has,
     dict_keys, dict_new, dict_set_h, hash_str_h, iface_get, iface_set, instance_of_h, intrinsic,
-    math, new_object, null_fail, parse_int_h, prim_to_str, regex_exec_parts_h, shade, str_char_len,
-    str_cmp_h, str_code_point_str, str_code_unit, str_index, str_to_f64, type_of, type_test,
-    typeof_prim, union_to_str_h, union_truthy_h, value_eq_h,
+    math, new_object, null_fail, own_written, parse_int_h, prim_to_str, regex_exec_parts_h, shade,
+    str_char_len, str_cmp_h, str_code_point_str, str_code_unit, str_index, str_to_f64, type_of,
+    type_test, typeof_prim, union_to_str_h, union_truthy_h, value_eq_h,
 };
 
 use crate::{
@@ -196,6 +196,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::StrIndex => str_index as *const u8,
                 Helper::ArrayNew => array_new as *const u8,
                 Helper::ArrayTag => array_tag as *const u8,
+                Helper::OwnWritten => own_written as *const u8,
                 Helper::ArrayStoreCheck => array_store_check as *const u8,
                 Helper::ArrayIndexFail => array_index_fail as *const u8,
                 Helper::ArraySetSlow => array_set_slow as *const u8,

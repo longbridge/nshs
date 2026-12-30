@@ -529,9 +529,18 @@ impl Lowerer {
                 };
                 let pat = self.assign_target(target)?;
                 let tmp = self.ident("#key", s.left.span());
+                // (The variable may be of the type of the names, `k: keyof O`.)
+                let span = self.span(s.left.span());
                 let val = Expr {
                     kind: ExprKind::Ident(tmp.clone()),
-                    span: self.span(s.left.span()),
+                    span,
+                };
+                let val = Expr {
+                    kind: ExprKind::As {
+                        expr: Box::new(val),
+                        ty: super::class::named("any", span),
+                    },
+                    span,
                 };
                 let assign_expr = match pat {
                     Pattern::Target(t) => Expr {
@@ -678,6 +687,9 @@ impl Lowerer {
             };
             if id.name.as_str() == "arguments" {
                 self.arguments(id.span);
+            }
+            if matches!(&decl.init, Some(o::Expression::ClassExpression(c)) if c.id.is_none()) {
+                self.class_name = Some(id.name.to_string());
             }
             let mut ty = decl
                 .type_annotation

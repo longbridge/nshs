@@ -451,9 +451,34 @@ class Promise<T> extends __AnyPromise {
         };
         __queueMicrotask((): void => q.followSettled(settled));
       }
+    } else if (__isType<Promise<any>>(this) || __isType<Promise<unknown>>(this)) {
+      this.followThenable(v);
     } else {
       this.fulfill(v);
     }
+  }
+  /** Settles this promise with `v`, which may be an object with a `then` of
+   * its own: once that calls back. */
+  private followThenable(v: any): void {
+    if (v === null || (typeof v !== "object" && typeof v !== "function") || typeof v.then !== "function") {
+      this.fulfill(Promise.ofUnknown<T>(v));
+      return;
+    }
+    let settled = false;
+    const once = (settle: (x: any) => void) => (x: any): void => {
+      if (!settled) {
+        settled = true;
+        settle(x);
+      }
+    };
+    const fail = once((e: any): void => this.fail(__thrown(e)));
+    __queueMicrotask((): void => {
+      try {
+        v.then(once((x: any): void => this.follow(x as T)), fail);
+      } catch (e) {
+        fail(e);
+      }
+    });
   }
   /**
    * Attaches a rejection handler and returns a new promise that recovers with
@@ -572,7 +597,11 @@ class Promise<T> extends __AnyPromise {
         });
       }
     } else if (value !== undefined) {
-      p.fulfill(value);
+      if (__isType<Promise<any>>(p) || __isType<Promise<unknown>>(p)) {
+        p.followThenable(value);
+      } else {
+        p.fulfill(value);
+      }
     } else {
       p.state = 1;
     }

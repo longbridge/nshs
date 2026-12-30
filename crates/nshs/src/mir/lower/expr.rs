@@ -352,6 +352,7 @@ impl<'a> FnBuilder<'a> {
                     self.after_jump();
                     return None;
                 };
+                self.note_written(&p);
                 self.store(&p, v);
                 Some(v)
             }

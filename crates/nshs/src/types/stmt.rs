@@ -321,6 +321,7 @@ impl<'a> Checker<'a> {
                 op: ast::UnaryOp::TypeOf,
                 ..
             } => true,
+            ast::ExprKind::Ident(id) if self.aliased_typeof(ctx, &id.name).is_some() => true,
             ast::ExprKind::Bool(true) => false,
             _ => return None,
         };
@@ -1036,7 +1037,7 @@ impl<'a> Checker<'a> {
                 ast::ExprKind::Logical { .. }
                     | ast::ExprKind::Binary { .. }
                     | ast::ExprKind::Unary {
-                        op: ast::UnaryOp::Not,
+                        op: ast::UnaryOp::Not | ast::UnaryOp::TypeOf,
                         ..
                     }
                     | ast::ExprKind::InstanceOf { .. }

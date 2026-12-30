@@ -146,7 +146,8 @@ pub struct Class {
     /// Implementation of each virtual-method slot.
     pub vtable: Vec<FuncId>,
     /// The generic methods calls on `any` values may name, and the slots of
-    /// their instances of `any`.
+    /// their instances of `any`; and the static fields of a class value
+    /// (`static_field` of their names), with the slots of their getters.
     pub any_methods: Vec<(String, u32)>,
     pub is_abstract: bool,
     /// The class of the standard library its objects are errors by (`Error`
@@ -1056,6 +1057,10 @@ pub enum Intrinsic {
     /// properties of `obj`, in this order; its other declared fields are
     /// none.
     AnyArrange,
+    /// `OwnWritten(obj, name)`: the declared property `name` of `obj` is
+    /// about to be written: it is one of its own from now on, after those
+    /// there are.
+    OwnWritten,
     /// `ClassNames(obj)` (`native:object`): the names of the object's class
     /// and of its base classes, without type arguments, as a `string[]`.
     ClassNames,
@@ -1197,7 +1202,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 92] = {
+    pub const ALL: [Intrinsic; 93] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1250,6 +1255,7 @@ impl Intrinsic {
             AnyOwnAre,
             FnBound,
             AnyArrange,
+            OwnWritten,
             ClassNames,
             DateNow,
             PerfNow,

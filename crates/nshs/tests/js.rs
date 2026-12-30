@@ -66,10 +66,6 @@ const DIFFERENT: &[(&str, &str)] = &[
         "a function's text is its source",
     ),
     ("run/generics/cast_to_never.ts", CHECKS),
-    (
-        "run/generics/union_of_open_promises.ts",
-        "a promise of a narrower type settles a turn later",
-    ),
     ("run/imports/import_meta.ts", "the program is another"),
     ("run/jsx/elements.tsx", JSX),
     ("run/jsx/ref_assign.tsx", JSX),

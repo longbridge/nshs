@@ -1,11 +1,3 @@
-error[NSHS2012]: cannot infer the element type of an empty array
- --> arrays.ts:1:15
-  |
-1 | const empty = [];
-  |               ^^
-  |
-  = help: add a type annotation (`let a: number[] = [];`), or put values into the array later in the same block (`a.push(x)`)
-
 error[NSHS2001]: expected `number`, found `string`
  --> arrays.ts:3:22
   |

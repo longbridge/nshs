@@ -158,7 +158,11 @@ fn elem_val(elem: ElemKind, raw: Raw) -> Val {
 /// The class name shown before an instance (`Stack<number>` is `Stack`).
 pub(crate) fn display_name(name: &str) -> &str {
     let base = name.split('<').next().unwrap_or(name);
-    base.rsplit('.').next().unwrap_or(base)
+    let base = base.rsplit('.').next().unwrap_or(base);
+    match base.starts_with("#class") {
+        true => "",
+        false => base,
+    }
 }
 
 impl<'a> Inspector<'a> {
@@ -544,7 +548,7 @@ impl<'a> Inspector<'a> {
                                 .collect();
                             (String::new(), Shape::Array(items), "Array")
                         } else if let Some(short) = class_value_name(class) {
-                            let short = match short.starts_with('#') {
+                            let short = match short.is_empty() {
                                 true => "(anonymous)",
                                 false => short,
                             };

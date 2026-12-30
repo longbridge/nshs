@@ -2460,6 +2460,15 @@ impl Checker<'_> {
                 self.check_args(ctx, "the function", &params[..fixed], &args[..split], span);
             out.push(self.rest_array(ctx, &args[split..], params[fixed], span));
             out
+        } else if self.spreads_any(ctx, args) {
+            // (`f(...args)` in a generic function, `F extends (...args: any[])
+            // => any`: as many as `f` takes.)
+            let callee = self.coerce(callee, Ty::Any);
+            let result = self.any_call(ctx, callee, None, args, span);
+            return match ret {
+                Ty::Void | Ty::Any => result,
+                _ => self.cast_dynamic(result, ret),
+            };
         } else {
             self.check_args(ctx, "the function", &params, args, span)
         };
@@ -2473,6 +2482,17 @@ impl Checker<'_> {
             ret,
             span,
         )
+    }
+
+    /// Whether an array of `any` values is spread among `args`.
+    fn spreads_any(&mut self, ctx: &mut FnCtx, args: &[ast::Expr]) -> bool {
+        args.iter().any(|a| match &a.kind {
+            ast::ExprKind::Spread(list) => {
+                let ty = self.speculate(|c| c.check_expr(ctx, list, None).ty).0;
+                ty == Ty::Any || ty.elem() == Some(Ty::Any)
+            }
+            _ => false,
+        })
     }
 
     /// The parameters a value of `ty`, a union of function types, is called

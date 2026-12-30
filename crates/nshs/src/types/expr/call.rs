@@ -747,6 +747,7 @@ impl Checker<'_> {
             }
         }
         let obj = self.as_one_array(obj);
+        let obj = self.as_one_promise(obj);
         // (`string | string[]`: the method of the one it is.)
         let text_or_list = |m: Ty| m.repr() == Ty::Str || m.elem().is_some();
         let obj = match obj.ty.is_union() && obj.ty.members().into_iter().all(text_or_list) {

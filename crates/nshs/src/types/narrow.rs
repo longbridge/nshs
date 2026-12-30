@@ -59,6 +59,10 @@ pub(crate) enum Base {
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
 
+/// A `const` variable a condition is written in: the depth of the function it
+/// is a local of, and the local.
+type Alias = (usize, LocalId);
+
 /// `const { kind, payload } = x` of a union `x`: a test of one variable says
 /// which member `x` was, and so what the others are, as in TypeScript.
 #[derive(Debug, Clone)]
@@ -1057,6 +1061,19 @@ impl Checker<'_> {
             }
             E::Binary { op, lhs, rhs } if op.is_equality() => {
                 let (lhs, rhs) = (assigned_var(lhs), assigned_var(rhs));
+                // (`const t = typeof v; if (t === "string")`.)
+                if let (E::Ident(id), E::Str(tag)) | (E::Str(tag), E::Ident(id)) =
+                    (&lhs.kind, &rhs.kind)
+                {
+                    if let Some((alias, of)) = self.aliased_typeof(ctx, &id.name) {
+                        let facts = self.typeof_facts(ctx, &of, tag);
+                        let (yes, no) = self.stable_facts(ctx, alias, facts);
+                        return match op.strict() == ast::BinaryOp::Eq {
+                            true => (yes, no),
+                            false => (no, yes),
+                        };
+                    }
+                }
                 let loose = op.strict() != *op;
                 let eq = op.strict() == ast::BinaryOp::Eq;
                 let facts = if let Some(lit) = nullish_literal(rhs) {
@@ -1297,24 +1314,57 @@ impl Checker<'_> {
     /// What holds when `const` variable `name` is truthy and falsy as its
     /// initializer is, a condition: facts of variables nothing assigns.
     fn aliased_facts(&mut self, ctx: &mut FnCtx, name: &str) -> (Facts, Facts) {
-        let level = self.outer.len();
-        // (The function it is a local of, by its depth.)
-        let (depth, alias, cond) = match self.resolve_name(ctx, name) {
-            Some(Binding::Local { id, mutable: false }) => {
-                (level, id, ctx.cond_aliases.get(&id).cloned())
-            }
-            Some(Binding::Captured(i)) => match self.captured_local(ctx, i) {
-                Some((depth, id)) => (depth, id, self.outer[depth].cond_aliases.get(&id).cloned()),
-                None => return Default::default(),
-            },
-            _ => return Default::default(),
-        };
-        let Some(cond) = cond.filter(|_| self.alias_depth < 5) else {
+        let found = self.alias_of(ctx, name).filter(|_| self.alias_depth < 5);
+        let Some((alias, cond)) = found else {
             return Default::default();
         };
         self.alias_depth += 1;
-        let (t, f) = self.cond_facts(ctx, &cond);
+        let facts = self.cond_facts(ctx, &cond);
         self.alias_depth -= 1;
+        self.stable_facts(ctx, alias, facts)
+    }
+
+    /// `const` variable `name`, by the depth of the function it is a local
+    /// of, and its initializer, a condition or a `typeof`.
+    fn alias_of(&mut self, ctx: &mut FnCtx, name: &str) -> Option<(Alias, ast::Expr)> {
+        let (depth, id, init) = match self.resolve_name(ctx, name)? {
+            Binding::Local { id, mutable: false } => {
+                (self.outer.len(), id, ctx.cond_aliases.get(&id))
+            }
+            Binding::Captured(i) => {
+                let (depth, id) = self.captured_local(ctx, i)?;
+                (depth, id, self.outer[depth].cond_aliases.get(&id))
+            }
+            _ => return None,
+        };
+        Some(((depth, id), init?.clone()))
+    }
+
+    /// What `const` variable `name` holds the `typeof` of.
+    pub(super) fn aliased_typeof(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+    ) -> Option<(Alias, ast::Expr)> {
+        let (alias, init) = self.alias_of(ctx, name)?;
+        match init.kind {
+            ast::ExprKind::Unary {
+                op: ast::UnaryOp::TypeOf,
+                expr,
+            } => Some((alias, *expr)),
+            _ => None,
+        }
+    }
+
+    /// Those of `facts`, of what variable `alias` was initialized with, that
+    /// still hold: of variables nothing assigns.
+    fn stable_facts(
+        &mut self,
+        ctx: &FnCtx,
+        (depth, alias): Alias,
+        (t, f): (Facts, Facts),
+    ) -> (Facts, Facts) {
+        let level = self.outer.len();
         // (Of the variables the condition was of, not of others of their
         // names declared since.)
         let stable = |k: &NKey| match k {

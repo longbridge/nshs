@@ -9,7 +9,10 @@ use crate::{
     hir::{self as hir, Ty},
     syntax::ast,
     types::{
-        hir_build::error_expr, narrow::PropPresence, prelude::PreludeFn, Binding, Checker, FnCtx,
+        hir_build::{error_expr, mk, seq},
+        narrow::PropPresence,
+        prelude::PreludeFn,
+        Binding, Checker, FnCtx,
     },
 };
 
@@ -225,6 +228,83 @@ impl Checker<'_> {
             PreludeFn::ConstructorOf
         };
         Some(self.call_prelude_fn_hir(which, &[], vec![obj.clone()], span))
+    }
+
+    /// `x.constructor as typeof C` (or as any type with a constructor, or
+    /// `any`), to make another instance with: the class itself, of those that
+    /// `x` may be an instance of. `None`: when these are not known here.
+    pub(crate) fn constructor_as(
+        &mut self,
+        ctx: &mut FnCtx,
+        constructor: &ast::Expr,
+        target: Ty,
+    ) -> Option<hir::Expr> {
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &constructor.kind
+        else {
+            return None;
+        };
+        if property.name != "constructor" {
+            return None;
+        }
+        let makes = target == Ty::Any
+            || self.is_ctor_type(target)
+            || self.class_typeofs.values().any(|&t| t == target);
+        if !makes {
+            return None;
+        }
+        let (ty, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+        let of = self.class_index(ty)?;
+        // The classes with their numbers of base classes.
+        let mut classes = Vec::new();
+        for class in 0..self.classes.len() {
+            let bases = std::iter::successors(Some(class), |&c| self.declared_base(c));
+            let bases: Vec<usize> = bases.collect();
+            if !bases.contains(&of) {
+                continue;
+            }
+            if self.classes[class].item == usize::MAX {
+                return None;
+            }
+            self.resolve_class(class);
+            let c = &self.classes[class];
+            let generic = !c.type_params.is_empty() || c.template.is_some();
+            if generic || self.has_captured_fields(class) {
+                return None;
+            }
+            if !c.is_abstract {
+                classes.push((bases.len(), class));
+            }
+        }
+        classes.sort();
+        let span = constructor.span;
+        let mut stmts = Vec::new();
+        let x = self.check_expr(ctx, object, None);
+        let x = self.bind_temp(ctx, x, &mut stmts);
+        let mut value: Option<hir::Expr> = None;
+        for (_, class) in classes {
+            let itself = self.class_as_value(ctx, class, span);
+            let itself = self.coerce(itself, Ty::Any);
+            value = Some(match value {
+                None => itself,
+                Some(other) => {
+                    let instance = hir::ExprKind::InstanceOf {
+                        expr: Box::new(self.check_expr(ctx, &x, None)),
+                        class: hir::ClassId(class as u32),
+                    };
+                    let kind = hir::ExprKind::Cond {
+                        cond: Box::new(mk(instance, Ty::Bool, span)),
+                        then: Box::new(itself),
+                        else_: Box::new(other),
+                    };
+                    mk(kind, Ty::Any, span)
+                }
+            });
+        }
+        Some(seq(stmts, value?, Ty::Any, span))
     }
 
     /// `x.constructor === C`: `C` as the object `x.constructor` gives. The

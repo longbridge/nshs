@@ -52,7 +52,10 @@ pub(crate) unsafe fn function_info<'p>(
 /// The name of a class held as a value.
 pub(crate) fn class_value_name(class: &Class) -> Option<&str> {
     let qualified = class.name.strip_prefix("#class:")?;
-    (class.kind == ClassKind::ClassValue).then(|| qualified.rsplit('.').next().unwrap_or(qualified))
+    (class.kind == ClassKind::ClassValue).then(|| match qualified.starts_with("#class") {
+        true => "",
+        false => qualified.rsplit('.').next().unwrap_or(qualified),
+    })
 }
 
 /// How `console.log` shows a function.

@@ -745,6 +745,16 @@ impl Checker<'_> {
                 }
             }
         }
+        // A number or a boolean as `{}`, which every value but `null` and
+        // `undefined` is.
+        if e.ty.is_numeric() || e.ty.repr() == Ty::Bool {
+            let empty = (target.members().into_iter()).find(|&m| self.is_empty_object(m));
+            if let Some(empty) = empty {
+                let span = e.span;
+                let boxed = self.coerce(e, Ty::Any);
+                return self.coerce(seq(Vec::new(), boxed, empty, span), target);
+            }
+        }
         // A function with properties as a function: its function. (Of a
         // generic one, its instance for the function type; as `any`, that for
         // values of any types.)
