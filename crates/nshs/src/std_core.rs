@@ -231,7 +231,8 @@ fn utf16_text(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
 }
 
 /// `[protocol, username, password, hostname, port, pathname, search, hash,
-/// hasAuthority("1"/"0")]` of `url`.
+/// hasAuthority("1"/"0")]` of `url`. (An empty query is `?`, no query is empty;
+/// so is the hash.)
 fn url_parts(url: &url::Url) -> Vec<String> {
     use url::quirks;
 
@@ -243,8 +244,8 @@ fn url_parts(url: &url::Url) -> Vec<String> {
         quirks::hostname(url).to_string(),
         quirks::port(url).to_string(),
         quirks::pathname(url).to_string(),
-        quirks::search(url).to_string(),
-        quirks::hash(url).to_string(),
+        url.query().map(|q| format!("?{q}")).unwrap_or_default(),
+        url.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
         has_authority.to_string(),
     ]
 }
@@ -525,7 +526,7 @@ mod host_core {
                 .map_err(|e| HostError::type_error(format!("Invalid base URL '{base}': {e}")))?;
             base_url.join(input)
         }
-        .map_err(|e| HostError::type_error(format!("Invalid URL '{input}': {e}")))?;
+        .map_err(|_| HostError::type_error(format!("Invalid URL: {input}")))?;
         Ok(url_parts(&parsed))
     }
 
@@ -540,7 +541,7 @@ mod host_core {
         use url::quirks;
 
         let mut url = url::Url::parse(href)
-            .map_err(|e| HostError::type_error(format!("Invalid URL '{href}': {e}")))?;
+            .map_err(|_| HostError::type_error(format!("Invalid URL: {href}")))?;
         let _ = match name {
             "protocol" => quirks::set_protocol(&mut url, value),
             "username" => quirks::set_username(&mut url, value),
@@ -571,8 +572,10 @@ mod host_core {
 
     #[ts_fn]
     pub fn domain_to_unicode(domain: &str) -> String {
-        let (out, _res) = idna::domain_to_unicode(domain);
-        out
+        match idna::domain_to_unicode(domain) {
+            (out, Ok(())) => out,
+            _ => String::new(),
+        }
     }
 
     #[ts_fn]
@@ -584,9 +587,17 @@ mod host_core {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, ""),
         };
-        let decoded_bytes = percent_decode_bytes(path)?;
-        let decoded = String::from_utf8(decoded_bytes)
-            .map_err(|_| HostError::type_error("Invalid UTF-8 in file URL path"))?;
+        // (An encoded separator would give the path another component.)
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("%2f") || cfg!(windows) && lower.contains("%5c") {
+            return Err(HostError::type_error(if cfg!(windows) {
+                "File URL path must not include encoded \\ or / characters"
+            } else {
+                "File URL path must not include encoded / characters"
+            }));
+        }
+        let malformed = |_| HostError::type_error("URI malformed");
+        let decoded = String::from_utf8(percent_decode_bytes(path)?).map_err(malformed)?;
         if cfg!(windows) {
             if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
                 let unc = decoded.replace('/', "\\");
@@ -601,7 +612,7 @@ mod host_core {
         } else {
             if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
                 return Err(HostError::type_error(
-                    "File URL host must be \"localhost\" or empty",
+                    "File URL host must be \"localhost\" or empty on this platform",
                 ));
             }
             Ok(decoded)
@@ -628,6 +639,7 @@ mod host_core {
                 b' ' => out.push_str("%20"),
                 b'#' => out.push_str("%23"),
                 b'?' => out.push_str("%3F"),
+                b'\\' => out.push_str("%5C"),
                 b'\n' => out.push_str("%0A"),
                 b'\r' => out.push_str("%0D"),
                 b'\t' => out.push_str("%09"),

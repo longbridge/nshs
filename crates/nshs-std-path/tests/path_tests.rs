@@ -57,6 +57,23 @@ assert.strictEqual(win32.basename("C:\\foo\\bar\\baz.txt", ".txt"), "baz");
 assert.strictEqual(win32.extname("C:\\foo\\bar\\baz.txt"), ".txt");
 assert.strictEqual(win32.relative("C:\\orandea\\test\\aaa", "C:\\orandea\\impl\\bbb"), "..\\..\\impl\\bbb");
 
+// As LLRT has them: no slash at the end, "" for an empty path, the root in
+// no directory. (But `..` at the start is kept, which LLRT drops.)
+const J = (v: any) => JSON.stringify(v);
+assert.strictEqual(
+  J(["", ".", "/", "/a/", "a/b/", "./a", "/a//b", "a/..", "../a"].map((p) => posix.normalize(p))),
+  J(["", "", "/", "/a", "a/b", "a", "/a/b", "", "../a"])
+);
+assert.strictEqual(
+  J([posix.join(), posix.join("", ""), posix.join("a", "", "b/"), posix.join("/", ".."), posix.join("../a", "../../b")]),
+  J(["", "", "a/b", "/", "../../b"])
+);
+assert.strictEqual(J(posix.parse("/")), J({ root: "/", dir: "", base: "", ext: "", name: "" }));
+assert.strictEqual(posix.parse("/a").dir, "/");
+assert.strictEqual(win32.normalize("C:/a//b/"), "C:\\a\\b");
+assert.strictEqual(win32.normalize(""), "");
+assert.strictEqual(win32.join("a", "b\\"), "a\\b");
+
 // Platform default
 assert.ok(path.sep === "/" || path.sep === "\\");
 assert.ok(path.isAbsolute(path.resolve("foo")));

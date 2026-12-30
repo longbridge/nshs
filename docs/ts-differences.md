@@ -260,6 +260,19 @@
 
 编译时报“没有这个成员 / 名字”：`Error.prepareStackTrace`、`Iterator.zip` / `zipKeyed`、`Math.sumPrecise`、`JSON.rawJSON` / `isRawJSON`、`Symbol.match` / `species` / `unscopables` 等的值、`RegExp#compile`、`structuredClone`。`Object.freeze` / `seal` / `preventExtensions` 原样返回对象，不阻止修改，`isFrozen` 为 `false`。
 
+### 3.8a 宿主模块（`path`、`url`、`crypto` 等）
+
+行为以 LLRT（nsh 的 QuickJS 一侧所用的标准库）为准，与 Node 不同的约定也相同：`path.normalize` / `path.join` 去掉末尾的分隔符、空路径得到 `""`（Node 为 `"."`），`path.parse("/").dir` 为 `""`，`urlToHttpOptions` 的 `hash` 不带 `#`。
+
+以下是 LLRT 自身的错误，nshs 不照搬，结果同 Node：
+
+| 场景 | LLRT | nshs |
+|------|------|------|
+| `path.normalize("../a")`、`path.join("..", "a")` | `"a"`（丢掉开头的 `..`） | `"../a"` |
+| `path.extname(".x.y")` | `""` | `".y"` |
+| `path.basename("a.b.c", ".b")`（后缀不在末尾） | `"a"` | `"a.b.c"` |
+| `url.format(new URL("mailto:a@b.c"))` | `"mailto://a@b.c"` | `"mailto:a@b.c"` |
+
 ## 4. 类型规则差异
 
 ### 4.1 比 TS 更严格 🔒

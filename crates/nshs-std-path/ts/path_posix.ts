@@ -39,15 +39,15 @@ export function isAbsolute(p: string): boolean {
 /**
  * Normalizes a POSIX path, resolving `"."` and `".."` segments and collapsing duplicate slashes.
  *
- * Trailing slashes are preserved on non-empty paths. Returns `"."` when the input is empty.
+ * A trailing slash is dropped. Returns `""` when the input is empty.
  *
  * @param p - Path string to normalize.
- * @returns The normalized POSIX path, or `"."` if the input is empty.
+ * @returns The normalized POSIX path, or `""` if the input is empty.
  * @example
  * ```ts
  * import { normalize } from "path/posix";
  *
- * normalize("/foo//bar/baz/../qux/"); // "/foo/bar/qux/"
+ * normalize("/foo//bar/baz/../qux/"); // "/foo/bar/qux"
  * ```
  */
 export function normalize(p: string): string {
@@ -56,10 +56,10 @@ export function normalize(p: string): string {
 /**
  * Joins path segments using `"/"` and normalizes the resulting POSIX path.
  *
- * Empty segments are skipped; returns `"."` if no non-empty segments are provided.
+ * Empty segments are skipped; returns `""` if no non-empty segments are provided.
  *
  * @param paths - Path segments to join.
- * @returns The joined and normalized POSIX path, or `"."` if empty.
+ * @returns The joined and normalized POSIX path, or `""` if empty.
  * @example
  * ```ts
  * import { join } from "path/posix";

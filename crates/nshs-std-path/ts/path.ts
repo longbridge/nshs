@@ -75,19 +75,15 @@ function posixIsAbsolute(p: string): boolean {
   return p.length > 0 && p[0] === "/";
 }
 
+// (`normalize` and `join` as LLRT has them: no slash at the end, and `""`
+// for no segments.)
 function posixNormalize(p: string): string {
-  if (p.length === 0) return ".";
-  const abs = p[0] === "/";
-  const trailing = p[p.length - 1] === "/";
-  const parts = normalizeParts(p.split("/"), !abs);
-  let out = parts.join("/");
-  if (out.length === 0 && !abs) out = ".";
-  if (out.length > 0 && trailing && out !== ".") out += "/";
+  const abs = posixIsAbsolute(p);
+  const out = normalizeParts(p.split("/"), !abs).join("/");
   return abs ? "/" + out : out;
 }
 
 function posixJoinArr(paths: string[]): string {
-  if (paths.length === 0) return ".";
   let joined = "";
   for (let i = 0; i < paths.length; i++) {
     const arg = paths[i];
@@ -95,7 +91,6 @@ function posixJoinArr(paths: string[]): string {
       joined = joined.length === 0 ? arg : `${joined}/${arg}`;
     }
   }
-  if (joined.length === 0) return ".";
   return posixNormalize(joined);
 }
 
@@ -165,9 +160,8 @@ function posixParse(p: string): ParsedPath {
   if (p.length > 0) {
     let end = p.length - 1;
     while (end >= 0 && p[end] === "/") end--;
-    if (end < 0) {
-      dir = "/";
-    } else {
+    // (The root is in no directory.)
+    if (end >= 0) {
       let slash = -1;
       for (let i = end; i >= 0; i--) {
         if (p[i] === "/") {
@@ -252,19 +246,13 @@ function win32IsAbsolute(p: string): boolean {
 }
 
 function win32Normalize(p: string): string {
-  if (p.length === 0) return ".";
   const [device, abs, tail] = win32SplitDevice(p);
-  const trailing = p.length > 0 && isWinSep(p[p.length - 1]);
   const rawParts = tail.replace(/\//g, "\\").split("\\");
   const parts = normalizeParts(rawParts, !abs);
-  let out = parts.join("\\");
-  if (out.length === 0 && !abs) out = ".";
-  if (out.length > 0 && trailing && out !== ".") out += "\\";
-  return device + out;
+  return device + parts.join("\\");
 }
 
 function win32JoinArr(paths: string[]): string {
-  if (paths.length === 0) return ".";
   let joined = "";
   for (let i = 0; i < paths.length; i++) {
     const arg = paths[i];
@@ -272,7 +260,6 @@ function win32JoinArr(paths: string[]): string {
       joined = joined.length === 0 ? arg : `${joined}\\${arg}`;
     }
   }
-  if (joined.length === 0) return ".";
   return win32Normalize(joined);
 }
 
@@ -440,11 +427,11 @@ export class PlatformPath {
   /**
    * Normalizes `p`, resolving `"."` and `".."` segments and collapsing redundant separators.
    *
-   * Preserves a trailing separator if present on non-empty paths. On Windows, forward
+   * Drops a trailing separator. On Windows, forward
    * slashes are converted to backslashes (`"\\"`).
    *
    * @param p - Path string to normalize.
-   * @returns The normalized path string, or `"."` if empty or resolving to the current directory.
+   * @returns The normalized path string, or `""` if empty or resolving to the current directory.
    */
   normalize(p: string): string {
     return this._win ? win32Normalize(p) : posixNormalize(p);
@@ -454,10 +441,10 @@ export class PlatformPath {
    * Joins path segments with the platform separator and normalizes the resulting path.
    *
    * Zero-length segments are ignored. If the joined result is empty (or no segments are
-   * passed), returns `"."`.
+   * passed), returns `""`.
    *
    * @param paths - Path segments to join.
-   * @returns The joined and normalized path, or `"."` if empty.
+   * @returns The joined and normalized path, or `""` if empty.
    */
   join(...paths: string[]): string {
     return this._win ? win32JoinArr(paths) : posixJoinArr(paths);
@@ -608,10 +595,10 @@ export function isAbsolute(p: string): boolean {
  * Normalizes `p` using the host platform's rules, resolving `"."` and `".."` segments
  * and collapsing repeated separators.
  *
- * Preserves trailing separators. If `p` is empty, returns `"."`.
+ * Drops trailing separators. If `p` is empty, returns `""`.
  *
  * @param p - Path string to normalize.
- * @returns The normalized path string, or `"."` if empty.
+ * @returns The normalized path string, or `""` if empty.
  * @example
  * ```ts
  * import { normalize } from "path";
@@ -626,7 +613,7 @@ export function normalize(p: string): string {
 /**
  * Joins all given path segments together using the host platform separator and normalizes the result.
  *
- * Empty segments are ignored; returns `"."` if no non-empty segments are provided.
+ * Empty segments are ignored; returns `""` if no non-empty segments are provided.
  *
  * @param paths - Path segments to join.
  * @returns The joined and normalized path string.

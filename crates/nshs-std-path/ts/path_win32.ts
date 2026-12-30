@@ -43,10 +43,10 @@ export function isAbsolute(p: string): boolean {
 /**
  * Normalizes a Windows path, converting forward slashes to backslashes and resolving `"."` and `".."` segments.
  *
- * Preserves drive letters, UNC device prefixes, and trailing separators.
+ * Preserves drive letters and UNC device prefixes; a trailing separator is dropped.
  *
  * @param p - Path string to normalize.
- * @returns The normalized Windows path, or `"."` if the input is empty.
+ * @returns The normalized Windows path, or `""` if the input is empty.
  * @example
  * ```ts
  * import { normalize } from "path/win32";
@@ -60,10 +60,10 @@ export function normalize(p: string): string {
 /**
  * Joins path segments using `"\\"` and normalizes the resulting Windows path.
  *
- * Empty segments are ignored; returns `"."` if no non-empty segments are provided.
+ * Empty segments are ignored; returns `""` if no non-empty segments are provided.
  *
  * @param paths - Path segments to join.
- * @returns The joined and normalized Windows path, or `"."` if empty.
+ * @returns The joined and normalized Windows path, or `""` if empty.
  * @example
  * ```ts
  * import { join } from "path/win32";

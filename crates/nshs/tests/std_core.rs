@@ -306,6 +306,45 @@ testBlob();
     );
 }
 
+/// `format` with options, `urlToHttpOptions`, file URLs and invalid domains.
+#[test]
+fn url_functions_as_llrt() {
+    run_both_modes(
+        r#"
+import url, { URL, format, urlToHttpOptions, fileURLToPath, pathToFileURL, domainToASCII, domainToUnicode } from "url";
+import assert from "assert";
+
+const same = (a: any, b: any) => assert.strictEqual(JSON.stringify(a), JSON.stringify(b));
+const full = new URL("https://user:p%40ss@xn--fiq228c.com:8443/p?q=1#x");
+same(format(full), "https://user:p%40ss@xn--fiq228c.com:8443/p?q=1#x");
+same(format(full, { auth: false, fragment: false, search: false }), "https://xn--fiq228c.com:8443/p");
+same(format(full, { unicode: true }), "https://user:p%40ss@中文.com:8443/p?q=1#x");
+same(format(new URL("https://user@example.com")), "https://user@example.com/");
+same(format(new URL("mailto:user@example.com")), "mailto:user@example.com");
+same(url.format(new URL("https://[::1]:8443/"), { unicode: true }), "https://[::1]:8443/");
+
+same(urlToHttpOptions(full), {
+  protocol: "https:", hostname: "xn--fiq228c.com", hash: "x", search: "?q=1", pathname: "/p", path: "/p?q=1",
+  href: full.href, auth: "user:p%40ss", port: "8443",
+});
+same(urlToHttpOptions(new URL("https://example.com/")), {
+  protocol: "https:", hostname: "example.com", pathname: "/", path: "/", href: "https://example.com/",
+});
+
+same(["/a b#%.txt", "/你好/f.txt", "/a?b", "/a\\b"].map((p) => pathToFileURL(p).href), [
+  "file:///a%20b%23%25.txt", "file:///%E4%BD%A0%E5%A5%BD/f.txt", "file:///a%3Fb", "file:///a%5Cb",
+]);
+same(fileURLToPath("file:///a%5Cb"), "/a\\b");
+const bare = new URL("https://example.com/p?#");
+same([bare.href, bare.search, bare.hash, format(bare)], ["https://example.com/p?#", "", "", "https://example.com/p"]);
+assert.throws(() => new URL("nope"), { message: "Invalid URL: nope" });
+assert.throws(() => fileURLToPath("file:///a%2Fb"));
+same([domainToASCII("EXAMPLE.com"), domainToASCII("xn--iñvalid.com"), domainToUnicode("xn--iñvalid.com")], ["example.com", "", ""]);
+assert.throws(() => URL.createObjectURL({}));
+"#,
+    );
+}
+
 #[test]
 fn url_idna_punycode_encoding_util_and_new_core_modules() {
     run_both_modes(

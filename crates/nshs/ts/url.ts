@@ -560,6 +560,21 @@ export class URL {
     this.searchParams._parse(this._search);
   }
 
+  /** The host's `createObjectURL` and `revokeObjectURL`, where it has blobs. */
+  static _objectUrls: { create: (blob: any) => string; revoke: (url: string) => void } | null = null;
+
+  /** A `blob:` URL of `blob`, until it is revoked (where the host has blobs). */
+  static createObjectURL(blob: object): string {
+    const host = URL._objectUrls;
+    if (host === null) throw new TypeError("this host has no blob URLs");
+    return host.create(blob);
+  }
+
+  /** Ends the use of a `blob:` URL. */
+  static revokeObjectURL(url: string): void {
+    URL._objectUrls?.revoke(url);
+  }
+
   /**
    * Returns `true` if `input` (optionally resolved against `base`) can be
    * parsed as a valid URL without throwing.
@@ -727,7 +742,8 @@ export class URL {
    * and re-parses {@link URL.searchParams} to stay synchronized.
    */
   get search(): string {
-    return this._search;
+    // (`?` alone is in the `href` only; so is `#`.)
+    return this._search === "?" ? "" : this._search;
   }
   set search(v: string) {
     this._set("search", v);
@@ -740,7 +756,7 @@ export class URL {
    * Setting `hash` prepends `#` if omitted and treats `""` and `"#"` as empty.
    */
   get hash(): string {
-    return this._hash;
+    return this._hash === "#" ? "" : this._hash;
   }
   set hash(v: string) {
     this._set("hash", v);
@@ -901,23 +917,90 @@ export function resolve(from: string, to: string): string {
   return new URL(to, from).href;
 }
 
+/** What {@link format} writes of a URL (all of it by default). */
+export interface URLFormatOptions {
+  /** The user name and password. */
+  auth?: boolean;
+  /** The part after `#`. */
+  fragment?: boolean;
+  /** The query. */
+  search?: boolean;
+  /** The host in Unicode, not as Punycode (`false` by default). */
+  unicode?: boolean;
+}
+
 /**
- * Serializes a {@link URL} object to its full string representation
- * (equivalent to `urlObject.href`).
+ * Serializes a URL, without the parts `options` leave out.
  *
- * @param urlObject - `URL` instance to serialize.
+ * @param urlObject - The URL to serialize.
+ * @param options - What to write of it.
  * @returns The serialized URL string.
  *
  * @example
  * ```ts
  * import { URL, format } from "url";
  *
- * const u = new URL("https://example.com/docs?v=1");
- * format(u); // "https://example.com/docs?v=1"
+ * const u = new URL("https://user@example.com/docs?v=1#top");
+ * format(u); // "https://user@example.com/docs?v=1#top"
+ * format(u, { auth: false, fragment: false, search: false }); // "https://example.com/docs"
  * ```
  */
-export function format(urlObject: URL): string {
-  return urlObject.href;
+export function format(urlObject: URL | string, options?: URLFormatOptions): string {
+  const url = typeof urlObject === "string" ? new URL(urlObject) : urlObject;
+  let auth = "";
+  if (options?.auth !== false && url.username !== "") {
+    auth = url.password === "" ? `${url.username}@` : `${url.username}:${url.password}@`;
+  }
+  const host = options?.unicode === true ? unicodeHost(url) : url.host;
+  const search = options?.search === false ? "" : url.search;
+  const hash = options?.fragment === false ? "" : url.hash;
+  const slashes = url._hasAuthority ? "//" : "";
+  return url.protocol + slashes + auth + host + url.pathname + search + hash;
+}
+
+function unicodeHost(url: URL): string {
+  const name = _core.domainToUnicode(url.hostname);
+  return url.port === "" ? name : `${name}:${url.port}`;
+}
+
+/** The options `http.request` takes for a URL. */
+export interface HttpOptions {
+  protocol: string;
+  hostname: string;
+  hash?: string;
+  search?: string;
+  pathname: string;
+  /** The path with the query. */
+  path: string;
+  href: string;
+  /** `user:password` */
+  auth?: string;
+  port?: string;
+}
+
+/**
+ * The parts of `url` as the options of an HTTP request.
+ *
+ * @example
+ * ```ts
+ * import { URL, urlToHttpOptions } from "url";
+ *
+ * urlToHttpOptions(new URL("https://a:b@example.com/x?y=1")).path; // "/x?y=1"
+ * ```
+ */
+export function urlToHttpOptions(url: URL): HttpOptions {
+  const { protocol, hostname, hash, search, pathname, href, port } = url;
+  return {
+    protocol,
+    hostname,
+    ...(hash === "" ? {} : { hash: hash.slice(1) }),
+    ...(search === "" ? {} : { search }),
+    pathname,
+    path: pathname + search,
+    href,
+    ...(url.username === "" ? {} : { auth: `${url.username}:${url.password}` }),
+    ...(port === "" ? {} : { port }),
+  };
 }
 
 /** Default export exposing {@link URL}, {@link URLSearchParams}, and URL helper functions. */
@@ -930,4 +1013,5 @@ export default {
   pathToFileURL,
   resolve,
   format,
+  urlToHttpOptions,
 };
