@@ -36,7 +36,11 @@ fn later<T: Unpin>(n: u32, value: T) -> Later<T> {
 }
 
 fn vm_with_host(log: Rc<RefCell<Vec<String>>>) -> Vm {
-    let mut vm = Vm::new();
+    vm_with(log, nshs::VmConfig::default())
+}
+
+fn vm_with(log: Rc<RefCell<Vec<String>>>, config: nshs::VmConfig) -> Vm {
+    let mut vm = Vm::with_config(config);
     let sink = log.clone();
     vm.register_module(
         HostModule::new("host:io")
@@ -249,4 +253,37 @@ log("loaded");
     vm.run_timers(std::time::Instant::now() + std::time::Duration::from_secs(1))
         .unwrap();
     assert_eq!(log.borrow().last().unwrap(), "timer");
+}
+
+/// A host that runs the microtasks itself: what they throw or reject is no
+/// failure to load the program.
+#[test]
+fn a_host_runs_the_microtasks_after_loading() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = vm_with(
+        log.clone(),
+        nshs::VmConfig {
+            host_runs_jobs: true,
+            ..Default::default()
+        },
+    );
+    vm.load(
+        "jobs.ts",
+        r#"
+        import { log } from "host:io";
+        Promise.reject(new Error("nobody"));
+        Promise.resolve(1).then(() => log("job"));
+        log("loaded");
+        await null;
+        throw new Error("the module");
+        "#,
+    )
+    .unwrap();
+    assert_eq!(*log.borrow(), ["loaded"]);
+    let error = vm.run_jobs().unwrap_err().to_string();
+    assert!(error.contains("the module"), "{error}");
+    vm.run_jobs().unwrap();
+    assert_eq!(*log.borrow(), ["loaded", "job"]);
+    let rejected = vm.unhandled_rejection().expect("a rejection").to_string();
+    assert!(rejected.starts_with("Error: nobody"), "{rejected}");
 }

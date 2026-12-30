@@ -60,7 +60,7 @@ pub(crate) fn parse_with_prelude(
     let globals_paths: Vec<&str> = (globals.iter())
         .map(|m| sources.file(m.file).name.as_str())
         .collect();
-    let (run_order, lazy_modules) = loader.run_order(&root, &globals_paths);
+    let order = loader.run_order(&root, &globals_paths);
     let types_only = (loader.modules[run..].iter())
         .filter_map(|m| {
             let path = &sources.file(m.file).name;
@@ -68,6 +68,27 @@ pub(crate) fn parse_with_prelude(
             Some(ns.clone())
         })
         .collect();
+
+    // The global files where they run: after the modules they import, before
+    // those that use what they declare.
+    let place: HashMap<FileId, usize> = (loader.modules.iter())
+        .filter_map(|m| {
+            let path = &sources.file(m.file).name;
+            let (_, ns) = loader.loaded.iter().find(|(p, _)| p == path)?;
+            Some((m.file, order.modules.iter().position(|n| n == ns)?))
+        })
+        .collect();
+    let global_files = globals.iter().map(|m| m.file).collect();
+    let mut modules = Vec::new();
+    let mut later = loader.modules;
+    for (global, &after) in globals.into_iter().zip(&order.globals_after) {
+        let first = |m: &Module| place.get(&m.file).is_some_and(|&at| at < after);
+        let (before, rest) = later.into_iter().partition(first);
+        modules.extend::<Vec<_>>(before);
+        modules.push(global);
+        later = rest;
+    }
+    modules.extend(later);
 
     let mut prelude_files = Vec::new();
     let mut prelude_mods = Vec::new();
@@ -98,11 +119,12 @@ pub(crate) fn parse_with_prelude(
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
     merged.types_only = types_only;
-    merged.run_order = run_order;
-    merged.lazy_modules = lazy_modules;
+    merged.run_order = order.modules;
+    merged.lazy_modules = order.lazy;
     merged.virtual_modules = loader.virtual_modules;
-    merged.global_files = globals.iter().map(|m| m.file).collect();
-    for m in mods.chain(loader.modules).chain(globals).chain([module]) {
+    merged.global_files = global_files;
+    merged.globals_after = order.globals_after;
+    for m in mods.chain(modules).chain([module]) {
         let offset = merged.items.len();
         merged
             .stmt_ns
@@ -435,12 +457,22 @@ impl Loader<'_> {
     }
 }
 
+/// See [`Loader::run_order`].
+struct RunOrder {
+    /// The modules that run at the start, dependencies first: those the
+    /// root module and the global files reach but by `import()`.
+    modules: Vec<String>,
+    /// Of each global file, how many of `modules` run before it: up to those
+    /// it imports. The others may use what it declares.
+    globals_after: Vec<usize>,
+    /// The modules only an `import()` reaches, each with the modules to run
+    /// for it, itself last.
+    lazy: Vec<(String, Vec<String>)>,
+}
+
 impl Loader<'_> {
-    /// The order in which the modules run at the start, dependencies first:
-    /// those the modules `root` and `globals` reach but by `import()`. And
-    /// those only an `import()` reaches, each with the modules to run for
-    /// it, itself last.
-    fn run_order(&self, root: &str, globals: &[&str]) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    /// The order in which the modules run that `root` and `globals` reach.
+    fn run_order(&self, root: &str, globals: &[&str]) -> RunOrder {
         let mut imports: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
         for (from, to, dynamic) in &self.edges {
             imports.entry(from).or_default().push((to, *dynamic));
@@ -469,9 +501,12 @@ impl Loader<'_> {
             }
         };
         let (mut order, mut seen) = (Vec::new(), HashSet::new());
-        for path in globals.iter().chain([&root]) {
+        let mut globals_after = Vec::new();
+        for path in globals {
             run(path, &mut order, &mut seen);
+            globals_after.push(order.len());
         }
+        run(root, &mut order, &mut seen);
         let mut lazy: Vec<(String, Vec<String>)> = Vec::new();
         for (_, to, dynamic) in &self.edges {
             if !dynamic || seen.contains(to) || lazy.iter().any(|(ns, _)| ns == to) {
@@ -486,7 +521,11 @@ impl Loader<'_> {
             runs.push(to.clone());
             lazy.push((to.clone(), runs));
         }
-        (order, lazy)
+        RunOrder {
+            modules: order,
+            globals_after,
+            lazy,
+        }
     }
 
     /// The file a bare module name maps to by the project's `paths`, if

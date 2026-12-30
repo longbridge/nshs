@@ -491,3 +491,47 @@ console.log(total({ model: make(3), scale: 2 }));
     let none = Vec::<String>::new();
     assert_eq!(check(&dir, main, &Project::default()), none);
 }
+
+/// A global file's code runs before that of the modules that use what it
+/// declares, and after that of those it imports.
+#[test]
+fn a_global_file_runs_before_the_modules() {
+    use std::{cell::RefCell, rc::Rc};
+
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = lines.clone();
+    let mut vm = nshs::Vm::new();
+    vm.register_module(
+        nshs::HostModule::new("native:log")
+            .func("line", move |s: String| sink.borrow_mut().push(s)),
+    )
+    .unwrap();
+    let globals = r#"
+import { line } from "native:log";
+import { mark } from "before";
+type Log = (...args: unknown[]) => void;
+const console: { log: Log } = {
+  log: (...args) => line(`${mark} ${args.join(" ")}`),
+};
+"#;
+    for (name, text) in [
+        ("globals", globals),
+        ("before", "export const mark: string = \">\";"),
+        ("used", "console.log(\"used\"); export const x = 1;"),
+    ] {
+        vm.register_ts_module(name, text).unwrap();
+    }
+    vm.set_project(Project {
+        global_files: vec!["globals".into()],
+        ..Default::default()
+    });
+    let main = r#"
+import { x } from "used";
+console.log("main", x);
+const log = console.log;
+console.log = (...args) => log("replaced", ...args);
+console.log(1);
+"#;
+    vm.load("main.ts", main).unwrap();
+    assert_eq!(*lines.borrow(), ["> used", "> main 1", "> replaced 1"]);
+}

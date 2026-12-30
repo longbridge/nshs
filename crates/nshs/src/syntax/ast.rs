@@ -56,6 +56,8 @@ pub struct Module {
     /// order: those an `import` declaration or `export ... from` reaches
     /// (set by the driver).
     pub run_order: Vec<String>,
+    /// How many of them run before each of `global_files`.
+    pub globals_after: Vec<usize>,
     /// The modules only `import()` reaches, by their namespaces: each with
     /// what runs for it the first time, in order, itself last (set by the
     /// driver).

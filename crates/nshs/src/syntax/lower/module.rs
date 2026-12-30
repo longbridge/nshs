@@ -221,6 +221,7 @@ impl Lowerer {
             narrowing_fns: Vec::new(),
             types_only: Vec::new(),
             run_order: Vec::new(),
+            globals_after: Vec::new(),
             lazy_modules: Vec::new(),
             global: std::mem::take(&mut self.global),
             mixed_bases: std::mem::take(&mut self.mixed_bases),

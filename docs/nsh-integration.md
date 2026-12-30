@@ -6,7 +6,7 @@ Remove an entry when it no longer holds.
 ## Where things are
 
 - nshs side: `main`, the one crate `nshs` (with its macros, `nshs-macros`).
-- nsh side: branch `tsl-integration` (worktree `.worktree/tsl-integration`):
+- nsh side: branch `nshs-integration` (worktree `.worktree/tsl-integration`):
   - `crates/nsh-nshs`: the runtime. TypeScript in `runtime/`, Rust in `src/`;
     `src/lib.rs` compiles the app with nshs and `NshJsx` and turns what the
     runtime asks for into `nsh_core::Op`s. `src/jsx` is nsh's JSX compiler as

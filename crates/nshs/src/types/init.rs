@@ -504,7 +504,9 @@ impl<'a> Checker<'a> {
                 let place = match module.run_order.iter().position(|m| m == ns) {
                     Some(place) => place + 1,
                     None if file.is_some_and(|f| module.prelude_files.contains(&f)) => 0,
-                    None => usize::MAX,
+                    None => (module.global_files.iter().zip(&module.globals_after))
+                        .find(|(f, _)| Some(**f) == file)
+                        .map_or(usize::MAX, |(_, &after)| after),
                 };
                 let mut code = Vec::new();
                 self.init_range(ctx, start, end, &mut code);

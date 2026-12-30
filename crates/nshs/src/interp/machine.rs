@@ -97,6 +97,11 @@ pub struct Options {
     /// Allow stopping execution from another thread
     /// (`Vm::interrupt_handle`).
     pub interruptible: bool,
+    /// Loading a program (`Vm::load`, `Vm::replace`) only runs its top-level
+    /// code: the host then runs the microtasks (`Vm::run_jobs`) and asks for
+    /// the rejections (`Vm::unhandled_rejection`), so that what goes wrong
+    /// in them is not a failure to load.
+    pub host_runs_jobs: bool,
 }
 
 impl Options {
@@ -644,6 +649,7 @@ impl Default for Options {
             fuel: None,
             max_heap: None,
             interruptible: false,
+            host_runs_jobs: false,
         }
     }
 }

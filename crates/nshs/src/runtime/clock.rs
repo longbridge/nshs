@@ -111,8 +111,10 @@ impl Heap {
     /// for a clock to tell, in some decades.
     pub fn timer_deadline(&self, ms: f64) -> Instant {
         let least = (self.clock.as_ref()).map_or(LEAST_DELAY, |c| c.clock.least_delay());
-        // (`max` takes the other of NaN.)
-        let delay = Duration::try_from_secs_f64(ms.max(0.0) / 1000.0).unwrap_or(Duration::MAX);
+        // (No delay for what is no number of milliseconds: NaN, and infinity,
+        // as in browsers.)
+        let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+        let delay = Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX);
         let now = self.now();
         now.checked_add(delay.max(least))
             .unwrap_or_else(|| now + Duration::from_secs(60 * 60 * 24 * 365 * 30))

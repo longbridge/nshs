@@ -183,7 +183,7 @@ impl Vm {
         machine.set_to_run(without, false);
         let result = machine.run_init();
         let micro = match result {
-            Ok(()) => self.run_microtasks(),
+            Ok(()) => self.jobs_after_loading(),
             Err(e) => Err(Error::from(e)),
         };
         self.timings = LoadTimings {
@@ -229,7 +229,7 @@ impl Vm {
         self.module_id = next_module_id();
         machine.set_to_run(without, false);
         machine.run_init()?;
-        self.run_microtasks()
+        self.jobs_after_loading()
     }
 
     /// Runs the modules named `names` of the running program, which it was
@@ -246,7 +246,7 @@ impl Vm {
             machine.set_to_run(names, false);
         }
         ran?;
-        self.run_microtasks()
+        self.jobs_after_loading()
     }
 
     /// Those of the modules named `names` that did not run do not run any
@@ -254,6 +254,15 @@ impl Vm {
     pub fn skip_modules(&mut self, names: &[String]) {
         if let Some(machine) = &mut self.machine {
             machine.set_to_run(names, false);
+        }
+    }
+
+    /// Runs the microtasks a program's top-level code queued, unless the host
+    /// does ([`VmConfig::host_runs_jobs`]).
+    fn jobs_after_loading(&mut self) -> Result<()> {
+        match self.config.host_runs_jobs {
+            true => Ok(()),
+            false => self.run_microtasks(),
         }
     }
 
