@@ -358,6 +358,10 @@ impl Checker<'_> {
         if impl_ret == ov_ret || impl_ret == Ty::Error || ov_ret == Ty::Error {
             return call;
         }
+        // (`Object.assign(o, null)`: an `& null` that says nothing.)
+        if impl_ret == Ty::Any && matches!(ov_ret, Ty::Null | Ty::Never) {
+            return call;
+        }
         // (An `unknown` result, an interface's overloads' dispatch for
         // `void` and a value: converted as `any` is, the same value.)
         let mut call = call;
@@ -626,6 +630,54 @@ impl Checker<'_> {
         first: Option<Ty>,
         ns: &str,
     ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
+        // (An `any` argument is of no other type at run time than it says for
+        // an overload that takes any, `fs.reduce((x, f) => f(x), input)`:
+        // that one first.)
+        let mut is_any = |a: &ast::Expr| {
+            use ast::ExprKind as E;
+            let read = matches!(
+                a.kind,
+                E::Ident(_) | E::Member { .. } | E::Index { .. } | E::Call { .. } | E::As { .. }
+            );
+            read && self.speculate(|c| c.check_expr(ctx, a, None).ty).0 == Ty::Any
+        };
+        let any_args: Vec<bool> = match overloads.len() > 1 {
+            true => args.iter().map(&mut is_any).collect(),
+            false => Vec::new(),
+        };
+        let mut pick = |c: &mut Self, any_args: &[bool]| {
+            c.match_overload(
+                ctx, name, overloads, outer, type_args, args, span, first, ns, any_args,
+            )
+        };
+        if any_args.contains(&true) {
+            let mark = self.diags.len();
+            let expected = self.call_expected;
+            if let Some(found) = pick(self, &any_args) {
+                return Some(found);
+            }
+            self.diags.truncate(mark);
+            self.call_expected = expected;
+        }
+        pick(self, &[])
+    }
+
+    /// [`Self::match_generic_overload`]; the arguments of `any_args` only for
+    /// parameters that take a value of any type.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn match_overload(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        overloads: &[ast::OverloadSig],
+        outer: &[(String, Ty)],
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+        first: Option<Ty>,
+        ns: &str,
+        any_args: &[bool],
+    ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
         let saved_expected = self.call_expected;
         // (The errors of the last overload tried, reported with the
         // mismatch, as TypeScript does.)
@@ -724,6 +776,21 @@ impl Checker<'_> {
                 },
                 None => ov_params,
             };
+            let takes_any = |(i, _): (usize, &bool)| {
+                let rest = ov_has_rest && i + 1 >= ov_params.len();
+                let param = match rest {
+                    true => ov_params.last().and_then(|p| p.elem()),
+                    false => ov_params.get(i).copied(),
+                };
+                param.is_some_and(Ty::is_dynamic)
+            };
+            if !(any_args.iter().enumerate())
+                .filter(|a| *a.1)
+                .all(takes_any)
+            {
+                self.diags.truncate(mark);
+                continue;
+            }
             let Some(checked) =
                 self.check_overload_args(ctx, &ov_params, ov_has_rest, args, pre_checked)
             else {

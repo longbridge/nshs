@@ -752,6 +752,10 @@ impl Checker<'_> {
 
     fn structural_mismatch_(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
         let want = self.members_of(to)?;
+        // (`{}`, whose values are used for nothing, is any object.)
+        if want.is_nothing() && from != Ty::AnyObject && self.is_non_primitive(from) {
+            return Some(None);
+        }
         match (from.tuple_fields(), to.tuple_fields()) {
             (None, Some(_)) => return Some(Some(format!("`{from}` is not a tuple"))),
             // (One stored as an array is an array for its methods.)

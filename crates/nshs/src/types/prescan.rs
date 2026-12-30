@@ -151,6 +151,8 @@ struct Scan {
     /// The properties of the object literals with methods, and those.
     literals: Vec<(AccessorOwner, HashSet<String>)>,
     borrowed: Borrowed,
+    /// Whether the item being walked is the prelude's.
+    in_prelude: bool,
 }
 
 /// What may call a method of an object literal on another object than the
@@ -160,6 +162,8 @@ struct Borrowed {
     /// The methods and function expressions of object literals that use
     /// `this`.
     methods: HashSet<String>,
+    /// The methods of the program's classes that do.
+    of_classes: HashSet<String>,
     /// Whether the function being walked uses `this`.
     uses_this: bool,
     /// Whether objects are copied (`{ ...a }`, `Object.assign`).
@@ -173,27 +177,30 @@ struct Borrowed {
 impl Borrowed {
     fn set(&mut self, name: &str, value: &ast::Expr) {
         if let ast::ExprKind::Member { property, .. } = &value.kind {
-            if property.name != name {
-                self.named.push((name.to_string(), property.name.clone()));
-            }
+            self.named.push((name.to_string(), property.name.clone()));
         }
     }
 
-    /// The names such methods are called by.
-    fn finish(self) -> HashSet<String> {
+    /// The names such methods are called by; and those among them of
+    /// properties set to a method of a class.
+    fn finish(self) -> (HashSet<String>, HashSet<String>) {
         let mut names = self.methods;
         if !self.copies {
             names.retain(|n| self.read.contains(n));
         }
+        let mut moved = HashSet::default();
         loop {
-            let before = names.len();
+            let before = names.len() + moved.len();
             for (name, of) in &self.named {
-                if names.contains(of) {
+                if moved.contains(of) || self.of_classes.contains(of) {
+                    moved.insert(name.clone());
+                }
+                if names.contains(of) || moved.contains(name) {
                     names.insert(name.clone());
                 }
             }
-            if names.len() == before {
-                return names;
+            if names.len() + moved.len() == before {
+                return (names, moved);
             }
         }
     }
@@ -599,7 +606,11 @@ impl Scan {
                 .insert(property.unwrap_or(&m.name.name).to_string());
             self.scan_params(&m.params);
             if let Some(b) = &m.body {
+                let outer = std::mem::take(&mut self.borrowed.uses_this);
                 self.scan_stmts(&b.stmts);
+                if std::mem::replace(&mut self.borrowed.uses_this, outer) && !self.in_prelude {
+                    self.borrowed.of_classes.insert(m.name.name.clone());
+                }
             }
         }
         for f in &c.fields {
@@ -728,7 +739,10 @@ impl Checker<'_> {
         let mut scan = Scan::default();
         for item in &module.items {
             match item {
-                ast::Item::Class(c) => scan.scan_class(c),
+                ast::Item::Class(c) => {
+                    scan.in_prelude = self.in_prelude(c.name.span);
+                    scan.scan_class(c);
+                }
                 ast::Item::Interface(d) => scan.scan_interface(d),
                 ast::Item::TypeAlias { ty, .. } => scan.scan_type(ty),
                 ast::Item::Function(f) => {
@@ -766,7 +780,7 @@ impl Checker<'_> {
             all.extend(methods.iter().cloned());
             scan.literals.push((Some(names), methods));
         }
-        self.borrowed_methods = std::mem::take(&mut scan.borrowed).finish();
+        (self.borrowed_methods, self.moved_methods) = std::mem::take(&mut scan.borrowed).finish();
         self.accessors = scan.finish();
     }
 

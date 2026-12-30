@@ -7,7 +7,7 @@ use crate::{
     diagnostics::map::HashMap,
     runtime::{
         array_len, num, read_ref_field, str_len, str_ref, string::push_all_units, write_ref_field,
-        ErrorKind, Heap, Raw, RuntimeError, StrBuilder,
+        ErrorKind, Heap, Raw, RuntimeError, StrBuilder, ValueKind,
     },
 };
 
@@ -40,13 +40,17 @@ pub(crate) fn make_error(
     obj
 }
 
-/// Whether the `stack` of an error object is set (it is set when the
-/// object is first thrown).
+/// The `stack` of an error whose constructor asks for one by throwing it
+/// (`prelude/errors.ts`).
+const WANTED: &str = "\n";
+
+/// Whether the `stack` of an error object is set (by its constructor, or when
+/// one the runtime made is thrown).
 pub(crate) fn has_stack(info: &crate::bytecode::ErrorInfo, exc: Raw) -> bool {
     // SAFETY: thrown values are live error objects.
     unsafe {
         let stack = read_ref_field(exc, info.stack_offset as u16);
-        stack != 0 && str_len(stack) != 0
+        stack != 0 && str_len(stack) != 0 && str_ref(stack) != WANTED
     }
 }
 
@@ -83,29 +87,73 @@ impl TraceTexts {
 }
 
 /// Sets `stack` of an error object to "Name: message" and the call stack
-/// (`frames`: [`TraceTexts::text`]), unless it is already set.
+/// (`frames`: [`TraceTexts::text`]), unless it is already set. For one being
+/// made, the name is that of the built-in class it is of, and the calls are
+/// those outside its constructors, as in V8.
 pub(crate) fn fill_stack(
     heap: &mut Heap,
-    info: &crate::bytecode::ErrorInfo,
+    prog: &Program,
+    first_class: u32,
     exc: Raw,
     frames: &str,
 ) {
+    let info = prog.errors.as_ref().expect("error classes");
+    if has_stack(info, exc) {
+        return;
+    }
     // SAFETY: thrown values are live error objects.
     unsafe {
-        let stack = read_ref_field(exc, info.stack_offset as u16);
-        if stack != 0 && str_len(stack) != 0 {
-            return;
-        }
+        let field = |offset: u32| read_ref_field(exc, offset as u16);
         let mut text = StrBuilder::with_capacity(frames.len() + 64);
-        push_all_units(read_ref_field(exc, info.name_offset as u16), &mut text);
-        text.push_str(": ");
-        push_all_units(read_ref_field(exc, info.message_offset as u16), &mut text);
+        let mut frames = frames;
+        let stack = field(info.stack_offset);
+        if stack != 0 && str_ref(stack) == WANTED {
+            let class = match heap.kind_of(exc) {
+                ValueKind::Object(t) => prog.class_of_type(t, first_class),
+                _ => None,
+            };
+            let parent = |c: &&crate::bytecode::Class| Some(&prog.classes[c.parent? as usize]);
+            let classes: Vec<_> = std::iter::successors(class, parent).collect();
+            let of = classes.iter().find(|c| BUILT_IN.contains(&&*c.name));
+            text.push_str(of.map_or("Error", |c| &*c.name));
+            let made = |line: &str| {
+                let function = line.strip_prefix("    at ")?.split(" (").next()?;
+                let class = function.strip_suffix(".constructor")?;
+                classes.iter().any(|c| *c.name == *class).then_some(())
+            };
+            while let Some(rest) = frames.strip_prefix('\n') {
+                let line = rest.split('\n').next().unwrap_or(rest);
+                if made(line).is_none() {
+                    break;
+                }
+                frames = &rest[line.len()..];
+            }
+        } else {
+            push_all_units(field(info.name_offset), &mut text);
+        }
+        let message = field(info.message_offset);
+        if str_len(message) != 0 {
+            text.push_str(": ");
+            push_all_units(message, &mut text);
+        }
         text.push_str(frames);
         let s = heap.alloc_built(&text);
         heap.write_barrier(exc, s);
         write_ref_field(exc, info.stack_offset as u16, s);
     }
 }
+
+/// The error classes of the language.
+const BUILT_IN: [&str; 8] = [
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+    "AggregateError",
+];
 
 /// Converts an uncaught error object to a [`RuntimeError`].
 pub(crate) fn error_of_object(info: &crate::bytecode::ErrorInfo, exc: Raw) -> RuntimeError {

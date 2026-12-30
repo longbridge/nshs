@@ -1026,8 +1026,8 @@ pub enum BinaryOp {
     Eq,
     /// `!==`
     Ne,
-    /// `==`: the same as `===` except that `null` and `undefined` are
-    /// equal to each other (no other conversions, design doc 3.4).
+    /// `==`: `===` once the operands are converted, where they may be of
+    /// different kinds (`Checker::may_convert`).
     LooseEq,
     /// `!=`
     LooseNe,

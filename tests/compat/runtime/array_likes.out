@@ -1,0 +1,11 @@
+6 9 15
+3 b [ 'a', 'b', 'c' ]
+[ 'x0', 'y1' ]
+2 z
+undefined p
+[ 'a', 'b' ] [ undefined, undefined, undefined ] [ 0, 2 ] [ 5, undefined ]
+[ 'q' ]
+undefined 3
+undefined
+[ 'a', 'b' ]
+undefined 2

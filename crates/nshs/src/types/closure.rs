@@ -21,6 +21,7 @@ use crate::{
         destructure::name_expr,
         fn_value::UNUSED,
         hir_build::{error_expr, mk},
+        narrow::NKey,
         signature::may_be_undefined,
         synth::{return_call, Params, SynthFunc},
         Binding, Checker, FnCtx, RetMode,
@@ -55,12 +56,51 @@ pub(crate) fn boxed_names(body: &[ast::Stmt]) -> HashSet<String> {
     w.nested.intersection(&w.assigned).cloned().collect()
 }
 
-/// Names a nested function in `body` assigns (a variable read by closures
-/// alone keeps the narrowing of the function it belongs to).
-pub(crate) fn closure_assigned(body: &[ast::Stmt]) -> HashSet<String> {
+/// The assignments of a function's variables.
+#[derive(Default, Clone)]
+pub(crate) struct Assigned {
+    /// Names a nested function assigns (a variable read by closures alone
+    /// keeps the narrowing of the function it belongs to).
+    by_closures: HashSet<String>,
+    /// Where each name is assigned last, at the end of the loop for one in a
+    /// loop: a function made after that sees the variable as it is then.
+    last: HashMap<String, u32>,
+}
+
+impl Assigned {
+    pub fn by_closure(&self, name: &str) -> bool {
+        self.by_closures.contains(name)
+    }
+
+    fn after(&self, name: &str, position: u32) -> bool {
+        self.by_closure(name) || self.last.get(name).is_some_and(|&at| at > position)
+    }
+
+    fn of(w: Walker) -> Self {
+        Self {
+            by_closures: w.nested_assigned,
+            last: w.last,
+        }
+    }
+}
+
+/// The type variable `name` of `outer`, captured from `source`, is narrowed to
+/// there when nothing assigns it any more after a closure made at `position`
+/// (as in TypeScript).
+fn still_narrowed(outer: &FnCtx, source: CaptureSource, name: &str, position: u32) -> Option<Ty> {
+    let key = match source {
+        CaptureSource::Local(id) => NKey::Local(id),
+        CaptureSource::Capture(i) => NKey::Capture(i),
+    };
+    let known = outer.narrow.get(&key).copied();
+    known.filter(|_| !outer.assigned.after(name, position))
+}
+
+/// The assignments in `body`.
+pub(crate) fn closure_assigned(body: &[ast::Stmt]) -> Assigned {
     let mut w = Walker::default();
     w.stmts(body);
-    w.nested_assigned
+    Assigned::of(w)
 }
 
 /// [`closure_assigned`] of a module: its top-level statements `top` and its
@@ -68,20 +108,20 @@ pub(crate) fn closure_assigned(body: &[ast::Stmt]) -> HashSet<String> {
 pub(crate) fn closure_assigned_by<'a>(
     top: &[ast::Stmt],
     functions: impl Iterator<Item = &'a ast::FnDecl>,
-) -> HashSet<String> {
+) -> Assigned {
     let mut w = Walker::default();
     for f in functions {
         w.function(&f.params, |w| w.stmts(&f.body.stmts));
     }
     w.stmts(top);
-    w.nested_assigned
+    Assigned::of(w)
 }
 
 /// [`closure_assigned`] of an expression body.
-pub(crate) fn closure_assigned_expr(e: &ast::Expr) -> HashSet<String> {
+pub(crate) fn closure_assigned_expr(e: &ast::Expr) -> Assigned {
     let mut w = Walker::default();
     w.expr(e);
-    w.nested_assigned
+    Assigned::of(w)
 }
 
 pub(crate) fn boxed_names_expr(e: &ast::Expr) -> HashSet<String> {
@@ -438,6 +478,10 @@ struct Walker {
     assigned: HashSet<String>,
     /// Names assigned inside nested functions.
     nested_assigned: HashSet<String>,
+    /// See [`Assigned::last`].
+    last: HashMap<String, u32>,
+    /// The end of the outermost loop being walked.
+    loop_end: Option<u32>,
     /// Inside nested functions: the names their scopes declare, which
     /// hide the enclosing function's variables of those names.
     scopes: Vec<HashSet<String>>,
@@ -528,7 +572,28 @@ impl Walker {
         }
     }
 
+    /// Notes that `name` is assigned at `position`.
+    fn assigned_at(&mut self, name: &str, position: u32) {
+        self.assigned.insert(name.to_string());
+        let last = self.last.entry(name.to_string()).or_default();
+        *last = (*last).max(position).max(self.loop_end.unwrap_or(0));
+    }
+
     fn stmt(&mut self, s: &ast::Stmt) {
+        use ast::StmtKind as S;
+        let is_loop = matches!(
+            s.kind,
+            S::While { .. } | S::DoWhile { .. } | S::For { .. } | S::ForOf { .. }
+        );
+        let outer = self.loop_end;
+        if is_loop {
+            self.loop_end.get_or_insert(s.span.end);
+        }
+        self.stmt_in_loop(s);
+        self.loop_end = outer;
+    }
+
+    fn stmt_in_loop(&mut self, s: &ast::Stmt) {
         use ast::StmtKind as S;
         match &s.kind {
             S::Let { init, name, .. } => {
@@ -651,7 +716,9 @@ impl Walker {
             // The class's methods are nested functions.
             S::LocalClass { uses, assigns, .. } => {
                 self.nested.extend(uses.iter().cloned());
-                self.assigned.extend(assigns.iter().cloned());
+                for name in assigns {
+                    self.assigned_at(name, u32::MAX);
+                }
             }
             S::LocalGenericFn { .. } | S::LocalType { .. } => {}
             S::Break(_) | S::Continue(_) | S::Empty => {}
@@ -697,7 +764,7 @@ impl Walker {
             if self.shadowed(&id.name) {
                 return;
             }
-            self.assigned.insert(id.name.clone());
+            self.assigned_at(&id.name, t.span.end);
             if self.depth > 0 {
                 self.nested_assigned.insert(id.name.clone());
             }
@@ -816,7 +883,9 @@ impl Walker {
             }
             E::ClassExpr { uses, assigns, .. } => {
                 self.nested.extend(uses.iter().cloned());
-                self.assigned.extend(assigns.iter().cloned());
+                for name in assigns {
+                    self.assigned_at(name, u32::MAX);
+                }
             }
             E::Number { .. }
             | E::Bool(_)
@@ -896,6 +965,9 @@ impl Checker<'_> {
             let facts = inherited_fields(&self.outer[level], source, index);
             ctx.narrow.extend(facts);
         }
+        if let Some(t) = still_narrowed(&self.outer[level], source, name, ctx.starts_at) {
+            ctx.narrow.insert(NKey::Capture(index), t);
+        }
         Some(index)
     }
 
@@ -958,10 +1030,7 @@ impl Checker<'_> {
                     // Non-boxed locals are never reassigned, so capturing their
                     // currently narrowed value by copy is always sound.
                     let ty = if !l.boxed {
-                        c.narrow
-                            .get(&crate::types::narrow::NKey::Local(*id))
-                            .copied()
-                            .unwrap_or(l.ty)
+                        c.narrow.get(&NKey::Local(*id)).copied().unwrap_or(l.ty)
                     } else {
                         l.ty
                     };
@@ -988,7 +1057,7 @@ impl Checker<'_> {
             let x = &c.captures[i];
             let ty = if !x.boxed {
                 c.narrow
-                    .get(&crate::types::narrow::NKey::Capture(i as u32))
+                    .get(&NKey::Capture(i as u32))
                     .copied()
                     .unwrap_or(x.ty)
             } else {
@@ -1006,8 +1075,15 @@ impl Checker<'_> {
         } else {
             Vec::new()
         };
+        let narrowed = still_narrowed(
+            &self.outer[level - 1],
+            src,
+            name,
+            self.outer[level].starts_at,
+        );
         let c = &mut self.outer[level];
         c.narrow.extend(facts);
+        c.narrow.extend(narrowed.map(|t| (NKey::Capture(index), t)));
         c.captures.push(CaptureInfo {
             name: name.to_string(),
             source: src,
@@ -1035,7 +1111,7 @@ impl Checker<'_> {
         let e = mk(ExprKind::Load(place), c.ty, span);
         let boxed = c.boxed;
         let missing_ok = std::mem::take(&mut self.ident_missing_ok);
-        match self.narrowed(ctx, &crate::types::narrow::NKey::Capture(index)) {
+        match self.narrowed(ctx, &NKey::Capture(index)) {
             // (A boxed variable other closures may assign is checked when
             // read, as a module variable is.)
             Some(t) if boxed => {
@@ -1554,7 +1630,8 @@ impl Checker<'_> {
             let first_pass = resumable.is_some_and(|r| r.infers_generator());
             child.inferred_yields = first_pass.then(Default::default);
             child.boxed_names = spec.boxed.clone();
-            child.closure_assigned = match spec.expr {
+            child.starts_at = spec.span.start;
+            child.assigned = match spec.expr {
                 Some(e) => closure_assigned_expr(e),
                 None => closure_assigned(spec.stmts),
             };
@@ -1574,14 +1651,18 @@ impl Checker<'_> {
                 None
             };
             child.self_name = self_name.clone();
-            // Inherit narrowing facts for immutable (`const`) globals.
+            // Inherit narrowing facts for immutable (`const`) globals, and
+            // those nothing assigns any more.
             for (k, &v) in &ctx.narrow {
-                if let crate::types::narrow::NKey::Global(g) = k {
-                    let is_const = self
-                        .module_scope
-                        .values()
-                        .any(|b| matches!(b, Binding::Global { id, mutable: false } if id == g));
-                    if is_const {
+                if let NKey::Global(g) = k {
+                    let holds = self.module_scope.iter().any(|(name, b)| match b {
+                        Binding::Global { id, mutable } if id == g => {
+                            let start = spec.span.start;
+                            !mutable || ctx.is_init && !ctx.assigned.after(own_name(name), start)
+                        }
+                        _ => false,
+                    });
+                    if holds {
                         child.narrow.insert(k.clone(), v);
                     }
                 }

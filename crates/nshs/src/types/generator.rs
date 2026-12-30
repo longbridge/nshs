@@ -25,7 +25,7 @@ use crate::{
     types::{
         closure,
         destructure::{e, ident, member, name_expr},
-        hir_build::error_expr,
+        hir_build::{error_expr, mk},
         iface::Members,
         namespace::prelude_ident,
         prelude::PreludeFn,
@@ -67,6 +67,18 @@ pub(crate) struct Resumable {
     /// In a generator / async generator: the type of values passed to
     /// `next(v)`.
     pub next_ty: Ty,
+    /// In an async function: what was returned that may be a promise, once
+    /// there is such a `return`.
+    pub given: Option<Given>,
+}
+
+/// The variables a `return` of what may be a promise writes: the function's
+/// promise then settles as that one does, which no `try` around it sees.
+#[derive(Clone, Copy)]
+pub(crate) struct Given {
+    /// Whether there is one.
+    is: LocalId,
+    value: LocalId,
 }
 
 /// The types of a generator without a return type, found by checking its
@@ -149,6 +161,10 @@ pub(crate) fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
 fn returned_by(members: &Members, name: &str) -> Option<Ty> {
     let method = members.methods.iter().find(|m| m.0 == name).map(|m| m.2);
     method.or_else(|| Some(members.property(name)?.signature()?.1))
+}
+
+fn truth(b: bool, span: Span) -> hir::Expr {
+    mk(hir::ExprKind::Const(hir::Const::Bool(b)), Ty::Bool, span)
 }
 
 impl Checker<'_> {
@@ -515,7 +531,137 @@ impl Checker<'_> {
             self_local,
             yield_ty,
             next_ty,
+            given: None,
         });
+    }
+
+    /// `return v` in an async function, for a `v` that may be a promise;
+    /// `false` when it is none of the function's result type.
+    pub(crate) fn return_promise(
+        &mut self,
+        ctx: &mut FnCtx,
+        v: &ast::Expr,
+        span: Span,
+        out: &mut Vec<hir::Stmt>,
+    ) -> bool {
+        let before = self.diags.len();
+        let of_either = |c: &mut Self, t: Ty| {
+            let promise = c.promise_of(t, span);
+            if t.is_dynamic() {
+                t
+            } else {
+                Ty::union([t, promise])
+            }
+        };
+        let (value, t) = match ctx.ret {
+            RetMode::Known(t) => {
+                let t = if t == Ty::Void { Ty::Undefined } else { t };
+                let either = of_either(self, t);
+                (self.check_expr_coerce(ctx, v, either), t)
+            }
+            RetMode::Infer(prev) => {
+                let value = self.check_expr(ctx, v, None);
+                let members = value.ty.members().into_iter();
+                let settled = members.map(|m| match self.promise_elem(m).unwrap_or(m) {
+                    Ty::Void => Ty::Undefined,
+                    m => m,
+                });
+                let own = match value.ty.is_dynamic() {
+                    true => value.ty,
+                    false => Ty::union(settled),
+                };
+                let t = match prev {
+                    None if own == Ty::Undefined => {
+                        ctx.ret = RetMode::Infer(Some(Ty::Void));
+                        own
+                    }
+                    None => {
+                        ctx.ret = RetMode::Infer(Some(own));
+                        own
+                    }
+                    Some(Ty::Void) if own == Ty::Undefined => own,
+                    Some(t) => {
+                        let sample = crate::types::stmt::zero_value(own, span);
+                        let (_, diags) = self.speculate(|c| c.coerce(sample, t));
+                        if t == Ty::Void || diags.has_errors() || own == Ty::Any && t != Ty::Any {
+                            let t = if t == Ty::Void { Ty::Undefined } else { t };
+                            self.widen_ret(ctx, t, own);
+                            out.push(hir::Stmt::Return(Some(error_expr(span))));
+                            return true;
+                        }
+                        t
+                    }
+                };
+                let either = of_either(self, t);
+                (self.coerce(value, either), t)
+            }
+        };
+        if self.has_errors_since(before) {
+            self.diags.truncate(before);
+            return false;
+        }
+        let given = match ctx.resumable.and_then(|r| r.given) {
+            Some(given) => given,
+            None => {
+                let is = ctx.add_local("#gives", Ty::Bool);
+                let value = ctx.add_local("#given", value.ty);
+                let given = Given { is, value };
+                ctx.resumable.as_mut().expect("an async function").given = Some(given);
+                given
+            }
+        };
+        let write = |local, value: hir::Expr| {
+            let ty = value.ty;
+            let place = hir::Place::Local(local);
+            let value = Box::new(value);
+            hir::Stmt::Expr(mk(hir::ExprKind::Assign { place, value }, ty, span))
+        };
+        out.push(write(given.value, value));
+        out.push(write(given.is, truth(true, span)));
+        let nothing = (t != Ty::Undefined).then(|| crate::types::stmt::zero_value(t, span));
+        out.push(hir::Stmt::Return(nothing));
+        true
+    }
+
+    /// At the start of a function that may return a promise, and before a
+    /// `return` of something else (it may have returned one already, in a
+    /// `try` whose `finally` this is in).
+    pub(crate) fn forget_given(&self, ctx: &FnCtx, span: Span, out: &mut Vec<hir::Stmt>) {
+        if let Some(given) = ctx.resumable.and_then(|r| r.given) {
+            let kind = hir::ExprKind::Assign {
+                place: hir::Place::Local(given.is),
+                value: Box::new(truth(false, span)),
+            };
+            out.push(hir::Stmt::Expr(mk(kind, Ty::Bool, span)));
+        }
+    }
+
+    /// `finish`, which settles the function's promise with what a `return`
+    /// gives, or as the promise returned does.
+    fn finish_given(
+        &mut self,
+        ctx: &mut FnCtx,
+        given: Given,
+        promise: &ast::Expr,
+        finish: hir::Expr,
+    ) -> hir::Expr {
+        let span = promise.span;
+        let names = [("#gives", given.is), ("#given", given.value)];
+        for (name, id) in names {
+            let binding = Binding::Local { id, mutable: true };
+            let scope = ctx.scopes.last_mut().expect("scope");
+            scope.insert(name.to_string(), binding);
+        }
+        let cond = self.check_expr(ctx, &name_expr("#gives", span), None);
+        let follow = call(promise, "settleWith", vec![name_expr("#given", span)], span);
+        let follow = self.check_expr(ctx, &follow, None);
+        let ty = finish.ty;
+        let kind = hir::ExprKind::Cond {
+            cond: Box::new(cond),
+            then: Box::new(follow),
+            else_: Box::new(finish),
+        };
+        mk(kind, ty, span)
     }
 
     /// Whether `f`, a generator function of the prelude, says that it is the
@@ -583,6 +729,7 @@ impl Checker<'_> {
                     span,
                 );
                 self.check_stmts(ctx, &[assign(promise.clone(), new, span)], &mut prologue);
+                self.forget_given(ctx, span, &mut prologue);
                 fulfill = Some(if ret_ty == Ty::Undefined {
                     let v = name_expr("undefined", span);
                     (
@@ -595,6 +742,10 @@ impl Checker<'_> {
                     let x = self.check_expr(ctx, &call(&promise, "fulfill", vec![v], span), None);
                     (Some(rv), x)
                 });
+                if let (Some(given), Some((_, finish))) = (r.given, &mut fulfill) {
+                    let plain = finish.clone();
+                    *finish = self.finish_given(ctx, given, &promise, plain);
+                }
                 let x = self.hidden(ctx, "#x", r.error_ty);
                 let reason = name_expr("#x", span);
                 fail = Some((
@@ -860,7 +1011,7 @@ impl Checker<'_> {
             ctx.static_this = self.static_receiver(id);
             ctx.inferred_yields = first_pass.then(Inferred::default);
             ctx.boxed_names = closure::boxed_names(&fbody.stmts);
-            ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
+            ctx.assigned = closure::closure_assigned(&fbody.stmts);
             ctx.assigned_names = Some(crate::types::narrow::assigned_paths(&fbody.stmts).0);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]

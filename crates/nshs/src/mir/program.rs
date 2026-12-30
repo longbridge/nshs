@@ -151,6 +151,19 @@ impl Function {
             && self.dyn_sig.closure.identity == crate::hir::FnIdentity::Captured
     }
 
+    /// Whether its first parameter is read.
+    pub fn uses_first_param(&self) -> bool {
+        let Some(&first) = self.params.first() else {
+            return false;
+        };
+        let mut used = false;
+        for b in &self.blocks {
+            b.insts.iter().for_each(|i| i.uses(|v| used |= v == first));
+            b.term.uses(|v| used |= v == first);
+        }
+        used
+    }
+
     /// Whether variable `v` is known never to hold `null` / `undefined`.
     pub fn is_non_null(&self, v: Var) -> bool {
         self.non_null.get(v.0 as usize).copied().unwrap_or(false)

@@ -620,7 +620,7 @@ impl Checker<'_> {
                 ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
                     Binding::Local { id: l, .. }
                         if !ctx.locals[l.0 as usize].boxed
-                            || !ctx.closure_assigned.contains(&id.name) =>
+                            || !ctx.assigned.by_closure(&id.name) =>
                     {
                         Some((NKey::Local(l), ctx.locals[l.0 as usize].ty))
                     }
@@ -747,7 +747,7 @@ impl Checker<'_> {
             return None;
         };
         match self.resolve_name(ctx, &id.name)? {
-            Binding::Local { id: l, .. } if !ctx.closure_assigned.contains(&id.name) => {
+            Binding::Local { id: l, .. } if !ctx.assigned.by_closure(&id.name) => {
                 Some(element_of_local(l))
             }
             Binding::Global { id: g, .. } => Some(element_of_global(g)),
@@ -1081,6 +1081,8 @@ impl Checker<'_> {
                 ) = (&lhs.kind, &rhs.kind)
                 {
                     self.typeof_facts(ctx, expr, s)
+                } else if loose && self.converts(ctx, lhs, rhs) {
+                    Default::default()
                 } else {
                     let lit = match self.literal_facts(ctx, lhs, rhs) {
                         Some(f) => Some(f),
@@ -1320,10 +1322,9 @@ impl Checker<'_> {
                 let of = |(n, b): (&String, &Binding)| match b {
                     Binding::Local { id, mutable } if id == x => {
                         // (Parameters among them.)
-                        let assigned = |names: &HashSet<String>| names.contains(n);
                         !mutable
-                            || !assigned(&ctx.closure_assigned)
-                                && ctx.assigned_names.as_ref().is_some_and(|a| !assigned(a))
+                            || !ctx.assigned.by_closure(n)
+                                && ctx.assigned_names.as_ref().is_some_and(|a| !a.contains(n))
                     }
                     _ => false,
                 };
@@ -1525,45 +1526,56 @@ impl Checker<'_> {
             {
                 continue;
             }
-            let name = p.name.clone();
-            let mut found = None;
-            self.probe(ctx, None, |this, ctx| {
-                ctx.scopes.push(HashMap::default());
-                let local = ctx.add_local(&name.name, pt);
-                this.declare_local(
-                    ctx,
-                    &name,
-                    Binding::Local {
-                        id: local,
-                        mutable: false,
-                    },
-                );
-                let (t, f) = this.cond_facts(ctx, body);
-                let of = |facts: &Facts| {
-                    facts
-                        .iter()
-                        .find(|(k, _)| *k == NKey::Local(local))
-                        .map(|(_, t)| *t)
+            let (Some(yes), no) = self.facts_of_param(ctx, &p.name, pt, body) else {
+                continue;
+            };
+            // (Exactly: the rest when false.)
+            let exact = yes != pt
+                && yes != Ty::Never
+                && match pt == Ty::Unknown {
+                    // (None of its type when false.)
+                    true => self.facts_of_param(ctx, &p.name, yes, body).1 == Some(Ty::Never),
+                    false => no.is_some_and(|no| {
+                        let all = pt.members();
+                        let (ym, nm) = (yes.members(), no.members());
+                        ym.iter().all(|m| all.contains(m))
+                            && all.iter().all(|m| ym.contains(m) != nm.contains(m))
+                    }),
                 };
-                if let (Some(yes), Some(no)) = (of(&t), of(&f)) {
-                    // (Exactly: the rest when false.)
-                    let all = pt.members();
-                    let (ym, nm) = (yes.members(), no.members());
-                    let exact = yes != pt
-                        && yes != Ty::Never
-                        && ym.iter().all(|m| all.contains(m))
-                        && all.iter().all(|m| ym.contains(m) != nm.contains(m));
-                    if exact {
-                        found = Some(yes);
-                    }
-                }
-                ctx.scopes.pop();
-            });
-            if let Some(t) = found {
-                return Some((i, t));
+            if exact {
+                return Some((i, yes));
             }
         }
         None
+    }
+
+    /// The types parameter `name`, of type `ty`, has when `cond` is true and
+    /// when it is false, where that says something of it.
+    fn facts_of_param(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        ty: Ty,
+        cond: &ast::Expr,
+    ) -> (Option<Ty>, Option<Ty>) {
+        let mut found = (None, None);
+        self.probe(ctx, None, |this, ctx| {
+            ctx.scopes.push(HashMap::default());
+            let local = ctx.add_local(&name.name, ty);
+            let binding = Binding::Local {
+                id: local,
+                mutable: false,
+            };
+            this.declare_local(ctx, name, binding);
+            let (t, f) = this.cond_facts(ctx, cond);
+            let of = |facts: &Facts| {
+                let mut facts = facts.iter();
+                Some(facts.find(|(k, _)| *k == NKey::Local(local))?.1)
+            };
+            found = (of(&t), of(&f));
+            ctx.scopes.pop();
+        });
+        found
     }
 
     /// Resolves a `TypeExpr::Predicate` return type against `params`.
@@ -2004,6 +2016,16 @@ impl Checker<'_> {
             return "function";
         }
         typeof_tag(t)
+    }
+
+    /// Whether `a == b` may convert its operands.
+    fn converts(&mut self, ctx: &mut FnCtx, a: &ast::Expr, b: &ast::Expr) -> bool {
+        let mut ty = |e| {
+            self.speculate(|c| c.check_expr(&mut ctx.clone(), e, None).ty)
+                .0
+        };
+        let (a, b) = (ty(a), ty(b));
+        self.may_convert(a, b)
     }
 
     /// `other op lit` (or `lit op other`), where `op` is an equality
@@ -2699,7 +2721,7 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         return "number";
     }
     match t.kind() {
-        TyKind::Undefined => "undefined",
+        TyKind::Void | TyKind::Undefined => "undefined",
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
         TyKind::Func(..) => "function",

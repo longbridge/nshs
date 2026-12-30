@@ -110,13 +110,31 @@ impl Checker<'_> {
         if !self.accessors.is_class_method(name) {
             return self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
         }
-        // (Maybe a method, bound to the object.)
         self.any_called.insert(name.to_string());
+        self.any_property_or_method(ctx, obj, key, span)
+    }
+
+    /// Property `key`, a string or a symbol, of `obj`, an `any` value, which
+    /// may be a method, read as a function bound to the object.
+    fn any_property_or_method(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        key: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
         let mut stmts = Vec::new();
-        let obj = self.bind_temp(ctx, obj, &mut stmts);
-        let obj = self.check_expr(ctx, &obj, None);
+        ctx.scopes.push(Default::default());
+        let mut bind = |c: &mut Self, ctx: &mut FnCtx, x| {
+            let x = c.bind_temp(ctx, x, &mut stmts);
+            c.check_expr(ctx, &x, None)
+        };
+        let obj = bind(self, ctx, obj);
+        let key = bind(self, ctx, key);
         let args = vec![obj.clone(), key.clone()];
         let read = self.any_prim(hir::InstPrim::ReflectProp, args, span);
+        let read = bind(self, ctx, read);
+        ctx.scopes.pop();
         let args = vec![read, obj, key];
         let value = self.call_prelude_fn_hir(PreludeFn::MethodOr, &[], args, span);
         seq(stmts, value, Ty::Any, span)
@@ -155,6 +173,7 @@ impl Checker<'_> {
             return e;
         }
         let obj = if property.name == "length" {
+            let obj = self.as_one_array(obj);
             let access = |c: &mut Self, ctx: &mut FnCtx, m| c.member_access(ctx, m, property, span);
             match self.of_each_kind(ctx, obj, span, access) {
                 Ok(e) => return e,
@@ -386,7 +405,11 @@ impl Checker<'_> {
                 span,
                 "give the value a type",
             );
-            return self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
+            if key.ty.is_numeric() || self.in_prelude(span) {
+                return self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
+            }
+            self.any_called_by_key = true;
+            return self.any_property_or_method(ctx, obj, key, span);
         }
         if obj.ty.is_dynamic() {
             self.diags.push(
@@ -403,10 +426,25 @@ impl Checker<'_> {
         self.index_access(ctx, obj, index, object_span, span)
     }
 
+    /// `obj`, when its type is a union of arrays of different elements
+    /// (`number[] | string[]`), as the array of any of them it can be used as.
+    pub(super) fn as_one_array(&mut self, obj: hir::Expr) -> hir::Expr {
+        let arrays = obj.ty.members().into_iter().map(Ty::elem);
+        let Some(elems) = arrays.collect::<Option<Vec<Ty>>>() else {
+            return obj;
+        };
+        let elem = Ty::union(elems.iter().copied());
+        if elems.len() < 2 || elem == elems[0] {
+            return obj;
+        }
+        let any = self.coerce(obj, Ty::Any);
+        self.cast_dynamic(any, Ty::readonly_array(elem))
+    }
+
     /// `access` to what the members of union type of `obj` have in common,
     /// `length` and elements, when they are of different kinds (`string |
     /// Uint8Array`): that of the one it is. `Err` gives `obj` back.
-    fn of_each_kind(
+    pub(super) fn of_each_kind(
         &mut self,
         ctx: &mut FnCtx,
         obj: hir::Expr,
@@ -772,6 +810,17 @@ impl Checker<'_> {
                 return self.member_access(ctx, obj, &name, span);
             }
         }
+        let obj = self.as_one_array(obj);
+        if let Some(elems) = union_of_lists(obj.ty) {
+            let key = self.check_expr(ctx, index, None);
+            let key = self.runtime_key(key);
+            let obj = self.coerce(obj, Ty::Any);
+            let read = self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
+            return match elems == Ty::Any {
+                true => read,
+                false => self.cast_dynamic(read, elems),
+            };
+        }
         let obj = match self.read_by_key_union(ctx, obj, index, span) {
             Ok(value) => return value,
             Err(obj) => obj,
@@ -1021,6 +1070,15 @@ impl Checker<'_> {
         match idx.ty {
             Ty::F64 | Ty::Error | Ty::I32 => idx,
             Ty::U8 => self.coerce(idx, Ty::I32),
+            // (`for (const i in a) a[i]`.)
+            t if t.is_dynamic()
+                || t.members()
+                    .iter()
+                    .all(|m| m.lit_within(Ty::Str) || *m == Ty::Str || m.is_numeric()) =>
+            {
+                let key = self.coerce(idx, Ty::Unknown);
+                self.call_prelude_fn_hir(PreludeFn::ElementIndex, &[], vec![key], index.span)
+            }
             t => {
                 self.diags.push(
                     Diagnostic::error(
@@ -1442,4 +1500,19 @@ impl Checker<'_> {
             span,
         )
     }
+}
+
+/// The type of the elements of `t`, a union of arrays and tuples not all of
+/// which are arrays.
+fn union_of_lists(t: Ty) -> Option<Ty> {
+    let members = t.members();
+    let arrays = members.iter().filter(|m| m.elem().is_some()).count();
+    if members.len() < 2 || arrays == 0 || arrays == members.len() {
+        return None;
+    }
+    let elems = members.into_iter().map(|m| match m.elem() {
+        Some(elem) => Some(elem),
+        None => crate::types::typeops::tuple_elems(m).map(Ty::union),
+    });
+    Some(Ty::union(elems.collect::<Option<Vec<Ty>>>()?))
 }

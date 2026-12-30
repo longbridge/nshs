@@ -254,7 +254,7 @@ nshs 不使用官方 TypeScript 编译器（tsc）或 Node.js 做任何事情—
 | 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 数组越界读 | 返回 `undefined` | 在期望 `undefined` 的位置（`??`、`=== undefined`、`?.`、条件、`T \| undefined` 类型的值，见 3.8）得到 `undefined`；作为 `T` 使用时抛 `RangeError` |
-| `==` | 带隐式类型转换 | 等同于 `===`（包括 `any` 值之间的比较：比较 tag 与内容，不做转换），只有 `null == undefined` 为真 |
+| `==` | 带隐式类型转换 | 与 JS 相同；操作数的类型可能不同（`any`、联合类型、对象与基本类型）时才生成转换代码（前导库 `__looseEquals`），否则就是 `===`（另有 `null == undefined`） |
 | 隐式转换 | 规则复杂 | 只保留以下几种，且规则固定：`str + x` 把 `x` 格式化为字符串；一元 `+str` 解析为数字（失败为 `NaN`）；条件判断中 `false`、空值、`0`、`NaN`、`""` 为假，其余为真。都是 P0。**当前实现（M0）**：`&&` / `||` 的结果总是 `boolean`（操作数按真值规则判断），尚不返回操作数本身的值 |
 | 字符串编码 | UTF-16 | UTF-16 码元（同 JS；C2 之前是 UTF-8 字节），见 3.7 |
 | `Map`/`Set` 键比较 | SameValueZero | 值类型按值、字符串按内容、对象按引用 |
@@ -472,7 +472,7 @@ GC 只有单线程增量标记一种实现，没有对应的 feature（后台并
   - 被闭包修改的变量（box）不参与收窄；字段收窄在对同名字段赋值后失效（调用函数不会使之失效，与 TS 相同）。被调用的函数可能改掉字段与模块级变量，所以读取收窄后的字段或模块级变量时在运行时检查（去掉 `null` / `undefined` 的收窄是一次 `!` 检查，其余是检查型转换），不符时抛 `TypeError`，而不是把值当作收窄后的类型使用（C4a 之前这里不检查，可能读到错误类型的值而崩溃）；局部变量不能被其他函数修改，不检查。
 - `x?.f`、`x?.[i]`、`x?.m()`、`f?.()`：与 JS 相同，`?.` 的对象为 `null` 或 `undefined` 时整条链（到括号或链的末尾为止）都是 `undefined`，`a?.b.c` 中的 `.c` 不再求值（C3 起；之前只作用于这一环）。语法层保留链的边界（AST `Chain`），检查器从最内层的 `?.` 开始：先求值它的对象，非空时把链的其余部分（对象换成存放该值的临时变量）递归检查。`x ?? y` 只在 `x` 可空时求值 `y`。`x!` 在运行时检查（为 `null` 或 `undefined` 时抛 `TypeError`；TS 不检查）。
 - `typeof` 对静态类型在编译期求值，对联合类型在运行时求值；`typeof null` 为 `"object"`，`typeof undefined` 为 `"undefined"`。
-- 联合类型的 `===` 按“类型相同且值相同”比较（字符串比较内容，对象比较引用），不做类型转换；`==` 只多一条 `null == undefined`（两侧都可能为空时改写为 `(#a == null) ? (#b == null) : #a === #b`）。与 `null` / `undefined` 字面量比较时，若左侧的类型不含它，结果在编译期确定（TS 允许这种比较，如 `void` 函数的结果 `=== undefined` 为真）。模板字符串与拼接中联合值按 JS 的规则格式化（`"null"` / `"undefined"`）。
+- 联合类型的 `===` 按“类型相同且值相同”比较（字符串比较内容，对象比较引用），不做类型转换，`bigint` 按值比较；`==` 在操作数种类可能不同时按 JS 的规则转换，否则只多一条 `null == undefined`（两侧都可能为空时改写为 `(#a == null) ? (#b == null) : #a === #b`）。与 `null` / `undefined` 字面量比较时，若左侧的类型不含它，结果在编译期确定（TS 允许这种比较，如 `void` 函数的结果 `=== undefined` 为真）。模板字符串与拼接中联合值按 JS 的规则格式化（`"null"` / `"undefined"`）。
 - 可选参数 `x?: T` 与可选属性、可选字段的类型是 `T | undefined`，省略时为 `undefined`（C3 之前是 `T | null` / `null`）；**末尾任何可空类型的参数都可以省略**（比 TS 宽松）。可空类型的字段不要求初始化（默认 `undefined`）。`void` 结果用作值（`Promise<void>` 的兑现值、`void expr`）是 `undefined`。
 - 返回类型推断（C4b 起）：多个 `return` 的类型不同时取公共类型（数值取较宽者，否则为联合，与 TS 相同），`return;` / `return undefined` / 走到函数末尾与有值的 `return` 并存时含 `undefined`；写出的返回类型含 `undefined` 时也允许 `return;` 与走到末尾。递归函数（C5a 起）也推断：第一遍把对自身的调用当作返回 `never`，由其他 `return` 得出类型，再以它为已知类型重查；每个 `return` 都是递归调用时须写出返回类型。`async` 函数不写返回类型时推断 `Promise<T>`。
 - 可辨识联合的 `switch`（C4b 起）：判别字段的 `case` 覆盖了联合的所有成员且没有 `default` 时，`switch` 之后视为不可到达，并在那里生成 `throw new TypeError(...)`（TS 靠类型保证不会到达；值来自 `any` 等处时可能到达）。
@@ -931,7 +931,7 @@ pub enum ExecMode {
 
 - 解释器不需要返回值标志：每个函数的字节码带一张异常处理表（代码区间 → 处理块入口 + 接收错误对象的寄存器）。抛出时按出错指令的位置在当前帧查表，没有处理块就弹出一帧、用调用指令的位置在调用者中继续查找；所有帧都没有处理块时，错误返回给宿主。没有异常发生时没有任何额外开销。上面的返回值传播方案用于 JIT 代码（M2.1 起；原生代码中的 `catch` 自 M2.3a 起，见 5.3）。
 - MIR 中每个基本块记录它所在的处理块；`try/catch` 是一个处理区域，`finally` 是外层“捕获一切”的区域：正常结束、`return`、`break`、`continue` 离开时执行 `finally` 的代码（在 MIR 中按出口复制），异常路径执行完后重新抛出。`return` 的值在 `finally` 之前求值。
-- `Error`、`TypeError`、`RangeError` 由随每个模块一起编译的 TS prelude（`prelude/errors.ts`）定义，有 `name`、`message`、`stack` 三个字段；用户类可以继承 `Error`。运行时错误（整数除零、越界、空数组 `pop()`、`!` 遇到 null、调用栈溢出等）和宿主函数返回的错误都会变成对应的错误对象，可以被 `catch` 捕获。第一次抛出时自动填写 `stack`（`"Name: message"` 加调用链）。
+- `Error`、`TypeError`、`RangeError` 由随每个模块一起编译的 TS prelude（`prelude/errors.ts`）定义，有 `name`、`message`、`stack` 三个字段；用户类可以继承 `Error`。运行时错误（整数除零、越界、空数组 `pop()`、`!` 遇到 null、调用栈溢出等）和宿主函数返回的错误都会变成对应的错误对象，可以被 `catch` 捕获。`stack`（`"Name: message"` 加调用链，不含错误类自己的构造函数）在创建时填写：`Error` 的构造函数把自己抛出一次再接住；运行时错误在抛出时填写。
 - `catch` 变量的类型是 `Error`（可用 `instanceof` 收窄到子类）。抛出非 `Error` 的值（1.2.2 中的 P1 特性）自 M4.4 起支持：运行时包装为 `Error`，`message` 为该值的字符串形式（见 3.9），因此 `catch` 变量仍是 `Error`。
 - 未捕获的错误以 `RuntimeError` 返回给 Rust，其中 `name` 为错误类名（自定义类名也会保留），`stack` 为带源码位置的调用栈帧列表（如 `"divide (runtime_error.ts:3)"`）。字节码保存按 `pc` 游程压缩的 `line_table`（`file:line`），JIT 通过 Cranelift `srcloc` 表与冷路径 `bail(loc)` / `landing(loc)` 参数在零热路径开销下保持解释器、JIT 与混合帧调用栈逐字符一致，并在 `.nshsc`（格式 v3）预编译产物中保留。
 
@@ -939,6 +939,7 @@ pub enum ExecMode {
 
 最初的设计（在 MIR 层转换为状态机、宿主实现 `Executor` trait 驱动、`tokio` 适配由 feature 控制）与实现有以下不同：
 
+- `return p`（`p` 可能是 Promise）不等待 `p`：把 `p` 存入 `#given`，函数结束时它的 Promise 跟随 `p` 兑现或拒绝（`settleWith`），所以外层的 `try` 接不到 `p` 的拒绝，占用的微任务轮数也与 JS 相同；异步生成器的 `return p` 先等待。
 - `async` 函数与生成器一样，在类型检查阶段只检查一遍、在 HIR 上改写为状态机（C7b），帧数据在堆上的状态对象中；任意位置的 `await` 都支持。
 - `Promise<T>` 是前导库中的类，微任务队列由 VM 维护（`Vm::run_microtasks`）。
 - `Promise<T>` 的状态、拒绝原因与等待者在非泛型的基类 `__AnyPromise` 中，各实例共用一份代码；`Promise<any>` 与 `Promise<unknown>` 可能是任何实例，对它们的 `then` 等经 `Promise.valueOf` / `thenOf` 走一条通用路径，不为每个实例各生成一个分支（`nshs/src/types/views.rs`；nsh 的 gallery 有 366 个实例）。

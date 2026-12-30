@@ -110,6 +110,7 @@ pub(crate) unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
             {
                 heap.same_function(a, b)
             }
+            (ValueKind::Object(x), ValueKind::Object(y)) if x == y => heap.same_bigint(x, a, b),
             _ => false,
         }
     }

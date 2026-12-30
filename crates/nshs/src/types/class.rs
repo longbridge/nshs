@@ -1722,7 +1722,7 @@ impl Checker<'_> {
         ctx.in_ctor = true;
         if let Some(c) = &decl.ctor {
             ctx.boxed_names = crate::types::closure::boxed_names(&c.body.stmts);
-            ctx.closure_assigned = crate::types::closure::closure_assigned(&c.body.stmts);
+            ctx.assigned = crate::types::closure::closure_assigned(&c.body.stmts);
             ctx.assigned_names = Some(crate::types::narrow::assigned_paths(&c.body.stmts).0);
         }
         let param_tys = self.funcs[func.0 as usize].params.clone();

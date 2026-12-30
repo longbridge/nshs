@@ -93,6 +93,12 @@ pub(crate) struct Members {
 }
 
 impl Members {
+    /// Whether they are those of `{}`.
+    pub fn is_nothing(&self) -> bool {
+        let named = self.fields.is_empty() && self.methods.is_empty() && self.generic.is_empty();
+        named && self.ctor.is_none() && self.index.is_none()
+    }
+
     /// The signature of method `i`.
     pub fn signature(&self, i: usize) -> Signature {
         let (name, params, ret) = &self.methods[i];

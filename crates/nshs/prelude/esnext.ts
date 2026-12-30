@@ -110,7 +110,9 @@ function __flatInto<T, U>(out: U[], xs: readonly T[], depth: number): void {
 
 /** The elements, with those of the arrays in it, `depth` levels deep. */
 function __arrayFlat<E>(this: readonly (readonly E[])[]): E[];
-function __arrayFlat<T, D extends number = 1>(this: readonly T[], depth?: D): __Flat<T, D>[];
+function __arrayFlat<T>(this: readonly T[]): __Flat<T, 1>[];
+function __arrayFlat<T, D extends number>(this: readonly T[], depth: D): __Flat<T, D>[];
+function __arrayFlat<T, D extends number = 1>(this: readonly T[], depth: D | undefined): __Flat<T, D>[];
 function __arrayFlat<T, D extends number = 1>(this: readonly T[], depth?: D): __Flat<T, D>[] {
   const out: __Flat<T, D>[] = [];
   __flatInto(out, this, depth === undefined ? 1 : depth);

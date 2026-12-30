@@ -1095,7 +1095,7 @@ impl Checker<'_> {
             // (A local closures assign is only assumed to stay as it is:
             // any call may change it.)
             let closure_assigned = matches!(&place, Place::Local(_))
-                && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.closure_assigned.contains(&id.name));
+                && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.assigned.by_closure(&id.name));
             self.forget_target(ctx, target);
             let mut narrowed = None;
             if let Some(key) = key {

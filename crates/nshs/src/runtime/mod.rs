@@ -399,8 +399,8 @@ pub struct Heap {
     closure_types: std::ops::Range<u32>,
     /// How closures are compared (see [`Heap::same_function`]), by type.
     fn_identities: Box<[FnIdentity]>,
-    /// The methods closures call (see [`FnIdentity::Method`]).
-    pub methods: Option<Box<dyn ProgramMethods>>,
+    /// The program's classes, for what values are compared by.
+    pub classes: Option<Box<dyn ProgramClasses>>,
     /// What hashes of closures are made with, by type: their type unless it
     /// changed ([`Heap::retype`]).
     fn_seeds: std::collections::HashMap<u32, u32>,
@@ -500,6 +500,13 @@ pub struct ProgramTypes<'a, L> {
     pub closures: Box<[FnIdentity]>,
 }
 
+/// Where `bigint` values have their sign (an `i32`) and their digits (an
+/// array of numbers): the offsets.
+pub struct BigintLayout {
+    pub sign: u16,
+    pub digits: u16,
+}
+
 /// What the method a closure calls of an object is (see
 /// [`FnIdentity::Method`]).
 pub enum MethodOf {
@@ -510,8 +517,12 @@ pub enum MethodOf {
     Field(u32),
 }
 
-/// The methods of a program's objects.
-pub trait ProgramMethods: Send + Sync {
+/// The classes of a program's objects.
+pub trait ProgramClasses: Send + Sync {
+    /// The layout of the objects of type `type_id` when they are `bigint`s.
+    fn bigint(&self, type_id: u32) -> Option<BigintLayout>;
+    /// Whether method `func` uses the object it is called on.
+    fn uses_this(&self, func: u32) -> bool;
     /// The method of objects of type `type_id` that has the name of the
     /// closures of function `func`, or `name` when they have none; and that
     /// name.
@@ -605,7 +616,7 @@ impl Heap {
             ephemeron_ty,
             array_types: 0..0,
             closure_types: 0..0,
-            methods: None,
+            classes: None,
             fn_identities: Box::default(),
             fn_seeds: Default::default(),
             single_chars: Box::new([0; 257]),
@@ -736,17 +747,39 @@ impl Heap {
             let ValueKind::Object(of) = self.kind_of(object) else {
                 return None;
             };
-            let methods = self.methods.as_ref()?;
+            let classes = self.classes.as_ref()?;
             let second = || {
                 let name = *((f as *const u8).add(16) as *const Raw);
                 (self.kind_of(name) == ValueKind::Str).then(|| str_ref(name).into_owned())
             };
-            let (name, found) = methods.method(of, aux_of(f), &second)?;
+            let (name, found) = classes.method(of, aux_of(f), &second)?;
             let found = match found {
                 MethodOf::Field(at) => Ok(read_ref_field(object, at as u16)),
                 found => Err(found),
             };
             Some((name, found))
+        }
+    }
+
+    /// The object that `f`, the method of a class, was read from and uses;
+    /// `undefined` when it is another function or none.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be 0 or a live object of the heap.
+    pub(crate) unsafe fn bound_object(&self, f: Raw) -> Raw {
+        // SAFETY: guaranteed by the caller; such a function captures it first.
+        unsafe {
+            let f = self.function_of(f);
+            match self.method_of(f) {
+                Some((_, Ok(own))) => self.bound_object(own),
+                Some((_, Err(MethodOf::Class { func, .. })))
+                    if self.classes.as_ref().is_some_and(|c| c.uses_this(func)) =>
+                {
+                    first_capture(f)
+                }
+                _ => UNDEFINED,
+            }
         }
     }
 
@@ -782,6 +815,26 @@ impl Heap {
                 Some(_) => (entry, 0),
                 None => (None, f),
             }
+        }
+    }
+
+    /// Whether `a` and `b`, objects of type `t`, are equal `bigint`s.
+    ///
+    /// # Safety
+    ///
+    /// Both must be live objects of the type.
+    pub unsafe fn same_bigint(&self, t: u32, a: Raw, b: Raw) -> bool {
+        let Some(of) = self.classes.as_ref().and_then(|c| c.bigint(t)) else {
+            return false;
+        };
+        // SAFETY: guaranteed by the caller; the offsets are of the type.
+        unsafe {
+            let sign = |x: Raw| *((x as *const u8).add(of.sign as usize) as *const i32);
+            let (x, y) = (read_ref_field(a, of.digits), read_ref_field(b, of.digits));
+            let digits = array_len(x);
+            sign(a) == sign(b)
+                && digits == array_len(y)
+                && (0..i64::from(digits)).all(|i| array_get(x, i) == array_get(y, i))
         }
     }
 

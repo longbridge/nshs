@@ -842,6 +842,9 @@ struct Checker<'a> {
     /// The names of methods of object literals using `this` that may be
     /// called on another object than theirs (see [`prescan`]).
     borrowed_methods: HashSet<String>,
+    /// Those of properties set to a method of a class (`{ f: a.m }`), which
+    /// calls of the property call on its object.
+    moved_methods: HashSet<String>,
     /// The members of the object types whose members were read.
     object_members: HashMap<Ty, std::rc::Rc<iface::Members>>,
     /// Module variables whose type is being inferred for `typeof`.
@@ -1093,8 +1096,10 @@ struct FnCtx {
     captures: Vec<closure::CaptureInfo>,
     /// Names of locals that must be boxed (see `closure::boxed_names`).
     boxed_names: HashSet<String>,
-    /// Names nested functions assign (see `closure::closure_assigned`).
-    closure_assigned: HashSet<String>,
+    /// Where its variables are assigned.
+    assigned: closure::Assigned,
+    /// Where a closure is in the source.
+    starts_at: u32,
     /// The function's own name and type, for recursion.
     self_name: Option<(String, Option<Ty>)>,
     /// Whether the closure referred to itself by `self_name`.
@@ -1199,7 +1204,8 @@ impl FnCtx {
             inherits_fields: false,
             captures: Vec::new(),
             boxed_names: HashSet::default(),
-            closure_assigned: HashSet::default(),
+            assigned: Default::default(),
+            starts_at: 0,
             self_name: None,
             self_used: false,
             narrow: HashMap::default(),
@@ -1345,6 +1351,7 @@ impl<'a> Checker<'a> {
             typeof_params: HashMap::default(),
             object_members: HashMap::default(),
             borrowed_methods: HashSet::default(),
+            moved_methods: HashSet::default(),
             typeof_pending: HashSet::default(),
             on_demand_types: HashMap::default(),
             fn_instances: HashMap::default(),
@@ -1633,7 +1640,7 @@ impl<'a> Checker<'a> {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.static_this = self.static_receiver(id);
             ctx.boxed_names = closure::boxed_names(&fbody.stmts);
-            ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
+            ctx.assigned = closure::closure_assigned(&fbody.stmts);
             ctx.assigned_names = Some(narrow::assigned_paths(&fbody.stmts).0);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
@@ -1789,10 +1796,24 @@ impl<'a> Checker<'a> {
                 return Some(*b);
             }
         }
-        if self.is_class_capture(ctx, name) {
+        if self.is_class_capture(ctx, name) || ctx.is_lambda && self.is_outer_variable(name) {
             return None;
         }
         self.module_get(name)
+    }
+
+    /// Whether `name` is a variable of a function around the one being
+    /// checked (which captures it when it uses it, see `capture`).
+    fn is_outer_variable(&self, name: &str) -> bool {
+        for f in self.outer.iter().rev() {
+            if let Some(b) = f.scopes.iter().rev().find_map(|s| s.get(name)) {
+                return matches!(b, Binding::Local { .. } | Binding::Captured(_));
+            }
+            if !f.is_lambda {
+                return false;
+            }
+        }
+        false
     }
 
     fn finish(mut self) -> hir::Program {

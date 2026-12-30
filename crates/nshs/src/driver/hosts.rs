@@ -209,6 +209,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "deleteProperty"(UNKNOWN, STR) -> BOOL, I::AnyDelete;
             "hasOwn"(UNKNOWN, STR) -> BOOL, I::AnyHasOwn;
             "ownAre"(UNKNOWN, STR) -> BOOL, I::AnyOwnAre;
+            "boundTo"(UNKNOWN) -> UNKNOWN, I::FnBound;
             "arrange"(UNKNOWN, Ty::array(STR)) -> VOID, I::AnyArrange;
             "symbolNames"(UNKNOWN) -> Ty::array(STR), I::AnySymbols;
             "classNames"(UNKNOWN) -> Ty::array(STR), I::ClassNames;

@@ -1026,6 +1026,7 @@ impl Checker<'_> {
         // (An `any` array may be given elements of any type later.)
         let expected_elem = expected.and_then(|t| match t {
             Ty::Any => Some(Ty::Any),
+            t if t.is_structural() => self.array_like_elem(t),
             t => t.elem(),
         });
         // `[[], [0]]`: the empty ones are of the others' type.

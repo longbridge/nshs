@@ -27,7 +27,8 @@ pub(crate) enum Own {
     Tuple,
     /// A `bigint`, or a typed array of them.
     BigInt,
-    /// No object with properties (a function, a class used as a value).
+    /// No object with properties (a function, a class used as a value, a
+    /// `symbol`).
     Other,
 }
 
@@ -137,7 +138,7 @@ pub(crate) unsafe fn own_fields(
             }
         }
         match class.kind {
-            ClassKind::ClassValue => return Own::Other,
+            ClassKind::ClassValue | ClassKind::Symbol => return Own::Other,
             ClassKind::BigInt => return Own::BigInt,
             // A tuple (type `[A, B]`, fields `0`, `1`, ...).
             ClassKind::Tuple => {

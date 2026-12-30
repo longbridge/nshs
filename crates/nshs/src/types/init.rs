@@ -382,7 +382,7 @@ impl<'a> Checker<'a> {
             ast::Item::Function(f) => Some(f),
             _ => None,
         });
-        ctx.closure_assigned = closure::closure_assigned_by(&top, functions);
+        ctx.assigned = closure::closure_assigned_by(&top, functions);
         // Top-level `await` makes the module a state machine (see
         // `generator`).
         self.begin_resumable(
@@ -521,7 +521,7 @@ impl<'a> Checker<'a> {
     fn init_lazy_module(&mut self, main: &mut FnCtx, func: FuncId, items: std::ops::Range<usize>) {
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
         ctx.boxed_names = main.boxed_names.clone();
-        ctx.closure_assigned = main.closure_assigned.clone();
+        ctx.assigned = main.assigned.clone();
         ctx.declared_globals = main.declared_globals.clone();
         let mode = generator::Mode::Async;
         self.begin_resumable(&mut ctx, mode, Ty::Undefined, Ty::Undefined, Ty::Error);
@@ -915,7 +915,7 @@ impl<'a> Checker<'a> {
                     // (Not to `null` / `undefined` alone when functions assign
                     // it: `let sink: S | null = null` then `sink!`, which
                     // TypeScript takes as `never` and erases.)
-                    let assigned = ctx.closure_assigned.contains(&name.name);
+                    let assigned = ctx.assigned.by_closure(&name.name);
                     let nullish = |n: Ty| {
                         n.members()
                             .iter()

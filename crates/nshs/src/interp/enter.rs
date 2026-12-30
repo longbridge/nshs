@@ -303,7 +303,7 @@ pub(crate) fn invoke_native(
     };
     let exc = make_error(env.heap, prog, vm.first_class, info, &err);
     let frames: String = (err.stack.iter()).flat_map(|f| ["\n    at ", f]).collect();
-    fill_stack(env.heap, info, exc, &frames);
+    fill_stack(env.heap, prog, vm.first_class, exc, &frames);
     Err(Unwind::Thrown(exc))
 }
 

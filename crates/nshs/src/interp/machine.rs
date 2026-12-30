@@ -447,14 +447,28 @@ pub(crate) fn own_lists(prog: &Program) -> crate::runtime::OwnLists {
     crate::runtime::OwnLists::new(Box::new(OfProgram(prog.own_lists.clone())))
 }
 
-/// The methods of the objects of `prog`, whose class 0 is type
+/// The classes of `prog`, whose class 0 is type
 /// `first_class`.
-struct Methods {
+struct Classes {
     prog: std::sync::Arc<Program>,
     first_class: u32,
 }
 
-impl crate::runtime::ProgramMethods for Methods {
+impl crate::runtime::ProgramClasses for Classes {
+    fn bigint(&self, type_id: u32) -> Option<crate::runtime::BigintLayout> {
+        let class = self.prog.class_of_type(type_id, self.first_class)?;
+        let field = |name: &str| class.fields.iter().find(|f| f.0 == name);
+        (class.kind == crate::mir::ClassKind::BigInt).then_some(())?;
+        Some(crate::runtime::BigintLayout {
+            sign: field("sign")?.1 as u16,
+            digits: field("digits")?.1 as u16,
+        })
+    }
+
+    fn uses_this(&self, func: u32) -> bool {
+        self.prog.dyn_sigs[func as usize].closure.uses_this
+    }
+
     fn method(
         &self,
         type_id: u32,
@@ -538,7 +552,7 @@ pub(crate) fn link(
     gc_stress: bool,
 ) -> Linked {
     heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
-    heap.methods = Some(Box::new(Methods {
+    heap.classes = Some(Box::new(Classes {
         prog: prog.clone(),
         first_class: types.first_class,
     }));

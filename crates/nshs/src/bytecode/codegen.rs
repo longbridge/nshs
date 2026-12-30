@@ -78,7 +78,12 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             either: t.either,
         })
         .collect();
-    let dyn_sigs: Vec<_> = prog.funcs.iter().map(|f| f.dyn_sig.clone()).collect();
+    let dyn_sig = |f: &mir::Function| {
+        let mut sig = f.dyn_sig.clone();
+        sig.closure.uses_this = f.uses_first_param();
+        sig
+    };
+    let dyn_sigs: Vec<_> = prog.funcs.iter().map(dyn_sig).collect();
     let closures: Vec<_> = prog.funcs.iter().zip(0..).filter_map(closure).collect();
     let mut layouts = Layouts::default();
     let type_layouts = (prog.classes.iter().map(|c| c.ptr_offsets.clone()))

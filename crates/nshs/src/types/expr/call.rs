@@ -225,6 +225,10 @@ impl Checker<'_> {
             return None;
         }
         if let Some(name) = self.static_prop_key(ctx, index) {
+            // (`handlers[0](x)`: an element, no method.)
+            if crate::diagnostics::names::array_index(&name).is_some() {
+                return None;
+            }
             let method = ast::Ident {
                 name,
                 span: index.span,
@@ -232,7 +236,9 @@ impl Checker<'_> {
             return Some(self.method_call(ctx, object, &method, &[], args, span));
         }
         let (key, _) = self.speculate(|c| c.check_expr(ctx, index, None).ty);
-        if key.is_numeric() || key == Ty::Error || self.module.receivers {
+        // (A function of the program may take the object it is called on.)
+        let by_value = self.module.receivers && !self.in_prelude(span);
+        if key.is_numeric() || key == Ty::Error || by_value {
             return None;
         }
         let object = self.check_expr(ctx, object, None);
@@ -310,6 +316,9 @@ impl Checker<'_> {
         let takes = self.module.receivers || self.borrowed_methods.contains(&method.name);
         let given_receiver = given_receiver
             || matches!(&object.kind, ast::ExprKind::Ident(id) if id.name == super::adapter::BOUND_OBJECT);
+        // (`f.call(x)` of an `any` value: see `any_function_method`.)
+        let of_function = matches!(method.name.as_str(), "call" | "apply" | "bind");
+        let takes = takes && !(of_function && obj.ty == Ty::Any);
         if takes && !given_receiver && self.function_field(obj.ty, &method.name) {
             return self.field_call(ctx, obj, method, args, span);
         }
@@ -737,6 +746,21 @@ impl Checker<'_> {
                 return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
             }
         }
+        let obj = self.as_one_array(obj);
+        // (`string | string[]`: the method of the one it is.)
+        let text_or_list = |m: Ty| m.repr() == Ty::Str || m.elem().is_some();
+        let obj = match obj.ty.is_union() && obj.ty.members().into_iter().all(text_or_list) {
+            true => {
+                let call = |c: &mut Self, ctx: &mut FnCtx, one| {
+                    c.method_call_on(ctx, one, method, type_args, args, span)
+                };
+                match self.of_each_kind(ctx, obj, span, call) {
+                    Ok(e) => return e,
+                    Err(obj) => obj,
+                }
+            }
+            false => obj,
+        };
         if matches!(method.name.as_str(), "then" | "catch" | "finally")
             && self.promise_elem(obj.ty).is_some()
         {
@@ -1360,9 +1384,18 @@ impl Checker<'_> {
         stmts: &mut Vec<hir::Stmt>,
     ) -> Vec<ast::Expr> {
         let mut new_args = Vec::new();
-        for a in args {
+        let is_spread = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Spread(_));
+        for (i, a) in args.iter().enumerate() {
             let ast::ExprKind::Spread(inner) = &a.kind else {
-                new_args.push(a.clone());
+                // (Evaluated before what is spread after it.)
+                let first = args[i..].iter().any(is_spread) && crate::syntax::visit::acts(a);
+                new_args.push(match first {
+                    true => {
+                        let value = self.check_expr(ctx, a, None);
+                        self.bind_temp(ctx, value, stmts)
+                    }
+                    false => a.clone(),
+                });
                 continue;
             };
             let v = self.check_expr(ctx, inner, None);
@@ -1936,7 +1969,7 @@ impl Checker<'_> {
             {
                 let x = self.coerce(x, Ty::Unknown);
                 let n = self.call_prelude_fn_hir(
-                    crate::types::prelude::PreludeFn::ToNumber,
+                    crate::types::prelude::PreludeFn::NumberOf,
                     &[],
                     vec![x],
                     span,

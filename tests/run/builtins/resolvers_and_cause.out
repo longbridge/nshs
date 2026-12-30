@@ -1,10 +1,13 @@
 console.log: bad config true true
 console.log: true 5
 console.log: why 1
-console.log: Error: outer {
+console.log: Error: outer
+    at <module> (resolvers_and_cause.ts:15:13) {
   [cause]: Error: inner
+      at <module> (resolvers_and_cause.ts:15:41)
 }
-console.log: Error: v {
+console.log: Error: v
+    at <module> (resolvers_and_cause.ts:16:13) {
   [cause]: { code: 7 }
 }
 console.log: true

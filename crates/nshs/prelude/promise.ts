@@ -309,7 +309,7 @@ class Promise<T> extends __AnyPromise {
     }
   }
   /** What `resolve` does: takes the outcome of `value` when it is a promise. */
-  private settleWith(value: T | Promise<T>): void {
+  settleWith(value: T | Promise<T>): void {
     if (this.resolved || this.state !== 0) {
       return;
     }

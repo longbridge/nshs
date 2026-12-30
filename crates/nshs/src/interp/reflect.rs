@@ -4,7 +4,7 @@
 
 use crate::{
     bytecode::{Class, Program},
-    diagnostics::names::{getter, is_symbol, setter, MemberName},
+    diagnostics::names::{array_index, getter, is_symbol, setter, MemberName},
     interp::{
         functions::{class_value_name, function_info},
         inspect::Inspector,
@@ -84,6 +84,7 @@ pub(crate) unsafe fn program_intrinsic(
                 };
                 Ok(heap.alloc_str(name))
             }
+            Intrinsic::FnBound => Ok(heap.bound_object(a[0])),
             Intrinsic::FnLength => {
                 let info = function_info(heap, prog, first_class, a[0]);
                 Ok(info.map_or(0.0, |i| f64::from(i.length)).to_bits())
@@ -512,6 +513,19 @@ unsafe fn delete(
             }
             _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == name)) => {
                 delete_field(heap, class.expect("a class"), obj, &name)?;
+            }
+            ValueKind::Array if array_index(&name).is_some() => {
+                let i = i64::from(array_index(&name).expect("an index"));
+                if i < i64::from(array_len(obj)) {
+                    let Some(missing) =
+                        crate::runtime::missing_elem(crate::runtime::layout_of(obj).prim)
+                    else {
+                        let text =
+                            format!("Cannot delete property '{name}' of an array of integers");
+                        return Err(RuntimeError::new(ErrorKind::TypeError, text));
+                    };
+                    heap.array_set_shaded(obj, i, missing);
+                }
             }
             ValueKind::Object(_) | ValueKind::Array => {
                 // (A method of a class is no property of its objects.)

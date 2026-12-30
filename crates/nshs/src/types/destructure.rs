@@ -115,7 +115,7 @@ fn stmt(kind: ast::StmtKind, span: Span) -> ast::Stmt {
 /// Whether nothing in the function assigns variable `name`.
 fn unassigned(ctx: &FnCtx, name: &str) -> bool {
     let assigned = ctx.assigned_names.as_ref();
-    assigned.is_some_and(|a| !a.contains(name)) && !ctx.closure_assigned.contains(name)
+    assigned.is_some_and(|a| !a.contains(name)) && !ctx.assigned.by_closure(name)
 }
 
 /// Whether `object`, which may be `null` or `undefined` when `nullable`, has

@@ -272,11 +272,15 @@ pub(crate) unsafe fn has_own_field(heap: &Heap, class: &Class, raw: Raw, field: 
     let (_, off, elem, _) = &class.fields[field];
     // SAFETY: guaranteed by the caller; the offset is of its class.
     unsafe {
+        let defined = || !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem));
+        // (The `cause` of an error that has none.)
+        if class.internal.get(field) == Some(&true) {
+            return defined();
+        }
         let Some(list) = heap.own_list(raw) else {
             return true;
         };
-        list.contains(&(field as u32))
-            || !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem))
+        list.contains(&(field as u32)) || defined()
     }
 }
 

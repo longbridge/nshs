@@ -295,6 +295,7 @@ const __globalObject: any = {};
 
 /** Sets the own properties of `source` on `target`. */
 function __assign(target: any, source: any): void {
+  if (source === null || source === undefined) return;
   for (const key of __fieldNames(source)) {
     target[key] = source[key];
   }
@@ -385,28 +386,20 @@ namespace Object {
   export function assign<
     T extends object, U, V, W, X,
   >(target: T, source1: U, source2: V, source3: W, source4: X): T & U & V & W & X;
-  export function assign<T, U, V = {}, W = {}, X = {}>(
-    target: T,
-    source: U,
-    more?: V,
-    third?: W,
-    last?: X,
-  ): T & U & V & W & X {
+  export function assign(target: object, ...sources: any[]): any;
+  export function assign<T, U, V = {}, W = {}, X = {}>(target: T, ...sources: any[]): any {
     if (typeof target === "function") {
-      const made = { "#call": target, ...target, ...source, ...more, ...third, ...last };
-      return made as T & U & V & W & X;
+      const given = (i: i32): any => (i < sources.length ? sources[i] : {});
+      const a = given(0) as U;
+      const b = given(1) as V;
+      const c = given(2) as W;
+      const d = given(3) as X;
+      return { "#call": target, ...target, ...a, ...b, ...c, ...d };
     }
-    __assign(target, source);
-    if (more !== undefined) {
-      __assign(target, more);
+    for (const source of sources) {
+      __assign(target, source);
     }
-    if (third !== undefined) {
-      __assign(target, third);
-    }
-    if (last !== undefined) {
-      __assign(target, last);
-    }
-    return target as T & U & V & W & X;
+    return target;
   }
 
   /** The names of the own properties of `o`, in order. */
@@ -465,21 +458,21 @@ namespace Object {
   export function fromEntries<V>(entries: [string, V][]): Record<string, V>;
   export function fromEntries<V>(entries: Map<string, V>): Record<string, V>;
   export function fromEntries<V>(entries: Iterable<readonly [string, V]>): Record<string, V>;
+  export function fromEntries<V>(entries: Iterable<readonly [string | number | symbol, V]>): Record<string, V>;
+  export function fromEntries(entries: Iterable<any>): any;
   export function fromEntries<V>(
-    entries: [string, V][] | Map<string, V> | Iterable<readonly [string, V]>,
+    entries: [string, V][] | Map<string, V> | Iterable<readonly [string | number | symbol, V]> | Iterable<any>,
   ): Record<string, V> {
     const out: Record<string, V> = {};
-    if (Array.isArray(entries)) {
-      for (const e of entries) {
-        out[e[0]] = e[1];
-      }
-    } else if (entries instanceof Map) {
+    if (entries instanceof Map) {
       for (const e of entries) {
         out[e[0]] = e[1];
       }
     } else {
-      for (const e of entries) {
-        out[e[0]] = e[1];
+      const list: any = entries;
+      for (const e of list) {
+        const name: any = e[0];
+        out[name] = e[1] as V;
       }
     }
     return out;

@@ -188,6 +188,9 @@ impl Checker<'_> {
         if bound == Ty::AnyObject {
             return t == Ty::AnyObject || self.is_non_primitive(t);
         }
+        if bound.is_dynamic() {
+            return true;
+        }
         // (`T extends readonly unknown[] | []`: any member; `unknown[]`
         // takes every array and tuple.)
         if bound.is_union() && !t.is_union() {
@@ -437,6 +440,44 @@ impl Checker<'_> {
         self.infer_call_inner(ctx, sig, Some(first_ty), type_args, rest, span)
     }
 
+    /// The type `te` of `sig` is with the type arguments `bindings`.
+    fn type_with(
+        &mut self,
+        sig: &GenericSig<'_>,
+        bindings: &HashMap<String, Ty>,
+        te: &ast::TypeExpr,
+    ) -> Ty {
+        let env: Vec<(String, Ty)> = bindings.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        self.with_ns(sig.ns.clone(), |this| {
+            this.with_type_env(&sig.outer, |this| {
+                this.with_type_env(&env, |this| this.resolve_type(te))
+            })
+        })
+    }
+
+    /// The type predicate of function `f` when it is given a value of type
+    /// `tested`, which a generic one's type arguments are inferred from
+    /// (`xs.filter(isPresent)`).
+    fn predicate_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        f: &ast::Expr,
+        tested: Option<Ty>,
+        span: Span,
+    ) -> Option<crate::types::ResolvedPredicate> {
+        let Some(tested) = tested else {
+            return self.resolve_call_predicate(ctx, f, &[], &[], span);
+        };
+        let id = ctx.add_local("#tested", tested);
+        let mut scope = HashMap::default();
+        scope.insert("#tested".to_string(), Binding::Local { id, mutable: false });
+        ctx.scopes.push(scope);
+        let arg = crate::types::destructure::name_expr("#tested", span);
+        let found = self.resolve_call_predicate(ctx, f, &[], &[arg], span);
+        ctx.scopes.pop();
+        found
+    }
+
     fn infer_call_inner(
         &mut self,
         ctx: &mut FnCtx,
@@ -555,8 +596,23 @@ impl Checker<'_> {
                 continue;
             };
             // (A function with a predicate, by its name: `xs.filter(isText)`.)
-            if let (ast::ExprKind::Ident(_), ast::TypeExpr::Predicate(want)) = (&a.kind, &**ret) {
-                let have = self.resolve_call_predicate(ctx, a, &[], &[], span);
+            // (A local generic one is a method of an object, see
+            // `ast::CALL_METHOD`.)
+            let named = match &a.kind {
+                ast::ExprKind::Ident(_) => true,
+                ast::ExprKind::Member { property, .. } => property.name == ast::CALL_METHOD,
+                _ => false,
+            };
+            if let (
+                true,
+                ast::TypeExpr::Predicate(want),
+                Some(ast::TypeExpr::Func { params, .. }),
+            ) = (named, &**ret, self.arg_type_expr(sig.params, i + offset))
+            {
+                let tested = (params.first())
+                    .filter(|p| !mentions_unbound(p, &vars, &bindings))
+                    .map(|p| self.type_with(sig, &bindings, p));
+                let have = self.predicate_of(ctx, a, tested, span);
                 if let (Some(ast::TypeExpr::Named(id)), Some(t)) =
                     (&want.ty, have.and_then(|p| p.target))
                 {
@@ -583,19 +639,11 @@ impl Checker<'_> {
                 if !vars.contains(&id.name) || bindings.contains_key(&id.name) {
                     continue;
                 }
-                let env: Vec<(String, Ty)> =
-                    bindings.iter().map(|(k, v)| (k.clone(), *v)).collect();
                 let pts: Vec<Ty> = params
                     .iter()
-                    .map(|p| {
-                        if mentions_unbound(p, &vars, &bindings) {
-                            return Ty::Error;
-                        }
-                        self.with_ns(sig.ns.clone(), |this| {
-                            this.with_type_env(&sig.outer, |this| {
-                                this.with_type_env(&env, |this| this.resolve_type(p))
-                            })
-                        })
+                    .map(|p| match mentions_unbound(p, &vars, &bindings) {
+                        true => Ty::Error,
+                        false => self.type_with(sig, &bindings, p),
                     })
                     .collect();
                 // (Of the first parameter, `value is S`: a function type's

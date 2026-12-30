@@ -27,6 +27,7 @@ declare module "native:operator" {
    */
   export function operator(op: string): void;
 }
+import { boundTo as __boundTo } from "native:object";
 import { operator as __operator } from "native:operator";
 
 /** Any function. */
@@ -54,7 +55,22 @@ function __toNumber(x: unknown): number {
     const own = __ownValue(x);
     return typeof own === "object" ? Number(`${x}`) : __toNumber(own);
   }
+  if (typeof x === "bigint" || typeof x === "symbol") {
+    throw new TypeError(`cannot convert a ${typeof x} to a number`);
+  }
   return NaN;
+}
+
+/** `Number(x)`, which a `bigint` can be given. */
+function __numberOf(x: unknown): number {
+  return typeof x === "bigint" ? Number(String(x)) : __toNumber(x);
+}
+
+/** The index that `key`, of any type or a name, is in an array. */
+function __elementIndex(key: unknown): number {
+  const i = __toNumber(key);
+  if (typeof key === "number" || String(i) === key) return i;
+  throw new TypeError(`"${String(key)}" is no index of an array`);
 }
 
 /** What `valueOf` of object `x` gives, `x` when it has none. */
@@ -87,7 +103,56 @@ function __anyAdd(a: unknown, b: unknown): unknown {
   if (text(a) || text(b)) {
     return `${a}${b}`;
   }
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    const of: any = a;
+    return of.add(b);
+  }
   return __toNumber(a) + __toNumber(b);
+}
+
+/** `a == b` of values that may be of different kinds: converted as JavaScript
+ * does before they are compared. */
+function __looseEquals(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || a === undefined || b === null || b === undefined) {
+    return (a === null || a === undefined) && (b === null || b === undefined);
+  }
+  const primitive = (x: unknown): boolean => typeof x !== "object" && typeof x !== "function";
+  if (!primitive(a)) {
+    return primitive(b) && __looseEquals(__defaultValue(a), b);
+  }
+  if (!primitive(b)) {
+    return __looseEquals(a, __defaultValue(b));
+  }
+  if (typeof a === typeof b || typeof a === "symbol" || typeof b === "symbol") {
+    return false;
+  }
+  if (typeof a === "bigint") {
+    return __bigintEquals(String(a), b);
+  }
+  if (typeof b === "bigint") {
+    return __bigintEquals(String(b), a);
+  }
+  return __toNumber(a) === __toNumber(b);
+}
+
+/** Whether the `bigint` written `digits` equals `x`, a primitive value of
+ * another kind. */
+function __bigintEquals(digits: string, x: unknown): boolean {
+  const n = __toNumber(x);
+  if (typeof x === "string") {
+    return x.trim() === digits || (n === Number(digits) && Math.abs(n) <= Number.MAX_SAFE_INTEGER);
+  }
+  // (Up to there `toFixed` has every digit.)
+  return Math.abs(n) < 1e21 ? Number.isInteger(n) && n.toFixed(0) === digits : n === Number(digits);
+}
+
+/** What object `x` is compared as: its own value or its text. */
+function __defaultValue(x: unknown): unknown {
+  const value = __added(x);
+  return typeof value === "object" || typeof value === "function" ? String(value) : value;
 }
 
 /** Element `i` of the rest arguments of a call, for a parameter a function
@@ -227,8 +292,8 @@ function __anyCompare(a: unknown, b: unknown): number {
   if (typeof a === "string" && typeof b === "string") {
     return a < b ? -1 : a > b ? 1 : 0;
   }
-  const x = __toNumber(a);
-  const y = __toNumber(b);
+  const x = __numberOf(a);
+  const y = __numberOf(b);
   return x < y ? -1 : x > y ? 1 : x === y ? 0 : NaN;
 }
 
@@ -325,10 +390,21 @@ function __lender(of: any, self: any, name: string): any {
   throw new TypeError(`cannot call the method "${name}" of a class on an object that is not of the class`);
 }
 
-/** `read`, what the property `name` of `of` reads as: a method of its class as a function of its own. */
-function __methodOr(read: any, of: any, name: string): any {
-  if (read !== undefined || __typeofMember(of, name, true) !== "function") return read;
+/** `read`, what the property or element `name` of `of` reads as: a method of its class as a function of its own. */
+function __methodOr(read: any, of: any, name: any): any {
+  if (read !== undefined || typeof name !== "string" || __typeofMember(of, name, true) !== "function") return read;
   return (...args: any[]): any => of[name](...args);
+}
+
+/**
+ * What a call of `f` on `self` calls when it is not `f` itself: for the method of a class, that of `self`,
+ * an object of the class too.
+ */
+function __rebound(f: any, self: any): any {
+  const of: any = __boundTo(f);
+  if (of === undefined || of === self || self === undefined || self === null) return undefined;
+  if (of.constructor === self.constructor) return __methodOr(undefined, self, f.name);
+  throw new TypeError(`cannot call the method "${f.name}" of a class on an object that is not of the class`);
 }
 
 /** What a function returned as a `boolean`: whether `x` is true, as what calls it asks. */

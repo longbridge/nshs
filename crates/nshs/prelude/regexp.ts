@@ -571,7 +571,7 @@ class RegExp {
   }
 
   /** `s.replace(this, f)` / `s.replaceAll(this, f)`: `f` gets the match and the other arguments in an array. */
-  __replaceWith(s: string, f: (m: string, args: unknown[]) => string, all: boolean): string {
+  __replaceWith(s: string, f: (m: string, args: unknown[]) => any, all: boolean): string {
     if (all && !this.global) {
       throw new TypeError("replaceAll must be called with a global RegExp");
     }
@@ -596,7 +596,7 @@ class RegExp {
       if (m.groups !== undefined) {
         args.push(m.groups);
       }
-      out += s.substring(last, at) + f(whole, args);
+      out += s.substring(last, at) + String(f(whole, args));
       last = at + whole.length;
       if (!this.global) {
         break;
@@ -675,26 +675,26 @@ class RegExp {
   // checker picks the one for the callback): the match, then the other arguments
   // (groups, the position, the text, the named groups) as `any`.
 
-  static __strReplace1(s: string, re: RegExp, all: boolean, f: (m: string) => string): string {
-    return re.__replaceWith(s, (m: string, a: unknown[]): string => f(m), all);
+  static __strReplace1(s: string, re: RegExp, all: boolean, f: (m: string) => any): string {
+    return re.__replaceWith(s, (m: string, a: unknown[]): any => f(m), all);
   }
   static __strReplace2(
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: any) => string,
+    f: (m: string, p1: any) => any,
   ): string {
-    return re.__replaceWith(s, (m: string, a: unknown[]): string => f(m, __regexArg(a, 0)), all);
+    return re.__replaceWith(s, (m: string, a: unknown[]): any => f(m, __regexArg(a, 0)), all);
   }
   static __strReplace3(
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: any, p2: any) => string,
+    f: (m: string, p1: any, p2: any) => any,
   ): string {
     return re.__replaceWith(
       s,
-      (m: string, a: unknown[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1)),
+      (m: string, a: unknown[]): any => f(m, __regexArg(a, 0), __regexArg(a, 1)),
       all,
     );
   }
@@ -702,11 +702,11 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: any, p2: any, p3: any) => string,
+    f: (m: string, p1: any, p2: any, p3: any) => any,
   ): string {
     return re.__replaceWith(
       s,
-      (m: string, a: unknown[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2)),
+      (m: string, a: unknown[]): any => f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2)),
       all,
     );
   }
@@ -714,11 +714,11 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: any, p2: any, p3: any, p4: any) => string,
+    f: (m: string, p1: any, p2: any, p3: any, p4: any) => any,
   ): string {
     return re.__replaceWith(
       s,
-      (m: string, a: unknown[]): string =>
+      (m: string, a: unknown[]): any =>
         f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2), __regexArg(a, 3)),
       all,
     );
@@ -727,11 +727,11 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, p1: any, p2: any, p3: any, p4: any, p5: any) => string,
+    f: (m: string, p1: any, p2: any, p3: any, p4: any, p5: any) => any,
   ): string {
     return re.__replaceWith(
       s,
-      (m: string, a: unknown[]): string =>
+      (m: string, a: unknown[]): any =>
         f(
           m,
           __regexArg(a, 0),
@@ -748,9 +748,9 @@ class RegExp {
     s: string,
     re: RegExp,
     all: boolean,
-    f: (m: string, ...args: any[]) => string,
+    f: (m: string, ...args: any[]) => any,
   ): string {
-    return re.__replaceWith(s, (m: string, a: unknown[]): string => f(m, ...a), all);
+    return re.__replaceWith(s, (m: string, a: unknown[]): any => f(m, ...a), all);
   }
 }
 

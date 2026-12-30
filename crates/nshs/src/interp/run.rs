@@ -234,10 +234,10 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     macro_rules! throw_value {
         ($exc:expr) => {{
             let exc: Raw = $exc;
-            if let Some(info) = prog.errors.as_ref().filter(|i| !has_stack(i, exc)) {
+            if prog.errors.as_ref().is_some_and(|i| !has_stack(i, exc)) {
                 let mut trace = trace!();
                 outer_frames(prog, ctx, entered_at, outer, &mut trace);
-                fill_stack(heap, info, exc, &vm.traces.text(prog, &trace));
+                fill_stack(heap, prog, first_class, exc, &vm.traces.text(prog, &trace));
             }
             loop {
                 let at = pc.wrapping_sub(1) as u32;

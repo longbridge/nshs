@@ -234,6 +234,13 @@ impl Checker<'_> {
         let Some(key) = binary_key(op) else {
             return Err((l, r));
         };
+        // (A `bigint` and a value that may be one: compared at run time.)
+        if op.is_equality() && self.is_bigint(l.ty) != self.is_bigint(r.ty) {
+            let maybe = |t: Ty| t.is_dynamic() || t.members().iter().any(|m| self.is_bigint(*m));
+            if maybe(l.ty) && maybe(r.ty) {
+                return Err((l, r));
+            }
+        }
         let Some((class, method)) = self.class_op(l.ty, key, 1) else {
             if self.class_op(r.ty, key, 1).is_some() {
                 if l.ty != Ty::Error {

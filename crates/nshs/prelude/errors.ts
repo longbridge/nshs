@@ -4,7 +4,7 @@
  * {@link ReferenceError}, {@link EvalError}, and {@link URIError}).
  *
  * The VM also instantiates `RangeError`, `SyntaxError`, and `TypeError` for
- * runtime failures and populates {@link Error.stack} when an error is thrown.
+ * runtime failures and populates {@link Error.stack}.
  *
  * @remarks
  * All built-in error subclasses inherit from {@link Error}, so `e instanceof
@@ -48,8 +48,7 @@ interface ErrorOptions {
  * Base class for runtime and user-defined exceptions.
  *
  * @remarks
- * Newly constructed `Error` objects start with `stack === ""`; the VM captures
- * and populates {@link stack} at the point where the error is thrown. Custom
+ * The VM populates {@link stack} where the error is constructed. Custom
  * subclasses should override {@link name} in their constructor for clear
  * diagnostics.
  *
@@ -75,7 +74,7 @@ class Error {
   name: string = "Error";
   /** Human-readable description of the error. */
   message: string;
-  /** Stack trace populated by the VM when the error is thrown, or `""` before being thrown. */
+  /** Where the error was made: `Name: message`, and the calls. */
   stack: string = "";
   /** The error that caused this one, from `options.cause` (ES2022). */
   cause?: unknown;
@@ -90,6 +89,11 @@ class Error {
     if (options !== undefined) {
       this.cause = options.cause;
     }
+    // (Thrown, it gets the stack it asks for.)
+    this.stack = "\n";
+    try {
+      throw this;
+    } catch {}
   }
 
   /** Whether `value` is an error. */
@@ -100,8 +104,13 @@ class Error {
   /** How many calls V8's stacks have at most; not used. */
   static stackTraceLimit: number = 10;
 
-  /** The stack of an error is written when it is thrown. */
-  static captureStackTrace(_error: object, _constructor?: unknown): void {}
+  /** Gives `error`, any object, a `stack`: where this is called. */
+  static captureStackTrace(error: object, _constructor?: unknown): void {
+    if (!(error instanceof Error)) {
+      const to: any = error;
+      to.stack = new Error().stack;
+    }
+  }
 
   /** `name: message` (just one of them when the other is empty). */
   toString(): string {

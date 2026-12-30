@@ -775,9 +775,7 @@ impl Checker<'_> {
             if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
                 return x;
             }
-            if !elems.is_empty() {
-                return self.array_as_tuple(ctx, x, target, elems, ty, span);
-            }
+            return self.array_as_tuple(ctx, x, target, elems, span);
         }
         // (`chunk as R` in an instance with `R = never`, of which there is no
         // value.)
@@ -803,7 +801,6 @@ impl Checker<'_> {
         x: hir::Expr,
         target: Ty,
         elems: Vec<Ty>,
-        ty: &ast::TypeExpr,
         span: Span,
     ) -> hir::Expr {
         let elem = x.ty.elem().expect("an array");
@@ -820,40 +817,34 @@ impl Checker<'_> {
                 return seq(Vec::new(), x, target, span);
             }
         }
-        let written = match ty {
-            ast::TypeExpr::Tuple(types, _) => (types.iter())
-                .map(|t| match t {
-                    ast::TupleElem::Required(t) => Some(t.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>(),
-            _ => None,
-        };
-        let Some(types) = written else {
-            self.error(
-                codes::TYPE_MISMATCH,
-                format!("cannot convert `{}` to `{target}` with `as`", x.ty),
-                span,
-            );
-            return error_expr(span);
-        };
         let mut stmts = Vec::new();
         let array = self.bind_temp(ctx, x, &mut stmts);
         let expr = |kind| ast::Expr { kind, span };
-        let items = (types.iter().enumerate())
+        let items = (elems.iter().enumerate())
             .map(|(i, ty)| {
-                let index = ast::ExprKind::Number {
-                    value: i as f64,
-                    is_int: true,
-                };
-                let index = Box::new(expr(index));
-                expr(ast::ExprKind::As {
-                    expr: Box::new(expr(ast::ExprKind::Index {
-                        object: Box::new(array.clone()),
-                        index,
-                        optional: false,
+                let index = || Box::new(crate::types::destructure::number(i, span));
+                let element = expr(ast::ExprKind::Index {
+                    object: Box::new(array.clone()),
+                    index: index(),
+                    optional: false,
+                });
+                let element = expr(ast::ExprKind::As {
+                    expr: Box::new(element),
+                    ty: ast::TypeExpr::Internal(ty.to_raw(), span),
+                });
+                if !ty.has_member(Ty::Undefined) {
+                    return element;
+                }
+                // (It may be shorter.)
+                let length = crate::types::destructure::member(&array, "length", span);
+                expr(ast::ExprKind::Cond {
+                    cond: Box::new(expr(ast::ExprKind::Binary {
+                        op: ast::BinaryOp::Lt,
+                        lhs: index(),
+                        rhs: Box::new(length),
                     })),
-                    ty: ty.clone(),
+                    then: Box::new(element),
+                    else_: Box::new(crate::types::destructure::name_expr("undefined", span)),
                 })
             })
             .collect();
@@ -1171,7 +1162,7 @@ impl Checker<'_> {
                 match self.narrowed(ctx, &NKey::Local(local)) {
                     Some(t)
                         if !ctx.locals[local.0 as usize].boxed
-                            || !ctx.closure_assigned.contains(&id.name) =>
+                            || !ctx.assigned.by_closure(&id.name) =>
                     {
                         self.narrow_expr(e, t)
                     }

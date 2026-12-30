@@ -1154,7 +1154,7 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// The stack of an error, or `Name: message` before it is thrown.
+    /// The stack of an error, or `Name: message` when it has none.
     unsafe fn error_head(&self, raw: Raw, class: &crate::bytecode::Class) -> String {
         // SAFETY: `raw` is a live instance of `class`.
         unsafe {
@@ -1164,11 +1164,16 @@ impl<'a> Inspector<'a> {
                 }
                 _ => String::new(),
             };
-            let stack = text("stack");
+            let (name, message, stack) = (text("name"), text("message"), text("stack"));
             if !stack.is_empty() {
+                // (Named after it was made: as Node's `improveStack`.)
+                let (head, frames) = stack.split_at(stack.find('\n').unwrap_or(stack.len()));
+                let end = head.find(':').unwrap_or(head.len());
+                if !name.is_empty() && !head.contains(&name) && head[..end].ends_with("Error") {
+                    return format!("{name}{}{frames}", &head[end..]);
+                }
                 return stack;
             }
-            let (name, message) = (text("name"), text("message"));
             if message.is_empty() {
                 name
             } else {

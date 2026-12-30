@@ -388,6 +388,8 @@ pub struct ClosureInfo {
     pub identity: FnIdentity,
     /// As [`Class::key`].
     pub key: u64,
+    /// Of a method: whether it uses the object it is called on.
+    pub uses_this: bool,
 }
 
 /// When two functions are the same one (`===`).
@@ -1046,6 +1048,10 @@ pub enum Intrinsic {
     /// `undefined`; `?`, it may lack it; `-`,
     /// it does not matter.
     AnyOwnAre,
+    /// `FnBound(f)` (`native:object`): the object that function `f`, the
+    /// method of a class, was read from and uses; `undefined` for other
+    /// functions.
+    FnBound,
     /// `AnyArrange(obj, names)` (`native:object`): makes `names` the own
     /// properties of `obj`, in this order; its other declared fields are
     /// none.
@@ -1173,6 +1179,7 @@ impl Intrinsic {
                 | AnyKeys
                 | AnySymbols
                 | AnyAccessor
+                | FnBound
                 | ClassNames
                 | Inspect
                 | RegexExec
@@ -1190,7 +1197,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 91] = {
+    pub const ALL: [Intrinsic; 92] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1241,6 +1248,7 @@ impl Intrinsic {
             AnyAccessor,
             AnyDelete,
             AnyOwnAre,
+            FnBound,
             AnyArrange,
             ClassNames,
             DateNow,
@@ -1287,6 +1295,14 @@ impl Intrinsic {
         ]
     };
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < Intrinsic::ALL.len() {
+        assert!(Intrinsic::ALL[i] as usize == i, "in the order declared");
+        i += 1;
+    }
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {

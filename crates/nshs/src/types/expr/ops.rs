@@ -683,8 +683,12 @@ impl Checker<'_> {
                 }
                 // Of an `any` value: at run time.
                 if let Some((object, index, property)) = dict_target {
-                    if self.object_ty(ctx, object) == Some(Ty::Any) {
+                    let of = self.object_ty(ctx, object);
+                    // (An element of an array is `undefined` then.)
+                    let element = index.is_some() && of.is_some_and(|t| t.elem().is_some());
+                    if of == Some(Ty::Any) || element {
                         let obj = self.check_expr(ctx, object, None);
+                        self.forget_target(ctx, expr);
                         let key = match (index, property) {
                             (Some(i), _) => {
                                 let key = self.check_expr(ctx, i, None);
@@ -1367,7 +1371,7 @@ impl Checker<'_> {
                     let all_always = members.iter().all(|&m| {
                         self.type_has_prop(m, k) == crate::types::narrow::PropPresence::Always
                     });
-                    if all_always {
+                    if all_always && members.iter().all(|m| self.class_index(*m).is_some()) {
                         return seq(
                             vec![hir::Stmt::Expr(dict)],
                             mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span),
@@ -1393,10 +1397,12 @@ impl Checker<'_> {
                     );
                     return self.has_property(dict, key, span);
                 }
-                if self.class_index(dict.ty).is_some() || self.members_of(dict.ty).is_some() {
+                let class = self.class_index(dict.ty).is_some();
+                if class || self.members_of(dict.ty).is_some() {
                     let presence = self.type_has_prop(dict.ty, k);
-                    // (It may have one its type does not tell.)
-                    if presence != crate::types::narrow::PropPresence::Always {
+                    // (It may have one its type does not tell, or, only said to
+                    // be of the type as what `JSON.parse` gives, lack one.)
+                    if !class || presence != crate::types::narrow::PropPresence::Always {
                         return self.has_property(dict, key, span);
                     }
                     return seq(
@@ -1522,6 +1528,18 @@ impl Checker<'_> {
                 span,
             );
         }
+        if loose && self.may_convert(l.ty, r.ty) {
+            let values = vec![self.coerce(l, Ty::Unknown), self.coerce(r, Ty::Unknown)];
+            let equal = self.call_prelude_fn_hir(PreludeFn::LooseEquals, &[], values, span);
+            if op == ast::BinaryOp::Eq {
+                return equal;
+            }
+            let not = ExprKind::Unary {
+                op: hir::UnOp::Not,
+                expr: Box::new(equal),
+            };
+            return mk(not, Ty::Bool, span);
+        }
         if loose && l.ty.is_nullable() && r.ty.is_nullable() {
             return self.loose_eq(ctx, l, r, op == ast::BinaryOp::Eq, span);
         }
@@ -1542,7 +1560,7 @@ impl Checker<'_> {
                 return seq(stmts, value, Ty::Bool, span);
             }
         }
-        // Otherwise `==` is `===` (no conversions, design doc 3.4).
+        // Otherwise `==` is `===`: the operands are of one kind.
         let (l, r) = if l.ty == Ty::Str || r.ty == Ty::Str {
             (l, r)
         } else {
@@ -1739,6 +1757,35 @@ impl Checker<'_> {
             ty,
             span,
         )
+    }
+
+    /// Whether `==` may convert values of types `a` and `b`: they may be of
+    /// different kinds, neither `null` nor `undefined`.
+    pub(crate) fn may_convert(&self, a: Ty, b: Ty) -> bool {
+        #[derive(PartialEq)]
+        enum Kind {
+            Number,
+            Text,
+            Bool,
+            Bigint,
+            Object,
+        }
+        let kinds = |t: Ty| -> Vec<Kind> {
+            let there = t.members().into_iter().filter(|m| !m.is_nullish());
+            let kind = |m: Ty| match m.widened() {
+                m if m.is_numeric() => Kind::Number,
+                Ty::Str => Kind::Text,
+                Ty::Bool => Kind::Bool,
+                m if self.is_bigint(m) => Kind::Bigint,
+                _ => Kind::Object,
+            };
+            there.map(kind).collect()
+        };
+        if a.is_dynamic() || b.is_dynamic() {
+            return true;
+        }
+        let (a, b) = (kinds(a), kinds(b));
+        a.iter().any(|k| b.iter().any(|l| k != l))
     }
 
     /// `l == r` (`l != r` when `!equal`) on values that may both be `null`

@@ -227,6 +227,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyDelete
         | I::AnyOwnAre
         | I::AnyArrange
+        | I::FnBound
         | I::ClassNames
         | I::ReflectDeepEqual => CALL,
         _ => RUNTIME,

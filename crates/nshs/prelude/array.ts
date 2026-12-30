@@ -659,18 +659,33 @@ Array.prototype.flat = function <T>(this: readonly (readonly T[])[]): T[] {
 };
 
 /** The elements of the arrays `callbackfn` gives for each element. */
-Array.prototype.flatMap = function <T, U>(
+function __arrayFlatMap<T, U>(
   this: readonly T[],
-  callbackfn: (value: T, index: number, array: readonly T[]) => U[],
+  callbackfn: (value: T, index: number, array: readonly T[]) => readonly U[],
+): U[];
+function __arrayFlatMap<T, U>(
+  this: readonly T[],
+  callbackfn: (value: T, index: number, array: readonly T[]) => U | readonly U[],
+): U[];
+function __arrayFlatMap<T, U>(
+  this: readonly T[],
+  callbackfn: (value: T, index: number, array: readonly T[]) => U | readonly U[],
 ): U[] {
   const out: U[] = [];
   for (let i: i32 = 0; i < this.length; i++) {
-    for (const x of callbackfn(this[i], i, this)) {
-      out.push(x);
+    const got = callbackfn(this[i], i, this);
+    if (Array.isArray(got)) {
+      for (const x of got) {
+        out.push(x as U);
+      }
+    } else {
+      out.push(got as U);
     }
   }
   return out;
-};
+}
+
+Array.prototype.flatMap = __arrayFlatMap;
 
 /** Helpers the compiler calls (not methods of arrays). */
 class __Array {
@@ -720,7 +735,13 @@ class __Array {
 }
 
 /** What `Array.from` passes to its function: elements, or `undefined`. */
-type __FromElem<S> = unknown extends S ? any : S extends Iterable<infer T> ? T : undefined;
+type __FromElem<S> = unknown extends S
+  ? any
+  : S extends Iterable<infer T>
+    ? T
+    : S extends ArrayLike<infer T>
+      ? T
+      : undefined;
 /** The array part of `T` (`unknown` stays `unknown`). */
 type __ArrayPart<T> = unknown extends T ? any : object extends T ? any : Extract<T, readonly unknown[]>;
 
@@ -751,8 +772,11 @@ namespace Array {
       }
     } else {
       const n = src.length;
+      const of: any = src;
+      // (Nearly always just `{ length: n }`.)
+      const has = Object.keys(of).length > 1;
       for (let i = 0; i < n; i++) {
-        const u = __sameType<__FromElem<S>>(undefined);
+        const u = has ? (of[i] as __FromElem<S>) : __sameType<__FromElem<S>>(undefined);
         out.push(f !== undefined ? f(u, i) : __sameType<U>(u));
       }
     }
@@ -777,6 +801,12 @@ function __isIterableOf<S>(x: S): x is Extract<S, Iterable<unknown>> {
  * ```
  */
 type ReadonlyArray<T> = readonly T[];
+
+/** An array, a string, or an object with a `length` and elements like one. */
+interface ArrayLike<T> {
+  readonly length: number;
+  readonly [i: number]: T;
+}
 
 /** Argument `i` of a call given the elements of `args`. */
 function __argumentAt(args: readonly any[], i: i32): any {

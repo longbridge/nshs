@@ -7,6 +7,32 @@
 
 use crate::syntax::ast::*;
 
+/// Whether evaluating `e` may do something: call a function, assign or wait.
+pub(crate) fn acts(e: &Expr) -> bool {
+    struct Acts(bool);
+    impl VisitMut for Acts {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            self.0 |= matches!(
+                e.kind,
+                ExprKind::Call { .. }
+                    | ExprKind::New { .. }
+                    | ExprKind::Assign { .. }
+                    | ExprKind::Update { .. }
+                    | ExprKind::Await(_)
+                    | ExprKind::Yield { .. }
+            );
+            if !self.0 {
+                walk_expr(self, e);
+            }
+        }
+        // (What a function does when it is called.)
+        fn visit_lambda(&mut self, _: &mut Lambda) {}
+    }
+    let mut acts = Acts(false);
+    acts.visit_expr(&mut e.clone());
+    acts.0
+}
+
 /// Visits the nodes of a module mutably (see the module documentation).
 pub trait VisitMut {
     fn visit_module(&mut self, m: &mut Module) {

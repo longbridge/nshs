@@ -409,6 +409,16 @@ impl Checker<'_> {
             None => (&undefined, args),
         };
         let own = method.is_some_and(|object| same_path(object, receiver));
+        let borrowed = match &function.kind {
+            ast::ExprKind::Member { property, .. } => {
+                self.borrowed_methods.contains(&property.name)
+            }
+            // (What `bind_function` evaluated, for one that may take it.)
+            ast::ExprKind::Ident(id) => id.name.starts_with("#tmp"),
+            _ => false,
+        };
+        let may_take =
+            self.module.receivers || borrowed || declared.is_none() && self.module.calls_values;
         if how.name != "bind" {
             if method.is_none() && !takes_this && !generic {
                 self.type_of_function(ctx, function)?;
@@ -425,10 +435,6 @@ impl Checker<'_> {
             if method.is_some() && !own {
                 return self.borrowed_method_call(ctx, function, receiver, &rest, span);
             }
-            let borrowed = matches!(&function.kind, ast::ExprKind::Member { property, .. }
-                if self.borrowed_methods.contains(&property.name));
-            let may_take =
-                self.module.receivers || borrowed || declared.is_none() && self.module.calls_values;
             if !own && may_take && !is_nullish(receiver) {
                 return Some(self.call_with_receiver(ctx, function, receiver, rest, span));
             }
@@ -445,11 +451,7 @@ impl Checker<'_> {
             (true, _) => Bound::Value,
             (false, None) if takes_this => Bound::Named { takes_this },
             (false, Some(_)) => Bound::Named { takes_this },
-            (false, None)
-                if self.module.receivers || declared.is_none() && self.module.calls_values =>
-            {
-                Bound::Receiver
-            }
+            (false, None) if may_take => Bound::Receiver,
             (false, None) => Bound::Value,
         };
         self.bind_function(ctx, function, receiver, rest, how)
@@ -478,6 +480,23 @@ impl Checker<'_> {
             // (What an interface calls a method may be a property's.)
             None => ty == Ty::Any || ty.is_structural(),
         }
+    }
+
+    /// Whether `name` is declared as a property of `ty` (no method) with a
+    /// function of one signature.
+    fn is_function_property(&mut self, ty: Ty, name: &str) -> bool {
+        let property = match self.class_index(ty) {
+            Some(c) => self.classes[c].field(name).map(|f| f.1.ty),
+            None if ty.is_structural() => self.members_of(ty).and_then(|m| {
+                let is_method = m.methods.iter().any(|m| m.0 == name);
+                let field = m.fields.iter().find(|f| f.0 == name && !is_method);
+                field.map(|f| f.1)
+            }),
+            None => None,
+        };
+        property.is_some_and(|t| {
+            t.non_null().signature().is_some() && !self.is_generic_function_type(t.non_null())
+        })
     }
 
     /// `object` of `function`, `object.f`, if the function that property has
@@ -582,8 +601,30 @@ impl Checker<'_> {
         };
         let receiver = self.check_expr_coerce(ctx, receiver, Ty::Any);
         let receiver = self.bind_temp(ctx, receiver, &mut stmts);
-        let give_it = self.check_expr(ctx, &give(receiver), None);
+        let give_it = self.check_expr(ctx, &give(receiver.clone()), None);
         let is_member = matches!(function.kind, ast::ExprKind::Member { .. });
+        // (A method called by its name finds that of its object.)
+        let rebound = match &function.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } if self.moved_methods.contains(&property.name) => {
+                let of = self.speculate(|c| c.check_expr(ctx, object, None).ty).0;
+                self.is_function_property(of, &property.name)
+            }
+            ast::ExprKind::Member { .. } => false,
+            _ => true,
+        };
+        let is_member = is_member && !rebound;
+        let own;
+        let function = match rebound {
+            false => function,
+            true => {
+                let f = self.check_expr(ctx, function, None);
+                let f = self.bind_temp(ctx, f, &mut stmts);
+                own = self.rebound(ctx, &f, &receiver, &mut stmts);
+                &own
+            }
+        };
         let mark = self.diags.len();
         self.given_receiver = is_member;
         let of = call_expr(function.clone(), args.clone(), span);
@@ -621,6 +662,41 @@ impl Checker<'_> {
         ctx.scopes.pop();
         let ty = result.ty;
         seq(stmts, result, ty, span)
+    }
+
+    /// `f` as it is called on `receiver` (`__rebound` of the prelude), in a
+    /// variable.
+    fn rebound(
+        &mut self,
+        ctx: &mut FnCtx,
+        f: &ast::Expr,
+        receiver: &ast::Expr,
+        stmts: &mut Vec<hir::Stmt>,
+    ) -> ast::Expr {
+        let ty = self.check_expr(ctx, f, None).ty;
+        let args = vec![f.clone(), receiver.clone()];
+        let call = crate::types::destructure::prelude_call("__rebound", args, f.span);
+        let of = self.check_expr(ctx, &call, None);
+        let of = self.bind_temp(ctx, of, stmts);
+        let span = f.span;
+        let itself = ast::ExprKind::Binary {
+            op: ast::BinaryOp::Eq,
+            lhs: Box::new(of.clone()),
+            rhs: Box::new(name_expr("undefined", span)),
+        };
+        let itself = ast::Expr { kind: itself, span };
+        let itself = self.check_expr(ctx, &itself, Some(Ty::Bool));
+        let then = self.check_expr(ctx, f, None);
+        let mut other = self.check_expr(ctx, &of, None);
+        if ty != Ty::Any {
+            other = self.cast_dynamic(other, ty);
+        }
+        let kind = ExprKind::Cond {
+            cond: Box::new(itself),
+            then: Box::new(then),
+            else_: Box::new(other),
+        };
+        self.bind_temp(ctx, mk(kind, ty, span), stmts)
     }
 
     /// Runs `give` in `call` once its arguments are evaluated; `false` when
@@ -665,7 +741,7 @@ impl Checker<'_> {
             return None;
         };
         if let ast::ExprKind::Ident(id) = &object.kind {
-            let found = self.lookup(ctx, &id.name);
+            let found = self.resolve_name(ctx, &id.name);
             let value = matches!(
                 found,
                 Some(Binding::Local { .. } | Binding::Global { .. } | Binding::Captured(_))
@@ -861,12 +937,15 @@ impl Checker<'_> {
         let f = self.bind_temp(ctx, obj, &mut stmts);
         let rest = args.get(1..).unwrap_or(&[]);
         // (It may use what it is called on.)
-        let may_take = self.module.receivers || self.module.calls_values;
-        let receiver = args.first().filter(|r| may_take && !is_nullish(r));
+        let receiver = args.first().filter(|r| !is_nullish(r));
         let receiver = receiver.map(|r| {
             let r = self.check_expr_coerce(ctx, r, Ty::Any);
             self.bind_temp(ctx, r, &mut stmts)
         });
+        let f = match &receiver {
+            Some(r) => self.rebound(ctx, &f, r, &mut stmts),
+            None => f,
+        };
         let direct = match (how.name.as_str(), rest) {
             ("apply", [list, ..]) => Some(applied(list)),
             ("bind", _) => None,

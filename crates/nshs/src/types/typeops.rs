@@ -1340,6 +1340,33 @@ impl Checker<'_> {
         self.resolve_type(else_)
     }
 
+    /// `T` of the `ArrayLike<T>` that `ty` is: the type of its elements, or
+    /// of its properties named by an index.
+    pub(crate) fn array_like_elem(&mut self, ty: Ty) -> Option<Ty> {
+        if let Some(elem) = ty.elem() {
+            return Some(elem);
+        }
+        if ty.lit_within(Ty::Str) || ty == Ty::Str {
+            return Some(Ty::Str);
+        }
+        if let Some(elems) = tuple_elems(ty) {
+            return Some(Ty::union(elems));
+        }
+        let class = self.class_index(ty).and_then(|c| self.classes[c].index);
+        if class.is_some() {
+            return class;
+        }
+        let members = self.members_of(ty)?;
+        members.property("length")?;
+        if members.index.is_some() {
+            return members.index;
+        }
+        let is_index = |name: &str| crate::diagnostics::names::array_index(name).is_some();
+        let named = members.fields.iter().filter(|f| is_index(&f.0));
+        let types: Vec<Ty> = named.map(|f| f.1).collect();
+        (!types.is_empty()).then(|| Ty::union(types))
+    }
+
     /// Matches the template literal type of `quasis` around `types` against
     /// `text`: each type takes what is before the next quasi (one character
     /// before an empty one), the last the rest.
@@ -1602,6 +1629,12 @@ impl Checker<'_> {
                 if self.is_builtin_type(name, "Array") && args.len() == 1 {
                     return ty
                         .elem()
+                        .is_some_and(|el| self.match_infer(&args[0], el, bindings));
+                }
+                let array_like = self.prelude_get("ArrayLike");
+                if array_like.is_some() && self.module_get(&name.name) == array_like {
+                    return self
+                        .array_like_elem(ty)
                         .is_some_and(|el| self.match_infer(&args[0], el, bindings));
                 }
                 if self.is_builtin_type(name, "Record") && args.len() == 2 {

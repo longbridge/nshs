@@ -132,7 +132,8 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
             })
             .collect();
         chain_frames(ctx, loc, &mut frames);
-        fill_stack(env(ctx).heap, info, obj, &e.vm.traces.text(prog, &frames));
+        let text = e.vm.traces.text(prog, &frames);
+        fill_stack(env(ctx).heap, prog, e.vm.first_class, obj, &text);
         (*ctx).trace_len = 0;
         safepoint(ctx, obj)
     }
@@ -145,7 +146,8 @@ pub(super) unsafe extern "C" fn throw(ctx: *mut VmCtx, obj: u64) {
         if !has_stack(info, obj) {
             let mut frames = Trace::new();
             chain_frames(ctx, 0, &mut frames);
-            fill_stack(env(ctx).heap, info, obj, &vm.traces.text(&vm.prog, &frames));
+            let text = vm.traces.text(&vm.prog, &frames);
+            fill_stack(env(ctx).heap, &vm.prog, vm.first_class, obj, &text);
             safepoint(ctx, obj);
         }
         env(ctx).thrown = obj;

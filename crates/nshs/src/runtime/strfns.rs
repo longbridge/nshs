@@ -822,6 +822,7 @@ impl Heap {
                 | I::AnyDelete
                 | I::AnyOwnAre
                 | I::AnyArrange
+                | I::FnBound
                 | I::ClassNames
                 | I::ArrayMove
                 | I::ArrayAppend

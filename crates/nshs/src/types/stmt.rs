@@ -1020,7 +1020,7 @@ impl<'a> Checker<'a> {
             // `let x: T | null = new T()` narrows `x` to `T` (if closures
             // assign it, it may have changed by any call).
             if let Some(n) = self.declared_narrowing(it, value.ty) {
-                let key = match ctx.closure_assigned.contains(&name.name) {
+                let key = match ctx.assigned.by_closure(&name.name) {
                     true => narrow::NKey::Assumed(local),
                     false => narrow::NKey::Local(local),
                 };
@@ -1354,7 +1354,7 @@ impl<'a> Checker<'a> {
 
     /// With an inferred return type: a `return` of type `t` where `prev`
     /// was inferred so far.
-    fn widen_ret(&mut self, ctx: &mut FnCtx, prev: Ty, t: Ty) {
+    pub(super) fn widen_ret(&mut self, ctx: &mut FnCtx, prev: Ty, t: Ty) {
         // (Object types with different properties: one, see
         // `normalized_objects`.)
         let new =
@@ -1442,29 +1442,40 @@ impl<'a> Checker<'a> {
             self.error(codes::BAD_JUMP, "`return` outside of a function", span);
             return;
         }
-        // What may be a promise returned from an async function: its value (as
-        // `return await p`; the function's promise follows it in JavaScript).
-        let awaited;
-        let value = match value {
-            Some(v)
-                if ctx
-                    .resumable
-                    .is_some_and(|r| r.mode == generator::Mode::Async)
-                    && !matches!(v.kind, ast::ExprKind::Await(_))
-                    && {
-                        let (t, _) = self.speculate(|c| c.check_expr(ctx, v, None).ty);
-                        let mut kinds = t.members().into_iter();
-                        kinds.any(|m| self.promise_elem(m).is_some())
-                    } =>
-            {
-                awaited = ast::Expr {
+        let mode = ctx.resumable.map(|r| r.mode);
+        let is_async = matches!(
+            mode,
+            Some(generator::Mode::Async | generator::Mode::AsyncGen)
+        );
+        if let Some(v) = value.filter(|_| is_async) {
+            let (t, _) = self.speculate(|c| c.check_expr(ctx, v, None).ty);
+            let mut kinds = t.members().into_iter();
+            if t.is_dynamic() || kinds.any(|m| self.promise_elem(m).is_some()) {
+                let given = mode == Some(generator::Mode::Async);
+                if given && self.return_promise(ctx, v, span, out) {
+                    return;
+                }
+                // (Of another type: awaited, and what it gives converted. An
+                // async generator awaits what it returns.)
+                let awaited = ast::Expr {
                     kind: ast::ExprKind::Await(Box::new(v.clone())),
                     span: v.span,
                 };
-                Some(&awaited)
+                return self.check_returned(ctx, Some(&awaited), span, out);
             }
-            v => v,
-        };
+        }
+        self.forget_given(ctx, span, out);
+        self.check_returned(ctx, value, span, out);
+    }
+
+    /// `return value`, no promise in an async function.
+    fn check_returned(
+        &mut self,
+        ctx: &mut FnCtx,
+        value: Option<&ast::Expr>,
+        span: Span,
+        out: &mut Vec<hir::Stmt>,
+    ) {
         match (&ctx.ret, value) {
             (RetMode::Known(Ty::Void), Some(v)) => {
                 let e = self.check_expr(ctx, v, None);
@@ -1534,7 +1545,15 @@ impl<'a> Checker<'a> {
                         // an object literal of other properties returned
                         // now, also as a branch of a conditional.)
                         let other = other_literal(v, t);
-                        let e = if other {
+                        // (`o.name ?? "none"` of an `any` value is one too.)
+                        let either = matches!(
+                            v.kind,
+                            ast::ExprKind::Logical { .. } | ast::ExprKind::Cond { .. }
+                        );
+                        let any = either
+                            && t != Ty::Any
+                            && self.speculate(|c| c.check_expr(ctx, v, None).ty).0 == Ty::Any;
+                        let e = if other || any {
                             self.check_expr(ctx, v, None)
                         } else {
                             self.check_expr_for(ctx, v, t)
@@ -1545,7 +1564,8 @@ impl<'a> Checker<'a> {
                         // would convert: its other properties are read.)
                         let widens = other
                             && e.ty != t
-                            && typeops::normalized_objects(t, e.ty).is_some_and(|n| n != t);
+                            && typeops::normalized_objects(t, e.ty).is_some_and(|n| n != t)
+                            || e.ty == Ty::Any && t != Ty::Any;
                         if (self.diags.len() == mark || e.ty == Ty::Void) && !widens {
                             y
                         } else {

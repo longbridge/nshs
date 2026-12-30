@@ -35,7 +35,7 @@
 | 接口 | 同名多个带类型参数的方法签名（非泛型的重载支持，泛型的单个签名支持） |
 | 函数 | 类型引用自身的函数属性（`f.helper = f`）；从函数类型的上下文得到 `this` 的类型（`const f: (this: P) => void = function () { this.x }`，写出 `this` 参数即可）与 `ThisType<T>`；互相递归、都没有返回类型注解、又用到局部类的局部函数（写出返回类型即可） |
 | 类型 | 以不同实参递归实例化自身的泛型（`f<T>` 调用 `f<T[]>`，超过 64 层报错）；映射类型的键是 `string` 加 `as` 子句（``{ [K in string as `x${K}`]: V }``）；带可选元素的元组的 `length` 类型 |
-| 表达式 | 对类型中必有的属性 `delete`（TS 同样报 TS2790；经 `any`、以变量为键（泛型函数里的 `delete r[k]`）可以）；字典（`Record<string, V>`）的字面量中的 getter / setter（给对象写 `any` 或写出该属性的对象类型即可；`Object.defineProperty` 给字典定义访问器时抛 `TypeError`） |
+| 表达式 | 对类型中必有的属性 `delete`（数组元素可以，删除后为 `undefined`，不是空位；TS 同样报 TS2790；经 `any`、以变量为键（泛型函数里的 `delete r[k]`）可以）；字典（`Record<string, V>`）的字面量中的 getter / setter（给对象写 `any` 或写出该属性的对象类型即可；`Object.defineProperty` 给字典定义访问器时抛 `TypeError`） |
 | 其他 | 标准库按裸模块名（`path`、`fs`、`crypto` 等）提供，底层私有 `native:*` 模块仅限所属扩展内部引入（外部引入报 `NSHS2022`） |
 
 已支持而写法较特别的：命名空间别名（`import B = A.B`）；函数与方法的 `this` 参数（由 `call` / `apply` / `bind` 与方法调用给出）；内建类型、类与接口的方法当作值（`Array.prototype.slice.call(x)`、`const f = xs.map`、`o.m.call(other)`）；泛型函数与泛型类当作值（`typeof id` 保留泛型签名）；mixin，包括在函数内调用的；捕获外层变量的局部类的静态成员；类与同名接口的声明合并（接口中没有由类实现的方法调用时抛 `TypeError`，没有赋过值的字段不是对象的属性，同 `declare` 字段）；`new.target`；`Record<symbol, V>`；`for...in` / 展开作用于接口的方法；按运行时的键写对象。
@@ -116,7 +116,7 @@
 
 | 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
-| `==` | 带隐式类型转换 | 除 `null == undefined` 为 true 外与 `===` 相同，不做其他转换 |
+| `any` 上的 `bigint` 运算 | 可用 | `+` 与比较可用（经 `any` 的加法结果仍是 `bigint`）；其他运算抛 `TypeError`，先收窄类型再算 |
 | 联合类型的 `===` | 按值或引用 | 类型相同且值相同才相等（字符串比较内容，对象比较引用） |
 | JSX `ref={x}`（`x` 为可赋值的变量或字段，类型中没有函数） | 作为普通属性传入 | 同 nsh 的 JSX 改写：传入 `(node) => { x = node; }`，元素把节点赋给 `x`；`x` 为函数（回调 ref、转发的 ref 属性）时原样传入 |
 | 类型为 `number` 的槽里泄漏进 `null`（经 `as` 等绕过类型检查得到），参与算术或比较 | `null` 按 `0` 计算（`null + 1` 为 `1`，`null < 1` 为 true） | 按 `NaN` 计算（`NaN`、false）；打印、`typeof`、`=== null` 仍为 `null`。泄漏的 `undefined` 与 JS 相同（按 `NaN`）。为此在每次浮点运算上多做一次判断会让数值密集的代码慢 50% 以上，故不对齐 |
@@ -187,7 +187,7 @@
 | 场景 | JS / TS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | 字段初始化的顺序 | 取决于 `useDefineForClassFields`；ES2022 语义下字段初始化器先于参数属性 | 参数属性先于字段初始化器（与 `useDefineForClassFields: false` 相同）；派生类在 `super(...)` 之后执行 |
-| 把方法取出当值（`const set = obj.set`、`then(signal.set)`） | 得到未绑定的函数，调用时 `this` 为 `undefined` | 得到绑定了 `obj` 的函数（相当于 `obj.set.bind(obj)`；`obj` 只求值一次）；接口方法与类方法相同；方法值的 `call` / `bind` 照给出的 `this` 执行。每次读到的是同一个函数：同一个类的方法不论从哪个实例、经哪种类型（类、接口、`any`）读取都 `===`，作 `Map` / `Set` 的键也相同；对象字面量的方法是它自己的函数；`name` 与 `length` 是方法的 |
+| 把方法取出当值（`const set = obj.set`、`then(signal.set)`） | 得到未绑定的函数，调用时 `this` 为 `undefined` | 得到绑定了 `obj` 的函数（相当于 `obj.set.bind(obj)`；`obj` 只求值一次）；接口方法与类方法相同；方法值的 `call` / `apply` / `bind` 照给出的 `this` 执行，`this` 须是同一个类的对象（用到 `this` 的方法给了别的对象时抛 `TypeError`；没有用到的照常执行）；`o = { f: a.f }; o.f()` 同此。例外：经参数转手再存进属性的方法（`this.cb = cb; this.cb()`）仍以 `obj` 为 `this`。每次读到的是同一个函数：同一个类的方法不论从哪个实例、经哪种类型（类、接口、`any`）读取都 `===`，作 `Map` / `Set` 的键也相同；对象字面量的方法是它自己的函数；`name` 与 `length` 是方法的 |
 | 运行时替换或删除对象的方法、访问器（`(o as any).f = g`、`Object.assign(o, { f: g })`、`Object.defineProperty(o, "f", …)`、`delete (o as any).f`），经 `C.prototype`、`x.constructor` 写属性 | 之后的调用用新的函数 | 抛 `TypeError`（调用按声明的方法编译，不会悄悄继续用旧的）；直接赋值 `o.f = g` 是编译错误。要能替换，把它声明为函数类型的属性（`f: () => void`）；`delete` 类的方法（不是对象自己的属性）与 JS 相同，什么也不做 |
 | 方法调用 | 原型链查找 | 编译期确定：无子类覆盖时静态调用，否则查 vtable（行为相同，只是不能在运行时改原型） |
 | 覆盖的方法签名不同（参数更宽或更多、返回类型更窄、`async` 方法的 promise 兑现另一类型的值） | 直接调用子类的方法 | 相同，经父类调用时在中间转换参数与结果；promise 是新的一个，随原来的完成，晚一个微任务。结果不能转换时（`Map<string, Dog>` 作 `Map<string, Animal>`、`Generator<string>` 作 `Generator<string \| number>`）是编译错误 |
@@ -222,7 +222,7 @@
 |------|----------------|----------------|
 | `globalThis`（C6a 起） | 全局对象 | `globalThis.x` 即模块中可见的同名全局名字（含 `let` / `const` 与 prelude 的函数、类，TS 中它们不是 `globalThis` 的属性），被局部变量遮蔽时报错；程序加的属性（`declare global { var x }`、`(globalThis as any).x = …`）存于一个对象；`typeof globalThis` 为 `"object"` |
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象；复制到别的对象后调用（`{ ...o }.m()`）、经 `o.m.call(other)` 调用时是接收者。不同：方法取出后单独调用（`const f = o.m; f()`）时 `this` 仍是原对象（JS 中为 `undefined`） |
-| `Error` 的 `name`、`message`、`stack`、`cause` | 不可枚举：`Object.keys(err)`、`{ ...err }`、`JSON.stringify(err)` 没有它们（自己赋值的 `name` 除外） | 是类声明的字段，都可枚举：`JSON.stringify(err)` 含 `name`、`message`、`stack`；`console.log` 与 node 相同 |
+| `Error` 的 `name`、`message` | `new Error()` 自己没有 `message`，`name` 在原型上 | 总是自己的属性（`Object.hasOwn(err, "name")` 为 true）；不可枚举，`Object.keys(err)`、`{ ...err }`、`JSON.stringify(err)` 没有它们，与 JS 相同 |
 | 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（支持赋给接口 / 对象类型）；有 getter 的属性按源码顺序出现在 `Object.keys` 与 `for...in` 中（同 JS；`Object.defineProperty` 定义的访问器同样按名字列出，不可枚举的不列出），`console.log` 显示为 `[Getter]` / `[Setter]`（同 node），`JSON.stringify` 读出 getter 的值；展开（`{ ...o }`）时与 JS 相同地读取 getter 的值、复制方法。只有 getter 的属性（类或字面量）与 `readonly` 字段可以当作对象类型 / 接口的可写属性（TS 同样允许），经它写入只有 getter 的属性抛 `TypeError`（同 JS 严格模式），写 `readonly` 字段则照常修改 ；名字是运行时的值（`get [key]() { … }`）时对象为 `any`，访问器在运行时定义，这样命名的函数没有 `name` |
 | 展开对象的联合或可空值（`{ ...(c ? a : b) }`、`{ ...opt }`） | 结果是各成员展开的联合 | 结果是一个对象类型：只在部分成员上的属性按运行时是否存在读取（不在时为 `undefined`），可能缺少的属性读到 `undefined` 时保留前面同名属性的值；是否存在（`"p" in 结果`）与属性的顺序同运行时的对象 |
 | 展开属性未知的值（`{ ...o }`，`o` 为 `object` / `unknown` / `any`，可含 `{}`、`null`、`undefined`） | 复制运行时的自有可枚举属性；结果类型不含这些属性，后写的同名属性不检查类型 | 同样在运行时复制（design.md 11.17，`NSHS-P2005` 警告）：类声明的字段、对象字面量的 getter（读出值）与方法、动态区里可枚举的属性、字典的键；写入新对象时，新对象类型声明的字段按字段类型检查，不符抛 `TypeError`（TS 不检查，结果可能与声明类型不符），其余进入新对象的动态区，经带有这些属性的类型读取（隐式开放）；展开之后再写的同名属性优先。数组、元组、字符串复制其下标。 |
@@ -253,7 +253,7 @@
 | 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 运行时错误 | 各引擎自己的错误类型与消息 | 读取或调用 `null` / `undefined` 的消息同 V8（`Cannot read properties of undefined (reading 'x')`、`f is not a function`）；其余（如数组越界写 `index 5 is out of range for an array of length 2`）由 nshs 定义 |
-| `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名 (文件名:行号:列号)`（文件名不含目录；模块顶层显示为 `<module>`）；第一次抛出时才填写（JS 在创建时），没有抛出过的错误的 `stack` 为空，要取当前调用栈可写 `try { throw new Error() } catch (e) { e.stack }` |
+| `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名 (文件名:行号:列号)`（文件名不含目录；模块顶层显示为 `<module>`），与 V8 一样在创建时填写 |
 | `new Error(msg, { cause })`（ES2022） | 只有传了 `cause` 才有该属性 | `cause` 字段总在，未传时为 `undefined`；`console.log` 打印为 `Error: msg {` / `  [cause]: …` / `}`（同 node，未抛出的错误没有调用栈） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`nshs` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
 | 模块顶层在声明前使用 `let` 变量 | 运行时 `ReferenceError`（TDZ） | 编译错误 |

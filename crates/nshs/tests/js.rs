@@ -50,7 +50,6 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/builtins/json.ts", TEXT),
     ("run/builtins/json_parse_typed.ts", CHECKS),
     ("run/builtins/newer_members.ts", TEXT),
-    ("run/builtins/resolvers_and_cause.ts", TEXT),
     ("run/builtins/typed_arrays_inspect.ts", TEXT),
     ("run/classes/accessors.ts", BOUND),
     (
