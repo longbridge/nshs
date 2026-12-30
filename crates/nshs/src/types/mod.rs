@@ -1180,6 +1180,10 @@ struct FnCtx {
     self_used: bool,
     /// Narrowed types of paths at the current point (see `narrow`).
     narrow: HashMap<narrow::NKey, Ty>,
+    /// What the function it is made in knew of the variables it captures,
+    /// found when it first uses them: so not in `narrow`, which goes back to
+    /// what it was before a branch.
+    inherited: HashMap<narrow::NKey, Ty>,
     /// Counts the code checked so far that may run other code or write
     /// state (calls, assignments, `await`, `yield`, and entering loops and
     /// `try`); see `fresh`.
@@ -1283,6 +1287,7 @@ impl FnCtx {
             self_name: None,
             self_used: false,
             narrow: HashMap::default(),
+            inherited: HashMap::default(),
             effects: 0,
             fresh: HashMap::default(),
             var_scope: 0,

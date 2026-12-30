@@ -627,7 +627,7 @@ impl Checker<'_> {
             return None;
         }
         let (path, declared) = self.path_of(ctx, key)?;
-        let ty = ctx.narrow.get(&path).copied().unwrap_or(declared);
+        let ty = ctx.known(&path).unwrap_or(declared);
         match ty.literals()?.1.as_slice() {
             [Lit::Str(s)] if ty.is_literal() => Some(s.clone()),
             [Lit::Num(bits)] if ty.is_literal() => {

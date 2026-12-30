@@ -530,12 +530,13 @@ impl Checker<'_> {
     /// here, though it may hold them.
     fn narrowed_property(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> bool {
         let (key, known) = match self.path_of(ctx, target) {
-            Some((key @ NKey::Field(..), t)) if ctx.narrow.contains_key(&key) => (key, t),
+            Some((key @ NKey::Field(..), t)) if ctx.known(&key).is_some() => (key, t),
             _ => return false,
         };
-        let fact = ctx.narrow.remove(&key);
+        let facts = (ctx.narrow.remove(&key), ctx.inherited.remove(&key));
         let declared = self.path_of(ctx, target);
-        ctx.narrow.extend(fact.map(|t| (key, t)));
+        ctx.narrow.extend(facts.0.map(|t| (key.clone(), t)));
+        ctx.inherited.extend(facts.1.map(|t| (key, t)));
         !known.is_nullable() && declared.is_some_and(|(_, t)| t.is_nullable())
     }
 
@@ -554,7 +555,7 @@ impl Checker<'_> {
                     }
             )
             && self.path_of(ctx, target).is_some_and(|(key, t)| {
-                let t = ctx.narrow.get(&key).copied().unwrap_or(t);
+                let t = ctx.known(&key).unwrap_or(t);
                 t != ty && !t.is_nullable()
             })
     }

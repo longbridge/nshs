@@ -92,7 +92,7 @@ fn still_narrowed(outer: &FnCtx, source: CaptureSource, name: &str, position: u3
         CaptureSource::Local(id) => NKey::Local(id),
         CaptureSource::Capture(i) => NKey::Capture(i),
     };
-    let known = outer.narrow.get(&key).copied();
+    let known = outer.known(&key);
     known.filter(|_| !outer.assigned.after(name, position))
 }
 
@@ -963,10 +963,10 @@ impl Checker<'_> {
         let index = ctx.captures.len() as u32 - 1;
         if ctx.inherits_fields && !boxed {
             let facts = inherited_fields(&self.outer[level], source, index);
-            ctx.narrow.extend(facts);
+            ctx.inherited.extend(facts);
         }
         if let Some(t) = still_narrowed(&self.outer[level], source, name, ctx.starts_at) {
-            ctx.narrow.insert(NKey::Capture(index), t);
+            ctx.inherited.insert(NKey::Capture(index), t);
         }
         Some(index)
     }
@@ -1056,10 +1056,7 @@ impl Checker<'_> {
         if let Some(i) = c.captures.iter().position(|x| x.name == name) {
             let x = &c.captures[i];
             let ty = if !x.boxed {
-                c.narrow
-                    .get(&NKey::Capture(i as u32))
-                    .copied()
-                    .unwrap_or(x.ty)
+                c.known(&NKey::Capture(i as u32)).unwrap_or(x.ty)
             } else {
                 x.ty
             };
@@ -1082,8 +1079,9 @@ impl Checker<'_> {
             self.outer[level].starts_at,
         );
         let c = &mut self.outer[level];
-        c.narrow.extend(facts);
-        c.narrow.extend(narrowed.map(|t| (NKey::Capture(index), t)));
+        c.inherited.extend(facts);
+        c.inherited
+            .extend(narrowed.map(|t| (NKey::Capture(index), t)));
         c.captures.push(CaptureInfo {
             name: name.to_string(),
             source: src,
@@ -2830,9 +2828,9 @@ fn inherited_fields(
         CaptureSource::Local(id) => Base::Local(id),
         CaptureSource::Capture(i) => Base::Capture(i),
     };
-    parent
-        .narrow
-        .iter()
+    // (What it knows itself, collected last, is what holds.)
+    let known = parent.inherited.iter().chain(&parent.narrow);
+    known
         .filter_map(|(k, &t)| match k {
             // (Not of elements at variables of the parent.)
             NKey::Field(b, path) if *b == base && !path.iter().any(|f| f.starts_with('[')) => {

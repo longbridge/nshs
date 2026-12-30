@@ -93,6 +93,19 @@ pub(crate) fn is_boxed_in_union(t: Ty) -> bool {
     !t.is_reference()
 }
 
+impl FnCtx {
+    /// The type `key` is narrowed to here.
+    pub(crate) fn known(&self, key: &NKey) -> Option<Ty> {
+        self.narrow.get(key).or(self.inherited.get(key)).copied()
+    }
+
+    /// Keeps only what is known of the keys that `keep`.
+    fn forget(&mut self, keep: impl Fn(&NKey) -> bool) {
+        self.narrow.retain(|k, _| keep(k));
+        self.inherited.retain(|k, _| keep(k));
+    }
+}
+
 impl Checker<'_> {
     // ----- conversions -----
 
@@ -425,7 +438,7 @@ impl Checker<'_> {
     // ----- narrowing state -----
 
     pub(crate) fn narrowed(&mut self, ctx: &FnCtx, key: &NKey) -> Option<Ty> {
-        let ty = *ctx.narrow.get(key)?;
+        let ty = ctx.known(key)?;
         // (`x instanceof Box` of an `unknown`: a `Box<any>`, as in
         // TypeScript.)
         let template = (self.class_index(ty)).filter(|&c| !self.classes[c].type_params.is_empty());
@@ -486,7 +499,7 @@ impl Checker<'_> {
     /// Forgets facts about a local (after it is assigned).
     pub(crate) fn forget_local(&self, ctx: &mut FnCtx, l: LocalId) {
         let element = element_of_local(l);
-        ctx.narrow.retain(|k, _| match k {
+        ctx.forget(|k| match k {
             NKey::Local(x) | NKey::Assumed(x) => *x != l,
             NKey::Field(b, path) => *b != Base::Local(l) && !path.contains(&element),
             NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
@@ -496,7 +509,7 @@ impl Checker<'_> {
     /// Forgets facts about a module variable (after it is assigned).
     pub(crate) fn forget_global(&self, ctx: &mut FnCtx, g: hir::GlobalId) {
         let element = element_of_global(g);
-        ctx.narrow.retain(|k, _| match k {
+        ctx.forget(|k| match k {
             NKey::Global(x) => *x != g,
             NKey::Field(b, path) => *b != Base::Global(g) && !path.contains(&element),
             _ => true,
@@ -506,8 +519,7 @@ impl Checker<'_> {
     /// Forgets facts about fields named `name` (after one is assigned),
     /// including any deeper path that traverses `name`.
     pub(crate) fn forget_field(&self, ctx: &mut FnCtx, name: &str) {
-        ctx.narrow
-            .retain(|k, _| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f == name)));
+        ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f == name)));
     }
 
     /// Forgets facts about the elements of arrays and dictionaries (after
@@ -515,8 +527,7 @@ impl Checker<'_> {
     pub(crate) fn forget_elements(&self, ctx: &mut FnCtx) {
         let element =
             |f: &String| f.starts_with(['[', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
-        ctx.narrow
-            .retain(|k, _| !matches!(k, NKey::Field(_, path) if path.iter().any(element)));
+        ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(element)));
     }
 
     /// Merges the states at the end of two branches (`None` for a branch
