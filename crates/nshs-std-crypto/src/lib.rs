@@ -93,6 +93,36 @@ mod host_crypto {
     }
 
     #[ts_fn]
+    pub fn xof(
+        name: &str,
+        bits: f64,
+        function: &[u8],
+        customization: &[u8],
+        domain: f64,
+        data: &[u8],
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        hashes::xof(
+            name,
+            bits as usize,
+            function,
+            customization,
+            domain as u8,
+            data,
+        )
+    }
+
+    /// The CRC-32 of what `crc` is that of, followed by `data`.
+    #[ts_fn]
+    pub fn crc32(crc: f64, data: &[u8]) -> f64 {
+        hashes::crc32(crc as u32, data).into()
+    }
+
+    #[ts_fn]
+    pub fn crc32c(crc: f64, data: &[u8]) -> f64 {
+        hashes::crc32c(crc as u32, data).into()
+    }
+
+    #[ts_fn]
     pub fn hmac(alg: &str, key: &[u8], data: &[u8]) -> std::result::Result<Vec<u8>, HostError> {
         hashes::hmac(HashAlg::parse(alg)?, key, data)
     }

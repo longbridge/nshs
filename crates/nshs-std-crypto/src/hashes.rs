@@ -4,8 +4,8 @@
 
 use blake2::{Blake2b512, Blake2s256};
 use digest::{
-    core_api::BlockSizeUser, Digest, ExtendableOutput, FixedOutputReset, OutputSizeUser, Update,
-    XofReader,
+    core_api::{BlockSizeUser, CoreWrapper},
+    Digest, ExtendableOutput, FixedOutputReset, OutputSizeUser, Update, XofReader,
 };
 use hmac::{Hmac, Mac, SimpleHmac};
 use md5::Md5;
@@ -13,7 +13,10 @@ use nshs_native::HostError;
 use ripemd::Ripemd160;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
-use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
+use sha3::{
+    CShake128, CShake128Core, CShake256, CShake256Core, Sha3_224, Sha3_256, Sha3_384, Sha3_512,
+    Shake128, Shake256, TurboShake128, TurboShake128Core, TurboShake256, TurboShake256Core,
+};
 use sm3::Sm3;
 
 /// Exact list of 52 hash algorithm names returned by Node.js v22
@@ -99,7 +102,7 @@ pub enum HashAlg {
 impl HashAlg {
     pub fn parse(name: &str) -> Result<Self, HostError> {
         match name.to_ascii_lowercase().as_str() {
-            "md5" | "rsa-md5" | "md5withrsaencryption" | "ssl3-md5" => Ok(Self::Md5),
+            "md5" | "md-5" | "rsa-md5" | "md5withrsaencryption" | "ssl3-md5" => Ok(Self::Md5),
             "md5-sha1" | "md5sha1" => Ok(Self::Md5Sha1),
             "sha1"
             | "sha-1"
@@ -196,6 +199,119 @@ impl HashAlg {
         }
         Ok(out)
     }
+}
+
+/// `bits` bits of the extendable-output function `name` of `data`: cSHAKE
+/// with a function's name and a customization, TurboSHAKE with a domain
+/// (1 to 127).
+pub fn xof(
+    name: &str,
+    bits: usize,
+    function: &[u8],
+    customization: &[u8],
+    domain: u8,
+    data: &[u8],
+) -> Result<Vec<u8>, HostError> {
+    fn read<X>(mut hash: X, data: &[u8], out: &mut [u8])
+    where
+        X: Update + ExtendableOutput,
+    {
+        hash.update(data);
+        hash.finalize_xof().read(out);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(bits.div_ceil(8))
+        .map_err(|_| HostError::range_error("the output is too long"))?;
+    out.resize(bits.div_ceil(8), 0);
+    match name {
+        "cshake128" => {
+            let core = CShake128Core::new_with_function_name(function, customization);
+            read::<CShake128>(CoreWrapper::from_core(core), data, &mut out);
+        }
+        "cshake256" => {
+            let core = CShake256Core::new_with_function_name(function, customization);
+            read::<CShake256>(CoreWrapper::from_core(core), data, &mut out);
+        }
+        "turboshake128" => {
+            let core = TurboShake128Core::new(domain);
+            read::<TurboShake128>(CoreWrapper::from_core(core), data, &mut out);
+        }
+        "turboshake256" => {
+            let core = TurboShake256Core::new(domain);
+            read::<TurboShake256>(CoreWrapper::from_core(core), data, &mut out);
+        }
+        _ => return Err(HostError::type_error(format!("no function {name}"))),
+    }
+    if let (Some(last), 1..) = (out.last_mut(), bits % 8) {
+        *last &= u8::MAX << (8 - bits % 8);
+    }
+    Ok(out)
+}
+
+/// The tables of a CRC of 32 bits, 8 bytes at a time: `POLY` is its
+/// polynomial, its bits reversed.
+struct Crc<const POLY: u32>;
+
+impl<const POLY: u32> Crc<POLY> {
+    const TABLES: [[u32; 256]; 8] = {
+        let mut tables = [[0; 256]; 8];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ POLY
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            tables[0][i] = crc;
+            i += 1;
+        }
+        let mut t = 1;
+        while t < 8 {
+            let mut i = 0;
+            while i < 256 {
+                let before = tables[t - 1][i];
+                tables[t][i] = (before >> 8) ^ tables[0][(before & 255) as usize];
+                i += 1;
+            }
+            t += 1;
+        }
+        tables
+    };
+
+    /// The checksum of what `crc` is that of, followed by `data`.
+    fn add(crc: u32, data: &[u8]) -> u32 {
+        crc_with(crc, data, &Self::TABLES)
+    }
+}
+
+fn crc_with(crc: u32, data: &[u8], tables: &[[u32; 256]; 8]) -> u32 {
+    let mut crc = !crc;
+    let (blocks, rest) = data.as_chunks::<8>();
+    for block in blocks {
+        let word = u64::from_le_bytes(*block) ^ u64::from(crc);
+        crc = (0..8).fold(0, |crc, i| {
+            crc ^ tables[7 - i][(word >> (8 * i) & 255) as usize]
+        });
+    }
+    for byte in rest {
+        crc = (crc >> 8) ^ tables[0][((crc ^ u32::from(*byte)) & 255) as usize];
+    }
+    !crc
+}
+
+/// The CRC-32 (that of zlib) of what `crc` is that of, followed by `data`.
+pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    Crc::<0xEDB8_8320>::add(crc, data)
+}
+
+/// The same with the polynomial of Castagnoli.
+pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
+    Crc::<0x82F6_3B78>::add(crc, data)
 }
 
 fn hmac_with<D>(key: &[u8], data: &[u8]) -> Result<Vec<u8>, HostError>

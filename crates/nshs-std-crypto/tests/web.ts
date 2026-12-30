@@ -45,6 +45,6 @@ async function run() {
   console.log("wrap", hex(await s.exportKey("raw", u)) === hex(await s.exportKey("raw", dk)));
   await fails("not extractable", () => s.exportKey("raw", pw)); await fails("usage", () => s.importKey("raw", msg, "PBKDF2", false, ["sign"]));
   await fails("alg", () => s.digest("MD5", msg)); await fails("len", () => s.generateKey({ name: "AES-GCM", length: 100 }, true, ["encrypt"])); await fails("data", () => s.importKey("spki", msg, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]));
-  console.log(String(s), h instanceof CryptoKey, SubtleCrypto.supports("encrypt", "AES-GCM"));
+  console.log(String(s), h instanceof CryptoKey, SubtleCrypto.supports("encrypt", { name: "AES-GCM", iv: new Uint8Array(12) }));
 }
 await run();

@@ -1,5 +1,6 @@
 /**
- * Web Crypto (`SubtleCrypto`, `CryptoKey`), over the ciphers, signatures and keys of `crypto`.
+ * `crypto` with Web Crypto (`crypto.subtle`, `SubtleCrypto`, `CryptoKey`): what a module that names
+ * one of those imports as `crypto`.
  *
  * AES (CBC, CTR, GCM, KW), ChaCha20-Poly1305, HMAC, RSA (OAEP, PSS, PKCS #1 v1.5), ECDSA and ECDH
  * (P-256, P-384, P-521), Ed25519, X25519, HKDF and PBKDF2.
@@ -7,7 +8,7 @@
  * @module
  * @example
  * ```ts
- * import { subtle } from "crypto/web";
+ * import { subtle } from "crypto";
  *
  * const key = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
  * const iv = new Uint8Array(12);
@@ -19,6 +20,12 @@
 // public ones SPKI (both DER).
 import * as native from "native:crypto";
 import { Buffer, _bytesOf } from "buffer";
+import {
+  BinaryLike, Hash, Hmac, KeyObject, _CryptoModule, createHash, createHmac, getRandomValues, randomBytes, randomFill,
+  randomFillSync, randomInt, randomUUID,
+} from "crypto";
+
+export * from "crypto";
 
 /** Bytes: a buffer or a view of one. */
 export type BufferSource = ArrayBuffer | ArrayBufferView;
@@ -67,6 +74,11 @@ export interface Algorithm {
   modulusLength?: number;
   publicExponent?: Uint8Array;
   public?: CryptoKey;
+  /** The bits of an extendable-output function (cSHAKE, TurboSHAKE). */
+  outputLength?: number;
+  functionName?: BufferSource;
+  customization?: BufferSource;
+  domainSeparation?: number;
 }
 export type AlgorithmIdentifier = string | Algorithm;
 
@@ -110,19 +122,8 @@ export class CryptoKey {
 
 // ----- errors and small things -----
 
-/** An error with the name of a `DOMException` (`NotSupportedError`). */
-class WebError extends Error {
-  constructor(message: string, name: string) {
-    super(message);
-    this.name = name;
-  }
-}
-
-let makeError = (message: string, name: string): Error => new WebError(message, name);
-
-/** Makes the errors of this module by `make` (a host's `DOMException`). */
-export function setErrors(make: (message: string, name: string) => Error): void {
-  makeError = make;
+function makeError(message: string, name: string): Error {
+  return new DOMException(message, name);
 }
 
 /** What a failure of the host's is not. */
@@ -648,6 +649,96 @@ function imported(
   return new CryptoKey(own, type, extractable, out, found, bytes);
 }
 
+const EXTENDABLE = ["cSHAKE128", "cSHAKE256", "TurboSHAKE128", "TurboSHAKE256"];
+
+/** The digest of `bytes` by `asked`. */
+function digested(asked: AlgorithmIdentifier, bytes: u8[]): u8[] {
+  const algorithm: Algorithm = typeof asked === "string" ? { name: asked } : asked;
+  const name = named(algorithm.name, HASHES.concat(EXTENDABLE));
+  if (!EXTENDABLE.includes(name)) return native.hash(digestName(name), bytes, -1);
+  const bits = number(algorithm.outputLength, "outputLength");
+  const turbo = name.startsWith("Turbo");
+  if (turbo && (bits === 0 || bits % 8 !== 0)) throw failed("TurboSHAKE outputLength must be a positive multiple of 8");
+  if (!turbo && bits > 0xfffffff8) throw failed("Invalid cSHAKE outputLength");
+  const domain = algorithm.domainSeparation ?? 0x1f;
+  if (turbo && !(domain >= 1 && domain <= 0x7f)) throw failed("Invalid TurboSHAKE domainSeparation");
+  const part = (source: BufferSource | undefined): u8[] => (source === undefined || turbo ? [] : _bytesOf(source));
+  return attempt(() =>
+    native.xof(name.toLowerCase(), bits, part(algorithm.functionName), part(algorithm.customization), domain, bytes),
+  );
+}
+
+/** Whether `operation` works with `asked` and its parameters; throws or
+ * returns false when it does not. */
+function supported(operation: string, asked: AlgorithmIdentifier, more?: number | null | AlgorithmIdentifier): boolean {
+  if (operation === "digest") return digested(asked, []).length >= 0;
+  const algorithm = normalized(asked);
+  const name = algorithm.name;
+  const other = typeof more === "string" || (typeof more === "object" && more !== null) ? more : null;
+  const secret = isAes(name) || name === "HMAC" || name === "ChaCha20-Poly1305";
+  switch (operation) {
+    case "generateKey": {
+      if (name === "HKDF" || name === "PBKDF2") return false;
+      keyAlgorithm(algorithm);
+      secretLength(algorithm);
+      return !isRsa(name) || (number(algorithm.modulusLength, "modulusLength") >= 1024 && algorithm.publicExponent !== undefined);
+    }
+    case "importKey":
+      keyAlgorithm(algorithm);
+      return true;
+    case "exportKey":
+      return name !== "HKDF" && name !== "PBKDF2";
+    case "getPublicKey":
+      return !secret && name !== "HKDF" && name !== "PBKDF2";
+    case "sign":
+    case "verify":
+      if (name === "ECDSA") hashOf(algorithm);
+      if (name === "RSA-PSS") number(algorithm.saltLength, "saltLength");
+      return usagesOf(name, "private").includes("sign");
+    case "wrapKey":
+    case "unwrapKey":
+      if (other !== null && !supported(operation === "wrapKey" ? "exportKey" : "importKey", other)) return false;
+      return name === "AES-KW" || supported("encrypt", algorithm);
+    case "encrypt":
+    case "decrypt": {
+      if (name === "RSA-OAEP") return true;
+      if (name === "AES-KW" || !usagesOf(name, "secret").includes("encrypt")) return false;
+      if (name === "AES-CTR") {
+        const width = number(algorithm.length, "length");
+        return given(algorithm.counter, "counter").length === 16 && width >= 1 && width <= 128;
+      }
+      const tag = algorithm.tagLength ?? 128;
+      if (name === "AES-CBC") return given(algorithm.iv, "iv").length === 16;
+      if (name === "AES-GCM" && ![32, 64, 96, 104, 112, 120, 128].includes(tag)) return false;
+      return given(algorithm.iv, "iv").length === 12 && (name === "AES-GCM" || tag === 128);
+    }
+    case "deriveKey": {
+      if (other === null) return false;
+      const made = normalized(other);
+      keyAlgorithm(made);
+      const length = made.name === "HKDF" || made.name === "PBKDF2" ? null : secretLength(made);
+      return supported("deriveBits", algorithm, length);
+    }
+    case "deriveBits": {
+      const length = typeof more === "number" ? more : null;
+      if (name === "ECDH" || name === "X25519") {
+        const key = algorithm.public;
+        if (key === undefined || key.algorithm.name !== name) return false;
+        const curve = key.algorithm.namedCurve;
+        return length === null || length <= (curve === "P-384" ? 384 : curve === "P-521" ? 528 : 256);
+      }
+      if (name !== "HKDF" && name !== "PBKDF2") return false;
+      hashOf(algorithm);
+      given(algorithm.salt, "salt");
+      if (name === "HKDF") given(algorithm.info, "info");
+      else if (number(algorithm.iterations, "iterations") === 0) return false;
+      return length !== null && length % 8 === 0;
+    }
+    default:
+      return false;
+  }
+}
+
 export class SubtleCrypto {
   constructor(by: Own) {
     if (by !== own) throw new TypeError("Illegal constructor");
@@ -657,8 +748,7 @@ export class SubtleCrypto {
   }
 
   async digest(algorithm: AlgorithmIdentifier, data: BufferSource): Promise<ArrayBuffer> {
-    const name = typeof algorithm === "string" ? algorithm : algorithm.name;
-    return buffer(native.hash(digestName(named(name, HASHES)), _bytesOf(data), -1));
+    return buffer(digested(algorithm, _bytesOf(data)));
   }
 
   generateKey(algorithm: "Ed25519" | "X25519" | { name: "Ed25519" | "X25519" }, extractable: boolean, keyUsages: readonly KeyUsage[]): Promise<CryptoKeyPair>;
@@ -857,18 +947,31 @@ export class SubtleCrypto {
     throw unsupported("key encapsulation");
   }
 
-  /** Whether `operation` works with `algorithm`. */
+  async encapsulateKey(
+    algorithm: AlgorithmIdentifier,
+    encapsulationKey: CryptoKey,
+    sharedKeyAlgorithm: AlgorithmIdentifier,
+    extractable: boolean,
+    keyUsages: readonly KeyUsage[],
+  ): Promise<{ ciphertext: ArrayBuffer; sharedKey: CryptoKey }> {
+    throw unsupported("key encapsulation");
+  }
+  async decapsulateKey(
+    algorithm: AlgorithmIdentifier,
+    decapsulationKey: CryptoKey,
+    ciphertext: BufferSource,
+    sharedKeyAlgorithm: AlgorithmIdentifier,
+    extractable: boolean,
+    keyUsages: readonly KeyUsage[],
+  ): Promise<CryptoKey> {
+    throw unsupported("key encapsulation");
+  }
+
+  /** Whether `operation` works with `algorithm` and its parameters: with
+   * `additional`, a length in bits or the algorithm of the other key. */
   static supports(operation: string, algorithm: AlgorithmIdentifier, additional?: number | null | AlgorithmIdentifier): boolean {
     try {
-      if (operation === "digest") {
-        named(typeof algorithm === "string" ? algorithm : algorithm.name, HASHES);
-        return true;
-      }
-      const name = normalized(algorithm).name;
-      const usage = operation === "generateKey" || operation === "importKey" || operation === "exportKey" ? null : operation;
-      if (usage === null) return operation === "importKey" || (name !== "HKDF" && name !== "PBKDF2");
-      const uses = usagesOf(name, "private").concat(usagesOf(name, "public"));
-      return uses.some((u) => u === usage);
+      return supported(operation, algorithm, additional);
     } catch {
       return false;
     }
@@ -876,3 +979,57 @@ export class SubtleCrypto {
 }
 
 export const subtle: SubtleCrypto = new SubtleCrypto(own);
+
+/** The class of {@link crypto}. */
+export class Crypto {
+  readonly subtle: SubtleCrypto = subtle;
+  constructor(by: Own) {
+    if (by !== own) throw new TypeError("Illegal constructor");
+  }
+  get [Symbol.toStringTag](): string {
+    return "Crypto";
+  }
+  createHash(algorithm: string): Hash {
+    return createHash(algorithm);
+  }
+  createHmac(algorithm: string, key: BinaryLike | KeyObject): Hmac {
+    return createHmac(algorithm, key);
+  }
+  randomBytes(size: number): Buffer {
+    return randomBytes(size);
+  }
+  randomInt(min: number, max?: number): number {
+    return randomInt(min, max);
+  }
+  randomUUID(): string {
+    return randomUUID();
+  }
+  randomFill<T extends ArrayBufferView>(
+    buffer: T,
+    offset: number | ((err: Error | null, buf: T) => void),
+    size?: number | ((err: Error | null, buf: T) => void),
+    callback?: (err: Error | null, buf: T) => void,
+  ): void {
+    randomFill(buffer, offset, size, callback);
+  }
+  randomFillSync<T extends ArrayBufferView>(buffer: T, offset?: number, size?: number): T {
+    return randomFillSync(buffer, offset, size);
+  }
+  /** Fills an integer array of at most 65536 bytes. */
+  getRandomValues<T extends ArrayBufferView>(array: T): T {
+    return getRandomValues(array);
+  }
+}
+
+/** Web Crypto and the common functions of the module (the global `crypto` of a web page). */
+export const crypto: Crypto = new Crypto(own);
+/** The same object. */
+export const webcrypto: Crypto = crypto;
+
+class Full extends _CryptoModule {
+  subtle: SubtleCrypto = subtle;
+  crypto: Crypto = crypto;
+  webcrypto: Crypto = crypto;
+}
+
+export default new Full();

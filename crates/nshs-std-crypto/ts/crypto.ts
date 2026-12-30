@@ -18,6 +18,9 @@
  * ```
  */
 
+//! full: crypto/web webcrypto subtle crypto Crypto CryptoKey SubtleCrypto
+// (An importer that names one of those gets `crypto/web`, this module with
+// Web Crypto, which takes its time to compile.)
 import * as _crypto from "native:crypto";
 import { Buffer, _bytesOf, _rangeError } from "buffer";
 
@@ -501,6 +504,8 @@ export class Hash {
   _chunks: u8[];
   _finalized: boolean;
   _outputLength: number;
+  /** The key of an HMAC. */
+  _key: u8[] | null = null;
 
   /**
    * Creates a new `Hash` instance for `algorithm`.
@@ -558,6 +563,7 @@ export class Hash {
     if (options === undefined || options.outputLength === undefined) {
       h._outputLength = this._outputLength;
     }
+    h._key = this._key;
     for (let i: number = 0; i < this._chunks.length; i++) {
       h._chunks.push(this._chunks[i]);
     }
@@ -575,6 +581,8 @@ export class Hash {
       throw new Error("Digest already called");
     }
     this._finalized = true;
+    const key = this._key;
+    if (key !== null) return new Buffer(_crypto.hmac(this._alg, key, this._chunks));
     return new Buffer(_crypto.hash(this._alg, this._chunks, this._outputLength));
   }
 
@@ -596,6 +604,100 @@ export class Hash {
   digest(encoding?: string): Buffer | string {
     const raw = this.digestBuffer();
     return encoding !== undefined ? raw.toString(encoding) : raw;
+  }
+}
+
+/** A hash of one algorithm; with a key, its HMAC. */
+class NamedHash extends Hash {
+  constructor(algorithm: string, key?: BinaryLike) {
+    super(algorithm);
+    if (key !== undefined) this._key = toBytes(key, "utf8");
+  }
+}
+
+/** The MD5 hash (`new Md5()`), or its HMAC with a key (`new Md5(key)`). */
+export class Md5 extends NamedHash {
+  constructor(key?: BinaryLike) {
+    super("md5", key);
+  }
+}
+
+/** The SHA-1 hash, or its HMAC with a key. */
+export class Sha1 extends NamedHash {
+  constructor(key?: BinaryLike) {
+    super("sha1", key);
+  }
+}
+
+/**
+ * The SHA-256 hash, or its HMAC with a key.
+ *
+ * @example
+ * ```ts
+ * import { Sha256 } from "crypto";
+ *
+ * const digest = new Sha256().update("hello").digest("hex");
+ * const mac = new Sha256("secret").update("hello").digest("hex");
+ * ```
+ */
+export class Sha256 extends NamedHash {
+  constructor(key?: BinaryLike) {
+    super("sha256", key);
+  }
+}
+
+/** The SHA-384 hash, or its HMAC with a key. */
+export class Sha384 extends NamedHash {
+  constructor(key?: BinaryLike) {
+    super("sha384", key);
+  }
+}
+
+/** The SHA-512 hash, or its HMAC with a key. */
+export class Sha512 extends NamedHash {
+  constructor(key?: BinaryLike) {
+    super("sha512", key);
+  }
+}
+
+/**
+ * The CRC-32 checksum (that of zlib and PNG).
+ *
+ * @example
+ * ```ts
+ * import { Crc32 } from "crypto";
+ *
+ * const sum: number = new Crc32().update("hello").digest();
+ * ```
+ */
+export class Crc32 {
+  _sum: number = 0;
+
+  /** Adds `data`; returns `this`. */
+  update(data: BinaryLike): this {
+    this._sum = _crypto.crc32(this._sum, toBytes(data, "utf8"));
+    return this;
+  }
+
+  /** The checksum of what was added so far. */
+  digest(): number {
+    return this._sum;
+  }
+}
+
+/** The CRC-32C checksum (Castagnoli's polynomial). */
+export class Crc32c {
+  _sum: number = 0;
+
+  /** Adds `data`; returns `this`. */
+  update(data: BinaryLike): this {
+    this._sum = _crypto.crc32c(this._sum, toBytes(data, "utf8"));
+    return this;
+  }
+
+  /** The checksum of what was added so far. */
+  digest(): number {
+    return this._sum;
   }
 }
 
@@ -1958,11 +2060,12 @@ export function randomFill<T extends ArrayBufferView>(
  * @returns `array`.
  */
 export function getRandomValues<T extends ArrayBufferView>(array: T): T {
-  if (array instanceof Float32Array || array instanceof Float64Array || array instanceof DataView) {
-    throw new TypeError("getRandomValues requires an integer TypedArray");
+  const view: ArrayBufferView = array;
+  if (view instanceof Float32Array || view instanceof Float64Array || view instanceof DataView) {
+    throw new DOMException("getRandomValues requires an integer TypedArray", "TypeMismatchError");
   }
   if (array.byteLength > 65536) {
-    throw new RangeError("The requested length exceeds 65,536 bytes");
+    throw new DOMException("The requested length exceeds 65,536 bytes", "QuotaExceededError");
   }
   return randomFillSync(array);
 }
@@ -2324,8 +2427,15 @@ export function getCurves(): string[] {
   return _crypto.getCurves();
 }
 
-class CryptoModule {
+export class _CryptoModule {
   constants: CryptoConstants = constants;
+  Crc32 = Crc32;
+  Crc32c = Crc32c;
+  Md5 = Md5;
+  Sha1 = Sha1;
+  Sha256 = Sha256;
+  Sha384 = Sha384;
+  Sha512 = Sha512;
   Hash = Hash;
   Hmac = Hmac;
   Cipheriv = Cipheriv;
@@ -2472,4 +2582,4 @@ class CryptoModule {
 }
 
 /** Default export exposing all `crypto` classes, functions, and constants on a single object. */
-export default new CryptoModule();
+export default new _CryptoModule();

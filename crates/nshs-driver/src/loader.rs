@@ -173,6 +173,49 @@ pub struct Link {
     pub registered: bool,
 }
 
+/// The module that `item` of module `path` imports instead of the registered
+/// one it names, whose text says so: `//! full: <module> <name>...` has the
+/// importers that use one of the names get `<module>`, which has everything
+/// of it and those, and takes longer to compile.
+fn fuller(sources: &SourceMap, path: &str, item: &Item) -> Option<String> {
+    let (source, named, all) = match item {
+        Item::Import(d) => {
+            let named: Vec<&str> = (d.names.iter()).map(|n| n.imported.name.as_str()).collect();
+            let all = d.default.is_some() || d.namespace.is_some() || d.dynamic;
+            (&d.source, named, all)
+        }
+        Item::Export(d) => {
+            let named: Vec<&str> = d.names.iter().map(|n| n.local.name.as_str()).collect();
+            (d.source.as_ref()?, named, d.all.is_some())
+        }
+        _ => return None,
+    };
+    let text = |name: &str| {
+        let file = sources.find(name)?;
+        Some(sources.file(file).text.as_ref())
+    };
+    let registered: &str = text(source)?;
+    let (_, rest) = registered.split_once("\n//! full: ")?;
+    let mut words = rest.lines().next()?.split(' ');
+    let full = words.next().filter(|full| *full != path)?;
+    let importer: &str = text(path)?;
+    // (The module's own name is in every import of it.)
+    let mentions = |name: &str| {
+        importer.match_indices(name).any(|(i, _)| {
+            let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+            let before = importer[..i].chars().next_back();
+            !importer[i + name.len()..].starts_with(word)
+                && match name == source {
+                    true => before == Some('.'),
+                    false => !before.is_some_and(word),
+                }
+        })
+    };
+    words
+        .any(|name| named.contains(&name) || all && mentions(name))
+        .then(|| full.to_owned())
+}
+
 /// A module that is only imported for its types so far.
 struct Waiting {
     path: String,
@@ -254,6 +297,7 @@ impl Loader<'_> {
         diags: &mut Diagnostics,
     ) {
         for item in &mut module.items {
+            let full = fuller(sources, path, item);
             let (source, module_ns, type_only, dynamic) = match item {
                 Item::Import(d) => (d.source.as_str(), &mut d.module_ns, d.type_only, d.dynamic),
                 Item::Export(d) => match d.source.as_deref() {
@@ -294,7 +338,7 @@ impl Loader<'_> {
                 if sources.find(source).is_none() {
                     continue;
                 }
-                (source.to_owned(), true)
+                (full.unwrap_or_else(|| source.to_owned()), true)
             };
             let link = self.project.link.as_ref();
             if let Some(version) = link.and_then(|l| l.version(path, &target)) {

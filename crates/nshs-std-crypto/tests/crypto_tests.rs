@@ -481,6 +481,21 @@ fn serde_json_literal(s: &str) -> String {
 /// not be exported.
 #[test]
 fn web_crypto() {
+    prints("web.ts", include_str!("web.ts"), include_str!("web.out"));
+}
+
+/// The classes of single hashes and checksums, `webcrypto`, and the
+/// extendable-output digests (with the vectors of NIST and RFC 9861).
+#[test]
+fn hash_classes_and_webcrypto() {
+    prints(
+        "names.ts",
+        include_str!("names.ts"),
+        include_str!("names.out"),
+    );
+}
+
+fn prints(name: &str, text: &str, expected: &str) {
     use std::{cell::RefCell, rc::Rc};
 
     let mut vm = Vm::new();
@@ -491,8 +506,8 @@ fn web_crypto() {
         sink.borrow_mut().push_str(line);
         sink.borrow_mut().push('\n');
     });
-    vm.load("web.ts", include_str!("web.ts"))
+    vm.load(name, text)
         .and_then(|()| vm.block_on_idle())
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(*out.borrow(), include_str!("web.out"));
+    assert_eq!(*out.borrow(), expected);
 }
