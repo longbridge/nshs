@@ -1,10 +1,13 @@
-//! Tests of statically and dynamically linked native extensions (`nshs-abi`):
-//! builds the `nshs-native-example` crate as a `cdylib` and tests both
+//! Tests of statically and dynamically linked native extensions (`abi`):
+//! builds `examples/extension` as a `cdylib` and tests both
 //! `Vm::register_extension` (static) and `Vm::load_native` (dynamic), including
 //! sync/async host functions, embedded TS wrapper modules, per-VM data, and
 //! `Vm::set_args`.
 
 use nshs::{Error, ErrorKind, Vm, VmConfig};
+
+#[path = "../examples/extension/main.rs"]
+mod extension;
 
 #[cfg(feature = "native-dylib")]
 fn example_module() -> &'static std::path::PathBuf {
@@ -15,14 +18,15 @@ fn example_module() -> &'static std::path::PathBuf {
         let target = workspace.join("target").join("native-tests");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let status = Command::new(cargo)
-            .args(["build", "-q", "-p", "nshs-native-example", "--target-dir"])
+            .args(["build", "-q", "-p", "nshs", "--example", "extension"])
+            .args(["--no-default-features", "--target-dir"])
             .arg(&target)
             .current_dir(&workspace)
             .status()
             .expect("run cargo");
         assert!(status.success(), "building the example module failed");
-        target.join("debug").join(format!(
-            "{}nshs_native_example{}",
+        target.join("debug/examples").join(format!(
+            "{}extension{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         ))
@@ -168,7 +172,7 @@ fn run_extension_suite(register: impl Fn(&mut Vm) -> nshs::Result<String>) {
 
 #[test]
 fn static_extension_works_with_sync_async_ts_and_per_vm_data() {
-    run_extension_suite(|vm| vm.register_extension(nshs_native_example::entry));
+    run_extension_suite(|vm| vm.register_extension(extension::entry));
 }
 
 #[cfg(feature = "native-dylib")]
@@ -181,7 +185,7 @@ fn dynamic_extension_works_with_sync_async_ts_and_per_vm_data() {
 #[test]
 fn native_modules_have_declarations() {
     let mut vm = Vm::new();
-    vm.register_extension(nshs_native_example::entry).unwrap();
+    vm.register_extension(extension::entry).unwrap();
     let dts = vm.host_declarations();
     assert!(
         dts.contains(
@@ -241,7 +245,7 @@ fn loading_errors_are_reported() {
         Err(Error::State(_))
     ));
     assert!(matches!(
-        vm.register_extension(nshs_native_example::entry),
+        vm.register_extension(extension::entry),
         Err(Error::State(_))
     ));
 }

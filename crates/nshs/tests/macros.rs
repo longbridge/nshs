@@ -124,12 +124,12 @@ fn declarations_round_trip_through_the_checker() {
     let dts = vm.host_declarations();
     let mut sources = nshs::SourceMap::new();
     let decl_file = sources.add("host.d.ts", dts);
-    let (hosts, diags) = nshs_driver::host_declarations(&sources, decl_file);
+    let (hosts, diags) = nshs::driver::host_declarations(&sources, decl_file);
     assert!(diags.is_empty(), "{}", sources.render_all(&diags));
     assert_eq!(hosts.len(), 6);
     let check = |sources: &mut nshs::SourceMap, src: &str| {
         let file = sources.add("use.ts", src.to_owned());
-        let diags = nshs_driver::check(sources, file, &hosts);
+        let diags = nshs::driver::check(sources, file, &hosts);
         sources.render_all(&diags)
     };
     let ok = check(

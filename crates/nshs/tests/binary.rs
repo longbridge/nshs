@@ -212,7 +212,7 @@ fn threads_do_not_change_the_program() {
     }
     let compile = || Vm::new().compile("big.ts", &source).unwrap();
     let threads = compile().to_bytes().unwrap();
-    let alone = nshs_mir::par::alone(compile).to_bytes().unwrap();
+    let alone = nshs::mir::par::alone(compile).to_bytes().unwrap();
     assert!(threads == alone);
 }
 

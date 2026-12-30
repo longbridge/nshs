@@ -21,3 +21,7 @@ error[NSHS2001]: expected `string`, found `number`
    |
 14 | const d = <Text>{1}</Text>;
    |                  ^
+
+warning[NSHS-P2003]: `any` value checked and converted to `number | string | null` at run time
+
+warning[NSHS-P2003]: `any` value checked and converted to `number | string | null` at run time

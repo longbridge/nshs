@@ -2,7 +2,7 @@
 
 本文档集中记录 nshs 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`）、自研 `nshs-regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`nshs bindgen`/`nshs.json`/`nshs doc`）、H1（裸名标准库 + 默认私有 `native:*`）与 TS 特性 1-3 梯队全部完成，以及 js-compat 第 1、2 步（每种槽都能容纳 `undefined` / `null`、去掉为“类型如实”设的运行时检查）之后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
+- **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`）、自研 `regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`nshs bindgen`/`nshs.json`/`nshs doc`）、H1（裸名标准库 + 默认私有 `native:*`）与 TS 特性 1-3 梯队全部完成，以及 js-compat 第 1、2 步（每种槽都能容纳 `undefined` / `null`、去掉为“类型如实”设的运行时检查）之后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -67,16 +67,16 @@
 |------|-----------|----------------|
 | `replace` / `replaceAll` | 支持正则与函数替换 | 相同（C6b 起支持正则与替换函数，替换模式 `$$`、`$&`、`` $` ``、`$'`、`$n`、`$<name>` 与 JS 相同）；替换函数最多 6 个参数、不能用剩余参数，除第一个参数（`string`）外参数类型为 `any`（同 TS） |
 
-### 3.2b 正则表达式（C6b / `nshs-regex`）
+### 3.2b 正则表达式（C6b / `regex`）
 
-引擎为完全自研的 `nshs-regex`（完整 ECMAScript 正则解析 + Thompson NFA / 带记忆化回溯 VM + 字符类/前缀加速，不依赖 JIT，天然适配 iOS 等无 JIT 环境，按 ECMAScript 语义匹配 UTF-16 码元，支持 `dgimsuvy` 标志、命名分组、前后查找、反向引用、Unicode 属性转义 `\p{...}` 与 `v` 集合运算）。
+引擎为完全自研的 `regex`（完整 ECMAScript 正则解析 + Thompson NFA / 带记忆化回溯 VM + 字符类/前缀加速，不依赖 JIT，天然适配 iOS 等无 JIT 环境，按 ECMAScript 语义匹配 UTF-16 码元，支持 `dgimsuvy` 标志、命名分组、前后查找、反向引用、Unicode 属性转义 `\p{...}` 与 `v` 集合运算）。
 
 | 场景 | JS / TS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | 匹配结果 `RegExpMatchArray` / `RegExpExecArray` 的元素 | TS 声明为 `string`，未参与匹配的分组运行时为 `undefined` | 相同 |
 | `s.match(/.../g)`（标志在字面量或 `new RegExp(p, "g")` 中写明） | `RegExpMatchArray \| null` | `string[] \| null`（全局匹配的结果只有匹配到的字符串）；写明不带 `g` 时为 `RegExpExecArray \| null`；标志在编译期未知时同 TS |
 | `m.groups` | 原型为 `null` 的对象，`console.log` 显示 `[Object: null prototype] {...}` | 字典 `Record<string, string \| undefined>`；单独 `console.log(m.groups)` 时没有 `[Object: null prototype]` 前缀（打印整个匹配结果时有） |
-| 无效的正则 | `SyntaxError`，消息由 V8 给出 | 字面量在编译期报错；`new RegExp(s)` 抛 `SyntaxError`，消息措辞来自 `nshs-regex` |
+| 无效的正则 | `SyntaxError`，消息由 V8 给出 | 字面量在编译期报错；`new RegExp(s)` 抛 `SyntaxError`，消息措辞来自 `regex` |
 | `Object.keys(re)`、`for...in`、`JSON.stringify(re)` | 没有自身可枚举属性（`[]`、`{}`） | `JSON.stringify` 为 `{}`；`Object.keys` / `for...in` 列出 `source`、`flags`、`lastIndex` |
 | `Symbol.match` / `Symbol.replace` 等自定义协议 | 支持 | 不支持（`d` 标志的 `hasIndices` / `m.indices` / `m.indices.groups` 与 `replace` 对 `y` / `gy` 标志的 `lastIndex` 均已支持） |
 | `match` / `search` / `matchAll` 的字符串参数 | 按正则解释 | 相同 |
@@ -141,7 +141,7 @@
 
 | 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
-| `nshs run` 的命令行 | `node [options] script [args]`：脚本之后的参数都属于脚本 | 相同：选项写在文件之前（`--` 结束选项），文件之后的参数原样进入 `process.argv`；未知选项报错。`process.exit(code)` 与 Node 一样不可捕获（`catch` / `finally` 都不执行）；程序正常结束时以 `process.exitCode` 退出（POSIX 下退出码按 8 位截断） |
+| `process.argv`、`process.exit` | 参数来自命令行 | `process.argv` 由宿主给出（`Vm::set_args`）。`process.exit(code)` 与 Node 一样不可捕获（`catch` / `finally` 都不执行）；程序正常结束时以 `process.exitCode` 退出（POSIX 下退出码按 8 位截断） |
 | 事件循环 | 宿主（浏览器 / Node）自动运行微任务、定时器与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::block_on_idle`（自建 tokio 运行时）/ 在 tokio 运行时中 `await vm.run_until_idle()` 驱动异步宿主函数与定时器（`nshs run` 会这样做）；不驱动时定时器不会触发 |
 | `setTimeout` / `setInterval`（C6a 起） | 额外参数传给回调，返回值在 Node 中是 `Timeout` 对象 | 额外参数同样传给回调（回调为 `(...args: any[]) => void`）；返回 `number`；小于 1 ms 的延迟按 1 ms（同 Node）；同时到期的定时器按到期时间、再按创建顺序执行，每个回调之后运行其微任务 |
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
@@ -360,12 +360,12 @@
 ## 5. 工具与环境
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 nshs 自己完成，错误码为 `NSHSxxxx`（不是 tsc 的 `TSxxxx`）。
-- `nshs check` / `run` / `build` / `bindgen` 的 `--tsconfig` 读 tsconfig 的 `extends`、`files`、`compilerOptions.baseUrl` / `paths` / `jsxImportSource` / `skipLibCheck`，其余选项忽略（按 `--strict` 处理）。`skipLibCheck` 只作用于 `nshs check`（不报告声明文件里的错误）；`nshs run` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
-- 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `nshs` 命令行另提供 `print(s: string)`）。
-- `any` 与对象的动态区走动态路径（design.md 11.17），每处给出 `NSHS-P2xxx` 警告；反射用 `reflect` 模块。字典操作有 `NSHS-P1xxx` 信息（`nshs check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @nshs-allow CODE`（下一行）或 `// @nshs-allow-file CODE`（整个文件）放行。
-- 标准库（内置核心模块 + 可选 `nshs-std-*` crate）采用强类型接口与显式方法重载（没有 `any`）：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。
+- 没有命令行，也不读 `tsconfig.json`：路径映射、JSX 导入源、`skipLibCheck` 等由宿主经 `Vm::set_project`（`Project`）给出，其余按 `--strict` 处理。`skip_lib_check` 只作用于 `Vm::check`（不报告声明文件里的错误），`Vm::load` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
+- 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试另提供 `print(s: string)`）。
+- `any` 与对象的动态区走动态路径（design.md 11.17），每处给出 `NSHS-P2xxx` 警告；反射用 `reflect` 模块。字典操作有 `NSHS-P1xxx` 信息（`Severity::Info`）；TS 没有这类警告。可用注释 `// @nshs-allow CODE`（下一行）或 `// @nshs-allow-file CODE`（整个文件）放行。
+- 标准库（内置核心模块 + 可选 `std-*` feature crate）采用强类型接口与显式方法重载（没有 `any`）：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。
 
-## 6. 编译到 JavaScript（`nshs build --target js`）
+## 6. 编译到 JavaScript（`Vm::compile_js`）
 
 类型检查与原生相同，运行时语义则是 JS 引擎的语义：输出是擦除类型后的源码。下面这些在原生上由 nshs 保证，在 JS 输出中没有：
 

@@ -131,11 +131,11 @@ def main():
 
     if ("jit" in targets or "interp" in targets) and not no_build:
         subprocess.run(
-            ["cargo", "build", "-q", "--release", "-p", "nshs-cli"],
+            ["cargo", "build", "-q", "--release", "-p", "nshs", "--example", "run", "--features", "std-all"],
             cwd=REPO,
             check=True,
         )
-    nshs = REPO / "target" / "release" / f"nshs{EXE}"
+    nshs = REPO / "target" / "release" / "examples" / f"run{EXE}"
     bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="nshs-bench-"))
 
     versions = []
@@ -161,10 +161,10 @@ def main():
 
         ts_path = str(ROOT / "ts" / f"{name}.ts")
         if "jit" in targets:
-            outputs["jit"], times["jit"] = best([nshs, "run", "--time", ts_path], runs)
+            outputs["jit"], times["jit"] = best([nshs, "--time", ts_path], runs)
         if "interp" in targets:
             outputs["interp"], times["interp"] = best(
-                [nshs, "run", "--no-jit", "--time", ts_path], runs, slow_cap_ms=2000.0
+                [nshs, "--no-jit", "--time", ts_path], runs, slow_cap_ms=2000.0
             )
         if "node" in targets:
             node_path = str(ROOT / "node" / f"{name}.mjs")

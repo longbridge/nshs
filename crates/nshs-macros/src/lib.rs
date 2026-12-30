@@ -46,8 +46,8 @@ pub fn ts_module(args: TokenStream, input: TokenStream) -> TokenStream {
     expand_module_attr(args, input, true)
 }
 
-/// Like [`ts_module`], but targets `nshs_native` by default (re-exported as
-/// `nshs_native::ts_module`).
+/// Like [`ts_module`], but targets `nshs::native` by default (re-exported as
+/// `nshs::native::ts_module`).
 #[proc_macro_attribute]
 pub fn native_module(args: TokenStream, input: TokenStream) -> TokenStream {
     expand_module_attr(args, input, false)
@@ -159,12 +159,12 @@ fn expand_module(
     mut module: ItemMod,
 ) -> syn::Result<Tokens> {
     // The crate providing the host API: `nshs` (direct VM API) or
-    // `nshs_native` (stable ABI extension SDK); both offer the same `__private`
-    // and `HostClass` APIs.
+    // `nshs::native` (stable ABI extension SDK); both offer the same
+    // `__private` and `HostClass` APIs.
     let k = match krate {
         Some(p) => quote! { ::#p },
         None if default_static => quote! { ::nshs },
-        None => quote! { ::nshs_native },
+        None => quote! { ::nshs::native },
     };
     let Some((_, items)) = &mut module.content else {
         return Err(syn::Error::new(

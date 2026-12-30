@@ -33,14 +33,14 @@ jobs:
       - name: Check formatting (nightly rustfmt)
         run: cargo +nightly fmt --all -- --check
 
-      - name: Clippy (workspace, default features)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (everything)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Clippy (no-default-features)
+      - name: Clippy (parts)
         run: |
+          cargo clippy -p nshs --all-targets -- -D warnings
           cargo clippy -p nshs --no-default-features --all-targets -- -D warnings
-          cargo clippy -p nshs-regex --no-default-features --all-targets -- -D warnings
-          cargo clippy -p nshs-cli --no-default-features --all-targets -- -D warnings
+          cargo clippy -p nshs --no-default-features --features vm --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -54,10 +54,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Workspace test suite (with JIT / default features)
-        run: cargo test --workspace
+      - name: Test suite
+        run: cargo test --workspace --all-features
 
-      - name: No-JIT test suite (--no-default-features)
-        run: |
-          cargo test -p nshs-regex --no-default-features
-          cargo test -p nshs --no-default-features
+      - name: Test suite without the JIT
+        run: cargo test -p nshs --no-default-features --features vm

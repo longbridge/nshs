@@ -11,7 +11,7 @@
 | P1 | **替换 nsh 的 QuickJS**：nsh 应用（TSX）由 nshs 编译与执行，打包流程、签名、在线更新沿用 nsh 现有的机制 |
 | P2 | **发布不需要 Rust**：应用 = 预编译的运行器 + 编译好的 `.nshsc`；只有应用带了自己的 Rust 包时才需要 Rust 工具链 |
 | P3 | **标准库最小化**：核心只保留 ECMAScript 内建与语言机制；其余能力作为官方包或用户包按需引入 |
-| P4 | **两种依赖**：纯 TS 包；Rust 包（Rust 代码 + TS 外壳，形态同现有 `nshs-std-*`） |
+| P4 | **两种依赖**：纯 TS 包；Rust 包（Rust 代码 + TS 外壳，形态同现有 `std-*` feature） |
 | P5 | **执行方式**：解释器始终保留（iOS 禁止 JIT，在线更新与插件要在运行时加载代码）；允许 JIT 的平台用 JIT。AOT 是后续可选的性能优化（第 7 节） |
 | P6 | **Web 平台**：TS 编译为 JS 在浏览器中运行；Rust 包编译为 wasm |
 | P7 | **平台可用性可检查**：每个包、每个 API 可声明支持的平台，用到当前目标平台不支持的 API 是**编译错误** |
@@ -47,7 +47,7 @@ nshs 照搬这个模式：运行器中的 QuickJS 换成 nshs 的 VM，`bundle.n
 带用户 Rust 包的应用：       cargo 重编运行器（VM + 官方包 + 用户包）+ .nshsc
 ```
 
-- **开发期**（`nshs run`、`nsh dev`）：解释器 + JIT，开发版运行器内置编译器，直接加载 `.ts` / `.tsx`。
+- **开发期**（`nsh dev`）：解释器 + JIT，开发版运行器内置编译器，直接加载 `.ts` / `.tsx`。
 - **发布**：运行器只加载 `.nshsc`（不含编译器，见 5.2），桌面与 Android 用 JIT，iOS 用解释器。
 - **Web**：检查通过后，源码擦除类型成为 JS 模块（第 6 节）。
 
@@ -59,16 +59,16 @@ nshs 照搬这个模式：运行器中的 QuickJS 换成 nshs 的 VM，`bundle.n
 
 **划分原则**：ECMAScript 内建与语言机制本身需要的放核心；Node / Web 风格的宿主 API 与工具库（包括纯 TS 写的）一律作为官方包。
 
-现状（对照）：除前导库外，还有 19 个纯 TS 公开模块内置在 `nshs` crate 中（`std_core.rs`，约 9600 行 TS，底层原语 `native:core`）；7 个 `nshs-std-*` crate 提供其余模块，直接编进 `nshs` 并预先注册（`register_std_extensions`）；用户的 Rust 扩展只能编成动态库经 `--ext` 加载；用户的 TS 包不支持（TS 之间只能相对路径导入）。
+现状（对照）：除前导库外，还有 19 个纯 TS 公开模块内置在 `nshs` crate 中（`std_core.rs`，约 9600 行 TS，底层原语 `native:core`）；7 个 `std-*` feature crate 提供其余模块，直接编进 `nshs` 并预先注册（`register_std_extensions`）；用户的 Rust 扩展只能编成动态库经 `--ext` 加载；用户的 TS 包不支持（TS 之间只能相对路径导入）。
 
 #### 3.1.1 核心
 
 | 内容 | 现位置 | 说明 |
 |------|--------|------|
-| 前导库全局：`Array`、`String`、`Number`、`Boolean`、`Math`、`JSON`、`Object`、`Map` / `Set` / `WeakMap` / `WeakSet` / `WeakRef`、`Promise`、`Date`、`RegExp`、`bigint`（`BigInt`）、`Symbol`、`ArrayBuffer` / `DataView` / 类型化数组、`Error` 及其子类、`Generator` / 迭代协议、`globalThis` | `nshs-driver/prelude` | ECMAScript 内建 |
+| 前导库全局：`Array`、`String`、`Number`、`Boolean`、`Math`、`JSON`、`Object`、`Map` / `Set` / `WeakMap` / `WeakSet` / `WeakRef`、`Promise`、`Date`、`RegExp`、`bigint`（`BigInt`）、`Symbol`、`ArrayBuffer` / `DataView` / 类型化数组、`Error` 及其子类、`Generator` / 迭代协议、`globalThis` | `nshs/prelude` | ECMAScript 内建 |
 | 全局 `console`（`log` / `info` / `debug` / `error` / `warn`） | `prelude/console.ts` | 语言层面的输出；**模块** `console`（`Console` 类）是官方包 |
 | 全局 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` | `prelude/timers.ts` | 事件循环的一部分；**模块** `timers`、`timers/promises` 是官方包 |
-| 公开模块 `reflect` | `nshs-driver` | 读取 `unknown` 值的唯一途径，`JSON.parse<T>` 依赖其原语，属语言机制 |
+| 公开模块 `reflect` | `driver` | 读取 `unknown` 值的唯一途径，`JSON.parse<T>` 依赖其原语，属语言机制 |
 | 公开模块 `platform`（新增，4.5） | — | 编译期目标平台常量 |
 
 `native:core` 中的原语（字符串与字节的编码转换、`f32` / `f64` 与字节互转）并入前导库的原语（`native:string` / `native:bytes`；`DataView` 已有浮点与字节互转），使依赖它们的官方包成为纯 TS 包。
@@ -90,25 +90,25 @@ nshs 照搬这个模式：运行器中的 QuickJS 换成 nshs 的 VM，`bundle.n
 | `diagnostics_channel` | `diagnostics_channel` | — | `nshs/ts` |
 | `async_hooks` | `async_hooks` | — | `nshs/ts` |
 | `constants` | `constants` | — | `nshs/ts` |
-| `timers` | `timers`、`timers/promises` | — | `nshs-std-process`（移出，基于全局定时器） |
-| `path` | `path`、`path/posix`、`path/win32` | — | `nshs-std-path`（Web 上只按 posix，`cwd()` 为 `/`） |
+| `timers` | `timers`、`timers/promises` | — | `std-process`（移出，基于全局定时器） |
+| `path` | `path`、`path/posix`、`path/win32` | — | `std-path`（Web 上只按 posix，`cwd()` 为 `/`） |
 
 #### 3.1.3 官方包（Rust）
 
 | 包 | 提供的模块 | 平台 | 依赖的官方包 | 现位置 |
 |----|-----------|------|--------------|--------|
-| `crypto` | `crypto` | native、web（wasm） | `buffer` | `nshs-std-crypto` |
-| `zlib` | `zlib` | native、web（wasm） | `buffer`、`stream` | `nshs-std-zlib` |
-| `fetch` | `fetch` | native、web（传输原语两份，4.6） | `buffer`、`url` | `nshs-std-net`（拆出） |
-| `perf_hooks` | `perf_hooks` | native、web（`performance.now`） | — | `nshs-std-process`（拆出） |
-| `fs` | `fs`、`fs/promises` | native | `buffer`、`events`、`stream` | `nshs-std-fs` |
-| `os` | `os` | native | — | `nshs-std-os` |
-| `process` | `process`、`child_process` | native | `buffer`、`events`、`stream` | `nshs-std-process` |
-| `net` | `net`、`dgram`、`tls`、`dns`、`dns/promises`、`http`、`https`、`http2` | native | `buffer`、`events`、`url` | `nshs-std-net` |
+| `crypto` | `crypto` | native、web（wasm） | `buffer` | `std-crypto` |
+| `zlib` | `zlib` | native、web（wasm） | `buffer`、`stream` | `std-zlib` |
+| `fetch` | `fetch` | native、web（传输原语两份，4.6） | `buffer`、`url` | `std-net`（拆出） |
+| `perf_hooks` | `perf_hooks` | native、web（`performance.now`） | — | `std-process`（拆出） |
+| `fs` | `fs`、`fs/promises` | native | `buffer`、`events`、`stream` | `std-fs` |
+| `os` | `os` | native | — | `std-os` |
+| `process` | `process`、`child_process` | native | `buffer`、`events`、`stream` | `std-process` |
+| `net` | `net`、`dgram`、`tls`、`dns`、`dns/promises`、`http`、`https`、`http2` | native | `buffer`、`events`、`url` | `std-net` |
 
 拆分依据：同一包内的模块在平台支持上一致；两个平台都能用的（`fetch`、`perf_hooks`、`timers`）从只有原生的包中拆出。官方包之间的依赖自动带上（导入 `fs` 即连带 `buffer`、`events`、`stream`）。
 
-CLI 专用的全局 `print(s: string)` 不属于标准库，保留为 `nshs` 命令行与测试的宿主函数。
+全局 `print(s: string)` 不属于标准库，只是测试的宿主函数。
 
 ### 3.2 模块解析
 
@@ -153,7 +153,7 @@ CLI 专用的全局 `print(s: string)` 不属于标准库，保留为 `nshs` 命
   targets = ["native", "web"]             # 支持的平台（缺省 ["native"]）
   ```
 
-- Rust 侧只依赖 `nshs-native`（与 VM 无关的 SDK，C ABI 描述符），用其宏导出原语函数。同一份代码在原生平台注册进 VM，在 Web 上编为 wasm（6.5）——wasm 中没有 VM，所以包不能依赖 `nshs` crate。
+- Rust 侧只依赖 `native`（与 VM 无关的 SDK，C ABI 描述符），用其宏导出原语函数。同一份代码在原生平台注册进 VM，在 Web 上编为 wasm（6.5）——wasm 中没有 VM，所以包不能依赖 `nshs` crate。
 
 ### 3.5 运行器与 Rust 包的组合
 
@@ -221,7 +221,7 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；nshs 的�
 ### 5.2 发布运行器与开发运行器
 
 - **发布运行器**：只加载 `.nshsc`，不含编译器（oxc、检查器、MIR 优化），体积小。
-- **开发运行器**（`nshs run`、`nsh dev`）：内置编译器，直接加载 `.ts` / `.tsx`，支持热更新。
+- **开发运行器**（`nsh dev`）：内置编译器，直接加载 `.ts` / `.tsx`，支持热更新。
 - 在线更新与插件的代码在服务器或开发机上编译成 `.nshsc` 再分发（nsh 的签名包机制）；设备上不编译 TS。
 
 ### 5.3 `.nshsc` 格式
@@ -242,11 +242,11 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；nshs 的�
 
 ### 6.1 输出方式
 
-新 crate `nshs-js`，由 `Vm::compile_js`（`nshs` 的特性 `js`）与 `nshs build --target js` 使用：
+模块 `js`，由 `Vm::compile_js`（`nshs` 的特性 `js`）使用：
 
 1. nshs 先按原生的规则对整个程序做类型检查，有错即停（性能提示 `NSHS-P…` 不报告：它们说的是 nshs 自己的引擎）。
-2. 只有 nshs 才有的写法在**源码上**改写成 TypeScript：映射表达式 `{ [K in keyof T as …]: … }`、不带执行器的 `new Promise<T>()` 与 `fulfill` / `fail`、`reflect` 模块。它们调用一个小运行时（`nshs_js::RUNTIME`），用到的模块才导入。
-3. 其余（类型擦除、`enum`、`namespace`、参数属性、无用的导入）由 oxc 完成。某个导入的名字是不是类型，由整个程序判定（`nshs_js::Program`），不要求写 `import type`。
+2. 只有 nshs 才有的写法在**源码上**改写成 TypeScript：映射表达式 `{ [K in keyof T as …]: … }`、不带执行器的 `new Promise<T>()` 与 `fulfill` / `fail`、`reflect` 模块。它们调用一个小运行时（`js::RUNTIME`），用到的模块才导入。
+3. 其余（类型擦除、`enum`、`namespace`、参数属性、无用的导入）由 oxc 完成。某个导入的名字是不是类型，由整个程序判定（`js::Program`），不要求写 `import type`。
 
 模块仍是模块，对象、函数、类、数组、`Promise` 都是引擎自己的。
 
@@ -257,11 +257,11 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；nshs 的�
 | `keep_types` | 仍输出 TypeScript，只改写第 2 步的写法，每一行留在原处；没有这类写法的模块原样不动 |
 | `source_maps` | source map |
 
-### 6.2 命令行
+### 6.2 用法
 
-```sh
-nshs build --target js [--jsx <模块>] [--tsconfig <tsconfig.json>] [-o <目录>] main.ts
-node <目录>/main.js
+```rust
+let program = vm.compile_js("main.ts", &source, &nshs::JsOptions { files: true, ..Default::default() })?;
+let main = program.write(dir)?; // node <dir>/main.js
 ```
 
 ### 6.3 与原生的差别
@@ -270,17 +270,17 @@ node <目录>/main.js
 
 ### 6.4 nsh 的 Web 版本
 
-`nsh run | build | package --vm nshs --target web`（nsh-cli 的特性 `nshs`）：
+`nsh run | build | package --nshs --target web`（nsh-cli 的特性 `nshs`）：
 
 - `nsh_nshs::check` 用与原生相同的 nsh 模块声明检查应用，返回程序的文件与改写过的模块（`keep_types`）。
-- `nsh-bundler` 的 `Checker` 在打包前调用它，用改写过的源码替换相应文件，其余步骤（nsh 的 JSX、tree shaking、分包、热更新）不变。没用 nshs 特有写法的应用，产物与不带 `--vm nshs` 时相同。
+- `nsh-bundler` 的 `Checker` 在打包前调用它，用改写过的源码替换相应文件，其余步骤（nsh 的 JSX、tree shaking、分包、热更新）不变。没用 nshs 特有写法的应用，产物与不带 `--nshs` 时相同。
 - 开发服务器也监视只有类型的文件；类型错误显示在页面上，改对后恢复。
 
 验证：14 个 example 都能打包，gallery 的 91 个页面在 Chromium 中与普通构建的文字相同（时间、随机数等实时内容除外）；网站 demo 87 个中 86 个可打包，`el-split-view` 是 demo 自身的类型错误（把样式对象当颜色用，tsc 也拒绝）。
 
 ### 6.5 Rust 包编为 wasm（未做）
 
-nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项。独立的 nshs 程序在浏览器中使用 `nshs-native` 包时才需要：由宏生成 wasm 导出与 JS 包装，getrandom 用 `custom` 后端，声明 `web` 的包不能用线程、fs、net。
+nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项。独立的 nshs 程序在浏览器中使用 `native` 包时才需要：由宏生成 wasm 导出与 JS 包装，getrandom 用 `custom` 后端，声明 `web` 的包不能用线程、fs、net。
 
 ---
 
@@ -357,11 +357,11 @@ nsh 的 JSX 语义属于框架（`crates/nsh-bundler/src/jsx.rs`，Solid 风格�
 
 nshs 不内置任何框架的 JSX 语义，只提供**通用的语法变换钩子**，作用在 **nshs 自己的 AST** 上，接口中没有 oxc 的类型（2026-12-23 决定；nsh 因 rolldown 锁定 oxc 0.153，nshs 为 0.162，共享 oxc AST 会把两边的版本绑死）：
 
-- 解析时 JSX 保留为 AST 节点 `ExprKind::JsxElement`（标签、属性、子节点、元素类型；文本保留原文，`nshs_syntax::jsx_text` 给出 tsc 规则下的值）。
-- 嵌入方实现 `nshs_syntax::SyntaxTransform`，注册到 `Project::transforms`；每个源文件解析后、检查前依次调用。
-- 钩子剩下的 JSX 由默认变换 `nshs_syntax::jsx::desugar` 按 tsc 的函数组件规则处理（即现在的行为）。
+- 解析时 JSX 保留为 AST 节点 `ExprKind::JsxElement`（标签、属性、子节点、元素类型；文本保留原文，`syntax::jsx_text` 给出 tsc 规则下的值）。
+- 嵌入方实现 `syntax::SyntaxTransform`，注册到 `Project::transforms`；每个源文件解析后、检查前依次调用。
+- 钩子剩下的 JSX 由默认变换 `syntax::jsx::desugar` 按 tsc 的函数组件规则处理（即现在的行为）。
 - 辅助：`visit::VisitMut` 遍历模块；`parse_expr` 把生成的代码文本解析成节点；`set_spans` 让生成的节点取 JSX 元素的位置。nsh 现有的做法（生成带空位的代码、解析、把应用自己的表达式移进空位）可以照搬，表达式保留原来的位置，诊断仍指向原 TSX。
-- `nshs` 再导出 `syntax`（即 `nshs_syntax`）、`Transforms`、`FileId`、`Span`。
+- `nshs` 再导出 `syntax`（即 `nshs::syntax`）、`Transforms`、`FileId`、`Span`。
 
 nsh 的 JSX 编译器改写为在 nshs AST 上工作，输出**带类型的 TS** 节点（现在输出 JS 文本）。
 
@@ -402,7 +402,7 @@ const forwarded = { get [K in keyof x]() { return x[K]; } };
 
 ### 8.3 接入现状（2026-12-27）
 
-nsh 的应用已可用 nshs 开发、测试与运行（`nsh run | test | build | package --vm nshs`），原生打包目前只有 macOS。验收结果、与 QuickJS 的差异与性能对比、尚不支持的部分见 `docs/nsh-integration.md`。与上文方案不同的地方：
+nsh 的应用已可用 nshs 开发、测试与运行（`nsh run | test | build | package --nshs`），原生打包目前只有 macOS。验收结果、与 QuickJS 的差异与性能对比、尚不支持的部分见 `docs/nsh-integration.md`。与上文方案不同的地方：
 
 - **运行时写在 TS 中**（nsh 的 `crates/nsh-nshs/runtime/`）：响应式图、渲染器、列表、导航、动画、`fetch` 等，没有用 Rust 的 `nsh_core::reactive`（8.2.3）。
 - **值就地读取**：属性、样式、参数与画布记录由 Rust 直接读 VM 中的对象（`HostCx::value`），没有做 8.2.2 的按属性定型的设置函数；事件载荷、触摸与动画操作仍经 JSON。
@@ -414,11 +414,11 @@ nsh 的应用已可用 nshs 开发、测试与运行（`nsh run | test | build |
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
-| 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`nshs.json` 的 TS 包与 Rust 包、包级 `targets` 与 `@platform`、`NSHS2030`、自动核对；`nshs-std-*` 与 `std_core` 的模块改为官方包；移除动态库扩展；带用户 Rust 包时重编运行器与共享缓存 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
+| 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`nshs.json` 的 TS 包与 Rust 包、包级 `targets` 与 `@platform`、`NSHS2030`、自动核对；`std-*` feature 与 `std_core` 的模块改为官方包；移除动态库扩展；带用户 Rust 包时重编运行器与共享缓存 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
 | 2 | 运行器：发布运行器（只加载 `.nshsc`、不含编译器）与开发运行器；`nshs build` 的独立程序；`.nshsc` 版本校验 | 各桌面平台独立程序运行 lang 用例；发布运行器体积报告 |
 | 3 | JSX / TSX 与 8.1 中 nshs 缺少的 TS 特性（调用签名、递归类型别名、`keyof` 字面量联合与泛型索引访问、泛型 `Pick` / `Omit`、可选回调的上下文定型、属性上的 `as const`、键重映射）；函数与结构兼容对齐 TS | 各特性的 check 与 run 用例；nsh 声明在 nshs 下通过检查（nsh 侧按 8.1 改完之后） |
 | 4 | nsh 接入（第 8 节）：宿主绑定、打包替换、nsh examples 通过、iOS 解释执行基准 | nsh 的测试与 examples 在各平台通过；基准不低于 QuickJS |
-| 5 | Web：`nshs-js` 输出 JS 模块，nsh 的 Web 目标可用 `--vm nshs`（**已完成**，第 6 节） | 用例在 node 中的输出与 `.out` 相同（差别逐个登记）；nsh Web 示例运行 |
+| 5 | Web：`js` 输出 JS 模块，nsh 的 Web 目标可用 `--nshs`（**已完成**，第 6 节） | 用例在 node 中的输出与 `.out` 相同（差别逐个登记）；nsh Web 示例运行 |
 | 6 | Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
 | 7 | 可选：精简运行器（link kit）、AOT（第 7 节） | 视基准决定 |
 | 8 | 包仓库：用户 TS 包与 Rust 包按名字与版本分发（源码） | — |

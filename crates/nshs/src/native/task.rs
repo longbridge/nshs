@@ -1,128 +1,199 @@
-//! The futures of async extension functions: `std::task::Waker` as a
-//! [`NshsWaker`] and [`NshsAsyncTask`] as a `Future`.
+//! Futures of async host functions, polled by the VM.
 
 use std::{
+    cell::Cell,
     ffi::c_void,
     future::Future,
+    mem::ManuallyDrop,
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use nshs_abi::{
-    NshsAsyncTask, NshsCx, NshsError, NshsRaw, NshsStr, NshsWaker, NSHS_ERROR, NSHS_OK,
+use super::{
+    desc::{panic_message, write_error},
+    values::{HostCx, HostError, HostResult},
+    PollGuard,
+};
+use crate::abi::{
+    NshsAsyncTask, NshsCx, NshsError, NshsHostApi, NshsRaw, NshsWaker, NSHS_OK, NSHS_POLL_PENDING,
     NSHS_POLL_READY,
 };
-use nshs_runtime::Heap;
 
-use super::api::{abi_cx, take_error, AbiCx, HOST_API};
-use crate::asyncs;
+/// `RawWakerVTable` for a borrowed `*const NshsWaker` (stack-allocated by the
+/// VM for the duration of `poll`).
+static BORROWED_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    waker_clone,
+    // (Woken, it is still the VM's.)
+    waker_wake_by_ref,
+    waker_wake_by_ref,
+    |_| {},
+);
 
-// ---------------------------------------------------------------------------
-// Async task bridge (std::task::Waker -> NshsWaker, NshsAsyncTask -> Future)
-// ---------------------------------------------------------------------------
+/// `RawWakerVTable` for an owned `Box<NshsWaker>` created by cloning a VM
+/// waker.
+static OWNED_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    waker_clone,
+    waker_wake_owned,
+    waker_wake_by_ref,
+    waker_drop_owned,
+);
 
-unsafe extern "C" fn waker_clone(data: *mut c_void) -> NshsWaker {
-    // SAFETY: `data` points to a valid `std::task::Waker` (borrowed or owned).
-    let cloned = unsafe { (*(data as *const Waker)).clone() };
-    NshsWaker {
-        data: Box::into_raw(Box::new(cloned)) as *mut c_void,
-        clone_fn: waker_clone,
-        wake_fn: waker_wake_owned,
-        wake_by_ref_fn: waker_wake_by_ref,
-        drop_fn: waker_drop_owned,
+unsafe fn waker_clone(ptr: *const ()) -> RawWaker {
+    // SAFETY: `ptr` is a valid `*const NshsWaker`.
+    unsafe {
+        let w = &*(ptr as *const NshsWaker);
+        let cloned = (w.clone_fn)(w.data);
+        RawWaker::new(
+            Box::into_raw(Box::new(cloned)) as *const (),
+            &OWNED_WAKER_VTABLE,
+        )
     }
 }
 
-unsafe extern "C" fn waker_wake_owned(data: *mut c_void) {
-    // SAFETY: `data` was allocated by `waker_clone`.
-    let waker = unsafe { Box::from_raw(data as *mut Waker) };
-    waker.wake();
+unsafe fn waker_wake_owned(ptr: *const ()) {
+    // SAFETY: `ptr` was allocated with `Box::into_raw(Box::new(NshsWaker))`.
+    unsafe {
+        let w = Box::from_raw(ptr as *mut NshsWaker);
+        (w.wake_fn)(w.data);
+    }
 }
 
-unsafe extern "C" fn waker_wake_by_ref(data: *mut c_void) {
-    // SAFETY: `data` points to a valid `Waker`.
-    let waker = unsafe { &*(data as *const Waker) };
-    waker.wake_by_ref();
+unsafe fn waker_wake_by_ref(ptr: *const ()) {
+    // SAFETY: `ptr` is a valid `*const NshsWaker`.
+    unsafe {
+        let w = &*(ptr as *const NshsWaker);
+        (w.wake_by_ref_fn)(w.data);
+    }
 }
 
-unsafe extern "C" fn waker_drop_owned(data: *mut c_void) {
-    // SAFETY: `data` was allocated by `waker_clone`.
-    unsafe { drop(Box::from_raw(data as *mut Waker)) };
+unsafe fn waker_drop_owned(ptr: *const ()) {
+    // SAFETY: `ptr` was allocated with `Box::into_raw(Box::new(NshsWaker))`.
+    unsafe {
+        let w = Box::from_raw(ptr as *mut NshsWaker);
+        (w.drop_fn)(w.data);
+    }
 }
 
-unsafe extern "C" fn waker_noop(_: *mut c_void) {}
+struct NativeTask<Fut, R> {
+    fut: Option<Pin<Box<Fut>>>,
+    out: Option<Result<R, String>>,
+    poll_guard: Option<PollGuard>,
+}
 
-struct AbiFuture(Option<NshsAsyncTask>);
+/// `fut` as a task the VM polls and drops.
+pub(super) fn async_task<Fut, R>(fut: Fut, poll_guard: Option<PollGuard>) -> NshsAsyncTask
+where
+    Fut: Future<Output = R> + 'static,
+    R: HostResult + 'static,
+{
+    let task = Box::new(NativeTask::<Fut, R> {
+        fut: Some(Box::pin(fut)),
+        out: None,
+        poll_guard,
+    });
+    NshsAsyncTask {
+        state: Box::into_raw(task) as *mut c_void,
+        poll: poll_task::<Fut, R>,
+        finish: finish_task::<Fut, R>,
+        drop_fn: drop_task::<Fut, R>,
+    }
+}
 
-impl Drop for AbiFuture {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            // SAFETY: task was not consumed by `finish`; drop its state now.
-            unsafe { (task.drop_fn)(task.state) };
+unsafe extern "C" fn poll_task<Fut, R>(state: *mut c_void, nshs_waker: *const NshsWaker) -> i32
+where
+    Fut: Future<Output = R> + 'static,
+    R: HostResult + 'static,
+{
+    // SAFETY: `state` is a live `NativeTask<Fut, R>` and `nshs_waker` is valid
+    // for the duration of this call.
+    unsafe {
+        let task = &mut *(state as *mut NativeTask<Fut, R>);
+        if task.out.is_some() {
+            return NSHS_POLL_READY;
         }
-    }
-}
-
-impl Future for AbiFuture {
-    type Output = asyncs::Finish;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(task) = self.0.as_ref() else {
-            panic!("AbiFuture polled after completion");
-        };
-        let borrowed_waker = NshsWaker {
-            data: cx.waker() as *const Waker as *mut c_void,
-            clone_fn: waker_clone,
-            wake_fn: waker_wake_by_ref,
-            wake_by_ref_fn: waker_wake_by_ref,
-            drop_fn: waker_noop,
-        };
-        // SAFETY: `task.state` is live and `borrowed_waker` is valid for this
-        // call.
-        let status = unsafe { (task.poll)(task.state, &borrowed_waker) };
-        if status == NSHS_POLL_READY {
-            let task = self.0.take().expect("task present");
-            let finish: asyncs::Finish = Box::new(move |heap: &mut Heap| {
-                let mut ret = 0;
-                let mut error = NshsError {
-                    kind: 0,
-                    message: NshsStr::EMPTY,
-                    free: None,
-                };
-                let mut abi_cx = AbiCx::Finish(heap);
-                // SAFETY: `finish` consumes `task.state` once on the VM thread.
-                let status = unsafe {
-                    (task.finish)(
-                        task.state,
-                        &HOST_API,
-                        &mut abi_cx as *mut AbiCx<'_, '_> as *mut NshsCx,
-                        &mut ret,
-                        &mut error,
-                    )
-                };
-                if status == NSHS_OK {
-                    Ok(ret)
-                } else {
-                    Err(unsafe { take_error(error) })
+        let raw = RawWaker::new(nshs_waker as *const (), &BORROWED_WAKER_VTABLE);
+        let waker = ManuallyDrop::new(Waker::from_raw(raw));
+        let mut cx = Context::from_waker(&waker);
+        let guard = task.poll_guard;
+        let fut = task.fut.as_mut().expect("polled after completion");
+        let ready = Cell::new(false);
+        let mut out_slot: Option<Result<R, String>> = None;
+        let mut do_poll = || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fut.as_mut().poll(&mut cx)
+            }));
+            match res {
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ready(val)) => {
+                    out_slot = Some(Ok(val));
+                    ready.set(true);
                 }
-            });
-            Poll::Ready(finish)
+                Err(panic) => {
+                    out_slot = Some(Err(panic_message(panic)));
+                    ready.set(true);
+                }
+            }
+        };
+        if let Some(g) = guard {
+            g(&mut do_poll);
         } else {
-            Poll::Pending
+            do_poll();
+        }
+        if ready.get() {
+            task.fut = None;
+            task.out = out_slot;
+            NSHS_POLL_READY
+        } else {
+            NSHS_POLL_PENDING
         }
     }
 }
 
-pub(super) unsafe extern "C" fn api_start_async(
+unsafe extern "C" fn finish_task<Fut, R>(
+    state: *mut c_void,
+    api: *const NshsHostApi,
     cx: *mut NshsCx,
-    task: NshsAsyncTask,
-    fulfill: NshsRaw,
-    reject: NshsRaw,
-) -> i32 {
-    let future = Box::pin(AbiFuture(Some(task)));
-    // SAFETY: `cx` is a valid `AbiCx::Host`.
-    match unsafe { asyncs::start_boxed(abi_cx(cx).host(), future, fulfill, reject) } {
-        Ok(_) => NSHS_OK,
-        Err(_) => NSHS_ERROR,
+    ret: *mut NshsRaw,
+    error: *mut NshsError,
+) -> i32
+where
+    Fut: Future<Output = R> + 'static,
+    R: HostResult + 'static,
+{
+    // SAFETY: `state` is consumed once by `finish_task`;
+    // `api`/`cx`/`ret`/`error` are valid pointers from the VM.
+    unsafe {
+        let task = Box::from_raw(state as *mut NativeTask<Fut, R>);
+        let mut host_cx = HostCx {
+            api: &*api,
+            cx,
+            poll_guard: task.poll_guard,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task.out {
+            Some(Ok(val)) => val.into_result(&mut host_cx),
+            Some(Err(msg)) => Err(HostError::msg(msg)),
+            None => Err(HostError::msg("async native task finished without output")),
+        }));
+        match result {
+            Ok(Ok(v)) => {
+                *ret = v;
+                NSHS_OK
+            }
+            Ok(Err(e)) => {
+                write_error(error, e);
+                crate::abi::NSHS_ERROR
+            }
+            Err(panic) => {
+                write_error(error, HostError::msg(panic_message(panic)));
+                crate::abi::NSHS_ERROR
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn drop_task<Fut, R>(state: *mut c_void) {
+    if !state.is_null() {
+        // SAFETY: allocated with `Box::into_raw` in `start_async`.
+        unsafe { drop(Box::from_raw(state as *mut NativeTask<Fut, R>)) };
     }
 }

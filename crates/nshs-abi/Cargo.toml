@@ -1,9 +1,0 @@
-[package]
-name = "nshs-abi"
-description = "The stable C ABI between nshs and dynamically linked native modules"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-
-[dependencies]

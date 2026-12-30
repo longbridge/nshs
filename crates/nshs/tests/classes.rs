@@ -188,11 +188,11 @@ fn class_declarations_round_trip_through_the_checker() {
         .unwrap();
     let mut sources = nshs::SourceMap::new();
     let decl = sources.add("bank.d.ts", vm.host_declarations());
-    let (hosts, diags) = nshs_driver::host_declarations(&sources, decl);
+    let (hosts, diags) = nshs::driver::host_declarations(&sources, decl);
     assert!(diags.is_empty(), "{}", sources.render_all(&diags));
     let check = |sources: &mut nshs::SourceMap, src: &str| {
         let file = sources.add("use.ts", src.to_owned());
-        let diags = nshs_driver::check(sources, file, &hosts);
+        let diags = nshs::driver::check(sources, file, &hosts);
         sources.render_all(&diags)
     };
     let ok = check(

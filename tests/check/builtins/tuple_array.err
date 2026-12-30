@@ -29,3 +29,7 @@ error[NSHS2001]: expected `(number | string)[]`, found `[number, number]`
    |                                 ^
    |
    = help: a tuple used as an array is the same array: its elements must be values of `number | string` with the same representation; copy it into an array with `[...t]`
+
+warning[NSHS-P2003]: `any` value checked and converted to `number | string` at run time
+
+warning[NSHS-P2003]: `any` value checked and converted to `number | string` at run time

@@ -5,12 +5,12 @@ Remove an entry when it no longer holds.
 
 ## Where things are
 
-- nshs side: `main`, and `crates/nsh-jsx`, nsh's JSX compiler as an nshs
-  syntax transform.
+- nshs side: `main`, the one crate `nshs` (with its macros, `nshs-macros`).
 - nsh side: branch `tsl-integration` (worktree `.worktree/tsl-integration`):
   - `crates/nsh-nshs`: the runtime. TypeScript in `runtime/`, Rust in `src/`;
     `src/lib.rs` compiles the app with nshs and `NshJsx` and turns what the
-    runtime asks for into `nsh_core::Op`s.
+    runtime asks for into `nsh_core::Op`s. `src/jsx` is nsh's JSX compiler as
+    an nshs syntax transform.
   - `crates/nsh-intl`: ICU4X's `Intl`, shared by both VMs.
   - `crates/nsh-engine`: features `js-core` (QuickJS) and `nshs`; with both,
     `Script` is an enum and a bundle says which VM runs it.
@@ -20,20 +20,20 @@ Remove an entry when it no longer holds.
     nsh's own engine tests on nshs (without the variable, on QuickJS).
   - `cargo test -p nsh-engine --no-default-features --features nshs --test nshs`:
     an engine with nshs only.
-  - `nsh test --vm nshs` in `examples/gallery`: the gallery's tests.
+  - `nsh test --nshs` in `examples/gallery`: the gallery's tests.
 
 ## Status (2026-12-30)
 
 | Checked | Result |
 | --- | --- |
 | nsh's engine tests | 654 of 654 on either VM |
-| The gallery's tests (`nsh test --vm nshs`) | 674 of 684; the other 10, of the chat page, change a prototype at run time (NSHS1010) |
+| The gallery's tests (`nsh test --nshs`) | 674 of 684; the other 10, of the chat page, change a prototype at run time (NSHS1010) |
 | nsh's compatibility scripts | the 18 apps |
 | `examples/*` | all start; `extra`'s tests (Rust crates of its own) pass |
 | Counter's test on macOS, GPUI, the terminal, an iOS simulator, an Android emulator | pass |
 | Hot updates on macOS, iOS and Android | 0.4 s for counter, 6 s for the gallery |
 
-The commands take `--vm nshs`, for what they do on QuickJS:
+The commands take `--nshs`, for what they do on QuickJS:
 
 | Command | nshs |
 | --- | --- |
@@ -48,7 +48,7 @@ What differs is nshs's language: [ts-differences.md](ts-differences.md).
 Linux (Ubuntu, arm64, in a VM): the engine's 643 tests and the gallery's 597
 pass on nshs.
 
-The browser: the gallery's package is the same with and without `--vm nshs`,
+The browser: the gallery's package is the same with and without `--nshs`,
 byte for byte (what runs there is the browser's engine). Of its 597 tests
 486 pass in Chromium with `--target web`; the other 111 fail on QuickJS as
 well: steps nsh does not have in a browser (`audio()`, `dragAndHold`,
@@ -114,11 +114,11 @@ What made 163.6 s into 7 s:
 - **Itables are packed rows** (an offset by class and interface, then the
   methods), not classes × interfaces × the most methods, which took
   gigabytes.
-- **Passes on several threads** (`nshs_mir::par`): the MIR passes that change
+- **Passes on several threads** (`mir::par`): the MIR passes that change
   one function, inlining and register allocation. What they compile does
   not depend on the threads (`threads_do_not_change_the_program`).
 - **Types are looked at without copying them** (`Ty::kind_ref`), and the
-  compiler's maps hash with rustc-hash (`nshs_diagnostics::map`).
+  compiler's maps hash with rustc-hash (`diagnostics::map`).
 
 The earlier fixes, to algorithms:
 
@@ -348,12 +348,12 @@ What changed besides the compile time:
   monitor's numbers, the window's size or the input modality no longer run
   everything that reads `colorScheme()` or `token()` (12 ms a second on the
   gallery with `--fps`).
-- **Loops go on in native code** while they run (OSR, `nshs-mir/src/osr.rs`),
+- **Loops go on in native code** while they run (OSR, `nshs/src/mir/osr.rs`),
   so a long loop of a function called once is not interpreted to its end.
 
 - **What can be decided at compile time is** (nshs, `docs/design.md` 3.4,
   M4.2): a whole-program analysis of which values reach where
-  (`nshs-mir/src/flow.rs`) turns 50,169 operations of the gallery into field
+  (`nshs/src/mir/flow.rs`) turns 50,169 operations of the gallery into field
   accesses, direct calls, constants and copies. Calls of interface methods
   left: 3,587 (8,425 before it); fields read through open interfaces: 2,907
   (23,755). The others are inline table reads and caches, and a function that
@@ -387,7 +387,7 @@ above: its first gains (accesses laid out alike) are in the numbers already,
 and what the hot paths did dynamically was cached.
 
 - **Listing the properties of an object** skips the optional ones that its
-  literal left out, a block of words at a time (`nshs-interp/src/own.rs`): a
+  literal left out, a block of words at a time (`nshs/src/interp/own.rs`): a
   style has about 150.
 - **Animation operations** are read from the runtime's objects too.
 
@@ -400,10 +400,9 @@ mobile.
 
 ## Build and packaging
 
-- **Git dependency.** `crates/nsh-nshs/Cargo.toml` names nshs, nsh-jsx and
-  three `nshs-std-*` crates by one commit of `main`. For a newer
-  nshs: push it, then change the five `rev`s and run `cargo metadata` for
-  `Cargo.lock`. To try unpushed changes, build nsh with a patch file, which
+- **Git dependency.** `crates/nsh-nshs/Cargo.toml` names nshs by a commit of
+  `main`. For a newer nshs: push it, then change the `rev` and run
+  `cargo metadata` for `Cargo.lock`. To try unpushed changes, build nsh with a patch file, which
   is not committed (`cargo --config <file> …`, but `cargo clippy --config
   <file> …`: clippy drops one given before it). It changes `Cargo.lock`:
   restore it afterwards.
@@ -411,10 +410,6 @@ mobile.
   ```toml
   [patch."https://github.com/longbridge/nshs"]
   nshs = { path = "/path/to/nshs/crates/nshs" }
-  nsh-jsx = { path = "/path/to/nshs/crates/nsh-jsx" }
-  nshs-std-path = { path = "/path/to/nshs/crates/nshs-std-path" }
-  nshs-std-crypto = { path = "/path/to/nshs/crates/nshs-std-crypto" }
-  nshs-std-zlib = { path = "/path/to/nshs/crates/nshs-std-zlib" }
   ```
 
 - **From sources** (`nsh run`), the app is compiled on the engine's thread at
@@ -476,7 +471,7 @@ what differs. Left, in nsh's terms:
   interface: an allocation, not cached. A write that cannot be converted
   throws a `TypeError`, where JavaScript stores it.
 
-## JSX transform (`crates/nsh-jsx`)
+## JSX transform (`crates/nsh-nshs/src/jsx`)
 
 - **`import.meta.url`**: `ExprKind::ImportMeta` is in the AST and the transform
   rewrites it as the original compiler does; `NshJsx::app_root` is the
@@ -514,7 +509,7 @@ what differs. Left, in nsh's terms:
   checker (TSX's rules) before the transform.
 - **Untyped renderer.** `rt.ts` takes and returns `any` for children, props
   and spread sources, so compiled JSX is checked only where it calls user
-  code. Fix: precise generic signatures (the draft `rt.d.ts` in nsh-jsx).
+  code. Fix: precise generic signatures.
 
 ## Dynamic features
 
