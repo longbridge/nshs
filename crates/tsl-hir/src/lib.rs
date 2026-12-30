@@ -472,6 +472,8 @@ pub struct Global {
     pub ty: Ty,
     /// As [`Class::key`].
     pub key: u64,
+    /// Declared with `const`: it has one value, once it has one.
+    pub constant: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1003,6 +1005,10 @@ pub enum Intrinsic {
     /// setter `get` / `set` (functions or `undefined`) when `flags & 1`,
     /// else a data property of `value`; enumerable when `flags & 2`.
     AnyDefine,
+    /// `AnyAccessor(obj, key)` (`native:object`): the getter and the setter of
+    /// own property `key`, as an array (`null`: one that is no value of its
+    /// own, an object literal's), or `undefined` when it has neither.
+    AnyAccessor,
     /// `AnyDelete(obj, key)` (`native:object`): removes property `key`
     /// from the object; a `TypeError` for a declared field that cannot be
     /// `undefined`.
@@ -1129,6 +1135,7 @@ impl Intrinsic {
                 | JsonStringify
                 | AnyKeys
                 | AnySymbols
+                | AnyAccessor
                 | ClassNames
                 | Inspect
                 | RegexExec
@@ -1136,6 +1143,7 @@ impl Intrinsic {
                 | RegexNames
                 | RegexReplace
                 | ArrayExtra
+                | ArraySetExtra
                 | WeakRefNew
                 | WeakRefDeref
                 | EphemeronNew
@@ -1145,7 +1153,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 88] = {
+    pub const ALL: [Intrinsic; 89] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1193,6 +1201,7 @@ impl Intrinsic {
             AnyHas,
             AnyHasOwn,
             AnyDefine,
+            AnyAccessor,
             AnyDelete,
             ClassNames,
             DateNow,

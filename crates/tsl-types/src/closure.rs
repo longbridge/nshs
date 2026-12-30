@@ -898,12 +898,13 @@ impl Checker<'_> {
         Some(index)
     }
 
-    /// Captured variable `i`: the function it is a local of, and that local.
-    fn captured_local<'c>(&'c self, ctx: &FnCtx, i: u32) -> Option<(&'c FnCtx, LocalId)> {
+    /// Captured variable `i`: the function (of `outer`) it is a local of,
+    /// and that local.
+    pub(crate) fn captured_local(&self, ctx: &FnCtx, i: u32) -> Option<(usize, LocalId)> {
         let mut source = ctx.captures[i as usize].source;
-        for outer in self.outer.iter().rev() {
+        for (level, outer) in self.outer.iter().enumerate().rev() {
             match source {
-                CaptureSource::Local(id) => return Some((outer, id)),
+                CaptureSource::Local(id) => return Some((level, id)),
                 CaptureSource::Capture(i) => source = outer.captures[i as usize].source,
             }
         }
@@ -916,8 +917,8 @@ impl Checker<'_> {
         ctx: &FnCtx,
         i: u32,
     ) -> Option<Vec<crate::overload::Overload>> {
-        let (outer, id) = self.captured_local(ctx, i)?;
-        outer.local_overloads.get(&id).cloned()
+        let (level, id) = self.captured_local(ctx, i)?;
+        self.outer[level].local_overloads.get(&id).cloned()
     }
 
     /// The type predicate of captured variable `i`, a function.
@@ -926,8 +927,8 @@ impl Checker<'_> {
         ctx: &FnCtx,
         i: u32,
     ) -> Option<crate::ResolvedPredicate> {
-        let (outer, id) = self.captured_local(ctx, i)?;
-        outer.local_predicates.get(&id).cloned()
+        let (level, id) = self.captured_local(ctx, i)?;
+        self.outer[level].local_predicates.get(&id).cloned()
     }
 
     fn capture_from(

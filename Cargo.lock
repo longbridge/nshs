@@ -3299,6 +3299,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "region",
+ "serde",
  "tsl-diagnostics",
  "tsl-gc",
  "tsl-mem",

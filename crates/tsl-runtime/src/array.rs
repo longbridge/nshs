@@ -860,6 +860,7 @@ mod tests {
         let mut heap = Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            start_heap: 0,
             burst_heap: 0,
             incremental: true,
             memory_limit: 0,

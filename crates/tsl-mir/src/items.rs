@@ -160,6 +160,27 @@ impl<T> Default for Items<T> {
     }
 }
 
+impl<T> Items<T> {
+    /// `n` items, each made by `make`: in the room, where there is one.
+    pub fn fill(n: usize, mut make: impl FnMut(usize) -> T) -> Self {
+        let Some(at) = place::<T>(n) else {
+            return (0..n).map(make).collect();
+        };
+        let mut items = Self {
+            at,
+            len: 0,
+            owned: false,
+            _items: PhantomData,
+        };
+        for i in 0..n {
+            // SAFETY: there is room for `n`.
+            unsafe { at.add(i).write(make(i)) };
+            items.len += 1;
+        }
+        items
+    }
+}
+
 impl<T: Clone> Clone for Items<T> {
     fn clone(&self) -> Self {
         self.to_vec().into()

@@ -7,6 +7,7 @@ mod array;
 pub mod bytes;
 mod clock;
 mod intl;
+mod keyed;
 pub mod native;
 pub mod num;
 
@@ -379,6 +380,7 @@ pub struct Heap {
     /// field index. Generated code reads them ([`Heap::ics_ptr`]), so the
     /// vector is sized once and never grows.
     pub ics: Vec<[u32; 2]>,
+    keyed: keyed::KeyedReads,
     /// Two-byte sequential, cons and sliced strings (see [`string`]).
     str_two_ty: tsl_gc::TypeId,
     str_cons_ty: tsl_gc::TypeId,
@@ -566,6 +568,7 @@ impl Heap {
             shapes: Shapes::default(),
             own_lists: OwnLists::default(),
             ics: Vec::new(),
+            keyed: Default::default(),
             str_two_ty,
             str_cons_ty,
             str_slice_ty,
@@ -747,6 +750,7 @@ impl Heap {
         let old: std::collections::HashMap<u32, u32> = (self.closure_types.clone())
             .filter_map(|t| Some((t, seed(self, t)?)))
             .collect();
+        self.keyed.clear();
         self.gc.forget_types(first);
         let types = register(self);
         let mut objects = Vec::new();
@@ -890,6 +894,20 @@ impl Heap {
         self.prune_ext();
     }
 
+    /// What [`Heap::keep_keyed`] was told of string `key` and objects of type
+    /// `ty`, unless it has been forgotten.
+    #[inline]
+    pub fn keyed(&self, ty: u32, key: Raw) -> Option<u32> {
+        self.keyed.get(self.gc.collections() as u32, ty, key)
+    }
+
+    /// Keeps what a read of the property named by string `key` found in the
+    /// type of the object, `ty`.
+    pub fn keep_keyed(&mut self, ty: u32, key: Raw, found: u32) {
+        let since = self.gc.collections() as u32;
+        self.keyed.keep(since, ty, key, found);
+    }
+
     /// Gives the memory that no object uses back to the system (see
     /// [`tsl_gc::Heap::trim`]).
     pub fn trim(&mut self) {
@@ -897,10 +915,25 @@ impl Heap {
     }
 
     /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
-    pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
+    pub fn step(&mut self, roots: impl FnMut(&mut Marker<'_>)) {
+        self.some(false, roots);
+    }
+
+    /// See [`tsl_gc::Heap::collect_soon`].
+    pub fn collect_soon(&mut self) {
+        self.gc.collect_soon();
+    }
+
+    /// Does some collection work of a program that is idle (see
+    /// [`tsl_gc::Heap::idle_step`]).
+    pub fn idle_step(&mut self, roots: impl FnMut(&mut Marker<'_>)) -> bool {
+        self.some(true, roots)
+    }
+
+    fn some(&mut self, idle: bool, mut roots: impl FnMut(&mut Marker<'_>)) -> bool {
         let (single, ext) = (&self.single_chars, &self.ext);
         let (declared, bound) = (&self.declared, &self.bound);
-        self.gc.step(|m| {
+        let roots = |m: &mut Marker<'_>| {
             // SAFETY: as in `collect`.
             single.iter().for_each(|&s| unsafe { m.mark(s) });
             ext.values().for_each(|&e| unsafe { m.mark(e) });
@@ -908,7 +941,12 @@ impl Heap {
             declared.values().for_each(|&f| unsafe { m.mark(f) });
             bound.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
-        })
+        };
+        if idle {
+            return self.gc.idle_step(roots);
+        }
+        self.gc.step(roots);
+        true
     }
 
     /// Drops the dynamic areas of collected objects.
@@ -1253,6 +1291,7 @@ mod tests {
         let mut heap = Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            start_heap: 0,
             burst_heap: 0,
             incremental: true,
             memory_limit: 0,
@@ -1277,6 +1316,7 @@ mod tests {
         Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            start_heap: 0,
             burst_heap: 0,
             incremental: true,
             memory_limit: 0,

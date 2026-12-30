@@ -1,14 +1,21 @@
 //! The optimization passes, in order.
 
+use tsl_diagnostics::map::HashSet;
 use tsl_mir::{FuncId, Program};
 
 use crate::timings::Timings;
 
 /// Optimizes `mir`. Functions may move: `roots`, those the host calls, are
-/// updated.
-pub(crate) fn optimize(mir: &mut Program, roots: &mut [FuncId], t: &mut Timings) {
+/// updated. `made`: the constants to make even if nothing reads them, by
+/// their keys.
+pub(crate) fn optimize(
+    mir: &mut Program,
+    roots: &mut [FuncId],
+    made: &HashSet<u64>,
+    t: &mut Timings,
+) {
     let drop_unreachable = |mir: &mut Program, roots: &mut [FuncId]| {
-        let dropped = tsl_mir::drop_unreachable_functions(mir, roots);
+        let dropped = tsl_mir::drop_unreachable_functions(mir, roots, made);
         if tsl_diagnostics::timing::enabled() {
             let left = mir.funcs.len();
             eprintln!("timing {dropped} unreachable functions dropped, {left} left");
@@ -26,6 +33,8 @@ pub(crate) fn optimize(mir: &mut Program, roots: &mut [FuncId], t: &mut Timings)
     t.lap("devirtualize_interfaces");
     tsl_mir::eliminate_bounds_checks_dataflow(mir);
     t.lap("eliminate_bounds_checks_dataflow");
+    tsl_mir::fold_constant_globals(mir);
+    t.lap("fold_constant_globals");
     tsl_mir::simplify_branches(mir);
     t.lap("simplify_branches");
     tsl_mir::inline_small_functions(mir);
@@ -39,6 +48,7 @@ pub(crate) fn optimize(mir: &mut Program, roots: &mut [FuncId], t: &mut Timings)
     tsl_mir::localize_dynamic_values(mir);
     t.lap("localize_dynamic_values");
     tsl_mir::fold_constants(mir);
+    tsl_mir::simplify_branches(mir);
     t.lap("fold_constants");
     tsl_mir::hoist_loop_invariants(mir);
     t.lap("hoist_loop_invariants");
@@ -61,12 +71,21 @@ pub(crate) fn optimize(mir: &mut Program, roots: &mut [FuncId], t: &mut Timings)
     t.lap("integer passes");
     tsl_mir::eliminate_bounds_checks(mir);
     t.lap("eliminate_bounds_checks");
+    tsl_mir::reuse_reads(mir);
+    t.lap("reuse_reads");
     tsl_mir::propagate_copies(mir);
     t.lap("propagate_copies 2");
     tsl_mir::insert_null_checks(mir);
     t.lap("insert_null_checks 2");
     tsl_mir::merge_blocks(mir);
     t.lap("merge_blocks");
+    // (Last: for the interpreter, and out of the form the others look for.)
+    tsl_mir::gather_first_values(mir);
+    t.lap("gather_first_values");
+    tsl_mir::copy_objects(mir);
+    t.lap("copy_objects");
+    tsl_mir::arrange_blocks(mir);
+    t.lap("arrange_blocks");
     // (Those inlined everywhere.)
     drop_unreachable(mir, roots);
     t.lap("drop_unreachable_functions 2");

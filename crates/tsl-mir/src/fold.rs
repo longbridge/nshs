@@ -10,11 +10,15 @@
 //!
 //! Also (design doc 1.3, internal integers): `ToInt32(f64(x))` of an `i32`
 //! `x` is `x`, `x | 0` on `i32` is `x`, and `x / 2^k` is `x * 2^-k` (the
-//! same result: both are exact scalings).
+//! same result: both are exact scalings). A comparison of two `i32`s as
+//! `i64`s is one of `i32`s, and one of a value that is no float with itself is
+//! known.
 
 use tsl_diagnostics::map::HashMap;
 
-use crate::{cfg, par, BinOp, Const, ConvOp, Function, Inst, MTy, MathOp, Program, UnOp, Var};
+use crate::{
+    cfg, par, BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, MathOp, Program, UnOp, Var,
+};
 
 /// Replaces conversions and copies of known constants by constants.
 pub fn fold_constants(prog: &mut Program) {
@@ -22,7 +26,7 @@ pub fn fold_constants(prog: &mut Program) {
 }
 
 /// [`fold_constants`] for one function.
-fn fold_function(f: &mut Function) {
+pub(crate) fn fold_function(f: &mut Function) {
     // Variables assigned once, to a constant: (value, block, index).
     let defs = cfg::def_counts(f);
     let mut single: HashMap<Var, (Const, usize)> = HashMap::default();
@@ -47,7 +51,6 @@ fn fold_function(f: &mut Function) {
         let preds = cfg::preds(f, false);
         cfg::dominators(f.blocks.len(), &preds)
     };
-    let mut next_var = f.vars.len() as u32;
     for (bi, block) in f.blocks.iter_mut().enumerate() {
         let mut known: HashMap<Var, Const> = single
             .iter()
@@ -56,6 +59,8 @@ fn fold_function(f: &mut Function) {
             .collect();
         // `dst = f64(src)` of an `i32` `src` still holding that value.
         let mut from_i32: HashMap<Var, Var> = HashMap::default();
+        // As it, of `i64(src)`.
+        let mut widened: HashMap<Var, Var> = HashMap::default();
         let mut i = 0;
         while i < block.insts.len() {
             if let Inst::Binary {
@@ -68,8 +73,8 @@ fn fold_function(f: &mut Function) {
             {
                 if let Some(&Const::F64(c)) = known.get(&rhs) {
                     if let Some(r) = exact_reciprocal(c) {
-                        let k = Var(next_var);
-                        next_var += 1;
+                        let k = Var(f.vars.len() as u32);
+                        f.vars.push(MTy::F64);
                         block.insts[i] = Inst::Binary {
                             dst,
                             op: BinOp::Mul,
@@ -83,6 +88,40 @@ fn fold_function(f: &mut Function) {
                         };
                         block.insert(i, reciprocal, block.loc_at(i));
                     }
+                }
+            }
+            if let Inst::Compare {
+                dst,
+                op,
+                ty: MTy::I64,
+                lhs,
+                rhs,
+            } = block.insts[i]
+            {
+                let narrow = |v: Var| match known.get(&v) {
+                    Some(&Const::I64(c)) => i32::try_from(c).ok().map(Err),
+                    _ => widened.get(&v).map(|x| Ok(*x)),
+                };
+                if let (Some(a), Some(b)) = (narrow(lhs), narrow(rhs)) {
+                    let mut var = |x: Result<Var, i32>| {
+                        x.unwrap_or_else(|c| {
+                            let k = Var(f.vars.len() as u32);
+                            f.vars.push(MTy::I32);
+                            let value = Const::I32(c);
+                            block.insert(i, Inst::Const { dst: k, value }, block.loc_at(i));
+                            known.insert(k, value);
+                            i += 1;
+                            k
+                        })
+                    };
+                    let (lhs, rhs) = (var(a), var(b));
+                    block.insts[i] = Inst::Compare {
+                        dst,
+                        op,
+                        ty: MTy::I32,
+                        lhs,
+                        rhs,
+                    };
                 }
             }
             let inst = &mut block.insts[i];
@@ -127,6 +166,31 @@ fn fold_function(f: &mut Function) {
                     Some(Const::F64(x)) => Some((*dst, Const::F64(-x))),
                     _ => None,
                 },
+                Inst::Binary {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                } => match (known.get(lhs), known.get(rhs)) {
+                    (Some(a), Some(b)) => binary(*op, *ty, *a, *b).map(|c| (*dst, c)),
+                    _ => None,
+                },
+                Inst::Compare {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                } => match (known.get(lhs), known.get(rhs)) {
+                    // (Not of a float, which may be `NaN`.)
+                    _ if lhs == rhs && matches!(ty, MTy::I32 | MTy::I64 | MTy::Str | MTy::Ref) => {
+                        let same = matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge);
+                        Some((*dst, Const::Bool(same)))
+                    }
+                    (Some(a), Some(b)) => compare(*op, *a, *b).map(|c| (*dst, Const::Bool(c))),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some((dst, value)) = folded {
@@ -143,6 +207,8 @@ fn fold_function(f: &mut Function) {
             if let Some(d) = inst.def() {
                 from_i32.remove(&d);
                 from_i32.retain(|_, x| *x != d);
+                widened.remove(&d);
+                widened.retain(|_, x| *x != d);
             }
             match &*inst {
                 Inst::Const { dst, value } if !matches!(value, Const::Str(_)) => {
@@ -156,18 +222,19 @@ fn fold_function(f: &mut Function) {
             }
             if let Inst::Convert {
                 dst,
-                op: ConvOp::I32ToF64,
+                op: op @ (ConvOp::I32ToF64 | ConvOp::I32ToI64),
                 src,
             } = *inst
             {
+                let of = match op {
+                    ConvOp::I32ToF64 => &mut from_i32,
+                    _ => &mut widened,
+                };
                 if dst != src {
-                    from_i32.insert(dst, src);
+                    of.insert(dst, src);
                 }
             }
         }
-    }
-    while f.vars.len() < next_var as usize {
-        f.vars.push(MTy::F64);
     }
 }
 
@@ -183,6 +250,52 @@ fn exact_reciprocal(c: f64) -> Option<f64> {
     }
     let r = 1.0 / c;
     r.is_normal().then_some(r)
+}
+
+/// `op` of two constants, when it is as simple as it is at run time.
+fn binary(op: BinOp, ty: MTy, a: Const, b: Const) -> Option<Const> {
+    use Const::*;
+    Some(match (ty, a, b) {
+        (MTy::I32, I32(a), I32(b)) => I32(match op {
+            BinOp::Add => a.wrapping_add(b),
+            BinOp::Sub => a.wrapping_sub(b),
+            BinOp::Mul => a.wrapping_mul(b),
+            BinOp::And => a & b,
+            BinOp::Or => a | b,
+            BinOp::Xor => a ^ b,
+            BinOp::Shl => a.wrapping_shl(b as u32),
+            BinOp::Shr => a.wrapping_shr(b as u32),
+            _ => return None,
+        }),
+        (MTy::F64, F64(a), F64(b)) => F64(match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => a / b,
+            _ => return None,
+        }),
+        _ => return None,
+    })
+}
+
+/// `a op b`.
+fn compare(op: CmpOp, a: Const, b: Const) -> Option<bool> {
+    use Const::*;
+    let order = match (a, b) {
+        (I32(a), I32(b)) => Some(a.cmp(&b)),
+        (I64(a), I64(b)) => Some(a.cmp(&b)),
+        (F64(a), F64(b)) => a.partial_cmp(&b),
+        (Bool(a), Bool(b)) => Some(a.cmp(&b)),
+        _ => return None,
+    };
+    Some(match op {
+        CmpOp::Eq => order.is_some_and(|o| o.is_eq()),
+        CmpOp::Ne => order.is_none_or(|o| o.is_ne()),
+        CmpOp::Lt => order.is_some_and(|o| o.is_lt()),
+        CmpOp::Le => order.is_some_and(|o| o.is_le()),
+        CmpOp::Gt => order.is_some_and(|o| o.is_gt()),
+        CmpOp::Ge => order.is_some_and(|o| o.is_ge()),
+    })
 }
 
 /// `op` applied to `c`, when it is a numeric conversion whose result is

@@ -1,6 +1,9 @@
 //! Errors as objects of the program.
 
+use std::cell::RefCell;
+
 use tsl_bytecode::Program;
+use tsl_diagnostics::map::HashMap;
 use tsl_runtime::{
     array_len, num, read_ref_field, str_len, str_ref, string::push_all_units, write_ref_field,
     ErrorKind, Heap, Raw, RuntimeError, StrBuilder,
@@ -22,8 +25,7 @@ pub(crate) fn make_error(
         _ => info.error,
     };
     // Subclasses of `Error` keep its fields at the same offsets.
-    let size = prog.classes[class as usize].size;
-    let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), size);
+    let obj = crate::machine::alloc_new(heap, prog, first_class, class);
     let name = heap.alloc_str(&err.name);
     let message = heap.alloc_str(&err.message);
     let empty = heap.alloc_str("");
@@ -46,28 +48,52 @@ pub(crate) fn has_stack(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> bool {
     }
 }
 
-/// Sets `stack` of an error object to "Name: message" and the call stack,
-/// unless it is already set.
-pub(crate) fn fill_stack(
-    heap: &mut Heap,
-    info: &tsl_bytecode::ErrorInfo,
-    exc: Raw,
-    names: &[String],
-) {
+/// A call stack, innermost first: functions and where they are in them (a
+/// place in code inlined there stands for several frames).
+pub(crate) type Trace = Vec<(u32, tsl_bytecode::SourceLoc)>;
+
+/// How many places [`TraceTexts`] remembers.
+const TRACES: usize = 1024;
+
+/// The lines that `stack` has for the places errors were made at: mostly
+/// they are made at the same few, again and again.
+#[derive(Default)]
+pub(crate) struct TraceTexts(RefCell<HashMap<(u32, u32), Box<str>>>);
+
+impl TraceTexts {
+    /// The lines for the calls of `trace`.
+    pub fn text(&self, prog: &tsl_bytecode::Program, trace: &Trace) -> String {
+        let mut known = self.0.borrow_mut();
+        if known.len() > TRACES {
+            known.clear();
+        }
+        let mut out = String::with_capacity(trace.len() * 64);
+        for &(func, loc) in trace {
+            let lines = known.entry((func, loc.bits())).or_insert_with(|| {
+                let mut lines = String::new();
+                prog.write_trace(func, loc, &mut lines);
+                lines.into()
+            });
+            out.push_str(lines);
+        }
+        out
+    }
+}
+
+/// Sets `stack` of an error object to "Name: message" and the call stack
+/// (`frames`: [`TraceTexts::text`]), unless it is already set.
+pub(crate) fn fill_stack(heap: &mut Heap, info: &tsl_bytecode::ErrorInfo, exc: Raw, frames: &str) {
     // SAFETY: thrown values are live error objects.
     unsafe {
         let stack = read_ref_field(exc, info.stack_offset as u16);
         if stack != 0 && str_len(stack) != 0 {
             return;
         }
-        let mut text = StrBuilder::new();
+        let mut text = StrBuilder::with_capacity(frames.len() + 64);
         push_all_units(read_ref_field(exc, info.name_offset as u16), &mut text);
         text.push_str(": ");
         push_all_units(read_ref_field(exc, info.message_offset as u16), &mut text);
-        for n in names {
-            text.push_str("\n    at ");
-            text.push_str(n);
-        }
+        text.push_str(frames);
         let s = heap.alloc_built(&text);
         heap.write_barrier(exc, s);
         write_ref_field(exc, info.stack_offset as u16, s);

@@ -1002,6 +1002,8 @@ struct Checker<'a> {
     /// Module variables declared with `var` (readable before their
     /// declaration runs, as `undefined`, when their type is written).
     var_globals: HashSet<GlobalId>,
+    /// Those declared with `const`.
+    constants: HashSet<GlobalId>,
     module_scope: Tracked<HashMap<String, Binding>>,
     /// Top-level names bound in `module_scope` by prelude declarations
     /// (user declarations may shadow them; see `declare_module_name`).
@@ -1406,6 +1408,7 @@ impl<'a> Checker<'a> {
             let_globals: HashMap::default(),
             renamed_generics: HashSet::default(),
             var_globals: HashSet::default(),
+            constants: HashSet::default(),
             module_scope: Tracked::default(),
             root_names: HashSet::default(),
             prelude_names: HashSet::default(),
@@ -1874,6 +1877,7 @@ impl<'a> Checker<'a> {
                     name: g.name.clone(),
                     ty: g.ty.unwrap_or(Ty::Error),
                     key: keys.globals.get(i).copied().unwrap_or(0),
+                    constant: self.constants.contains(&GlobalId(i as u32)),
                 })
                 .collect(),
             init,

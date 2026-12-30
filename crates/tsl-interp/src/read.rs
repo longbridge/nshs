@@ -5,8 +5,8 @@
 use std::borrow::Cow;
 
 use tsl_bytecode::Program;
-use tsl_diagnostics::names::{is_hidden_field, is_symbol};
-use tsl_mir::{ClassKind, ElemKind};
+use tsl_diagnostics::names::{is_hidden_field, is_symbol, MemberName};
+use tsl_mir::{items::Name, ClassKind, ElemKind};
 use tsl_runtime::{
     array_get, array_index, array_len, array_prim, sort_index_names, str_ref, Heap, Raw, ValueKind,
     PRIM_REF,
@@ -461,6 +461,25 @@ impl<'a> ValueRef<'a> {
                 return Some(self.at(*elem, read(raw, *off, *elem)));
             }
             crate::dynamic::ext_data(self.heap, raw, name).map(|v| self.at(ElemKind::Ref, v))
+        }
+    }
+
+    /// Whether an object has own enumerable accessor properties, which
+    /// [`ValueRef::each_field`] leaves out.
+    pub fn has_accessors(&self) -> bool {
+        let raw = self.object();
+        // SAFETY: a live value (see `new`).
+        unsafe {
+            if !matches!(self.heap.kind_of(raw), ValueKind::Object(_)) || self.heap.is_dict(raw) {
+                return false;
+            }
+            if self.heap.is_dyn(raw) {
+                return self.heap.dyn_has_accessors(raw);
+            }
+            (self.class()).is_some_and(|c| {
+                let accessor = |name: &Name| name.method_of().is_some_and(|m| m.is_accessor());
+                c.fields.iter().any(|f| accessor(&f.0))
+            }) || (self.heap.ext_area(raw)).is_some_and(|area| self.heap.dyn_has_accessors(area))
         }
     }
 

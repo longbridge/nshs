@@ -503,6 +503,7 @@ mod tests {
             itables: vec![],
             array_types: Vec::new(),
             globals: vec![],
+            constants: Vec::new(),
             global_keys: vec![],
             strings: vec![],
             init: FuncId(0),

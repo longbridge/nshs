@@ -226,11 +226,7 @@ pub(super) unsafe extern "C" fn array_pop_h(ctx: *mut VmCtx, arr: u64) -> u64 {
 pub(super) unsafe extern "C" fn new_object(ctx: *mut VmCtx, class: u32) -> u64 {
     unsafe {
         let e = env(ctx);
-        let c = &e.vm.prog.classes[class as usize];
-        let obj = e
-            .heap
-            .alloc_object(tsl_runtime::GcTypeId(e.vm.first_class + class), c.size);
-        crate::machine::init_fields(obj, &c.init);
+        let obj = crate::machine::alloc_new(e.heap, &e.vm.prog, e.vm.first_class, class);
         safepoint(ctx, obj)
     }
 }

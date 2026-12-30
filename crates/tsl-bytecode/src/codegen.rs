@@ -6,7 +6,7 @@ use tsl_mir::{
     self as mir,
     items::Items,
     table::{Lists, Table, Texts, Words},
-    BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
+    BinOp, BlockId, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
 };
 
 use crate::{
@@ -52,8 +52,8 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         .map(|c| Class {
             name: c.name.clone().into(),
             kind: c.kind,
+            type_of: c.type_of(),
             parent: c.parent,
-            size: c.size,
             fields: c
                 .field_names
                 .iter()
@@ -64,7 +64,6 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             methods: (c.methods.iter())
                 .map(|(n, slot)| (n.as_str().into(), *slot))
                 .collect(),
-            init: c.initial_words().into(),
             own: Default::default(),
             key: c.key,
         })
@@ -95,6 +94,8 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         array_types: Texts::new(prog.array_types.iter().map(|t| &t.name)),
         array_checks: Table::new(&array_checks),
         classes: Table::new(&classes),
+        new_objects: Lists::new(prog.classes.iter().map(crate::NewObject::list)),
+        instances: Lists::new(mir::instances(&prog.classes)),
         layouts: Lists::new(layouts.list),
         type_layouts: Words::new(type_layouts),
         closures: Lists::new(closures.iter().map(|(entry, _)| entry)),
@@ -205,7 +206,7 @@ fn gen_function(
         )));
     }
     let reg = |v: mir::Var| -> Reg { alloc.map[v.0 as usize] };
-    let const_bools = single_const_bools(f);
+    let known = single_consts(f);
     let mut line_table: Vec<(u32, mir::SourceLoc)> = Vec::new();
     let mut null_sites: Vec<(u32, u8, u32)> = Vec::new();
     let mut record_loc = |pc: u32, loc: mir::SourceLoc| {
@@ -226,7 +227,7 @@ fn gen_function(
     let mut em = Emitter {
         f,
         map: &alloc.map,
-        const_bools: &const_bools,
+        known: &known,
         consts,
         code: Vec::new(),
         ext: Vec::new(),
@@ -235,11 +236,8 @@ fn gen_function(
 
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = em.code.len() as u32;
-        // Fuse a trailing `Compare` (and optionally a preceding `Const::I32`)
-        // into `Terminator::Branch` when the boolean destination is not live
-        // out.
-        let (fused_cmp, fused_cmp_imm, end_inst) =
-            fuse_branch_compare(block, &alloc.live.live_out[bi], allow_rel_jumps);
+        let (test, end_inst) =
+            fuse_branch_test(f, &known, block, &alloc.live.live_out[bi], allow_rel_jumps);
         let mut ii = 0usize;
         while ii < end_inst {
             // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` ->
@@ -294,7 +292,7 @@ fn gen_function(
             &alloc.map,
             &block.term,
             next,
-            (fused_cmp, fused_cmp_imm),
+            test,
             &mut fixups,
         );
         if em.code.len() as u32 > term_pc {
@@ -329,81 +327,104 @@ fn gen_function(
     Ok((func, info))
 }
 
-/// The fusion of the trailing compare of `block` into its branch:
-/// `(fused_cmp, fused_cmp_imm, end_inst)`, the compare `(op, ty, lhs, rhs)` or
-/// the compare with an immediate `(op, lhs, imm)` to fuse (at most one), and
-/// the number of instructions to emit before the terminator.
-#[allow(clippy::type_complexity)]
-fn fuse_branch_compare(
+/// What a branch takes in of the instructions before it.
+enum Test {
+    /// Nothing: it looks at its condition.
+    None,
+    Compare(CmpOp, MTy, mir::Var, mir::Var),
+    CompareImm(CmpOp, mir::Var, i16),
+    /// A `test` of [`Op::NullTest`].
+    Null(u8, mir::Var),
+}
+
+/// The code of a test for `undefined`, `null` or both in [`Op::NullTest`].
+fn null_test(test: &mir::TypeTest) -> Option<u8> {
+    match test {
+        mir::TypeTest::Undefined => Some(0),
+        mir::TypeTest::Null => Some(1),
+        mir::TypeTest::Nullish => Some(2),
+        _ => None,
+    }
+}
+
+/// `op` for its operands the other way round.
+fn turned(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        same => same,
+    }
+}
+
+/// The test at the end of `block` that its branch can take in (the result
+/// being read nowhere else), and the number of instructions before it.
+fn fuse_branch_test(
+    f: &mir::Function,
+    known: &HashMap<mir::Var, Const>,
     block: &mir::Block,
     live_out: &mir::live::VarSet,
     allow_rel_jumps: bool,
-) -> (
-    Option<(CmpOp, MTy, mir::Var, mir::Var)>,
-    Option<(CmpOp, mir::Var, i16)>,
-    usize,
-) {
-    let mut fused_cmp = if allow_rel_jumps {
-        match (block.insts.last(), &block.term) {
-            (
-                Some(Inst::Compare {
-                    dst,
-                    op,
-                    ty: ty @ (MTy::I32 | MTy::F64),
-                    lhs,
-                    rhs,
-                }),
-                Terminator::Branch { cond, .. },
-            ) if cond == dst && !live_out.contains(*dst) => {
-                let is_i32 = *ty == MTy::I32;
-                let supported =
-                    is_i32 || matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
-                supported.then_some((*op, *ty, *lhs, *rhs))
+) -> (Test, usize) {
+    let n = block.insts.len();
+    let Terminator::Branch { cond, .. } = &block.term else {
+        return (Test::None, n);
+    };
+    let last = (block.insts.last()).filter(|i| i.def() == Some(*cond) && !live_out.contains(*cond));
+    match last {
+        Some(Inst::TypeTest { src, test, .. }) if f.vars[src.0 as usize].prim().is_none() => {
+            match null_test(test) {
+                Some(test) => (Test::Null(test, *src), n - 1),
+                None => (Test::None, n),
             }
-            _ => None,
         }
-    } else {
-        None
-    };
-    let mut end_inst = if fused_cmp.is_some() {
-        block.insts.len() - 1
-    } else {
-        block.insts.len()
-    };
-    // Try folding a trailing `Const::I32` immediately before the fused
-    // `I32` comparison into `Jmp{Lt,Le,Ge,Gt}I32Imm`.
-    let mut fused_cmp_imm: Option<(CmpOp, mir::Var, i16)> = None;
-    if let Some((op, MTy::I32, lhs, rhs)) = fused_cmp {
-        if matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge) && end_inst >= 1 {
-            if let Inst::Const {
-                dst: c,
-                value: Const::I32(v),
-            } = block.insts[end_inst - 1]
+        Some(&Inst::Compare {
+            op,
+            ty: ty @ (MTy::I32 | MTy::F64),
+            lhs,
+            rhs,
+            ..
+        }) if allow_rel_jumps => {
+            use CmpOp::*;
+            let ordered = matches!(op, Lt | Le | Gt | Ge);
+            if ty == MTy::F64 && !ordered {
+                return (Test::None, n);
+            }
+            // With an `i32` constant just before it.
+            if let (
+                MTy::I32,
+                true,
+                Some(&Inst::Const {
+                    dst: c,
+                    value: Const::I32(v),
+                }),
+            ) = (ty, ordered, n.checked_sub(2).map(|i| &block.insts[i]))
             {
-                if let Ok(imm) = i16::try_from(v) {
-                    if !live_out.contains(c) && lhs != rhs {
-                        if rhs == c {
-                            fused_cmp_imm = Some((op, lhs, imm));
-                            fused_cmp = None;
-                            end_inst -= 1;
-                        } else if lhs == c {
-                            let swapped = match op {
-                                CmpOp::Lt => CmpOp::Gt,
-                                CmpOp::Le => CmpOp::Ge,
-                                CmpOp::Gt => CmpOp::Lt,
-                                CmpOp::Ge => CmpOp::Le,
-                                _ => unreachable!(),
-                            };
-                            fused_cmp_imm = Some((swapped, rhs, imm));
-                            fused_cmp = None;
-                            end_inst -= 1;
-                        }
+                if let (Ok(imm), false, true) = (i16::try_from(v), live_out.contains(c), lhs != rhs)
+                {
+                    if rhs == c {
+                        return (Test::CompareImm(op, lhs, imm), n - 2);
+                    }
+                    if lhs == c {
+                        return (Test::CompareImm(turned(op), rhs, imm), n - 2);
                     }
                 }
             }
+            // With one set elsewhere, out of a loop.
+            let imm = |v: mir::Var| match known.get(&v) {
+                Some(Const::I32(c)) if ty == MTy::I32 && ordered => i16::try_from(*c).ok(),
+                _ => None,
+            };
+            let test = match (imm(lhs), imm(rhs)) {
+                (_, Some(imm)) => Test::CompareImm(op, lhs, imm),
+                (Some(imm), _) => Test::CompareImm(turned(op), rhs, imm),
+                _ => Test::Compare(op, ty, lhs, rhs),
+            };
+            (test, n - 1)
         }
+        _ => (Test::None, n),
     }
-    (fused_cmp, fused_cmp_imm, end_inst)
 }
 
 /// The peephole `c = Const::I32(v); d = Add|Sub(I32, a, c)` at `ii` in `block`
@@ -444,68 +465,52 @@ fn add_imm_peephole(
 }
 
 /// Emits the terminator `term` of the block before block `next`, with the
-/// fused compare (see [`fuse_branch_compare`]); records the jumps to patch in
+/// test it takes in ([`fuse_branch_test`]); records the jumps to patch in
 /// `fixups`.
-#[allow(clippy::type_complexity)]
 fn gen_term(
     code: &mut Vec<Op>,
     map: &[Reg],
     term: &Terminator,
     next: usize,
-    fused: (
-        Option<(CmpOp, MTy, mir::Var, mir::Var)>,
-        Option<(CmpOp, mir::Var, i16)>,
-    ),
+    test: Test,
     fixups: &mut Vec<(usize, usize)>,
 ) {
-    let (fused_cmp, fused_cmp_imm) = fused;
     let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+    let mut jump = |code: &mut Vec<Op>, op: Op, to: BlockId| {
+        fixups.push((code.len(), to.0 as usize));
+        code.push(op);
+    };
     match term {
         Terminator::Jump(t) => {
             if t.0 as usize != next {
-                fixups.push((code.len(), t.0 as usize));
-                code.push(Op::Jmp { t: 0 });
+                jump(code, Op::Jmp { t: 0 }, *t);
             }
         }
         Terminator::Branch { cond, then, else_ } => {
-            if let Some((op, a_var, imm)) = fused_cmp_imm {
-                let a = reg(a_var);
-                if then.0 as usize == next {
-                    fixups.push((code.len(), else_.0 as usize));
-                    code.push(jmp_cmp_imm(op, a, imm, false));
-                } else {
-                    fixups.push((code.len(), then.0 as usize));
-                    code.push(jmp_cmp_imm(op, a, imm, true));
-                    if else_.0 as usize != next {
-                        fixups.push((code.len(), else_.0 as usize));
-                        code.push(Op::Jmp { t: 0 });
-                    }
-                }
-            } else if let Some((op, ty, lhs, rhs)) = fused_cmp {
-                let (a, b) = (reg(lhs), reg(rhs));
-                if then.0 as usize == next {
-                    fixups.push((code.len(), else_.0 as usize));
-                    code.push(jmp_cmp(op, ty, a, b, false));
-                } else {
-                    fixups.push((code.len(), then.0 as usize));
-                    code.push(jmp_cmp(op, ty, a, b, true));
-                    if else_.0 as usize != next {
-                        fixups.push((code.len(), else_.0 as usize));
-                        code.push(Op::Jmp { t: 0 });
-                    }
-                }
+            // The jump when the condition is `when`.
+            let op = |when: bool| match test {
+                Test::None if when => Op::JmpIf {
+                    c: reg(*cond),
+                    t: 0,
+                },
+                Test::None => Op::JmpIfNot {
+                    c: reg(*cond),
+                    t: 0,
+                },
+                Test::Compare(op, ty, a, b) => jmp_cmp(op, ty, reg(a), reg(b), when),
+                Test::CompareImm(op, a, imm) => jmp_cmp_imm(op, reg(a), imm, when),
+                Test::Null(test, s) => Op::JmpNull {
+                    test: if when { test } else { test + 3 },
+                    s: reg(s),
+                    t: 0,
+                },
+            };
+            if then.0 as usize == next {
+                jump(code, op(false), *else_);
             } else {
-                let c = reg(*cond);
-                if then.0 as usize == next {
-                    fixups.push((code.len(), else_.0 as usize));
-                    code.push(Op::JmpIfNot { c, t: 0 });
-                } else {
-                    fixups.push((code.len(), then.0 as usize));
-                    code.push(Op::JmpIf { c, t: 0 });
-                    if else_.0 as usize != next {
-                        fixups.push((code.len(), else_.0 as usize));
-                        code.push(Op::Jmp { t: 0 });
-                    }
+                jump(code, op(true), *then);
+                if else_.0 as usize != next {
+                    jump(code, Op::Jmp { t: 0 }, *else_);
                 }
             }
         }
@@ -575,7 +580,10 @@ fn patch_jumps(
             is_target[target as usize] = true;
         }
         match &mut code[at] {
-            Op::Jmp { t } | Op::JmpIf { t, .. } | Op::JmpIfNot { t, .. } => *t = target,
+            Op::Jmp { t }
+            | Op::JmpIf { t, .. }
+            | Op::JmpIfNot { t, .. }
+            | Op::JmpNull { t, .. } => *t = target,
             Op::JmpLtI32 { rel, .. }
             | Op::JmpLeI32 { rel, .. }
             | Op::JmpGeI32 { rel, .. }
@@ -605,8 +613,8 @@ struct Emitter<'a> {
     f: &'a mir::Function,
     /// The register of each MIR variable.
     map: &'a [Reg],
-    /// The variables that hold a single boolean constant.
-    const_bools: &'a HashMap<mir::Var, bool>,
+    /// The variables that hold a single constant.
+    known: &'a HashMap<mir::Var, Const>,
     /// The constant pool of the program.
     consts: &'a mut Consts,
     code: Vec<Op>,
@@ -652,6 +660,8 @@ impl Emitter<'_> {
             Inst::NewObject { .. }
             | Inst::FieldGet { .. }
             | Inst::FieldSet { .. }
+            | Inst::FieldsInit { .. }
+            | Inst::FieldsCopy { .. }
             | Inst::BoxNew { .. }
             | Inst::BoxGet { .. }
             | Inst::BoxSet { .. }
@@ -681,7 +691,7 @@ impl Emitter<'_> {
     /// Selects the instruction for a constant, copy, arithmetic, comparison,
     /// conversion, concatenation or global access.
     fn gen_scalar(&mut self, inst: &Inst) -> Result<(), CodegenError> {
-        let (f, map, const_bools) = (self.f, self.map, self.const_bools);
+        let (f, map, known) = (self.f, self.map, self.known);
         let consts = &mut *self.consts;
         let (code, ext, arg_pool) = (&mut self.code, &mut self.ext, &mut self.arg_pool);
         let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
@@ -699,20 +709,15 @@ impl Emitter<'_> {
             Inst::Const { dst, value } => {
                 let d = reg(*dst);
                 code.push(match *value {
-                    Const::Bool(b) => Op::ConstI32 { d, v: b as i32 },
-                    Const::I32(v) => Op::ConstI32 { d, v },
-                    Const::I64(v) => const_k(consts, d, v as u64),
-                    Const::F64(v) => const_k(consts, d, v.to_bits()),
-                    Const::F32(v) => const_k(consts, d, v.to_bits() as u64),
                     Const::Str(s) => Op::ConstStr { d, s: s.0 },
-                    Const::Null => Op::ConstI32 {
-                        d,
-                        v: tsl_runtime::NULL as i32,
-                    },
-                    Const::Undefined => Op::ConstI32 {
-                        d,
-                        v: tsl_runtime::UNDEFINED as i32,
-                    },
+                    Const::I64(_) | Const::F64(_) | Const::F32(_) => {
+                        let k = consts.word(const_bits(*value));
+                        Op::ConstK { d, k }
+                    }
+                    Const::Bool(_) | Const::I32(_) | Const::Null | Const::Undefined => {
+                        let v = const_bits(*value) as i32;
+                        Op::ConstI32 { d, v }
+                    }
                 });
             }
             Inst::Copy { dst, src } => {
@@ -723,9 +728,9 @@ impl Emitter<'_> {
             }
             Inst::Intrinsic { dst, op, args }
                 if (dst.is_some() || is_bytes_store(*op))
-                    && bytes_inst(*op, args, const_bools).is_some() =>
+                    && bytes_inst(*op, args, known).is_some() =>
             {
-                let kind = bytes_inst(*op, args, const_bools).expect("checked");
+                let kind = bytes_inst(*op, args, known).expect("checked");
                 code.push(match (op, dst) {
                     (mir::Intrinsic::BytesElemIndex, Some(d)) => Op::ElemIndex {
                         d: reg(*d),
@@ -798,6 +803,24 @@ impl Emitter<'_> {
                 rhs,
             } => {
                 let (d, a, b) = (reg(*dst), reg(*lhs), reg(*rhs));
+                // (A constant set elsewhere, out of a loop.)
+                let imm = |v: &mir::Var, negated: bool| match known.get(v)? {
+                    Const::I32(c) if negated => i16::try_from(c.checked_neg()?).ok(),
+                    Const::I32(c) => i16::try_from(*c).ok(),
+                    _ => None,
+                };
+                let added = match (op, ty) {
+                    (BinOp::Add, MTy::I32) => {
+                        let right = imm(rhs, false).map(|imm| (a, imm));
+                        right.or_else(|| Some((b, imm(lhs, false)?)))
+                    }
+                    (BinOp::Sub, MTy::I32) => imm(rhs, true).map(|imm| (a, imm)),
+                    _ => None,
+                };
+                if let Some((a, imm)) = added {
+                    code.push(Op::AddI32Imm { d, a, imm });
+                    return Ok(());
+                }
                 code.push(binary(*op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
             }
             Inst::Compare {
@@ -1059,6 +1082,34 @@ impl Emitter<'_> {
                     _ => Op::FSet64 { o, off, v },
                 });
             }
+            Inst::FieldsInit { object, fields } => {
+                let mut image = crate::Image::default();
+                for (offset, elem, value) in fields {
+                    let size = elem.size() as u32;
+                    image.set(*offset, size, const_bits(*value));
+                }
+                code.push(Op::Init {
+                    o: reg(*object),
+                    k: self.consts.image(image.encode()),
+                });
+            }
+            Inst::FieldsCopy {
+                object,
+                src,
+                ranges,
+            } => {
+                let mut words = vec![ranges.len() as u64];
+                words.extend(ranges.iter().map(|(start, end)| pack(*start, end - start)));
+                let copy = ExtOp::FieldsCopy {
+                    o: reg(*object),
+                    s: reg(*src),
+                    k: self.consts.image(words),
+                };
+                code.push(Op::Ext {
+                    idx: self.ext.len() as u32,
+                });
+                self.ext.push(copy);
+            }
             Inst::BoxNew { dst, is_ref } => code.push(Op::BoxNew {
                 d: reg(*dst),
                 is_ref: *is_ref,
@@ -1270,20 +1321,15 @@ impl Emitter<'_> {
             Op::Ext { idx }
         };
         match inst {
-            Inst::TypeTest {
-                dst,
-                src,
-                test:
-                    test @ (mir::TypeTest::Undefined | mir::TypeTest::Null | mir::TypeTest::Nullish),
-            } if f.vars[src.0 as usize].prim().is_none() => code.push(Op::NullTest {
-                d: reg(*dst),
-                s: reg(*src),
-                test: match test {
-                    mir::TypeTest::Undefined => 0,
-                    mir::TypeTest::Null => 1,
-                    _ => 2,
-                },
-            }),
+            Inst::TypeTest { dst, src, test }
+                if null_test(test).is_some() && f.vars[src.0 as usize].prim().is_none() =>
+            {
+                code.push(Op::NullTest {
+                    d: reg(*dst),
+                    s: reg(*src),
+                    test: null_test(test).expect("one"),
+                })
+            }
             Inst::TypeTest { dst, src, test } => code.push(push_ext(
                 ext,
                 ExtOp::TypeTest {
@@ -1668,24 +1714,18 @@ fn is_bytes_store(op: mir::Intrinsic) -> bool {
     )
 }
 
-/// The variables of `f` defined once, by a boolean constant.
-fn single_const_bools(f: &mir::Function) -> HashMap<mir::Var, bool> {
-    let mut defs: HashMap<mir::Var, Option<bool>> = HashMap::default();
-    for p in &f.params {
-        defs.insert(*p, None);
-    }
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if let Some(d) = inst.def() {
-                let value = match inst {
-                    Inst::Const {
-                        value: Const::Bool(v),
-                        ..
-                    } => Some(*v),
-                    _ => None,
-                };
-                defs.entry(d).and_modify(|e| *e = None).or_insert(value);
-            }
+/// The variables that hold one constant (no string) wherever they are read.
+fn single_consts(f: &mir::Function) -> HashMap<mir::Var, Const> {
+    let mut defs: HashMap<mir::Var, Option<Const>> = HashMap::default();
+    defs.extend(f.params.iter().map(|p| (*p, None)));
+    defs.extend((f.blocks.iter()).filter_map(|b| Some((b.handler?.1, None))));
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(d) = inst.def() {
+            let value = match inst {
+                Inst::Const { value, .. } if !matches!(value, Const::Str(_)) => Some(*value),
+                _ => None,
+            };
+            defs.entry(d).and_modify(|e| *e = None).or_insert(value);
         }
     }
     defs.into_iter()
@@ -1699,14 +1739,14 @@ fn single_const_bools(f: &mir::Function) -> HashMap<mir::Var, bool> {
 fn bytes_inst(
     op: mir::Intrinsic,
     args: &[mir::Var],
-    bools: &HashMap<mir::Var, bool>,
+    known: &HashMap<mir::Var, Const>,
 ) -> Option<u8> {
     match op {
         mir::Intrinsic::BytesElemIndex | mir::Intrinsic::BytesElemSlot => Some(0),
-        _ => {
-            let little = *bools.get(args.last()?)?;
-            crate::bytes_kind(op, little)
-        }
+        _ => match known.get(args.last()?)? {
+            Const::Bool(little) => crate::bytes_kind(op, *little),
+            _ => None,
+        },
     }
 }
 
@@ -1722,15 +1762,45 @@ fn field_offset(func: &str, offset: u32) -> Result<u16, CodegenError> {
 #[derive(Default)]
 struct Consts {
     list: Vec<u64>,
-    index: tsl_diagnostics::map::HashMap<u64, u32>,
+    index: HashMap<u64, u32>,
+    images: HashMap<Vec<u64>, u32>,
 }
 
-fn const_k(consts: &mut Consts, d: Reg, bits: u64) -> Op {
-    let k = *consts.index.entry(bits).or_insert_with(|| {
-        consts.list.push(bits);
-        consts.list.len() as u32 - 1
-    });
-    Op::ConstK { d, k }
+impl Consts {
+    /// Where `bits` is.
+    fn word(&mut self, bits: u64) -> u32 {
+        *self.index.entry(bits).or_insert_with(|| {
+            self.list.push(bits);
+            self.list.len() as u32 - 1
+        })
+    }
+
+    /// Where these words (an image, ranges) begin.
+    fn image(&mut self, image: Vec<u64>) -> u32 {
+        *(self.images.entry(image)).or_insert_with_key(|image| {
+            self.list.extend(image);
+            (self.list.len() - image.len()) as u32
+        })
+    }
+}
+
+/// A range of bytes as a word.
+fn pack(start: u32, size: u32) -> u64 {
+    (start as u64) << 32 | size as u64
+}
+
+/// A constant that is no string, as registers hold it.
+fn const_bits(value: Const) -> u64 {
+    match value {
+        Const::Bool(b) => b as u64,
+        Const::I32(v) => v as u32 as u64,
+        Const::I64(v) => v as u64,
+        Const::F64(v) => v.to_bits(),
+        Const::F32(v) => v.to_bits() as u64,
+        Const::Null => tsl_runtime::NULL,
+        Const::Undefined => tsl_runtime::UNDEFINED,
+        Const::Str(_) => unreachable!("a string is an object"),
+    }
 }
 
 fn unsupported(func: &str, inst: &Inst) -> CodegenError {

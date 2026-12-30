@@ -45,7 +45,7 @@ pub use asyncs::IntoAsyncHostFn;
 pub use binary::{CompiledModule, ExportSig};
 pub use bindgen::generate_rust_bindings;
 pub use cache::map_file;
-pub use callback::{GcRef, Root, TsFunc};
+pub use callback::{GcRef, Root, RootOf, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use error::{Error, Result};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
@@ -103,10 +103,14 @@ pub struct Vm {
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
     config: VmConfig,
+    on_compiled: Option<OnCompiled>,
     timings: LoadTimings,
     /// Module settings of the project the scripts belong to.
     project: Project,
 }
+
+/// See [`Vm::on_compiled`].
+pub(crate) type OnCompiled = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Stops a VM's execution from any thread ([`Vm::interrupt_handle`]).
 #[derive(Debug, Clone)]
@@ -146,21 +150,10 @@ pub struct LoadTimings {
 /// What calling a host function every VM has does (see
 /// [`tsl_driver::builtin_hosts`]).
 fn builtin_host_fn(sig: &HostSig) -> HostFn {
-    match (sig.prim, sig.name.as_str()) {
-        // (Only called when the runtime evaluates one directly.)
-        (Some(tsl_hir::Prim::Math(op)), _) => Box::new(move |_, args: &[Raw]| {
-            let a = args.first().map_or(0.0, |&x| f64::from_bits(x));
-            let b = args.get(1).map_or(a, |&x| f64::from_bits(x));
-            Ok(tsl_hir::eval_math(op, a, b).to_bits())
-        }),
-        (Some(_), _) => Box::new(|_, _: &[Raw]| {
-            Err(RuntimeError::host(
-                "primitive host function called directly",
-            ))
-        }),
-        (None, "__timerStart") => Box::new(asyncs::timer_start),
-        (None, "__timerCancel") => Box::new(asyncs::timer_cancel),
-        (None, name) => unreachable!("no built-in host function `{name}`"),
+    match sig.name.as_str() {
+        "__timerStart" => Box::new(asyncs::timer_start),
+        "__timerCancel" => Box::new(asyncs::timer_cancel),
+        name => unreachable!("no built-in host function `{name}`"),
     }
 }
 
@@ -179,7 +172,7 @@ impl Vm {
         let host_sigs = tsl_driver::builtin_hosts();
         let host_fns = host_sigs.iter().map(builtin_host_fn).collect();
         let host_docs = vec![(Vec::new(), None); host_sigs.len()];
-        let mut data = HostData::new();
+        let mut data = HostData::default();
         data.insert(
             std::any::TypeId::of::<native::NativeData>(),
             Box::new(native::NativeData::default()),
@@ -200,6 +193,7 @@ impl Vm {
             interrupt: Default::default(),
             watch: None,
             clock: None,
+            on_compiled: None,
             intl: None,
             machine: None,
             module_id: 0,
@@ -244,6 +238,43 @@ impl Vm {
     pub fn collect_gc(&mut self) {
         if let Some(m) = self.machine.as_mut() {
             m.collect_gc();
+        }
+    }
+
+    /// Does some of what the program would have to stop for soon, a fraction
+    /// of a millisecond of it: puts native code in place that was compiled
+    /// meanwhile, and collects garbage. To be called while the program has
+    /// nothing else to do, until it returns `false`.
+    pub fn work_while_idle(&mut self) -> bool {
+        self.machine.as_mut().is_some_and(|m| m.work_while_idle())
+    }
+
+    /// From now on functions are compiled after `calls` more calls, instead
+    /// of [`VmConfig::jit_tier_calls`]: a program that has started runs the
+    /// same functions again and again, where starting it ran most of them
+    /// a few times. `ready_calls`: the same instead of
+    /// [`VmConfig::jit_ready_calls`], for functions without loops; those with
+    /// loops use such code at once. (For compilation as calls need it:
+    /// `jit_lazy`.)
+    pub fn compile_after(&mut self, calls: u32, ready_calls: u32) {
+        if let Some(m) = self.machine.as_mut() {
+            m.compile_after(calls, ready_calls);
+        }
+    }
+
+    /// Has `f` called, on another thread, when native code of the modules
+    /// loaded from now on was compiled in the background: for
+    /// [`Vm::work_while_idle`] to put it in place (else the program does,
+    /// when it calls the function).
+    pub fn on_compiled(&mut self, f: impl Fn() + Send + Sync + 'static) {
+        self.on_compiled = Some(std::sync::Arc::new(f));
+    }
+
+    /// The program let go of a lot: [`Vm::work_while_idle`] collects it,
+    /// however little memory it allocated since.
+    pub fn collect_soon(&mut self) {
+        if let Some(m) = self.machine.as_mut() {
+            m.heap().collect_soon();
         }
     }
 

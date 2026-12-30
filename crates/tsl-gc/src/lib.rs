@@ -361,6 +361,10 @@ pub struct Config {
     pub gc_percent: u32,
     /// Never collect below this heap size.
     pub min_heap: usize,
+    /// The same for the first collection, when that is more: what a program
+    /// makes while it starts is mostly there to stay, and looking through
+    /// it finds little.
+    pub start_heap: usize,
     /// While a program fills a heap of `min_heap` again in no time, the
     /// size grows, up to this one: many collections of little each take
     /// longer than they are worth. For a small `min_heap`; nothing where it
@@ -384,6 +388,7 @@ impl Default for Config {
         Self {
             gc_percent: 100,
             min_heap: 4 << 20,
+            start_heap: 0,
             burst_heap: 4 << 20,
             incremental: true,
             memory_limit: 0,
@@ -412,6 +417,9 @@ const ARRAY_CHUNK_SLOTS: usize = 1024;
 
 /// Number of array pointer slots counted as 1 mark work unit.
 const SLOTS_PER_WORK: usize = 8;
+
+/// How many bytes [`Heap::idle_step`] marks at a time.
+const IDLE_WORK: usize = 256 << 10;
 
 /// Minimum contiguous free pages (16 * 4 KiB = 64 KiB) in a retained arena to
 /// advise unused to the OS while the program runs ([`Heap::trim`] gives all
@@ -470,6 +478,8 @@ pub struct Heap {
     /// `old_bytes` threshold that triggers a full (major) GC instead of a
     /// sticky-mark minor GC.
     major_threshold: usize,
+    /// See [`Heap::collect_soon`].
+    soon: bool,
     /// Spans that received allocations since the last GC (the only spans that
     /// can hold unmarked young objects and need sweeping after a minor GC).
     young_spans: Vec<u32>,
@@ -523,7 +533,7 @@ impl Heap {
             ephemerons: Vec::new(),
             stats: Stats::default(),
             config,
-            threshold: config.min_heap,
+            threshold: config.min_heap.max(config.start_heap),
             min_heap: config.min_heap,
             collected: None,
             mark_stack: Vec::new(),
@@ -534,7 +544,8 @@ impl Heap {
             mark_last_bytes: 0,
             unswept: Vec::new(),
             old_bytes: 0,
-            major_threshold: config.min_heap.saturating_mul(2),
+            major_threshold: (config.min_heap.max(config.start_heap)).saturating_mul(2),
+            soon: false,
             young_spans: Vec::new(),
         }
     }
@@ -1104,6 +1115,13 @@ impl Heap {
         (span_id, index)
     }
 
+    /// How many collections there have been: while it stays the same, no
+    /// object is freed.
+    #[inline]
+    pub fn collections(&self) -> u64 {
+        self.stats.collections
+    }
+
     /// Whether an incremental marking cycle is in progress (stores of
     /// references into heap objects must then call [`Heap::shade`]).
     pub fn is_marking(&self) -> bool {
@@ -1265,6 +1283,35 @@ impl Heap {
         self.record_pause(start.elapsed());
     }
 
+    /// The program let go of a lot: while it is idle ([`Heap::idle_step`]) a
+    /// full collection is worth doing, however little it allocates.
+    pub fn collect_soon(&mut self) {
+        self.soon = true;
+    }
+
+    /// Does some of a collection that will be due soon, for a program that
+    /// has nothing to do at the moment: a fraction of a millisecond, but for
+    /// what a minor collection or the end of a full one takes. `false`: there
+    /// is nothing worth doing. `roots` must report every live reference.
+    pub fn idle_step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) -> bool {
+        if !self.marking {
+            let live = self.stats.live_after_last_gc;
+            let room = self.threshold.saturating_sub(live);
+            let used = self.stats.bytes_in_use.saturating_sub(live);
+            if !self.config.incremental || !(self.soon || used >= room / 4 * 3) {
+                return false;
+            }
+            if self.soon {
+                self.major_threshold = 0;
+            }
+            self.step(roots);
+        } else if (Marker { heap: self }).drain_some(IDLE_WORK) {
+            self.finish_major(&mut roots);
+            self.stats.incremental_collections += 1;
+        }
+        true
+    }
+
     /// Sticky-mark minor collection: leaves old-generation `mark` bits intact,
     /// traces only from dirty pages (old->young references) and roots into
     /// unmarked young objects, and queues only `young_spans` for lazy sweeping.
@@ -1404,6 +1451,7 @@ impl Heap {
                 self.unswept.push(id as u32);
             }
         }
+        self.soon = false;
         let live = std::mem::take(&mut self.marked_bytes);
         self.old_bytes = live;
         self.stats.bytes_in_use = live;

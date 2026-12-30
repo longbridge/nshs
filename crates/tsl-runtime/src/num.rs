@@ -143,6 +143,19 @@ pub fn f64_to_i64(v: f64) -> i64 {
     m as u64 as i64
 }
 
+/// `a % b`: of whole numbers, as they mostly are, without the slow way of the
+/// system's `fmod`.
+#[inline]
+pub fn rem(a: f64, b: f64) -> f64 {
+    // (Not 0, whose sign says something.)
+    const WHOLE: std::ops::Range<i64> = 1..1 << 53;
+    let (m, n) = (a as i64, b as i64);
+    if WHOLE.contains(&m) && WHOLE.contains(&n) && m as f64 == a && n as f64 == b {
+        return (m % n) as f64;
+    }
+    a % b
+}
+
 /// `**` with JavaScript semantics (which differ from `powf` for a few
 /// special cases).
 pub fn js_pow(base: f64, exp: f64) -> f64 {
@@ -219,6 +232,33 @@ pub fn str_to_f64(s: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remainders_are_the_systems() {
+        let all = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            3.0,
+            7.0,
+            -7.0,
+            0.5,
+            1e15,
+            9007199254740991.0,
+            9007199254740992.0,
+            1e300,
+            2147483647.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for a in all {
+            for b in all {
+                assert_eq!(rem(a, b).to_bits() << 1, (a % b).to_bits() << 1, "{a} {b}");
+                assert_eq!(rem(a, b).is_sign_negative(), (a % b).is_sign_negative());
+            }
+        }
+    }
 
     #[test]
     fn formats_like_javascript() {

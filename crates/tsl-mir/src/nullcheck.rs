@@ -95,6 +95,8 @@ pub fn derefs(inst: &Inst, mut f: impl FnMut(Var)) {
         | Inst::ToIndex { .. }
         | Inst::ArrayNew { .. }
         | Inst::NewObject { .. }
+        | Inst::FieldsInit { .. }
+        | Inst::FieldsCopy { .. }
         | Inst::InstanceOf { .. }
         | Inst::BoxNew { .. }
         | Inst::BoxGet { .. }
@@ -547,6 +549,8 @@ pub fn plain_bools(f: &Function) -> Vec<bool> {
                 Inst::GlobalSet { .. }
                 | Inst::ArraySet { .. }
                 | Inst::FieldSet { .. }
+                | Inst::FieldsInit { .. }
+                | Inst::FieldsCopy { .. }
                 | Inst::IfaceSet { .. }
                 | Inst::BoxSet { .. }
                 | Inst::CaptureSet { .. }

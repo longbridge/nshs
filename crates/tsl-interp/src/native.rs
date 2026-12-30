@@ -29,7 +29,7 @@ use values::{
 };
 
 use crate::{
-    enter::{collect, Loaded, Outer, Unwind},
+    enter::{collect, Collect, Loaded, Outer, Unwind},
     HostData,
 };
 
@@ -137,7 +137,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
                 globals,
                 &e.seg,
                 &[&roots, &[fresh], pins.slots()],
-                e.vm.gc_stress,
+                Collect::at_safepoint(e.vm),
             );
             drop(pins);
             e.limits.after_gc(e.heap, &mut *ctx);

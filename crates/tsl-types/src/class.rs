@@ -172,6 +172,12 @@ impl<'a> Checker<'a> {
             _ => unreachable!("class item"),
         }
     }
+
+    /// [`Checker::class_decl`], if `class` is declared (the class of a class
+    /// used as a value is not).
+    pub(crate) fn declared_class(&self, class: usize) -> Option<&'a ast::ClassDecl> {
+        (self.classes[class].item != usize::MAX).then(|| self.class_decl(class))
+    }
 }
 
 impl Checker<'_> {

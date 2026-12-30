@@ -1,6 +1,12 @@
 //! Host classes: Rust types exposed to TypeScript as classes of opaque
 //! objects (design doc 6.4).
 
+use std::{
+    any::TypeId,
+    sync::{OnceLock, RwLock},
+};
+
+use tsl_diagnostics::map::HashMap;
 use tsl_runtime::{Heap, Raw, RuntimeError};
 
 use crate::{
@@ -10,10 +16,8 @@ use crate::{
 
 /// The TypeScript class type of each Rust type registered as a host class
 /// (process-wide, like the type interner).
-fn class_types() -> &'static std::sync::RwLock<std::collections::HashMap<std::any::TypeId, Type>> {
-    static TYPES: std::sync::OnceLock<
-        std::sync::RwLock<std::collections::HashMap<std::any::TypeId, Type>>,
-    > = std::sync::OnceLock::new();
+fn class_types() -> &'static RwLock<HashMap<TypeId, Type>> {
+    static TYPES: OnceLock<RwLock<HashMap<TypeId, Type>>> = OnceLock::new();
     TYPES.get_or_init(Default::default)
 }
 
@@ -26,7 +30,7 @@ fn class_ty<T: 'static>() -> Type {
     match class_types()
         .read()
         .expect("host class table")
-        .get(&std::any::TypeId::of::<T>())
+        .get(&TypeId::of::<T>())
     {
         Some(t) => *t,
         None => panic!(
@@ -88,7 +92,7 @@ impl<T: 'static> HostClass<T> {
         let ty = *class_types()
             .write()
             .expect("host class table")
-            .entry(std::any::TypeId::of::<T>())
+            .entry(TypeId::of::<T>())
             .or_insert_with(|| Type::new_class(name));
         Self {
             def: HostClassDef {

@@ -58,6 +58,38 @@ pub(crate) fn preds(f: &Function, handlers: bool) -> Preds {
     Preds { starts, list }
 }
 
+/// The blocks of `f`, each with the one it comes after when that alone leads
+/// to it (and is then before it here): what holds at the end of that one holds
+/// at its start.
+pub(crate) fn trees(f: &Function) -> Vec<(usize, Option<usize>)> {
+    let n = f.blocks.len();
+    let from = preds(f, true);
+    let mut handles = vec![false; n];
+    for (h, _) in f.blocks.iter().filter_map(|b| b.handler) {
+        // (Entered from the middle of the blocks it guards.)
+        handles[h.0 as usize] = true;
+    }
+    let parent = |b: usize| match from[b] {
+        [p] if b != 0 && !handles[b] => Some(p),
+        _ => None,
+    };
+    let mut after: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut stack = Vec::new();
+    for b in (0..n).rev() {
+        match parent(b) {
+            Some(p) => after[p].push(b),
+            None => stack.push((b, None)),
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    // (Blocks that only lead to each other are never entered.)
+    while let Some((b, p)) = stack.pop() {
+        out.push((b, p));
+        stack.extend(after[b].iter().map(|&c| (c, Some(b))));
+    }
+    out
+}
+
 /// Whether a jump of `f`, or the way to a handler, goes to an earlier block
 /// or the same one: without any it has no loops.
 pub(crate) fn goes_back(f: &Function) -> bool {
@@ -232,7 +264,7 @@ pub(crate) fn simplify_function(f: &mut Function) {
 }
 
 /// Turns branches on constants into jumps; returns whether there were any.
-fn fold_branches(f: &mut Function) -> bool {
+pub(crate) fn fold_branches(f: &mut Function) -> bool {
     let mut changed = false;
     for block in &mut f.blocks {
         let Terminator::Branch { cond, then, else_ } = block.term else {
@@ -310,7 +342,7 @@ fn jump_target(f: &Function, mut b: usize) -> usize {
     b
 }
 
-fn thread_jumps(f: &mut Function) {
+pub(crate) fn thread_jumps(f: &mut Function) {
     for i in 0..f.blocks.len() {
         let term = match f.blocks[i].term {
             Terminator::Jump(b) => Terminator::Jump(BlockId(jump_target(f, b.0 as usize) as u32)),
@@ -325,7 +357,7 @@ fn thread_jumps(f: &mut Function) {
     }
 }
 
-fn merge_straight(f: &mut Function) {
+pub(crate) fn merge_straight(f: &mut Function) {
     let n = f.blocks.len();
     // Predecessor counts; handler targets count as many (never merged).
     let mut preds = vec![0usize; n];

@@ -70,15 +70,15 @@ fn same_layout(a: (&Program, u32), b: (&Program, u32)) -> bool {
     fn refs((p, c): (&Program, u32)) -> &[u32] {
         &p.layouts[p.type_layouts[c as usize] as usize]
     }
-    if refs(a) != refs(b) {
+    let size = |(p, c): (&Program, u32)| p.new_object(c).size();
+    if refs(a) != refs(b) || size(a) != size(b) {
         return false;
     }
     let (a, b) = (
         a.0.classes.unpack(a.1 as usize),
         b.0.classes.unpack(b.1 as usize),
     );
-    a.size == b.size
-        && a.kind == b.kind
+    a.kind == b.kind
         && a.fields.len() == b.fields.len()
         && (a.fields.iter().zip(&b.fields)).all(|(f, g)| (&f.0, f.1, f.2) == (&g.0, g.1, g.2))
 }

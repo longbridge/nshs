@@ -455,3 +455,40 @@ fn typeof_inferred_function_in_signature() {
     let main = "import { open } from \"./lib\";\nconst ITEM = \"item\";\nasync function openDemo(desktop = false) {\n  const app = await open(desktop ? ITEM : \"x\");\n  return app;\n}\nasync function count(app: Awaited<ReturnType<typeof openDemo>>) {\n  return app.texts().filter((t) => t.length > 1).length;\n}\nopenDemo().then(async (a) => console.log(await count(a)));\n";
     assert_eq!(check(&dir, main, &Project::default()), Vec::<String>::new());
 }
+
+/// The type of what a function of a later module returns, named by several
+/// signatures of functions before it, in an alias and in an interface.
+#[test]
+fn return_types_of_later_modules() {
+    let dir = tree(
+        "return-types",
+        &[
+            (
+                "view.ts",
+                "import type { Model } from \"./model\";\n\
+                 export interface Props { model: Model; scale: number }\n\
+                 export function twice(model: Model, more: Props & { bold?: boolean }): number {\n\
+                   return model.value() + more.model.value();\n\
+                 }\n\
+                 export function total(props: Props): number {\n\
+                   const list = props.model.list();\n\
+                   return list[0].n * props.scale + twice(props.model, { ...props, bold: true });\n\
+                 }\n",
+            ),
+            (
+                "model.ts",
+                "export type Model = ReturnType<typeof make>;\n\
+                 export function make(n: number) {\n\
+                   return { value: () => n, list: () => [{ n }] };\n\
+                 }\n",
+            ),
+        ],
+    );
+    let main = r#"
+import { total } from "./view";
+import { make } from "./model";
+console.log(total({ model: make(3), scale: 2 }));
+"#;
+    let none = Vec::<String>::new();
+    assert_eq!(check(&dir, main, &Project::default()), none);
+}

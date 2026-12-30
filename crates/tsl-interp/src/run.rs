@@ -13,14 +13,16 @@ use tsl_runtime::{
 use super::{
     dynamic,
     enter::{
-        host_call, in_env, invoke_native, outer_names, run_safepoint, Loaded, Outer, State, Unwind,
-        MAX_CALL_DEPTH,
+        host_call, in_env, invoke_native, outer_frames, run_safepoint, Loaded, Outer, Stack, State,
+        Unwind, MAX_CALL_DEPTH,
     },
     errors::{
         array_index_error, fill_stack, fused_null_error, has_stack, make_error, null_use_error,
+        Trace,
     },
+    fast::Fast,
     fields::{field, iface_read, iface_write, itable, set_field},
-    machine::init_fields,
+    machine::alloc_new,
     native, reflect,
     value::{
         convert, instance_of, missing_elem_of, prim_type_test, prim_typeof, type_test, typeof_tag,
@@ -32,7 +34,7 @@ pub(crate) struct Frame {
     pub(super) func: u32,
     pub(super) pc: usize,
     pub(super) base: usize,
-    ret_dst: Reg,
+    pub(super) ret_dst: Reg,
 }
 
 /// Runs function `entry` in the interpreter.
@@ -43,11 +45,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         globals,
         data,
         limits,
-        regs,
+        stack: Stack { regs, frames },
         ctx,
         outer,
         entered_at,
     } = st;
+    frames.clear();
     let Loaded {
         prog,
         strings,
@@ -59,10 +62,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     let (closure_range, first_class, gc_stress) = (vm.closure_range, vm.first_class, vm.gc_stress);
     let n_classes = prog.classes.len() as u32;
     let has_native = native.is_some();
-    let mut frames: Vec<Frame> = Vec::new();
     let mut cur = entry;
     let mut func = &prog.funcs[cur as usize];
-    let mut code = &func.code[..];
     let mut base = 0usize;
     if regs.len() < func.n_regs as usize {
         regs.resize(func.n_regs as usize, 0);
@@ -148,7 +149,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($cur:expr) => {
             Outer {
                 regs: &regs[..],
-                frames: &frames,
+                frames: &*frames,
                 cur: $cur,
                 // SAFETY: `ctx` is the machine's context.
                 #[allow(unused_unsafe)]
@@ -204,12 +205,26 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             });
             cur = callee_id;
             func = callee;
-            code = &callee.code[..];
             base = new_base;
             pc = 0;
             if !func.ptr_regs.is_empty() {
                 clear_ptr_regs(func, regs, base);
             }
+        }};
+    }
+    // The frames of this run, innermost first.
+    macro_rules! trace {
+        () => {{
+            let at = |f: u32, pc: usize| {
+                (
+                    f,
+                    prog.infos[f as usize].loc_at(pc.saturating_sub(1) as u32),
+                )
+            };
+            let callers = frames.iter().rev().map(|f| at(f.func, f.pc));
+            std::iter::once(at(cur, pc))
+                .chain(callers)
+                .collect::<Trace>()
         }};
     }
     // Throws an error object: fills in its stack trace if empty, then
@@ -218,18 +233,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($exc:expr) => {{
             let exc: Raw = $exc;
             if let Some(info) = prog.errors.as_ref().filter(|i| !has_stack(i, exc)) {
-                let mut names = prog.frames(
-                    cur,
-                    prog.infos[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                );
-                names.extend(frames.iter().rev().flat_map(|f| {
-                    prog.frames(
-                        f.func,
-                        prog.infos[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
-                    )
-                }));
-                outer_names(prog, ctx, entered_at, outer, &mut names);
-                fill_stack(heap, info, exc, &names);
+                let mut trace = trace!();
+                outer_frames(prog, ctx, entered_at, outer, &mut trace);
+                fill_stack(heap, info, exc, &vm.traces.text(prog, &trace));
             }
             loop {
                 let at = pc.wrapping_sub(1) as u32;
@@ -242,7 +248,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Some(f) => {
                         cur = f.func;
                         func = &prog.funcs[cur as usize];
-                        code = &func.code[..];
                         pc = f.pc;
                         base = f.base;
                     }
@@ -265,15 +270,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 _ => {
                     // Without error classes, and for interrupts (which
                     // handlers do not catch): back to the host.
-                    prog.push_frames(
-                        cur,
-                        prog.infos[cur as usize].loc_at(pc.saturating_sub(1) as u32), &mut err.stack);
-                    for f in frames.iter().rev() {
-                        prog.push_frames(
-                            f.func,
-                            prog.infos[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32), &mut err.stack);
+                    let mut trace = trace!();
+                    outer_frames(prog, ctx, entered_at, outer, &mut trace);
+                    for (f, loc) in trace {
+                        prog.push_frames(f, loc, &mut err.stack);
                     }
-                    outer_names(prog, ctx, entered_at, outer, &mut err.stack);
                     return Err(Unwind::Error(err));
                 }
             }
@@ -299,6 +300,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     // should go on in native code (`round!`).
     let slice = native.as_ref().map_or(u32::MAX, |n| n.slice());
     let mut rounds = slice;
+    let mut fast = Fast::new(vm, cur);
     // After a jump back: from time to time, whether the loop should go on in
     // native code.
     macro_rules! round {
@@ -442,7 +444,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 };
                 cur = f.func;
                 func = &prog.funcs[cur as usize];
-                code = &func.code[..];
                 pc = f.pc;
                 base = f.base;
                 match done {
@@ -453,6 +454,23 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             }
         }
         loop {
+            // Most are done there; the next that is not, here.
+            // SAFETY: `ctx` is the machine's context.
+            let fuel = unsafe { &raw mut (*ctx).fuel };
+            fast.fuel = if limits.enabled {
+                fuel
+            } else {
+                std::ptr::null_mut()
+            };
+            fast.heap = &mut *heap;
+            fast.globals = globals.as_mut_ptr();
+            fast.regs = &mut *regs;
+            fast.frames = &mut *frames;
+            (fast.cur, fast.func, fast.base, fast.rounds) = (cur, func, base, rounds);
+            // SAFETY: the pointers are to what this run works with.
+            pc = unsafe { fast.go(pc) };
+            (cur, func, base, rounds) = (fast.cur, fast.func, fast.base, fast.rounds);
+            let code = &func.code[..];
             debug_assert!(pc < code.len());
             // SAFETY: bytecode always terminates with
             // Ret/RetVoid/Throw/Unreachable and all jump targets are validated
@@ -527,7 +545,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 Op::SubF64 { d, a, b } => set_f64!(d, f64_!(a) - f64_!(b)),
                 Op::MulF64 { d, a, b } => set_f64!(d, f64_!(a) * f64_!(b)),
                 Op::DivF64 { d, a, b } => set_f64!(d, f64_!(a) / f64_!(b)),
-                Op::RemF64 { d, a, b } => set_f64!(d, f64_!(a) % f64_!(b)),
+                Op::RemF64 { d, a, b } => set_f64!(d, num::rem(f64_!(a), f64_!(b))),
                 Op::PowF64 { d, a, b } => set_f64!(d, num::js_pow(f64_!(a), f64_!(b))),
                 Op::NegF64 { d, s } => set_f64!(d, -f64_!(s)),
 
@@ -740,17 +758,20 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     invoke!(d, callee, args as u32)
                 }
                 Op::New { d, class } => {
-                    let c = unsafe { prog.classes.get_unchecked(class as usize) };
-                    let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), c.size);
-                    if !c.init.is_empty() {
-                        unsafe { init_fields(obj, &c.init) };
-                    }
+                    let obj = alloc_new(heap, prog, first_class, class);
                     set!(d, obj);
                     safepoint!();
                 }
                 Op::SetOwn { o, own } => {
                     // SAFETY: `o` was just allocated.
                     unsafe { heap.set_own_list_number(r!(o), own) };
+                }
+                Op::Init { o, k } => {
+                    // SAFETY: `o` was just allocated, and the image is of its
+                    // class.
+                    unsafe {
+                        init_from_image(r!(o) as *mut u8, prog.consts.as_ptr().add(k as usize))
+                    };
                 }
                 // SAFETY (field ops): reference registers hold live objects of
                 // `heap`, and the compiler only emits offsets inside the
@@ -915,6 +936,18 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                             Err(e) => fail!(e),
                         }
                         safepoint!();
+                    }
+                    ExtOp::FieldsCopy { o, s, k } => {
+                        let list = &prog.consts[k as usize..];
+                        let (o, s) = (r!(o) as *mut u8, r!(s) as *const u8);
+                        for range in &list[1..=list[0] as usize] {
+                            let (start, size) = ((range >> 32) as usize, *range as u32 as usize);
+                            // SAFETY: both objects have these bytes. `o` was
+                            // just allocated (it is new to the collector).
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(s.add(start), o.add(start), size)
+                            };
+                        }
                     }
                     ExtOp::ArrNew {
                         d,
@@ -1233,6 +1266,27 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         }
                     }
                 }
+                Op::JmpNull { test, s, t } => {
+                    let v = r!(s);
+                    let jumps = match test {
+                        0 => v == tsl_runtime::UNDEFINED,
+                        1 => v == tsl_runtime::NULL,
+                        2 => is_nullish(v),
+                        3 => v != tsl_runtime::UNDEFINED,
+                        4 => v != tsl_runtime::NULL,
+                        _ => !is_nullish(v),
+                    };
+                    if jumps {
+                        let back = (t as usize) < pc;
+                        if back {
+                            tick!();
+                        }
+                        pc = t as usize;
+                        if back {
+                            round!();
+                        }
+                    }
+                }
                 Op::JmpLtI32 { a, b, rel } => {
                     if i32_!(a) < i32_!(b) {
                         jmp_rel!(rel);
@@ -1340,7 +1394,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         Some(f) => {
                             cur = f.func;
                             func = unsafe { prog.funcs.get_unchecked(cur as usize) };
-                            code = &func.code[..];
                             pc = f.pc;
                             base = f.base;
                             if f.ret_dst != NO_REG {
@@ -1354,7 +1407,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Some(f) => {
                         cur = f.func;
                         func = unsafe { prog.funcs.get_unchecked(cur as usize) };
-                        code = &func.code[..];
                         pc = f.pc;
                         base = f.base;
                     }
@@ -1376,6 +1428,33 @@ pub(crate) fn clear_ptr_regs(func: &tsl_bytecode::Function, regs: &mut [Raw], ba
     for &r in &func.ptr_regs {
         if r as u32 >= func.n_params {
             regs[base + r as usize] = 0;
+        }
+    }
+}
+
+/// Writes the constants of a [`tsl_bytecode::Image`] to an object.
+///
+/// # Safety
+///
+/// `obj` must be a new object with the image's bytes, which `image` must point
+/// to.
+#[inline]
+pub(crate) unsafe fn init_from_image(obj: *mut u8, image: *const u64) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let (mut whole, mut part) = (*image, *image.add(1));
+        let mut next = image.add(2);
+        let words = obj.add(8) as *mut u64;
+        while whole != 0 {
+            *words.add(whole.trailing_zeros() as usize) = *next;
+            next = next.add(1);
+            whole &= whole - 1;
+        }
+        while part != 0 {
+            let word = words.add(part.trailing_zeros() as usize);
+            *word = *word & *next | *next.add(1);
+            next = next.add(2);
+            part &= part - 1;
         }
     }
 }

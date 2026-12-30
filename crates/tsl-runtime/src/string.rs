@@ -279,9 +279,24 @@ pub struct StrBuilder {
     two: Option<Vec<u16>>,
 }
 
+/// Of units up to `0xFF`.
+impl From<Vec<u8>> for StrBuilder {
+    fn from(one: Vec<u8>) -> Self {
+        Self { one, two: None }
+    }
+}
+
 impl StrBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// With room for `units` one-byte units.
+    pub fn with_capacity(units: usize) -> Self {
+        Self {
+            one: Vec::with_capacity(units),
+            two: None,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1106,6 +1121,7 @@ mod tests {
         Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            start_heap: 0,
             burst_heap: 0,
             incremental: false,
             memory_limit: 0,

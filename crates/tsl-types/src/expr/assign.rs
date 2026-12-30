@@ -1086,19 +1086,19 @@ impl Checker<'_> {
             if let Some(slot) = slot {
                 ctx.narrow.remove(&NKey::Unassigned(slot));
             }
-            // (A local closures assign keeps no narrowing from an
-            // assignment: any call may change it.)
+            // (A local closures assign is only assumed to stay as it is:
+            // any call may change it.)
             let closure_assigned = matches!(&place, Place::Local(_))
                 && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.closure_assigned.contains(&id.name));
             self.forget_target(ctx, target);
             let mut narrowed = None;
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
-                if let Some(n) = self
-                    .declared_narrowing(vt, ty)
-                    .filter(|_| !closure_assigned)
-                {
-                    ctx.narrow.insert(key, n);
+                if let Some(n) = self.declared_narrowing(vt, ty) {
+                    match (closure_assigned, &place) {
+                        (true, Place::Local(l)) => ctx.narrow.insert(NKey::Assumed(*l), n),
+                        _ => ctx.narrow.insert(key, n),
+                    };
                     narrowed = Some(n);
                 }
             }

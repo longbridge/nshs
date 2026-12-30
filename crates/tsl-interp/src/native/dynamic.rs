@@ -11,7 +11,7 @@ use tsl_runtime::{
 
 use super::{calls::call_func, env, raise, safepoint};
 use crate::{
-    dynamic::{property_key, PropertyKey},
+    dynamic::{class_field, dyn_get_field, property_key, read_class_field, PropertyKey, NO_IC},
     errors::no_itable,
     value::is_closure_type,
 };
@@ -368,6 +368,10 @@ fn class_has_member(prog: &Program, first_class: u32, kind: ValueKind, n: &str) 
             .any(|f| f.0.method_of().unwrap_or(&f.0) == n)
 }
 
+/// What `Heap::keyed` has for a name that says nothing of the objects of a
+/// class: reading it gives `undefined`.
+const NO_MEMBER: u32 = u32::MAX;
+
 /// `obj[key]` on `any` values as JavaScript reads it (design doc 11.17):
 /// array elements, fields, getters of classes, properties of dynamic
 /// objects and of dynamic areas (an accessor calls its getter). Errors
@@ -380,13 +384,35 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
     unsafe {
         let e = env(ctx);
         let prog: &Program = &e.vm.prog;
-        if e.heap.kind_of(key) == ValueKind::Str {
-            let name = tsl_runtime::str_ref(key);
-            let first_class = e.vm.first_class;
-            let field =
-                crate::dynamic::dyn_get_field(e.heap, prog, first_class, obj, &name, u32::MAX);
-            if let Some(v) = field {
-                return v;
+        if !is_nullish(obj) && !is_nullish(key) {
+            let t = tsl_runtime::type_id_of(obj);
+            match e.heap.keyed(t, key) {
+                Some(NO_MEMBER) if e.heap.ext_area(obj).is_none() => {
+                    return tsl_runtime::UNDEFINED;
+                }
+                Some(NO_MEMBER) | None => {}
+                Some(at) => return read_class_field(e.heap, obj, at),
+            }
+            if e.heap.kind_of(key) == ValueKind::Str {
+                let name = tsl_runtime::str_ref(key);
+                let class = prog.class_of_type(t, e.vm.first_class);
+                if let Some(class) = class.filter(|_| !e.heap.is_dyn(obj)) {
+                    if let Some(at) = class_field(e.heap, class, t, &name, NO_IC) {
+                        e.heap.keep_keyed(t, key, at);
+                        return read_class_field(e.heap, obj, at);
+                    }
+                    let getter = |m: &(Name, u32)| m.0.getter_of() == Some(&*name);
+                    // (Nor an element of a typed array.)
+                    let named = tsl_runtime::array_index(&name).is_none()
+                        && !matches!(&*name, "name" | "length");
+                    if named && !class.methods.iter().any(getter) {
+                        e.heap.keep_keyed(t, key, NO_MEMBER);
+                    }
+                } else if let Some(v) =
+                    dyn_get_field(e.heap, prog, e.vm.first_class, obj, &name, NO_IC)
+                {
+                    return v;
+                }
             }
         }
         let name = match property_key(e.heap, key) {
@@ -420,6 +446,17 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
                 let getter = |m: &&(Name, u32)| m.0.getter_of() == Some(name);
                 if let Some(m) = class.methods.iter().find(getter) {
                     return dyn_call(ctx, Some(&m.0), &[obj]);
+                }
+                if let Some((view, i)) = crate::dynamic::view_element(prog, class, obj, name) {
+                    if let Some(v) = view.get(e.heap, i) {
+                        return v;
+                    }
+                    if class.methods.iter().any(|m| m.0 == "__get") {
+                        let i = e
+                            .heap
+                            .alloc_prim(tsl_mir::PrimKind::I32.tag(), u64::from(i));
+                        return dyn_call(ctx, Some("__get"), &[obj, i]);
+                    }
                 }
             }
         }

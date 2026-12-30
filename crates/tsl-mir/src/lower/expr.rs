@@ -412,6 +412,19 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Calls `func` directly. (A `never` parameter holds an `i32` placeholder,
+    /// see [`Self::copy_to_local`]: so does what is passed for it.)
+    fn call(&mut self, dst: Option<Var>, func: FuncId, mut args: Vec<Var>) {
+        let callee = &self.prog.funcs[func.0 as usize];
+        for (arg, p) in args.iter_mut().zip(&callee.params) {
+            let never = mty(callee.locals[p.0 as usize].ty).is_none();
+            if never && self.vars[arg.0 as usize] != MTy::I32 {
+                *arg = self.konst(Const::I32(0), MTy::I32);
+            }
+        }
+        self.emit(Inst::Call { dst, func, args });
+    }
+
     /// Lowers a call: direct, host, virtual, closure, interface or constructor
     /// call.
     fn call_expr(&mut self, e: &hir::Expr) -> Option<Var> {
@@ -421,11 +434,7 @@ impl<'a> FnBuilder<'a> {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
                 let dst = ty.map(|t| self.new_var(t));
-                self.emit(Inst::Call {
-                    dst,
-                    func: FuncId(func.0),
-                    args,
-                });
+                self.call(dst, FuncId(func.0), args);
                 dst
             }
             // A host function bound to a backend primitive is that
@@ -482,11 +491,7 @@ impl<'a> FnBuilder<'a> {
                     own,
                 });
                 vs.insert(0, dst);
-                self.emit(Inst::Call {
-                    dst: None,
-                    func: FuncId(ctor.0),
-                    args: vs,
-                });
+                self.call(None, FuncId(ctor.0), vs);
                 Some(dst)
             }
             ExprKind::CallVirtual { slot, args } => {
@@ -497,7 +502,7 @@ impl<'a> FnBuilder<'a> {
                 self.deref_named(args[0], NullOp::Read, &name);
                 let dst = ty.map(|t| self.new_var(t));
                 match target {
-                    Some(func) => self.emit(Inst::Call { dst, func, args }),
+                    Some(func) => self.call(dst, func, args),
                     None => self.emit(Inst::CallVirtual {
                         dst,
                         slot: *slot,

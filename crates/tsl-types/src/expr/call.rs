@@ -808,6 +808,10 @@ impl Checker<'_> {
         if obj.ty.is_dynamic() {
             return self.report_uncallable(ctx, obj, args, span);
         }
+        let obj = match obj.ty.is_nullable() {
+            true => self.assumed(ctx, obj),
+            false => obj,
+        };
         if obj.ty.is_nullable() {
             self.diags.push(
                 Diagnostic::error(
@@ -1583,6 +1587,23 @@ impl Checker<'_> {
                     callee.span,
                 );
                 error_expr(span)
+            }
+            // (`Intl.NumberFormat("en")`: a new one, as in JS.)
+            Some(Binding::Class(id))
+                if matches!(
+                    &*name.name,
+                    "Intl.NumberFormat" | "Intl.DateTimeFormat" | "Intl.Collator"
+                ) && self.in_prelude(self.class_decl(id).name.span) =>
+            {
+                let new = ast::Expr {
+                    kind: ast::ExprKind::New {
+                        class: name.clone(),
+                        type_args: Vec::new(),
+                        args: args.to_vec(),
+                    },
+                    ..callee.clone()
+                };
+                self.check_expr(ctx, &new, None)
             }
             Some(Binding::Class(_)) => {
                 self.error(

@@ -10,7 +10,7 @@ use tsl_runtime::{
 };
 
 use super::{
-    enter::{Outer, State, Unwind, FSTACK_CAP, SEGS_CAP, TRACE_CAP},
+    enter::{Outer, Stack, State, Unwind, FSTACK_CAP, SEGS_CAP, TRACE_CAP},
     errors::error_of_object,
     host::{HostData, HostFn, SharedPins},
     limits::Limits,
@@ -18,7 +18,7 @@ use super::{
     run::run,
 };
 use crate::{
-    enter::{call_entry, collect, in_env, Loaded},
+    enter::{call_entry, collect, in_env, Collect, Loaded},
     HostCx,
 };
 
@@ -63,11 +63,20 @@ pub struct Options {
     /// Tiered compilation (with `jit_lazy`): a function is
     /// interpreted for its first `jit_tier_calls` calls from interpreted
     /// code or the host before it is compiled (0: compile on the first
-    /// call). Calls from native code compile at the first.
+    /// call).
     pub jit_tier_calls: u32,
+    /// The same for functions whose native code was made ahead of time
+    /// (`Vm::make_native`) and only has to be put in place.
+    pub jit_ready_calls: u32,
     /// Compile functions on another thread, while they go on interpreted
     /// (with tiered compilation, where there are threads).
     pub jit_background: bool,
+    /// For how long after the program is loaded nothing is compiled in the
+    /// background, or until `Vm::compile_after` is called, which forgets
+    /// what was asked for (default: zero). For a host whose user waits for
+    /// what the program does first: the code generator would take the
+    /// machine from it.
+    pub jit_hold: std::time::Duration,
     /// How many times interpreted code goes round the loops of a function
     /// before it goes on in native code (and the function's next call is
     /// native).
@@ -101,7 +110,7 @@ pub struct Machine {
     pub(crate) first_type: u32,
     pub(crate) heap: Heap,
     pub(crate) globals: Vec<Raw>,
-    regs: Vec<Raw>,
+    stack: Stack,
     pub(crate) ctx: VmCtx,
     /// Packed `(func, loc)` entries of native frames of the last native error.
     trace: Box<[u64; TRACE_CAP]>,
@@ -153,12 +162,12 @@ impl Machine {
             first_type,
             heap,
             globals,
-            regs: Vec::new(),
+            stack: Stack::default(),
             ctx: linked.ctx,
             trace: Box::new([0; TRACE_CAP]),
             fstack: Zeroed::new(FSTACK_CAP),
             segs: Zeroed::new(SEGS_CAP),
-            data: HostData::new(),
+            data: HostData::default(),
             limits: Limits {
                 enabled: options.limits(),
                 reserve: options.fuel,
@@ -276,6 +285,29 @@ impl Machine {
 
     /// Runs a full stop-the-world major garbage collection immediately.
     pub fn collect_gc(&mut self) {
+        self.collect(Collect::All);
+    }
+
+    /// Puts native code in place that is ready and does some of the
+    /// collection that will be due soon, while the program is idle; `false`:
+    /// there is nothing more worth doing.
+    pub fn work_while_idle(&mut self) -> bool {
+        if let Some(native) = &self.vm.native {
+            native.take_finished();
+        }
+        self.collect(Collect::Idle)
+    }
+
+    /// Counts the calls of functions anew: each is compiled after `calls`
+    /// more (see `VmConfig::jit_tier_calls`), or after `ready_calls` when its
+    /// code was made ahead of time (at once, if it has loops).
+    pub fn compile_after(&mut self, calls: u32, ready_calls: u32) {
+        if let Some(native) = &self.vm.native {
+            native.count_anew(calls, ready_calls);
+        }
+    }
+
+    fn collect(&mut self, how: Collect) -> bool {
         let pins = self.vm.pins.lock().expect("pins lock");
         let seg = Outer::default();
         collect(
@@ -284,8 +316,8 @@ impl Machine {
             &self.globals,
             &seg,
             &[pins.slots()],
-            true,
-        );
+            how,
+        )
     }
 
     /// Gives the memory that is free back to the system: for a program that
@@ -299,7 +331,7 @@ impl Machine {
             native.take_finished();
         }
         self.heap.trim();
-        tsl_mem::trim_allocator();
+        tsl_mem::trim_allocator_aside();
     }
 
     pub fn program(&self) -> &Program {
@@ -373,7 +405,7 @@ impl Machine {
                     globals,
                     data,
                     limits,
-                    regs: &mut self.regs,
+                    stack: &mut self.stack,
                     ctx,
                     outer: None,
                     entered_at: None,
@@ -489,6 +521,8 @@ pub(crate) fn link(
     };
     Linked {
         vm: Loaded {
+            traces: Default::default(),
+            spare: Default::default(),
             prog,
             ptr_globals,
             strings,
@@ -504,15 +538,24 @@ pub(crate) fn link(
     }
 }
 
-/// Gives the fields of new object `obj` their initial values (`init`: the
-/// class's [`tsl_bytecode::Class::init`]).
+/// A new object of class `class`, its fields as they start.
+#[inline]
+pub(crate) fn alloc_new(heap: &mut Heap, prog: &Program, first_class: u32, class: u32) -> Raw {
+    let new = prog.new_object(class);
+    let object = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), new.size());
+    // SAFETY: it is of the class.
+    unsafe { init_fields(object, new) };
+    object
+}
+
+/// Gives the fields of new object `obj` their initial values.
 ///
 /// # Safety
 ///
 /// `obj` must be a new object of the class.
-#[inline(never)]
-pub(crate) unsafe fn init_fields(obj: Raw, init: &[(u32, u64)]) {
-    for &(off, w) in init {
+#[inline]
+unsafe fn init_fields(obj: Raw, new: tsl_bytecode::NewObject<'_>) {
+    for (off, w) in new.words() {
         // SAFETY: guaranteed by the caller.
         unsafe { *((obj as *mut u8).add(off as usize) as *mut u64) = w };
     }
@@ -527,7 +570,9 @@ impl Default for Options {
             jit: true,
             jit_lazy: true,
             jit_tier_calls: 100,
+            jit_ready_calls: 2,
             jit_background: true,
+            jit_hold: std::time::Duration::ZERO,
             jit_loop_rounds: 2000,
             jit_select: None,
             fuel: None,

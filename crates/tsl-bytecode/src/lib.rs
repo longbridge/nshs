@@ -6,7 +6,10 @@
 
 mod codegen;
 mod dispatch;
+mod packed;
 mod regalloc;
+
+use std::fmt::Write as _;
 
 pub use codegen::{generate, CodegenError};
 pub use dispatch::{Dispatch, Entries, ITable};
@@ -22,7 +25,10 @@ pub type Reg = u16;
 /// Marker for "no destination register" (calls of `void` functions).
 pub const NO_REG: Reg = Reg::MAX;
 
+/// An instruction. (`repr`: the interpreter jumps by the first byte. The
+/// fields then lie in the order written: small ones first, to fill 8 bytes.)
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
 pub enum Op {
     ConstI32 {
         d: Reg,
@@ -184,8 +190,8 @@ pub enum Op {
     },
     /// `d = Math.op(a, b)` on `f64`.
     Math {
-        d: Reg,
         op: MathOp,
+        d: Reg,
         a: Reg,
         b: Reg,
     },
@@ -485,6 +491,12 @@ pub enum Op {
         o: Reg,
         own: u32,
     },
+    /// Gives fields of new object `o` constants: the [`Image`] at `k` of
+    /// [`Program::consts`].
+    Init {
+        o: Reg,
+        k: u32,
+    },
     /// Field loads by size; `FGetRef` fails if the field is still zero.
     FGet8 {
         d: Reg,
@@ -595,10 +607,17 @@ pub enum Op {
         prim: Option<PrimKind>,
     },
     ValueEq {
+        equal: bool,
         d: Reg,
         a: Reg,
         b: Reg,
-        equal: bool,
+    },
+    /// Jumps to `t` when reference `s` passes `test` of [`Op::NullTest`],
+    /// or (3 more) when it does not.
+    JmpNull {
+        test: u8,
+        s: Reg,
+        t: u32,
     },
     /// `d` = whether reference `s` is `undefined` (`test` 0), `null` (1)
     /// or either (2): `TypeTest` of those on a reference.
@@ -611,8 +630,8 @@ pub enum Op {
     /// [`tsl_runtime::null_use`] code (use and key kind); `aux` is the
     /// key's string index or register.
     CheckNonNull {
-        s: Reg,
         what: u8,
+        s: Reg,
         aux: u32,
     },
     DictGet {
@@ -651,8 +670,8 @@ pub enum Op {
         g: u32,
     },
     GlobalSet {
-        g: u32,
         s: Reg,
+        g: u32,
     },
 
     /// Calls `func`; its arguments are listed in the argument pool starting
@@ -786,18 +805,18 @@ pub enum Op {
     /// A `native:bytes` load (`BytesGet*`, see [`bytes_kind`]) from the
     /// `u8[]` in `b` at byte offset `o`; a `RangeError` out of bounds.
     BytesGet {
+        kind: u8,
         d: Reg,
         b: Reg,
         o: Reg,
-        kind: u8,
     },
     /// A `native:bytes` store (`BytesSet*`) of `v` into the `u8[]` in `b`
     /// at byte offset `o`.
     BytesSet {
+        kind: u8,
         b: Reg,
         o: Reg,
         v: Reg,
-        kind: u8,
     },
     /// `BytesElemIndex`: the `f64` index `i` as an element index below the
     /// `i32` `len` (a `RangeError` otherwise).
@@ -815,6 +834,37 @@ pub enum Op {
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() == 8);
+
+/// Constants of the fields of an object ([`Op::Init`]), as words of
+/// [`Program::consts`]: a bit for each of the first 64 words after the
+/// object's header that is all written, one for each that is in part, the
+/// former words, then the latter, each after the mask of what stays.
+#[derive(Debug, Default)]
+pub struct Image {
+    /// By word: the bits written, and which they are.
+    words: std::collections::BTreeMap<u32, (u64, u64)>,
+}
+
+impl Image {
+    /// `size` bytes at `offset` of the object are those of `value`.
+    pub fn set(&mut self, offset: u32, size: u32, value: u64) {
+        let (word, shift) = ((offset - 8) / 8, (offset % 8) * 8);
+        let mask = u64::MAX >> (64 - 8 * size);
+        let (bits, which) = self.words.entry(word).or_default();
+        *bits |= (value & mask) << shift;
+        *which |= mask << shift;
+    }
+
+    pub fn encode(&self) -> Vec<u64> {
+        let (whole, part): (Vec<_>, Vec<_>) =
+            (self.words.iter()).partition(|(_, (_, which))| *which == u64::MAX);
+        let set = |words: &[(&u32, &(u64, u64))]| words.iter().map(|(w, _)| 1u64 << **w).sum();
+        let mut out = vec![set(&whole), set(&part)];
+        out.extend(whole.iter().map(|(_, (bits, _))| *bits));
+        out.extend(part.iter().flat_map(|(_, (bits, which))| [!which, *bits]));
+        out
+    }
+}
 
 /// The loads and stores of [`Op::BytesGet`] / [`Op::BytesSet`], by kind.
 const BYTES_OPS: [Intrinsic; 15] = [
@@ -867,6 +917,13 @@ pub enum ExtOp {
         op: Intrinsic,
         args: u32,
         n: u8,
+    },
+    /// Copies fields of `s` to new object `o`: the ranges at `k` of
+    /// [`Program::consts`], their number, then each as start and size.
+    FieldsCopy {
+        o: Reg,
+        s: Reg,
+        k: u32,
     },
     /// A new array of array type `ty` ([`Program::array_types`]).
     ArrNew {
@@ -981,6 +1038,7 @@ pub struct Function {
     pub n_regs: u32,
     pub n_params: u32,
     pub ret: Option<MTy>,
+    #[serde(with = "packed")]
     pub code: Items<Op>,
     /// Extended multi-field opcodes referenced by [`Op::Ext`].
     pub ext: Items<ExtOp>,
@@ -1031,7 +1089,10 @@ impl Op {
     /// Where the instruction, at `pc`, may jump to.
     pub fn jump_target(&self, pc: u32) -> Option<u32> {
         match *self {
-            Op::Jmp { t } | Op::JmpIf { t, .. } | Op::JmpIfNot { t, .. } => Some(t),
+            Op::Jmp { t }
+            | Op::JmpIf { t, .. }
+            | Op::JmpIfNot { t, .. }
+            | Op::JmpNull { t, .. } => Some(t),
             Op::JmpLtI32 { rel, .. }
             | Op::JmpLeI32 { rel, .. }
             | Op::JmpGeI32 { rel, .. }
@@ -1112,16 +1173,14 @@ pub struct Handler {
 pub struct Class {
     pub name: Name,
     pub kind: tsl_mir::ClassKind,
+    /// What `typeof` gives for its objects.
+    pub type_of: tsl_mir::TypeOfTag,
     pub parent: Option<u32>,
-    pub size: u32,
     /// Name, offset, representation and `any` conversion of each field
     /// (for dynamic access).
     pub fields: Items<(Name, u32, tsl_mir::ElemKind, tsl_mir::DynParam)>,
     /// Method names and vtable slots (for dynamic calls).
     pub methods: Items<(Name, u32)>,
-    /// The non-zero words of a new object
-    /// ([`tsl_mir::ClassLayout::initial_words`]).
-    pub init: Items<(u32, u64)>,
     /// What listing the own properties of its objects needs, made when it
     /// first is.
     #[serde(skip)]
@@ -1186,6 +1245,11 @@ pub struct Program {
     /// By function: the signature for calls through `any`.
     pub dyn_sigs: Table<tsl_mir::DynSig>,
     pub classes: Table<Class>,
+    /// By class: how its objects are made ([`Program::new_object`]).
+    pub new_objects: Lists,
+    /// By class: the classes whose objects are instances of it
+    /// ([`tsl_mir::instances`]).
+    pub instances: Lists,
     /// The layouts objects have: where the references are.
     pub layouts: Lists,
     /// By type the number of its layout: of the classes, then the
@@ -1235,7 +1299,40 @@ pub struct Program {
     pub places: tsl_mir::Places,
 }
 
+/// How a new object of a class is made: read where the program is kept, as
+/// that is done before anything else is asked of most classes.
+#[derive(Clone, Copy)]
+pub struct NewObject<'p>(&'p [u32]);
+
+impl<'p> NewObject<'p> {
+    fn list(class: &tsl_mir::ClassLayout) -> Vec<u32> {
+        let words = class.initial_words().into_iter();
+        std::iter::once(class.size)
+            .chain(words.flat_map(|(at, w)| [at, w as u32, (w >> 32) as u32]))
+            .collect()
+    }
+
+    #[inline]
+    pub fn size(self) -> u32 {
+        self.0[0]
+    }
+
+    /// Its words that are not zero, by offset
+    /// ([`tsl_mir::ClassLayout::initial_words`]).
+    #[inline]
+    pub fn words(self) -> impl Iterator<Item = (u32, u64)> + use<'p> {
+        let (words, _) = self.0[1..].as_chunks::<3>();
+        (words.iter()).map(|[at, low, high]| (*at, (*high as u64) << 32 | *low as u64))
+    }
+}
+
 impl Program {
+    /// How the objects of class `class` are made.
+    #[inline]
+    pub fn new_object(&self, class: u32) -> NewObject<'_> {
+        NewObject(&self.new_objects[class as usize])
+    }
+
     /// Drops what was decoded of the tables, to be decoded again where it is
     /// used again: most functions run once, when the program starts, and
     /// those that run often are native code.
@@ -1272,6 +1369,15 @@ impl Program {
         (self.places).expand_frames(func, loc, &mut |f, l| out.push(self.format_frame(f, l)));
     }
 
+    /// Appends the lines `stack` has for a call of function `func`, which was
+    /// at `loc`.
+    pub fn write_trace(&self, func: u32, loc: SourceLoc, out: &mut String) {
+        (self.places).expand_frames(func, loc, &mut |f, l| {
+            out.push_str("\n    at ");
+            self.write_frame(f, l, out);
+        });
+    }
+
     /// The frames of function `func` at `loc` ([`Self::push_frames`]).
     pub fn frames(&self, func: u32, loc: SourceLoc) -> Vec<String> {
         let mut out = Vec::new();
@@ -1282,11 +1388,21 @@ impl Program {
     /// Formats a stack frame as `func (file:line:column)` when source info is
     /// known, or `func` otherwise (one frame: `loc` is not inlined).
     pub fn format_frame(&self, func: u32, loc: SourceLoc) -> String {
+        let mut out = String::new();
+        self.write_frame(func, loc, &mut out);
+        out
+    }
+
+    /// Appends [`Self::format_frame`] to `out`.
+    pub fn write_frame(&self, func: u32, loc: SourceLoc, out: &mut String) {
         let f = &self.infos[func as usize];
         let loc = if loc.is_valid() { loc } else { f.source };
-        match self.places.find(loc) {
-            Some((file, line, column)) => format!("{} ({file}:{line}:{column})", f.name),
-            None => f.name.clone(),
+        out.push_str(&f.name);
+        if let Some((file, line, column)) = self.places.find(loc) {
+            out.push_str(" (");
+            out.push_str(file);
+            // (Writing to a string does not fail.)
+            let _ = write!(out, ":{line}:{column})");
         }
     }
 }
@@ -1295,6 +1411,10 @@ impl Program {
 /// binaries so that one built by another version is rejected rather than
 /// misread: changes whenever this crate's files with them or `tsl_mir`'s do.
 pub const SCHEMA_HASH: u64 = tsl_mir::hash_files(
-    &[include_str!("lib.rs"), include_str!("dispatch.rs")],
+    &[
+        include_str!("lib.rs"),
+        include_str!("dispatch.rs"),
+        include_str!("packed.rs"),
+    ],
     tsl_mir::SCHEMA_HASH,
 );

@@ -180,7 +180,16 @@ impl Checker<'_> {
         }
         let saved = ctx.narrow.clone();
         self.apply_facts(ctx, if and { &t } else { &f });
-        let hint = expected.or_else(|| lhs.ty.non_null().is_value().then(|| lhs.ty.non_null()));
+        // (Not for the object of `x && { … }`: it is one of its own.)
+        let own = and
+            && matches!(
+                r.kind,
+                ast::ExprKind::Object(..) | ast::ExprKind::ObjectComputed(..)
+            );
+        let hint = expected.or_else(|| {
+            let left = lhs.ty.non_null();
+            (left.is_value() && !own).then_some(left)
+        });
         let rhs = self.check_expr(ctx, r, hint);
         ctx.narrow = saved;
         if rhs.ty == Ty::Error {

@@ -70,6 +70,8 @@ impl<'a> FnBuilder<'a> {
                     }
                     self.run_finallies(0);
                 }
+                // (`never` has no values, whatever a cast says.)
+                let v = v.filter(|_| self.returns);
                 self.terminate(Terminator::Return(v));
                 self.after_jump();
             }

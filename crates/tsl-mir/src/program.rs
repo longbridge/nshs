@@ -1,6 +1,7 @@
 //! Functions, classes, interfaces and the program they make.
 
-use tsl_hir::ClassKind;
+use tsl_diagnostics::names::CALL_MEMBER;
+use tsl_hir::{ClassKind, TypeOfTag};
 
 use super::{
     inst::{Inst, Terminator},
@@ -289,6 +290,18 @@ pub struct ClassLayout {
 }
 
 impl ClassLayout {
+    /// What `typeof` gives for its objects.
+    pub fn type_of(&self) -> TypeOfTag {
+        match self.kind {
+            ClassKind::ClassValue | ClassKind::Function => TypeOfTag::Function,
+            ClassKind::BigInt => TypeOfTag::BigInt,
+            ClassKind::Symbol => TypeOfTag::Symbol,
+            // A function with properties: its function is `#call`.
+            _ if self.field_names.iter().any(|n| n == CALL_MEMBER) => TypeOfTag::Function,
+            _ => TypeOfTag::Object,
+        }
+    }
+
     /// The non-zero 8-byte words (byte offset, value) of a new object:
     /// its fields start as `undefined`, which is not 0 in a `number` or
     /// `boolean` field (`tsl_runtime::UNDEFINED_F64`, `UNDEFINED_BOOL`).
@@ -376,6 +389,10 @@ pub struct Program {
     #[serde(default)]
     pub array_types: Vec<ArrayType>,
     pub globals: Vec<MTy>,
+    /// By global, whether it is declared with `const` (for
+    /// [`crate::fold_constant_globals`]).
+    #[serde(skip)]
+    pub constants: Vec<bool>,
     /// As [`ClassLayout::key`], by global (empty: they have none).
     pub global_keys: Vec<u64>,
     pub strings: Vec<String>,

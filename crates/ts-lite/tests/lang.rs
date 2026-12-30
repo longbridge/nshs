@@ -111,12 +111,14 @@ fn run_modes(path: &Path, compat: bool) -> CaseResult {
             false,
             odd,
         ),
+        (AHEAD, true, false, true, None),
     ];
     let mut first: Option<String> = None;
     for (name, jit, gc_stress, jit_lazy, jit_select) in modes {
         let out = run_with(
             path,
             compat,
+            name == AHEAD,
             VmConfig {
                 jit,
                 gc_stress,
@@ -126,10 +128,12 @@ fn run_modes(path: &Path, compat: bool) -> CaseResult {
                 // loops: at once with `gc_stress`, else after some rounds.
                 jit_loop_rounds: if gc_stress { 1 } else { 16 },
                 // One of them while they are being compiled.
-                jit_background: jit_select.is_some(),
+                jit_background: jit_select.is_some() || name == AHEAD,
+                jit_ready_calls: 0,
                 gc: ts_lite::GcConfig {
                     gc_percent: 25,
                     min_heap: 16 << 10,
+                    start_heap: 0,
                     burst_heap: 0,
                     incremental: true,
                     memory_limit: 0,
@@ -152,7 +156,11 @@ fn run_modes(path: &Path, compat: bool) -> CaseResult {
     Ok(first.unwrap())
 }
 
-fn run_with(path: &Path, compat: bool, config: VmConfig) -> CaseResult {
+/// The mode in which programs are written to bytes with their native code.
+const AHEAD: &str = "native code made ahead of time + incremental gc";
+
+/// `ahead`: see [`AHEAD`].
+fn run_with(path: &Path, compat: bool, ahead: bool, config: VmConfig) -> CaseResult {
     let source = fs::read_to_string(path).expect("read test");
     let out = Rc::new(RefCell::new(String::new()));
     let sink = out.clone();
@@ -183,7 +191,14 @@ fn run_with(path: &Path, compat: bool, config: VmConfig) -> CaseResult {
     let name = file_name(path);
     add_modules(&mut vm, path);
     // The module, then the event loop (timers).
-    match vm.load(&name, &source).and_then(|()| vm.block_on_idle()) {
+    let loaded = match ahead {
+        true => vm.compile(&name, &source).and_then(|mut module| {
+            vm.make_native(&mut module, usize::MAX, &|_| 0)?;
+            vm.load_bytes(&module.to_bytes()?)
+        }),
+        false => vm.load(&name, &source),
+    };
+    match loaded.and_then(|()| vm.block_on_idle()) {
         Ok(()) => {}
         Err(Error::Compile { rendered, .. }) => {
             return Err(format!("it failed to compile:\n{rendered}"));

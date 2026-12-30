@@ -21,10 +21,28 @@ use crate::{
 /// makes. The itables of the other classes go too: an interface left with
 /// one implementation, or whose implementations agree on a member, needs no
 /// lookup (see `devirtualize_interfaces`).
-pub fn drop_unreachable_functions(prog: &mut Program, roots: &mut [FuncId]) -> usize {
-    let (reached, live) = reached(prog, roots);
-    // The prelude's constants nothing reads are not made.
+///
+/// The prelude's constants nothing reads are not made, but for those whose
+/// keys ([`Program::global_keys`]) are in `made`; they lose their keys.
+pub fn drop_unreachable_functions(
+    prog: &mut Program,
+    roots: &mut [FuncId],
+    made: &HashSet<u64>,
+) -> usize {
+    let (reached, live) = reached(prog, roots, made);
     let init = prog.init.0 as usize;
+    if !prog.global_keys.is_empty() {
+        let calls = prog.funcs[init].blocks.iter().flat_map(|b| &b.insts);
+        let unmade: Vec<u32> = calls
+            .filter_map(|i| match i {
+                Inst::Call { func, .. } if !reached[func.0 as usize] => constant_made(prog, *func),
+                _ => None,
+            })
+            .collect();
+        for global in unmade {
+            prog.global_keys[global as usize] = 0;
+        }
+    }
     for b in 0..prog.funcs[init].blocks.len() {
         let block = &prog.funcs[init].blocks[b];
         let made: Vec<bool> = (block.insts.iter())
@@ -168,7 +186,7 @@ fn constant_made(prog: &Program, func: FuncId) -> Option<u32> {
 
 /// By function, whether a call can reach it, and by class, whether it has
 /// objects (see [`drop_unreachable_functions`]).
-fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
+fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>, Vec<bool>) {
     let n = prog.funcs.len();
     let n_classes = prog.classes.len();
     let mut itables: Vec<Vec<usize>> = vec![Vec::new(); n_classes];
@@ -243,7 +261,11 @@ fn reached(prog: &Program, roots: &[FuncId]) -> (Vec<bool>, Vec<bool>) {
             for inst in &b.insts {
                 match inst {
                     Inst::Call { func, .. } if in_init => match constant_made(prog, *func) {
-                        Some(global) if !read.contains(&global) => {
+                        Some(global)
+                            if !read.contains(&global)
+                                && !(prog.global_keys.get(global as usize))
+                                    .is_some_and(|key| made.contains(key)) =>
+                        {
                             constants.entry(global).or_default().push(*func);
                         }
                         _ => work.push(*func),

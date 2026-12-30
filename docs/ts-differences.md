@@ -254,7 +254,7 @@
 | `new Error(msg, { cause })`（ES2022） | 只有传了 `cause` 才有该属性 | `cause` 字段总在，未传时为 `undefined`；`console.log` 打印为 `Error: msg {` / `  [cause]: …` / `}`（同 node，未抛出的错误没有调用栈） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`tsl` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
 | 模块顶层在声明前使用 `let` 变量 | 运行时 `ReferenceError`（TDZ） | 编译错误 |
-| 函数在模块顶层的 `let` / `const` 声明执行之前读取它 | `ReferenceError`（TDZ） | 得到 `undefined`（尚无 TDZ 检查） |
+| 函数在模块顶层的 `let` / `const` 声明执行之前读取它 | `ReferenceError`（TDZ） | 得到 `undefined`；值在编译期已知的 `const`（字符串除外）得到它的值（尚无 TDZ 检查） |
 
 ### 3.8 标准库中没有的部分
 

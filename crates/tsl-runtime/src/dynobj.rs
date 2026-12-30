@@ -326,6 +326,21 @@ impl Heap {
         });
     }
 
+    /// Whether dynamic object `obj` has enumerable accessor properties.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_has_accessors(&self, obj: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let shape = unsafe { dyn_shape(obj) };
+        let mut found = false;
+        self.shapes.each_prop(shape, false, &mut |_, p| {
+            found |= !matches!(p, DynProp::Data(_));
+        });
+        found
+    }
+
     /// The value of slot `key` of dynamic object `obj` (a data property,
     /// or an accessor's `#get:` / `#set:` slot), if it has it.
     ///

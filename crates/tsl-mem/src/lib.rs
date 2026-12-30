@@ -191,6 +191,24 @@ pub fn trim_allocator() {
     }
 }
 
+/// [`trim_allocator`] on a thread of its own, for one that may get something
+/// to do while it goes on.
+pub fn trim_allocator_aside() {
+    use std::sync::atomic::{AtomicBool, Ordering::AcqRel};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, AcqRel) {
+        return;
+    }
+    let trim = || {
+        trim_allocator();
+        RUNNING.swap(false, AcqRel);
+    };
+    let thread = std::thread::Builder::new().name("tsl-trim".into());
+    if thread.spawn(trim).is_err() {
+        trim();
+    }
+}
+
 /// Types of which zero bytes are a value.
 ///
 /// # Safety

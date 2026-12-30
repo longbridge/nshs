@@ -1,6 +1,7 @@
 // The `Object` functions (S5, C7f, design doc 11.14 D4).
 
 import {
+  accessor as __objectAccessor,
   classNames as __classNames,
   define as __objectDefine,
   hasOwn as __hasOwn,

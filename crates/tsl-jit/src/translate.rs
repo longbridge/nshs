@@ -62,13 +62,10 @@ pub(crate) fn function(
     let params: Vec<Value> = b.block_params(entry).to_vec();
     let ctx = params[0];
     let vars: Vec<Variable> = f.vars.iter().map(|t| b.declare_var(clif_ty(*t))).collect();
-    for (i, v) in vars.iter().enumerate() {
-        let x = if i < f.params.len() {
-            params[i + 1]
-        } else {
-            zero(&mut b, clif_ty(f.vars[i]))
-        };
-        b.def_var(*v, x);
+    // (A variable read before it is written is 0: Cranelift's builder makes
+    // it so where that can happen.)
+    for (v, param) in vars.iter().zip(&params[1..]) {
+        b.def_var(*v, *param);
     }
     let leaf = !helpers.limits && is_leaf(f);
     // References live across a call during which the collector may run get
@@ -287,23 +284,29 @@ pub(crate) fn function(
     c.b.finalize(config);
 }
 
+fn constant(c: &mut Ctx<'_, '_>, value: Const) -> Value {
+    match value {
+        Const::Bool(v) => c.b.ins().iconst(types::I8, v as i64),
+        Const::I32(v) => c.i32c(v as i64),
+        Const::I64(v) => c.b.ins().iconst(types::I64, v),
+        Const::F32(v) => c.b.ins().f32const(v),
+        Const::F64(v) => c.b.ins().f64const(v),
+        Const::Null => c.b.ins().iconst(types::I64, NULL as i64),
+        Const::Undefined => c.b.ins().iconst(types::I64, UNDEFINED as i64),
+        Const::Str(s) => {
+            let table =
+                c.b.ins()
+                    .load(types::I64, mem(), c.ctx, ctx_offset::STRINGS);
+            c.b.ins().load(types::I64, mem(), table, (s.0 * 8) as i32)
+        }
+    }
+}
+
 fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst: &Inst) {
     let ctx = c.ctx;
     match inst {
         Inst::Const { dst, value } => {
-            let x = match *value {
-                Const::Bool(v) => c.b.ins().iconst(types::I8, v as i64),
-                Const::I32(v) => c.i32c(v as i64),
-                Const::I64(v) => c.b.ins().iconst(types::I64, v),
-                Const::F32(v) => c.b.ins().f32const(v),
-                Const::F64(v) => c.b.ins().f64const(v),
-                Const::Null => c.b.ins().iconst(types::I64, NULL as i64),
-                Const::Undefined => c.b.ins().iconst(types::I64, UNDEFINED as i64),
-                Const::Str(s) => {
-                    let table = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::STRINGS);
-                    c.b.ins().load(types::I64, mem(), table, (s.0 * 8) as i32)
-                }
-            };
+            let x = constant(c, *value);
             c.set(*dst, x);
             c.known_const.insert(*dst, *value);
         }
@@ -907,6 +910,32 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 c.barrier(o, v);
             }
             c.store_elem(*elem, v, o, *offset as i32);
+        }
+        Inst::FieldsInit { object, fields } => {
+            let o = c.get(*object);
+            for (offset, elem, value) in fields {
+                let v = constant(c, *value);
+                c.store_elem(*elem, v, o, *offset as i32);
+            }
+        }
+        Inst::FieldsCopy {
+            object,
+            src,
+            ranges,
+        } => {
+            let (o, s) = (c.get(*object), c.get(*src));
+            for &(start, end) in ranges {
+                let mut at = start;
+                while at < end {
+                    let fits = [types::I8X16, types::I64, types::I32, types::I16, types::I8];
+                    let ty = (fits.into_iter())
+                        .find(|t| at + t.bytes() <= end && at % t.bytes().min(8) == 0)
+                        .expect("a byte fits");
+                    let v = c.b.ins().load(ty, mem(), s, at as i32);
+                    c.b.ins().store(mem(), v, o, at as i32);
+                    at += ty.bytes();
+                }
+            }
         }
         Inst::InstanceOf { dst, object, class }
             if c.tid_test(TypeTest::Class(*class)).is_some() =>

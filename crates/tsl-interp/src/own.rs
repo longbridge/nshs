@@ -121,9 +121,6 @@ fn own_fields_of(class: &Class) -> OwnFields {
         others: Vec::new(),
         indexed: class.fields.iter().any(|f| index_name(&f.0).is_some()),
     };
-    for &(off, new) in &class.init {
-        out.new[(off / 8 - first) as usize] = new;
-    }
     let mut order = order.into_iter().peekable();
     for w in first..first + count {
         out.at.push(out.fields.len() as u32);
@@ -131,7 +128,11 @@ fn own_fields_of(class: &Class) -> OwnFields {
             let elem = class.fields[i as usize].2;
             // (An integer field is never `undefined`.)
             match tsl_runtime::missing_value(elem.prim_tag(), false) {
-                Some(_) => out.fields.push(i),
+                Some(missing) => {
+                    let shift = class.fields[i as usize].1 % 8 * 8;
+                    out.new[(w - first) as usize] |= missing << shift;
+                    out.fields.push(i);
+                }
                 None => out.others.push(i),
             }
         }

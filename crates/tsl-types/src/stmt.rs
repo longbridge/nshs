@@ -944,11 +944,15 @@ impl<'a> Checker<'a> {
         if let (Some(at), true) = (evolving, ctx.probing) {
             ctx.evolving.push((evolve::Slot::Local(local), at));
         }
-        if let Some(it) = init_ty.filter(|_| !ctx.closure_assigned.contains(&name.name)) {
-            // `let x: T | null = new T()` narrows `x` to `T` (unless closures
-            // assign it: it may have changed by any call).
+        if let Some(it) = init_ty {
+            // `let x: T | null = new T()` narrows `x` to `T` (if closures
+            // assign it, it may have changed by any call).
             if let Some(n) = self.declared_narrowing(it, value.ty) {
-                ctx.narrow.insert(narrow::NKey::Local(local), n);
+                let key = match ctx.closure_assigned.contains(&name.name) {
+                    true => narrow::NKey::Assumed(local),
+                    false => narrow::NKey::Local(local),
+                };
+                ctx.narrow.insert(key, n);
             }
         }
         if *kind == ast::LetKind::Const {
@@ -964,6 +968,7 @@ impl<'a> Checker<'a> {
                         ..
                     }
                     | ast::ExprKind::InstanceOf { .. }
+                    | ast::ExprKind::Chain(..)
             ) {
                 ctx.cond_aliases.insert(local, init.clone());
             }

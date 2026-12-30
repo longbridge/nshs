@@ -794,12 +794,11 @@ impl Checker<'_> {
             return self.needs_type_args(name);
         }
         let ns = self.item_ns(item);
-        let waits = self.typeof_waits.as_ref().map(Vec::len);
-        let later = self.typeof_later;
-        let t = self.with_ns(ns.clone(), |this| this.resolve_type(ty));
+        let (t, waits) =
+            self.noting_waits(|this| this.with_ns(ns.clone(), |this| this.resolve_type(ty)));
         // (Not known yet while a signature waits for a `typeof`, see
         // `late_sigs`: resolved again then, not kept.)
-        if self.typeof_waits.as_ref().map(Vec::len) != waits || self.typeof_later != later {
+        if waits {
             self.resolving_aliases.pop();
             return t;
         }
@@ -853,9 +852,26 @@ impl Checker<'_> {
         }
         let env = self.ifaces[idx].type_args.clone();
         let ns = self.iface_ns(idx);
-        self.with_ns(ns, |this| {
-            this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
+        let ((), waits) = self.noting_waits(|this| {
+            this.with_ns(ns, |this| {
+                this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
+            })
         });
+        // (Resolved again once what a `typeof` in it names is known.)
+        if waits {
+            self.ifaces[idx].state = ResolveState::Pending;
+        }
+    }
+
+    /// Calls `f`, and says whether a type it resolved waits for a `typeof`
+    /// of a function (see `late_sigs`), so that it is not the type yet.
+    pub(crate) fn noting_waits<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
+        let count = |c: &Self| c.typeof_waits.as_ref().map(Vec::len);
+        let (waits, later) = (count(self), std::mem::take(&mut self.typeof_later));
+        let r = f(self);
+        let more = count(self) != waits || self.typeof_later;
+        self.typeof_later |= later;
+        (r, more)
     }
 
     fn resolve_interface_inner(&mut self, idx: usize) {

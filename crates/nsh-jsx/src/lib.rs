@@ -21,11 +21,12 @@
 //! followed. Consecutive dynamic children share one `insert`, placed
 //! before the next static child.
 //!
-//! **Static subtrees** (views and texts whose props are literals and whose
-//! children are such elements or text) are packed into one literal
-//! description, `[tag, props, ...children]`, declared once at the top of
-//! the module (`template`, identical ones shared); each place that renders
-//! one makes an instance (`clone`).
+//! **The static parts** of a host element (its props that are literals, the
+//! views and texts written in it with theirs, and text) are packed into one
+//! literal description, `[tag, props, ...children]`, declared once at the
+//! top of the module (`template`, identical ones shared). `clone` makes all
+//! of it at once, and `part` gives those of its nodes that the statements
+//! doing the rest are about.
 //!
 //! **Components** are called (untracked) with a props object: static props
 //! are values, the others getters (`get title() { return … }`), children
@@ -140,6 +141,7 @@ pub const HELPERS: &[&str] = &[
     "ref",
     "template",
     "clone",
+    "part",
 ];
 
 /// Prefix of generated names; apps do not use it.
@@ -602,14 +604,7 @@ impl Compiler<'_> {
             return self.fragment(el.children, g);
         };
         match self.tag(name) {
-            Some(Tag::Host(core)) => {
-                if let Some(instance) = self.static_template(&el) {
-                    return instance;
-                }
-                let mut body = String::new();
-                let v = self.host(el, core, g, &mut body);
-                format!("(() => {{ {body}return {v}; }})()")
-            }
+            Some(Tag::Host(core)) => self.host_value(el, core, g),
             Some(tag @ (Tag::Named | Tag::List)) => self.component(el, &tag, g),
             Some(Tag::If) => self.if_(el, g),
             Some(Tag::Each) => self.each(el, g),

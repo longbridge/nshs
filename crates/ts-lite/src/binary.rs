@@ -6,6 +6,8 @@
 //! VM's registered host function signatures. Loading a `.tslc` skips parsing,
 //! type checking, prelude compilation, and MIR optimization completely.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use tsl_diagnostics::Diagnostics;
 use tsl_driver::ExportInfo;
@@ -17,7 +19,7 @@ use crate::{Error, Result};
 /// Magic header of `.tslc` precompiled binaries.
 pub const MAGIC: &[u8; 4] = b"TSLC";
 /// Current `.tslc` binary format version.
-const FORMAT_VERSION: u32 = 20;
+const FORMAT_VERSION: u32 = 21;
 // Bit 0 was the removed `compressed-ptrs` mode; it is rejected as unknown.
 const FLAG_HAS_MIR: u32 = 1 << 1;
 const KNOWN_FLAGS: u32 = FLAG_HAS_MIR;
@@ -38,6 +40,8 @@ pub struct CompiledModule {
     /// Shared, so that loading a module into several VMs does not copy it.
     pub(crate) bytecode: std::sync::Arc<tsl_bytecode::Program>,
     pub(crate) mir: Option<std::sync::Arc<tsl_mir::Packed>>,
+    /// Native code made ahead of time, encoded (`Vm::make_native`).
+    pub(crate) native: Option<Bytes>,
     pub(crate) exports: Vec<ExportInfo>,
     pub(crate) warnings: Diagnostics,
     pub(crate) host_sig_hash: u64,
@@ -48,6 +52,7 @@ pub struct CompiledModule {
 struct Payload<'a> {
     bytecode: &'a tsl_bytecode::Program,
     mir: Option<&'a tsl_mir::Packed>,
+    native: Option<&'a Bytes>,
     types: TypeTable,
     exports: Vec<Export>,
 }
@@ -56,6 +61,7 @@ struct Payload<'a> {
 struct PayloadOwned {
     bytecode: tsl_bytecode::Program,
     mir: Option<tsl_mir::Packed>,
+    native: Option<Bytes>,
     types: TypeTable,
     exports: Vec<Export>,
 }
@@ -82,6 +88,7 @@ impl CompiledModule {
     /// `.tslc` artifacts (loads in interpreter mode).
     pub fn strip_mir(&mut self) {
         self.mir = None;
+        self.native = None;
     }
 
     /// What a program going on from this one while it runs is compiled with
@@ -156,6 +163,7 @@ impl CompiledModule {
         let payload = Payload {
             bytecode: &self.bytecode,
             mir: self.mir.as_deref(),
+            native: self.native.as_ref(),
             types,
             exports,
         };
@@ -235,6 +243,7 @@ impl CompiledModule {
         Ok(Self {
             bytecode: payload.bytecode.into(),
             mir: payload.mir.map(Into::into),
+            native: payload.native,
             exports,
             warnings: Diagnostics::new(),
             host_sig_hash,
@@ -253,6 +262,8 @@ pub(crate) fn host_sig_hash(sigs: &[HostSig]) -> u64 {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
+    // (The text of a type is made once: hundreds of functions have a few.)
+    let mut texts: HashMap<tsl_hir::Ty, String> = HashMap::new();
     feed(&(sigs.len() as u64).to_le_bytes());
     for sig in sigs {
         match &sig.module {
@@ -275,12 +286,10 @@ pub(crate) fn host_sig_hash(sigs: &[HostSig]) -> u64 {
         feed(&[tag]);
         feed(&idx.to_le_bytes());
         feed(&(sig.params.len() as u32).to_le_bytes());
-        for p in &sig.params {
-            feed(p.to_string().as_bytes());
-            feed(&[0xfe]);
+        for (ty, end) in (sig.params.iter().map(|p| (*p, 0xfe))).chain([(sig.ret, 0xfd)]) {
+            feed(texts.entry(ty).or_insert_with(|| ty.to_string()).as_bytes());
+            feed(&[end]);
         }
-        feed(sig.ret.to_string().as_bytes());
-        feed(&[0xfd]);
     }
     h
 }

@@ -7,6 +7,7 @@ mod any;
 mod dynamic;
 mod enter;
 mod errors;
+mod fast;
 mod fields;
 mod functions;
 mod host;
@@ -21,6 +22,7 @@ mod reflect;
 mod replace;
 mod run;
 mod value;
+mod views;
 
 pub use enter::MAX_CALL_DEPTH;
 pub use host::{HostCx, HostData, HostFn, Pins, SharedPins};

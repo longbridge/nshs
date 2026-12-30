@@ -1,12 +1,9 @@
 //! What type tests and casts do with values, by what made them.
 
-use tsl_diagnostics::{
-    map::{HashMap, HashSet},
-    names::CALL_MEMBER,
-};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use super::Origin;
-use crate::{called_alike, CastTarget, ClassKind, PrimKind, Program, TypeOfTag, TypeTest};
+use crate::{called_alike, CastTarget, PrimKind, Program, TypeOfTag, TypeTest};
 
 /// The type tests origins pass.
 pub(super) struct Types<'p> {
@@ -38,18 +35,7 @@ impl<'p> Types<'p> {
             Origin::Str | Origin::Num | Origin::Int | Origin::Bool => None,
             Origin::Array(_) => Some(TypeOfTag::Object),
             Origin::Func(_) => Some(TypeOfTag::Function),
-            Origin::Class(k) => {
-                let class = &self.prog.classes[k as usize];
-                // (A function with properties: its function is `#call`.)
-                let called = || class.field_names.iter().any(|n| n == CALL_MEMBER);
-                Some(match class.kind {
-                    ClassKind::ClassValue | ClassKind::Function => TypeOfTag::Function,
-                    ClassKind::BigInt => TypeOfTag::BigInt,
-                    ClassKind::Symbol => TypeOfTag::Symbol,
-                    _ if called() => TypeOfTag::Function,
-                    _ => TypeOfTag::Object,
-                })
-            }
+            Origin::Class(k) => Some(self.prog.classes[k as usize].type_of()),
         })
     }
 

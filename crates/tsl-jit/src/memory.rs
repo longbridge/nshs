@@ -43,6 +43,12 @@ impl CodeMemory {
         })
     }
 
+    /// Room for `size` bytes of code, to be written before
+    /// [`CodeMemory::finish`].
+    pub fn reserve(&self, size: usize, align: usize) -> Option<*mut u8> {
+        self.lock().allocate(size, align).ok()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Code> {
         self.0.lock().expect("the code memory")
     }

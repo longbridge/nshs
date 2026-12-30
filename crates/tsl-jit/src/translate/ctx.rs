@@ -486,6 +486,15 @@ impl Ctx<'_, '_> {
                 ids(None, STR_TWO_TY, STR_SLICE_TY - STR_TWO_TY + 1),
                 ids(None, STR_ONE_TY, 1),
             ],
+            TypeTest::Array => vec![
+                ids(None, tsl_runtime::ARRAY_TY, 1),
+                ids(Some(ctx_offset::ARRAY_TYPES), 0, self.h.prog.n_array_types),
+            ],
+            TypeTest::Function => vec![ids(
+                Some(ctx_offset::FIRST_CLASS),
+                self.h.prog.n_classes(),
+                self.h.prog.n_closures,
+            )],
             TypeTest::Class(k) => {
                 let mut out: Vec<TypeIds> = Vec::new();
                 for &class in self.h.prog.instances.get(k as usize)? {

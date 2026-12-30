@@ -36,6 +36,13 @@ pub(super) fn new_object_skip_zero(
     }
     let mut aliases = vec![dst];
     let mut written_bytes = [0u8; 32];
+    let mut writes = |offset: u32, elem: mir::ElemKind| {
+        for b in offset as usize..offset as usize + elem.size() as usize {
+            if let Some(w) = b.checked_sub(8).filter(|w| w >> 3 < 32) {
+                written_bytes[w >> 3] |= 1u8 << (w & 7);
+            }
+        }
+    };
     for inst in &block.insts[inst_idx + 1..] {
         if may_collect_inst(c.f, inst, c.ids) {
             break;
@@ -57,17 +64,19 @@ pub(super) fn new_object_skip_zero(
                 elem,
                 ..
             } if aliases.contains(object) && !aliases.contains(value) => {
-                let start = *offset as usize;
-                let end = start + elem.size() as usize;
-                for b in start..end {
-                    if b >= 8 {
-                        let rel = b - 8;
-                        let w = rel >> 3;
-                        if w < 32 {
-                            written_bytes[w] |= 1u8 << (rel & 7);
-                        }
-                    }
+                writes(*offset, *elem);
+            }
+            Inst::FieldsCopy {
+                object,
+                src,
+                ranges,
+            } if aliases.contains(object) && !aliases.contains(src) => {
+                for b in ranges.iter().flat_map(|r| r.0..r.1) {
+                    writes(b, mir::ElemKind::Bool);
                 }
+            }
+            Inst::FieldsInit { object, fields } if aliases.contains(object) => {
+                fields.iter().for_each(|f| writes(f.0, f.1));
             }
             other => {
                 if !is_no_fail_inst(c.f, other) {

@@ -9,7 +9,7 @@ use crate::{enter::Unwind, read::ValueRef};
 
 /// Values of any type the host makes available to its functions, one per
 /// type ([`HostCx::data`]).
-pub type HostData = std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any>>;
+pub type HostData = tsl_diagnostics::map::HashMap<std::any::TypeId, Box<dyn std::any::Any>>;
 
 /// Objects pinned by the host (`Root` handles): GC roots until unpinned.
 #[derive(Debug, Default)]

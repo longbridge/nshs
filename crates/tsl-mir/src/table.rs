@@ -278,7 +278,9 @@ fn range(ends: &[u32], i: usize) -> Range<usize> {
     start as usize..ends[i] as usize
 }
 
-/// Strings, by index.
+/// Strings, by index. What is read is what [`Texts::new`] made, as the rest of
+/// a program is: it is not checked again (each string of a program is read
+/// when it starts).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Texts {
     ends: Words,
@@ -325,7 +327,10 @@ impl Default for Texts {
 impl Index<usize> for Texts {
     type Output = str;
     fn index(&self, i: usize) -> &str {
-        std::str::from_utf8(&self.bytes[range(&self.ends, i)]).expect("text")
+        let text = &self.bytes[range(&self.ends, i)];
+        debug_assert!(std::str::from_utf8(text).is_ok());
+        // SAFETY: `new` was given strings, and `ends` are where they end.
+        unsafe { std::str::from_utf8_unchecked(text) }
     }
 }
 

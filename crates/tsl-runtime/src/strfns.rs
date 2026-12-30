@@ -160,15 +160,11 @@ fn change_case(u: Units<'_>, upper: bool) -> StrBuilder {
     let mut out = StrBuilder::new();
     if let Units::One(b) = u {
         if b.is_ascii() {
-            for &c in b {
-                let c = if upper {
-                    c.to_ascii_uppercase()
-                } else {
-                    c.to_ascii_lowercase()
-                };
-                out.push_unit(c as u16);
-            }
-            return out;
+            return StrBuilder::from(if upper {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            });
         }
     }
     let mut run = String::new();
@@ -332,10 +328,50 @@ fn normalized(text: &str, form: &str) -> Result<String, RuntimeError> {
     })
 }
 
+/// [`to_fixed`] for what fits into 128 bits: nearly all.
+fn to_fixed_exact(x: f64, digits: usize) -> Option<String> {
+    // `x` is `m * 2^e`, and what is wanted `m * 10^digits * 2^e`, rounded.
+    let bits = x.abs().to_bits();
+    let (exponent, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    let (m, e) = match exponent {
+        0 => (fraction, -1074),
+        _ => (fraction | 1 << 52, exponent - 1075),
+    };
+    if digits > 22 {
+        return None;
+    }
+    // (Below 2^53 * 10^22 < 2^127.)
+    let scaled = u128::from(m) * 10u128.pow(digits as u32);
+    let n = if e >= 0 {
+        if scaled.leading_zeros() <= e as u32 {
+            return None;
+        }
+        scaled << e
+    } else if e < -127 {
+        0
+    } else {
+        (scaled + (1 << (-e - 1))) >> -e
+    };
+    let mut text = n.to_string();
+    if digits > 0 {
+        if text.len() <= digits {
+            text.insert_str(0, &"0".repeat(digits + 1 - text.len()));
+        }
+        text.insert(text.len() - digits, '.');
+    }
+    if x < 0.0 {
+        text.insert(0, '-');
+    }
+    Some(text)
+}
+
 /// `x.toFixed(digits)` (halves round away from zero, on the exact value).
 fn to_fixed(x: f64, digits: usize) -> String {
     if !x.is_finite() || x.abs() >= 1e21 {
         return num::f64_to_string(x);
+    }
+    if let Some(text) = to_fixed_exact(x, digits) {
+        return text;
     }
     let neg = x < 0.0;
     // The exact decimal expansion, a few digits past the cut.
@@ -364,7 +400,7 @@ fn to_fixed(x: f64, digits: usize) -> String {
     }
     let int_len = ds.len() - digits;
     let mut out = String::new();
-    if neg && ds.iter().any(|&d| d != b'0') {
+    if neg {
         out.push('-');
     }
     out.push_str(std::str::from_utf8(&ds[..int_len]).unwrap_or("0"));
@@ -780,6 +816,7 @@ impl Heap {
                 | I::FnName
                 | I::FnLength
                 | I::AnyDefine
+                | I::AnyAccessor
                 | I::AnyDelete
                 | I::ClassNames
                 | I::ArrayMove
@@ -872,6 +909,52 @@ impl Heap {
                     0
                 }
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_fixed_rounds_the_exact_value() {
+        let cases = [
+            (1.005, 2, "1.00"),
+            (2.5, 0, "3"),
+            (-2.5, 0, "-3"),
+            (-0.001, 2, "-0.00"),
+            (-0.0, 2, "0.00"),
+            (0.5, 0, "1"),
+            (0.0, 3, "0.000"),
+            (1e20, 5, "100000000000000000000.00000"),
+            (123.456, 1, "123.5"),
+            (5e-324, 2, "0.00"),
+            (0.000001, 7, "0.0000010"),
+        ];
+        for (x, digits, text) in cases {
+            assert_eq!(to_fixed(x, digits), text);
+        }
+        // As from the whole decimal expansion.
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 11
+        };
+        for i in 0..20_000 {
+            let x = next() as f64 / 2f64.powi((next() % 90) as i32);
+            let digits = i % 12;
+            if let Some(text) = to_fixed_exact(x, digits) {
+                let exact = format!("{:.*}", digits + 80, x);
+                let (kept, rest) = exact.split_at(exact.len() - 80);
+                let kept = kept.trim_end_matches('.');
+                let up = rest.trim_start_matches('.').as_bytes()[0] >= b'5';
+                let n: u128 = kept.replace('.', "").parse().unwrap();
+                let got: u128 = text.replace('.', "").parse().unwrap();
+                assert_eq!(got, n + u128::from(up), "{x} {digits}");
+            }
         }
     }
 }

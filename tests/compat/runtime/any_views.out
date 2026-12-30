@@ -1,0 +1,8 @@
+3 4 undefined [ '0', '1' ] true false true 2
+44 44 Uint8Array(2) [ 255, 44 ] [ [ '0', 255 ], [ '1', 44 ] ] []
+2.25 2.25 undefined
+5n
+Uint8ClampedArray(2) [ 255, 2 ]
+a 1 [ '0', '1' ] 2
+[ '0', '1' ] { '0': 255, '1': 44 }
+[ null, { y: 2, w: 3 } ]

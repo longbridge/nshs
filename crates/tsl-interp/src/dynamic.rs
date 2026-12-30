@@ -5,7 +5,7 @@
 //! an array, an object, or a boxed primitive.
 
 use tsl_bytecode::Program;
-use tsl_diagnostics::names::{setter, MemberName};
+use tsl_diagnostics::names::{is_hidden_field, setter, MemberName};
 use tsl_mir::{CastTarget, ClassKind, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, is_nullish, num, str_len, ErrorKind, Heap, Raw, RuntimeError,
@@ -16,6 +16,7 @@ use crate::{
     fields::field,
     functions::{class_value_name, function_info},
     value::{instance_of, BOOL_TAG, F64_TAG},
+    views::View,
 };
 
 /// A primitive's value as a number.
@@ -192,16 +193,50 @@ pub(crate) unsafe fn checked_cast(
     target: &CastTarget,
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
+    unsafe { cast(heap, prog, first_class, v, target) }.map_err(|e| e.error(prog))
+}
+
+/// Why a value does not convert.
+enum CastError<'p> {
+    /// A value of this kind is none of this type.
+    Mismatch(ValueKind, &'p CastTarget),
+    /// Reading the value failed.
+    Failed(RuntimeError),
+}
+
+impl CastError<'_> {
+    fn error(self, prog: &Program) -> RuntimeError {
+        match self {
+            Self::Failed(e) => e,
+            Self::Mismatch(kind, target) => {
+                let name = target_name(prog, target);
+                let name = tsl_diagnostics::without_modules(&name).unwrap_or(name);
+                let kind = describe(kind);
+                RuntimeError::new(
+                    ErrorKind::TypeError,
+                    format!("cannot convert {kind} to `{name}`"),
+                )
+            }
+        }
+    }
+}
+
+/// [`checked_cast`], whose error is put in words only for the caller: most
+/// values are not of the first types of a union that are tried.
+///
+/// # Safety
+///
+/// As for [`checked_cast`].
+unsafe fn cast<'p>(
+    heap: &mut Heap,
+    prog: &'p Program,
+    first_class: u32,
+    v: Raw,
+    target: &'p CastTarget,
+) -> Result<Raw, CastError<'p>> {
+    // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(v) };
-    let fail = || {
-        let name = target_name(prog, target);
-        let name = tsl_diagnostics::without_modules(&name).unwrap_or(name);
-        let kind = describe(kind);
-        RuntimeError::new(
-            ErrorKind::TypeError,
-            format!("cannot convert {kind} to `{name}`"),
-        )
-    };
+    let fail = || CastError::Mismatch(kind, target);
     if tsl_runtime::is_nullish(v) {
         // Every slot but an integer one holds `undefined` and `null` (as
         // in JavaScript, where the conversion does nothing).
@@ -231,9 +266,7 @@ pub(crate) unsafe fn checked_cast(
     };
     match target {
         // SAFETY: as above.
-        CastTarget::Rec(i) => unsafe {
-            checked_cast(heap, prog, first_class, v, &prog.casts[*i as usize])
-        },
+        CastTarget::Rec(i) => unsafe { cast(heap, prog, first_class, v, &prog.casts[*i as usize]) },
         CastTarget::Object if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),
@@ -250,7 +283,7 @@ pub(crate) unsafe fn checked_cast(
         CastTarget::Union(members) => {
             for m in members {
                 // SAFETY: as above.
-                if let Ok(raw) = unsafe { checked_cast(heap, prog, first_class, v, m) } {
+                if let Ok(raw) = unsafe { cast(heap, prog, first_class, v, m) } {
                     return Ok(match m {
                         // (Primitives of a union are boxed.)
                         CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
@@ -289,15 +322,15 @@ pub(crate) unsafe fn checked_cast(
                 values.push(match t {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => unsafe { checked_cast(heap, prog, first_class, x, t) }
-                        .map_err(|_| fail())?,
+                    Some(t) => {
+                        unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?
+                    }
                 });
             }
             let meta = &prog.classes[*class as usize];
-            let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), meta.size);
+            let obj = crate::machine::alloc_new(heap, prog, first_class, *class);
             // SAFETY: a new object of the class; the offsets are inside it.
             unsafe {
-                crate::machine::init_fields(obj, &meta.init);
                 for (i, y) in values.into_iter().enumerate() {
                     let name = i.to_string();
                     if let Some((_, off, ek, _)) = meta.fields.iter().find(|f| f.0 == name) {
@@ -371,8 +404,8 @@ pub(crate) unsafe fn checked_cast(
                         // objects.
                         let x = unsafe { array_get(v, i) }.unwrap_or(0);
                         // SAFETY: as above.
-                        let y = unsafe { checked_cast(heap, prog, first_class, x, t) }
-                            .map_err(|_| fail())?;
+                        let y =
+                            unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?;
                         same &= y == x;
                         items.push(y);
                     }
@@ -406,8 +439,9 @@ pub(crate) unsafe fn checked_cast(
                 let y = match value.as_deref() {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => unsafe { checked_cast(heap, prog, first_class, x, t) }
-                        .map_err(|_| fail())?,
+                    Some(t) => {
+                        unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?
+                    }
                 };
                 keys.push(heap.alloc_str(&name));
                 values.push(y);
@@ -428,16 +462,15 @@ pub(crate) unsafe fn checked_cast(
                 None => tag == PRIM_REF,
                 Some(CastTarget::Prim(p)) => tag == p.tag(),
                 Some(t) => {
-                    tag == PRIM_REF
-                        && (0..unsafe { array_len(values) } as i64).all(|i| {
-                            // SAFETY: `i` is in bounds of both arrays;
-                            // elements are 0 or live objects.
-                            if unsafe { array_get(keys, i) }.unwrap_or(0) == 0 {
-                                return true;
-                            }
-                            let x = unsafe { array_get(values, i) }.unwrap_or(0);
-                            (unsafe { checked_cast(heap, prog, first_class, x, t) }) == Ok(x)
-                        })
+                    tag == PRIM_REF && (0..unsafe { array_len(values) } as i64).all(|i| {
+                        // SAFETY: `i` is in bounds of both arrays;
+                        // elements are 0 or live objects.
+                        if unsafe { array_get(keys, i) }.unwrap_or(0) == 0 {
+                            return true;
+                        }
+                        let x = unsafe { array_get(values, i) }.unwrap_or(0);
+                        matches!(unsafe { cast(heap, prog, first_class, x, t) }, Ok(y) if y == x)
+                    })
                 }
             };
             if ok {
@@ -467,12 +500,14 @@ pub(crate) unsafe fn checked_cast(
             let mut values = Vec::with_capacity(names.len());
             for name in &names {
                 // SAFETY: a live object of the heap.
-                let x = unsafe { dyn_get(heap, prog, first_class, v, name, u32::MAX) }?;
+                let x = unsafe { dyn_get(heap, prog, first_class, v, name, u32::MAX) }
+                    .map_err(CastError::Failed)?;
                 let y = match value.as_deref() {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => unsafe { checked_cast(heap, prog, first_class, x, t) }
-                        .map_err(|_| fail())?,
+                    Some(t) => {
+                        unsafe { cast(heap, prog, first_class, x, t) }.map_err(|_| fail())?
+                    }
                 };
                 keys.push(heap.alloc_str(name));
                 values.push(y);
@@ -506,7 +541,7 @@ pub(crate) unsafe fn checked_cast(
         } if v == UNDEFINED => Ok(v),
         CastTarget::OrNullish { inner, .. } => {
             // SAFETY: as above.
-            let raw = unsafe { checked_cast(heap, prog, first_class, v, inner) }?;
+            let raw = unsafe { cast(heap, prog, first_class, v, inner) }?;
             match **inner {
                 CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
                     Ok(heap.alloc_prim(p.tag(), raw))
@@ -548,7 +583,7 @@ unsafe fn dyn_slot(heap: &mut Heap, obj: Raw, name: &str, ic: u32) -> Option<u32
 /// Field `name` of class `class` (type id `t`), through cache `ic`: as
 /// inline caches keep it, its place (see `tsl_runtime::native::field_code`)
 /// and above that its primitive's tag.
-fn class_field(
+pub(crate) fn class_field(
     heap: &mut Heap,
     class: &tsl_bytecode::Class,
     t: u32,
@@ -578,7 +613,7 @@ fn class_field(
 /// # Safety
 ///
 /// `obj` must be a live object of a class with that field.
-unsafe fn read_class_field(heap: &mut Heap, obj: Raw, at: u32) -> Raw {
+pub(crate) unsafe fn read_class_field(heap: &mut Heap, obj: Raw, at: u32) -> Raw {
     let (tag, off) = ((at >> 24) as u8, at as u16);
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -622,7 +657,7 @@ pub(crate) unsafe fn dyn_get_field(
 }
 
 /// No inline cache (property names known only at run time).
-const NO_IC: u32 = u32::MAX;
+pub(crate) const NO_IC: u32 = u32::MAX;
 
 /// `obj.name` on an `any` value: properties of dynamic objects, fields of
 /// class instances, `length` of strings and arrays, otherwise `null`.
@@ -686,6 +721,19 @@ pub(crate) unsafe fn dyn_get(
                 return Ok(heap.alloc_str(short));
             }
             let Some(at) = class_field(heap, class, t, name, ic) else {
+                if class.kind == ClassKind::Tuple && name == "length" {
+                    let items = class.fields.iter().filter(|f| !is_hidden_field(&f.0));
+                    let len = items.count();
+                    return Ok(number(heap, len as f64));
+                }
+                // SAFETY: a live instance of the class.
+                if let Some((view, i)) = unsafe { view_element(prog, class, obj, name) } {
+                    // SAFETY: as above.
+                    return unsafe { view.get(heap, i) }.ok_or_else(|| {
+                        let m = "the elements of this array are read by its own type only";
+                        RuntimeError::new(ErrorKind::TypeError, m)
+                    });
+                }
                 // SAFETY: a live object.
                 return Ok(unsafe {
                     match ext_data(heap, obj, name) {
@@ -861,6 +909,15 @@ pub(crate) unsafe fn dyn_set(
                     if class.methods.iter().any(|m| m.0 == setter) {
                         return Ok(SetOutcome::Method(setter));
                     }
+                    if let Some((view, i)) = view_element(prog, class, obj, name) {
+                        let number = CastTarget::Prim(PrimKind::F64);
+                        let x = checked_cast(heap, prog, first_class, value, &number)?;
+                        if !view.put(i, f64::from_bits(x))? {
+                            let m = "the elements of this array are written by its own type only";
+                            return type_error(m.into());
+                        }
+                        return Ok(SetOutcome::Done);
+                    }
                 }
             }
             match heap.ext_area_or_new(obj) {
@@ -890,6 +947,22 @@ pub(crate) unsafe fn dyn_set(
     }
 }
 
+/// The typed array `obj`, an instance of `class`, is, and the index `name`.
+///
+/// # Safety
+///
+/// `obj` must be a live instance of `class`.
+pub(crate) unsafe fn view_element(
+    prog: &Program,
+    class: &tsl_bytecode::Class,
+    obj: Raw,
+    name: &str,
+) -> Option<(View, u32)> {
+    let i = tsl_runtime::array_index(name)?;
+    // SAFETY: guaranteed by the caller.
+    Some((unsafe { View::of(prog, class, obj) }?, i))
+}
+
 /// The key of a property, as JavaScript has it.
 pub(crate) enum PropertyKey {
     /// An array index (also written as a string, `"0"`).
@@ -903,6 +976,17 @@ pub(crate) enum PropertyKey {
 ///
 /// `k` must be 0 or a live object of `heap`.
 pub(crate) unsafe fn property_key(heap: &Heap, k: Raw) -> PropertyKey {
+    // SAFETY: guaranteed by the caller.
+    let number = match unsafe { heap.kind_of(k) } {
+        // SAFETY: a boxed primitive holds its value after the header.
+        ValueKind::Prim(tag) if tag != BOOL_TAG => to_f64(tag, unsafe { field::<u64>(k, 8) }),
+        _ => f64::NAN,
+    };
+    // (The last `u32` is no index: arrays end before it.)
+    let index = number as u32;
+    if f64::from(index) == number && index != u32::MAX {
+        return PropertyKey::Index(index);
+    }
     // SAFETY: guaranteed by the caller.
     let name = unsafe { crate::value::union_to_string(heap, k) };
     match name.parse::<u32>() {
