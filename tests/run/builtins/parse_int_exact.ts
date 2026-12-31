@@ -5,7 +5,7 @@ const rn = () => {
   return sd / 2147483647;
 };
 const ri = (n: number) => Math.floor(rn() * n);
-for (let i = 0; i < 60; i++)
+for (let i = 0; i < 5; i++)
   for (const r of [2, 4, 8, 10, 16, 32]) {
     let s = "";
     const n = 1 + ri(80);

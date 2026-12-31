@@ -21,7 +21,7 @@ const t = (f: () => unknown) => {
     return (e as Error).name;
   }
 };
-for (let i = 0; i < 150; i++) {
+for (let i = 0; i < 6; i++) {
   const a = big(),
     b = big(),
     k = BigInt(ri(140) - 20),

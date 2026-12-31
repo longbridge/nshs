@@ -1,0 +1,6 @@
+console.log: function function function function true true false undefined
+console.log: function function function undefined function true false function function undefined function undefined
+console.log: true,false,false,false,false,Number false,true,false,false,false,String false,false,true,false,false,Boolean false,false,false,true,false,Array false,false,false,false,true,Object true,false,false,false,false,Number false,false,false,false,false,Date false,false,false,false,false,BigInt false,false,false,false,false,Symbol false,false,false,false,false,Function false,false,false,false,false,RegExp
+console.log: true true true true Number true
+console.log: true true A true true false
+console.log: true true true true true

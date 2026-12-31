@@ -639,6 +639,15 @@ impl Checker<'_> {
                 if let Some(tag) = self.builtin_tag(ctx, expr) {
                     return mk(ExprKind::Const(Const::Str(tag.into())), Ty::Str, span);
                 }
+                if let ast::ExprKind::Member {
+                    object, property, ..
+                } = &expr.kind
+                {
+                    if self.is_object_method(ctx, object, &property.name) {
+                        let tag = Const::Str("function".into());
+                        return mk(ExprKind::Const(tag), Ty::Str, span);
+                    }
+                }
                 if let Some(tag) = self.typeof_any_member(ctx, expr, span) {
                     return tag;
                 }
@@ -1246,6 +1255,9 @@ impl Checker<'_> {
         else {
             return None;
         };
+        if let Some(method) = self.prototype_method(ctx, object, property, span) {
+            return Some(self.type_of(method, span));
+        }
         let chained = !std::ptr::eq(link, e) && !matches!(object.kind, ast::ExprKind::Ident(_));
         let object = &ast::Expr {
             kind: if chained {
@@ -1304,6 +1316,19 @@ impl Checker<'_> {
             expected.filter(|t| t.is_numeric())
         };
         if op.is_equality() {
+            if let Some(equal) = self.constructor_equality(ctx, lhs, rhs, span) {
+                return match op.strict() {
+                    ast::BinaryOp::Eq => equal,
+                    _ => mk(
+                        ExprKind::Unary {
+                            op: hir::UnOp::Not,
+                            expr: Box::new(equal),
+                        },
+                        Ty::Bool,
+                        span,
+                    ),
+                };
+            }
             // (`f === String`: as the object it is where `f` is of any type.)
             for (function, other, left) in [(lhs, rhs, true), (rhs, lhs, false)] {
                 let ast::ExprKind::Ident(id) = &function.kind else {
@@ -1381,6 +1406,15 @@ impl Checker<'_> {
         let loose = op != op.strict();
         let op = op.strict();
         if op == ast::BinaryOp::In {
+            if let Some(name) = self.static_prop_key(ctx, lhs) {
+                let name = ast::Ident {
+                    name,
+                    span: lhs.span,
+                };
+                if let Some(has) = self.prototype_has(ctx, rhs, &name) {
+                    return mk(ExprKind::Const(Const::Bool(has)), Ty::Bool, span);
+                }
+            }
             let dict = self.check_expr(ctx, rhs, None);
             let by_name = dict.ty == Ty::Any || self.index_type(dict.ty).is_some();
             let mut lhs = lhs;
@@ -1530,21 +1564,6 @@ impl Checker<'_> {
         // (The operands of `===` keep their literal types for the check
         // that they can be equal.)
         let keep = op.is_equality();
-        if keep {
-            if let Some(equal) = self.constructor_equality(ctx, lhs, rhs, span) {
-                return match op.strict() {
-                    ast::BinaryOp::Eq => equal,
-                    _ => mk(
-                        ExprKind::Unary {
-                            op: hir::UnOp::Not,
-                            expr: Box::new(equal),
-                        },
-                        Ty::Bool,
-                        span,
-                    ),
-                };
-            }
-        }
         let (mut l, mut r) = self.check_pair(ctx, lhs, rhs, expected, keep);
         if keep {
             self.no_overlap(op, l.ty, r.ty, span);

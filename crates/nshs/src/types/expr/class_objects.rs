@@ -5,7 +5,10 @@
 //! per class, made when first asked for.
 
 use crate::{
-    diagnostics::{names::MemberName, Span},
+    diagnostics::{
+        names::{getter, setter, MemberName},
+        Span,
+    },
     hir::{self as hir, Ty},
     syntax::ast,
     types::{
@@ -136,6 +139,53 @@ impl Checker<'_> {
             .filter(|names| names.len() > 1)
     }
 
+    /// Whether `object.name` is one of the methods of `Object.prototype`.
+    pub(super) fn is_object_method(&self, ctx: &FnCtx, object: &ast::Expr, name: &str) -> bool {
+        let ast::ExprKind::Member {
+            object, property, ..
+        } = &uncast(object).kind
+        else {
+            return matches!(&object.kind, ast::ExprKind::Ident(id) if id.name == "Object.prototype")
+                && object_method(name);
+        };
+        let is_object = matches!(&object.kind, ast::ExprKind::Ident(id)
+            if id.name == "Object" && self.lookup(ctx, "Object") == self.prelude_get("Object"));
+        is_object && property.name == "prototype" && object_method(name)
+    }
+
+    /// Whether `C.prototype`, `prototype`, has the property `name`.
+    pub(super) fn prototype_has(
+        &mut self,
+        ctx: &mut FnCtx,
+        prototype: &ast::Expr,
+        name: &ast::Ident,
+    ) -> Option<bool> {
+        let prototype = uncast(prototype);
+        let names = self.prototype_class(ctx, prototype)?;
+        if name.name == "constructor" || object_method(&name.name) {
+            return Some(true);
+        }
+        if (self.prototype_method(ctx, prototype, name, name.span)).is_some() {
+            return Some(true);
+        }
+        // (An accessor's.)
+        let ast::ExprKind::Member { object: class, .. } = &prototype.kind else {
+            unreachable!("a prototype");
+        };
+        let class = match &class.kind {
+            ast::ExprKind::Ident(id) => match self.lookup(ctx, &id.name) {
+                Some(Binding::Class(c)) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        };
+        let accessor = [getter(&name.name), setter(&name.name)]
+            .iter()
+            .any(|m| self.declares_method(class, m));
+        let length = name.name == "length" && matches!(names[0].as_str(), "Array" | "String");
+        Some(accessor || length)
+    }
+
     /// `C.prototype.m` without a call: a function calling the method `m` of
     /// the object it is called on.
     pub(super) fn prototype_method(
@@ -145,6 +195,7 @@ impl Checker<'_> {
         method: &ast::Ident,
         span: Span,
     ) -> Option<hir::Expr> {
+        let prototype = uncast(prototype);
         let names = self.prototype_class(ctx, prototype)?;
         let ast::ExprKind::Member { object: class, .. } = &prototype.kind else {
             unreachable!("a prototype");
@@ -372,7 +423,14 @@ impl Checker<'_> {
         let value = self.check_expr(ctx, value, None);
         let object = self.class_object(ctx, class)?;
         // (An `any` value may also be the class itself.)
-        let itself = match self.speculate(|c| c.check_expr(ctx, class, None)) {
+        let as_any = ast::Expr {
+            kind: ast::ExprKind::As {
+                expr: Box::new(class.clone()),
+                ty: ast::TypeExpr::Internal(Ty::Any.to_raw(), class.span),
+            },
+            span: class.span,
+        };
+        let itself = match self.speculate(|c| c.check_expr(ctx, &as_any, None)) {
             (e, diags) if ty == Ty::Any && !diags.has_errors() => e,
             _ => object.clone(),
         };
@@ -612,4 +670,25 @@ impl Checker<'_> {
         this.ty = self.classes[class].ty;
         self.direct_method_call(ctx, class, this, method, &[], args, span)
     }
+}
+
+/// `e` without the casts around it (`C.prototype as any`).
+fn uncast(mut e: &ast::Expr) -> &ast::Expr {
+    while let ast::ExprKind::As { expr, .. } | ast::ExprKind::NonNull(expr) = &e.kind {
+        e = expr;
+    }
+    e
+}
+
+/// Whether every object has a method `name`, from `Object.prototype`.
+fn object_method(name: &str) -> bool {
+    matches!(
+        name,
+        "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "toString"
+            | "valueOf"
+    )
 }
