@@ -467,6 +467,17 @@ struct Classes {
     first_class: u32,
 }
 
+impl Classes {
+    /// Method `func` of a class.
+    fn method_of_class(&self, func: u32) -> crate::runtime::MethodOf {
+        // (The same after the program is replaced.)
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        let name = &*self.prog.infos[func as usize].name;
+        let seed = std::hash::BuildHasher::hash_one(&hasher, name) as u32;
+        crate::runtime::MethodOf::Class { func, seed }
+    }
+}
+
 impl crate::runtime::ProgramClasses for Classes {
     fn bigint(&self, type_id: u32) -> Option<crate::runtime::BigintLayout> {
         let class = self.prog.class_of_type(type_id, self.first_class)?;
@@ -504,10 +515,12 @@ impl crate::runtime::ProgramClasses for Classes {
             return Some((name.to_string(), MethodOf::Field(f.1)));
         }
         let func = (self.prog).method_of_type(type_id, self.first_class, name)?;
-        // (The same after the program is replaced.)
-        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
-        let seed = std::hash::BuildHasher::hash_one(&hasher, (&*class.name, name)) as u32;
-        Some((name.to_string(), MethodOf::Class { func, seed }))
+        Some((name.to_string(), self.method_of_class(func)))
+    }
+
+    fn prototype_method(&self, func: u32) -> Option<crate::runtime::MethodOf> {
+        let method = self.prog.dyn_sigs[func as usize].closure.method?;
+        Some(self.method_of_class(method))
     }
 }
 

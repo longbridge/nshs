@@ -16,6 +16,7 @@ use crate::{
     hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest},
     syntax::ast,
     types::{
+        class::StaticMember,
         hir_build::{error_expr, mk, seq},
         stdlib::{is_global_object, plain},
         Binding, Checker, FnCtx,
@@ -56,6 +57,8 @@ pub(crate) enum Base {
     Local(LocalId),
     Global(hir::GlobalId),
     Capture(u32),
+    /// A class: of its static members.
+    Class(usize),
 }
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
@@ -557,6 +560,29 @@ impl Checker<'_> {
         ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f == name)));
     }
 
+    /// The class `object` names, and the type of its static field or
+    /// accessor `name`.
+    fn static_property(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        name: &str,
+    ) -> Option<(usize, Ty)> {
+        let ast::ExprKind::Ident(id) = &object.kind else {
+            return None;
+        };
+        let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) else {
+            return None;
+        };
+        let statics = &self.classes[c].statics;
+        let ty = match (statics.get(&getter(name)), statics.get(name)) {
+            (Some(StaticMember::Method { func, .. }), _) => self.funcs[func.0 as usize].ret,
+            (_, Some(StaticMember::Field { global, .. })) => self.globals[global.0 as usize].ty,
+            _ => None,
+        };
+        Some((c, ty?))
+    }
+
     /// Forgets facts about the elements of arrays and dictionaries (after
     /// one is assigned): all those that may be it.
     pub(crate) fn forget_elements(&self, ctx: &mut FnCtx) {
@@ -742,6 +768,11 @@ impl Checker<'_> {
                 property,
                 optional: false,
             } => {
+                if let Some((c, declared)) = self.static_property(ctx, object, &property.name) {
+                    let key = NKey::Field(Base::Class(c), vec![property.name.clone()]);
+                    let ty = self.narrowed(ctx, &key).unwrap_or(declared);
+                    return Some((key, ty));
+                }
                 let (base, mut path, owner_ty) = self.path_base(ctx, object)?;
                 let types = (owner_ty.members().into_iter())
                     .map(|m| {

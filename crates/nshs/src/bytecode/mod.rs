@@ -14,11 +14,14 @@ use std::fmt::Write as _;
 pub use codegen::{generate, CodegenError};
 pub use dispatch::{Dispatch, Entries, ITable};
 
-use crate::mir::{
-    items::{Items, Name},
-    table::{Lists, Table, Texts, Words},
-};
 pub use crate::mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, SourceLoc, TypeTest};
+use crate::{
+    diagnostics::names::shown_function,
+    mir::{
+        items::{Items, Name},
+        table::{Lists, Table, Texts, Words},
+    },
+};
 
 /// A register index inside the current frame.
 pub type Reg = u16;
@@ -1375,13 +1378,32 @@ impl Program {
     /// per function inlined there, then `func` itself (see
     /// [`Self::format_frame`]).
     pub fn push_frames(&self, func: u32, loc: SourceLoc, out: &mut Vec<String>) {
-        (self.places).expand_frames(func, loc, &mut |f, l| out.push(self.format_frame(f, l)));
+        (self.places).expand_frames(func, loc, &mut |f, l| {
+            if !self.is_entry(f) {
+                out.push(self.format_frame(f, l));
+            }
+        });
+    }
+
+    /// Whether function `func` only calls a method as written (or another
+    /// function in its place, see `crate::driver::methods`), or one read from
+    /// a prototype: no call of the program.
+    fn is_entry(&self, func: u32) -> bool {
+        if self.dyn_sigs[func as usize].closure.identity == crate::mir::FnIdentity::Prototype {
+            return true;
+        }
+        let name = &*self.infos[func as usize].name;
+        let written = |f: &str| shown_function(f).len() < f.len() && shown_function(f) == name;
+        (0..self.infos.len()).any(|i| written(&self.infos[i].name))
     }
 
     /// Appends the lines `stack` has for a call of function `func`, which was
     /// at `loc`.
     pub fn write_trace(&self, func: u32, loc: SourceLoc, out: &mut String) {
         (self.places).expand_frames(func, loc, &mut |f, l| {
+            if self.is_entry(f) {
+                return;
+            }
             out.push_str("\n    at ");
             self.write_frame(f, l, out);
         });
@@ -1406,7 +1428,7 @@ impl Program {
     pub fn write_frame(&self, func: u32, loc: SourceLoc, out: &mut String) {
         let f = &self.infos[func as usize];
         let loc = if loc.is_valid() { loc } else { f.source };
-        out.push_str(crate::diagnostics::names::shown_function(&f.name));
+        out.push_str(shown_function(&f.name));
         if let Some((file, line, column)) = self.places.find(loc) {
             out.push_str(" (");
             out.push_str(file);

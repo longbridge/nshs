@@ -4,7 +4,7 @@ use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::{getter, own_version, setter, MemberName},
+        names::{getter, own_version, setter, shown_function, MemberName},
         Diagnostic, Span,
     },
     hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty},
@@ -234,6 +234,15 @@ impl Checker<'_> {
                 continue;
             };
             self.note_accessor(name);
+            // (What reads and sets a method the program sets, see
+            // `crate::driver::{methods, prototypes}`: there is the one as
+            // written.)
+            let written = |o: &ast::MethodDecl| {
+                o.name.name != name && shown_function(&o.name.name) == shown_function(name)
+            };
+            if c.methods.iter().any(written) {
+                continue;
+            }
             let clash = c
                 .fields
                 .iter()

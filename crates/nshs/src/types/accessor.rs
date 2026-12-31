@@ -16,7 +16,7 @@ use crate::{
     hir::{self as hir, ExprKind, FuncId, Ty},
     syntax::ast,
     types::{
-        class::{GenericMethod, MethodInfo},
+        class::{GenericMethod, MethodInfo, StaticMember},
         defaults::Given,
         destructure::{e, ident, member, name_expr},
         generics::GenericSig,
@@ -129,7 +129,21 @@ impl Checker<'_> {
             optional: false,
         } = &target.kind
         else {
-            return None;
+            // (`o[key]` where the key is known: `o.key`.)
+            let ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } = &target.kind
+            else {
+                return None;
+            };
+            let name = self.static_prop_key(ctx, index)?;
+            if !self.accessors.any(&name) {
+                return None;
+            }
+            let named = member(object, &name, target.span);
+            return self.accessor_write(ctx, &named, write, span);
         };
         if !self.accessors.any(&property.name) {
             return None;
@@ -139,7 +153,8 @@ impl Checker<'_> {
         if let ast::ExprKind::Ident(id) = &object.kind {
             if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
                 let statics = &self.classes[c].statics;
-                if statics.contains_key(&property.name)
+                let own = statics.get(&property.name);
+                if matches!(own, Some(StaticMember::Field { .. }))
                     || !(statics.contains_key(&getter(&property.name))
                         || statics.contains_key(&setter(&property.name)))
                 {

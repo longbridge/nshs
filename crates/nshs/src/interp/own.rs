@@ -17,13 +17,23 @@ pub(crate) fn is_undefined(elem: ElemKind, raw: Raw) -> bool {
 }
 
 /// The name of the property field `name` of an object is: its own, that of
-/// a method or an accessor of an object literal (fields `m#fn`, `get#x#fn`);
-/// none for private and other hidden fields.
+/// a method or an accessor of an object literal (fields `m#fn`, `get#x#fn`),
+/// that of the method an object has its own function for (`m#own`); none for
+/// private and other hidden fields.
 pub(crate) fn property_of(name: &str) -> Option<&str> {
+    if let Some(m) = name.own_method_of() {
+        return Some(m);
+    }
     match name.method_of() {
         Some(m) => Some(m.accessor_of().unwrap_or(m)),
         None => (!is_hidden_field(name)).then_some(name),
     }
+}
+
+/// [`property_of`] a field, but for the methods and accessors of object
+/// literals: these are listed only where they are told from others.
+pub(crate) fn listed_property(name: &str) -> Option<&str> {
+    property_of(name).filter(|_| name.method_of().is_none())
 }
 
 /// The classes (`prelude/object.ts`) of the prototypes of classes, and of
@@ -92,6 +102,10 @@ pub(crate) unsafe fn each_own_field<'c>(
     let mut each = |i: usize, v: Raw| {
         // SAFETY: guaranteed by the caller.
         if i == ADDED || unsafe { is_internal(class, raw, i) } {
+            return;
+        }
+        // (No function of its own: it has that of its class.)
+        if class.fields[i].0.own_method_of().is_some() && is_undefined(class.fields[i].2, v) {
             return;
         }
         match class.internal.get(i) {
@@ -269,12 +283,13 @@ fn own_fields_of(class: &Class) -> OwnFields {
 ///
 /// As for [`each_own_field`].
 pub(crate) unsafe fn has_own_field(heap: &Heap, class: &Class, raw: Raw, field: usize) -> bool {
-    let (_, off, elem, _) = &class.fields[field];
+    let (name, off, elem, _) = &class.fields[field];
     // SAFETY: guaranteed by the caller; the offset is of its class.
     unsafe {
         let defined = || !is_undefined(*elem, crate::interp::read::read(raw, *off, *elem));
-        // (The `cause` of an error that has none.)
-        if class.internal.get(field) == Some(&true) {
+        // (The `cause` of an error that has none; a function the object may
+        // have of its own.)
+        if class.internal.get(field) == Some(&true) || name.own_method_of().is_some() {
             return defined();
         }
         let Some(list) = heap.own_list(raw) else {
@@ -366,8 +381,10 @@ pub(crate) unsafe fn own_are(heap: &mut Heap, class: &Class, raw: Raw, names: Ra
 /// As for [`own_are`].
 unsafe fn know(heap: &Heap, class: &Class, raw: Raw, names: &str) -> Known {
     let fields = &class.fields;
-    // (Their order depends on their names; the `name` of an error.)
-    if fields.iter().any(|f| index_name(&f.0).is_some()) || class.error.is_some() {
+    // (Their order depends on their names; the `name` of an error; a function
+    // the object may have of its own.)
+    let varies = |f: &Field| index_name(&f.0).is_some() || f.0.own_method_of().is_some();
+    if fields.iter().any(varies) || class.error.is_some() {
         return Known::Unknown;
     }
     // SAFETY: guaranteed by the caller.

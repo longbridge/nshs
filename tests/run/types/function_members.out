@@ -1,0 +1,18 @@
+console.log: 4
+console.log: 31
+console.log: 3
+console.log: 4
+console.log: 31
+console.log: 3
+console.log: 50
+console.log: 50
+console.log: 50
+console.log: 50
+console.log: 2
+console.log: 3
+console.log: 4
+console.log: bound f [Function: bound f]
+console.log: { x: [Function: bound f], y: [Function: f] }
+console.log: B { m: [Function: bound f], n: 1 }
+console.log: C { n: 1, f: [Function: bound f] } bound f
+console.log: C { n: 1, f: [Function: bound f] }

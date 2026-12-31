@@ -6,8 +6,9 @@
 //! ```
 //!
 //! Such a method `m` becomes the method as written (`m#code0`), a static field
-//! with the function given (`#proto#m`), `undefined` until there is one, and
-//! a method `m` that calls either:
+//! with the function given (`#proto#m`), `undefined` until there is one, a
+//! method `m` that calls either, and an accessor `m` for what reads it from an
+//! object without a call:
 //!
 //! ```ts
 //! static #proto#m = false ? C.prototype.m#code0 : undefined;
@@ -17,10 +18,13 @@
 //!   if (#f !== undefined) return #f.call(this, x);
 //!   return this.m#code0(x);
 //! }
+//! get m() { return C.#proto#m ?? this.m#code0; }
 //! ```
 //!
 //! `C.prototype.m = f` sets the field, and `C.prototype.m` elsewhere is
-//! `C.#proto#m ?? C.prototype.m#code0`. Classes of libraries have their
+//! `C.#proto#m ?? C.prototype.m#code0`. The methods it overrides and those
+//! overriding it are split, too, as they are read by the same accessor (when
+//! one of them cannot be, there is none). Classes of libraries have their
 //! methods replaced so, too. Only the methods a class declares itself can be
 //! replaced; not generic or overloaded ones, nor those of a generic class.
 
@@ -28,10 +32,13 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     diagnostics::{
-        names::{replaced_method, replacement_field, MemberName},
+        names::{getter, replaced_method, replacement_field, MemberName},
         Span,
     },
-    driver::names::{item_name, namespace, Names},
+    driver::{
+        made::{self, expr, ident, itself},
+        names::{item_name, namespace, Names},
+    },
     syntax::{
         ast::*,
         visit::{self, VisitMut},
@@ -59,6 +66,7 @@ pub(crate) fn expand(module: &mut Module) -> Vec<Span> {
         methods: HashMap::new(),
         base: HashMap::new(),
         replaced: HashSet::new(),
+        read: HashSet::new(),
     };
     for item in &module.items {
         let Item::Class(c) = item else { continue };
@@ -90,6 +98,7 @@ pub(crate) fn expand(module: &mut Module) -> Vec<Span> {
     if classes.replaced.is_empty() {
         return refused;
     }
+    classes.add_related();
     let mut split = Split {
         classes,
         ns: String::new(),
@@ -202,9 +211,31 @@ struct Classes {
     /// The base classes, by class.
     base: HashMap<String, String>,
     replaced: HashSet<(String, String)>,
+    /// Those of them with an accessor.
+    read: HashSet<(String, String)>,
 }
 
 impl Classes {
+    /// Adds the methods that those found override, and that override them.
+    fn add_related(&mut self) {
+        for (class, method) in self.replaced.clone() {
+            let declares = |c: &&str| {
+                let methods = self.methods.get(*c);
+                methods.is_some_and(|m| m.contains_key(&method))
+            };
+            let first = self.line(&class).filter(declares).last();
+            let of_first = |c: &&str| self.line(c).any(|b| Some(b) == first);
+            let classes = self.methods.keys().map(String::as_str);
+            let related: Vec<&str> = classes.filter(declares).filter(of_first).collect();
+            if related.iter().all(|c| self.methods[*c][&method]) {
+                let related = related.iter().map(|c| ((*c).to_owned(), method.clone()));
+                let related: Vec<_> = related.collect();
+                self.replaced.extend(related.iter().cloned());
+                self.read.extend(related);
+            }
+        }
+    }
+
     /// `class` and those it extends.
     fn line<'a>(&'a self, class: &'a str) -> impl Iterator<Item = &'a str> {
         let mut seen = HashSet::from([class]);
@@ -256,12 +287,7 @@ impl Split {
             optional: *optional,
         };
         let given = field(class.clone(), &property.name, span);
-        let kind = ExprKind::Logical {
-            op: LogicalOp::Coalesce,
-            lhs: Box::new(given),
-            rhs: Box::new(expr(written, span)),
-        };
-        Some(expr(kind, span))
+        Some(made::either(given, expr(written, span)))
     }
 
     /// `C.prototype.m`, set: the field with the function given.
@@ -277,33 +303,12 @@ impl Split {
         Some(field(class.clone(), &property.name, e.span))
     }
 
-    /// `{ a: C.prototype.a, … }` for `C.prototype` taken apart by `pattern`,
-    /// when one of its methods is replaced.
+    /// See [`made::taken_apart`]: for a prototype one of whose methods is
+    /// replaced.
     fn taken_apart(&self, pattern: &Pattern, value: &Expr) -> Option<Expr> {
-        let Pattern::Object {
-            props, rest: None, ..
-        } = pattern
-        else {
-            return None;
-        };
         let (class, _) = prototype_of(value)?;
-        let replaced = |p: &(Ident, PatElem)| {
-            let name = &p.0.name;
-            (self.classes.written(&self.ns, &class.name, name, false)).is_some()
-        };
-        if !props.iter().any(replaced) {
-            return None;
-        }
-        let read = |p: &(Ident, PatElem)| {
-            let member = ExprKind::Member {
-                object: Box::new(value.clone()),
-                property: p.0.clone(),
-                optional: false,
-            };
-            (p.0.clone(), expr(member, p.0.span))
-        };
-        let props = props.iter().map(read).collect();
-        Some(expr(ExprKind::Object(props), value.span))
+        let written = |name: &str| self.classes.written(&self.ns, &class.name, name, false);
+        made::taken_apart(pattern, value, |name| written(name).is_some())
     }
 }
 
@@ -319,6 +324,9 @@ impl VisitMut for Split {
             }
             let written = self.classes.written_in(&name, &m.name.name);
             made.push(entry(&name, m, &written));
+            if self.classes.read.contains(&key) {
+                made.push(read(&name, m, &written));
+            }
             // (Before the fields that may use it, as they are set.)
             c.fields.insert(0, given(&name, m, &written));
             c.static_blocks.iter_mut().for_each(|b| b.0 += 1);
@@ -370,137 +378,53 @@ impl VisitMut for Split {
     }
 }
 
-fn expr(kind: ExprKind, span: Span) -> Expr {
-    Expr { kind, span }
-}
-
-fn ident(name: &str, span: Span) -> Ident {
-    let name = name.to_owned();
-    Ident { name, span }
-}
-
-fn name_of(name: &str, span: Span) -> Expr {
-    expr(ExprKind::Ident(ident(name, span)), span)
-}
-
-fn member(object: Expr, name: &str, span: Span) -> Expr {
-    let member = ExprKind::Member {
-        object: Box::new(object),
-        property: ident(name, span),
-        optional: false,
-    };
-    expr(member, span)
-}
-
-fn call(callee: Expr, args: Vec<Expr>, span: Span) -> Expr {
-    let call = ExprKind::Call {
-        optional: false,
-        callee: Box::new(callee),
-        type_args: Vec::new(),
-        args,
-    };
-    expr(call, span)
-}
-
-/// The class `name` in its own members.
-fn itself(name: &str, span: Span) -> Expr {
-    name_of(name.rsplit('.').next().unwrap_or(name), span)
-}
-
 /// `C.#proto#m`.
 fn field(class: Ident, method: &str, span: Span) -> Expr {
     let class = expr(ExprKind::Ident(class), span);
-    member(class, &replacement_field(method), span)
+    made::member(class, &replacement_field(method), span)
 }
 
 /// The static field with the function given in place of method `m` of
 /// `class` (not renamed yet, to `written`): of the type of the method.
 fn given(class: &str, m: &MethodDecl, written: &str) -> FieldDecl {
     let span = m.name.span;
-    let prototype = member(itself(class, span), "prototype", span);
-    let init = ExprKind::Cond {
-        cond: Box::new(expr(ExprKind::Bool(false), span)),
-        then: Box::new(member(prototype, written, span)),
-        else_: Box::new(name_of("undefined", span)),
-    };
-    FieldDecl {
-        name: ident(&replacement_field(&m.name.name), span),
-        ty: None,
-        init: Some(expr(init, span)),
-        is_static: true,
-        readonly: false,
-        optional: false,
-        definite: false,
-        declared: false,
-        access: Access::Public,
-        span,
-    }
+    let prototype = made::member(itself(class, span), "prototype", span);
+    let written = made::member(prototype, written, span);
+    let name = replacement_field(&m.name.name);
+    made::field(name, m, true, made::none_like(written))
+}
+
+/// `get m()`: see the module's documentation.
+fn read(class: &str, m: &MethodDecl, written: &str) -> MethodDecl {
+    let span = m.name.span;
+    let this = expr(ExprKind::This, span);
+    let given = made::member(itself(class, span), &replacement_field(&m.name.name), span);
+    let value = made::either(given, made::member(this, written, span));
+    let name = getter(&m.name.name);
+    made::method(m, name, Vec::new(), vec![made::returned(value)])
 }
 
 /// What calls of method `m` of `class` (not renamed yet, to `written`) call:
 /// see the module's documentation.
 fn entry(class: &str, m: &MethodDecl, written: &str) -> MethodDecl {
     let span = m.name.span;
-    let mut params = Vec::with_capacity(m.params.len());
-    let mut args = Vec::with_capacity(m.params.len());
-    for (i, p) in m.params.iter().enumerate() {
-        let name = format!("#arg{i}");
-        let arg = name_of(&name, span);
-        args.push(match p.rest {
-            true => expr(ExprKind::Spread(Box::new(arg)), span),
-            false => arg,
-        });
-        // (A default value without a type says the type.)
-        let default = p.default.clone().filter(|_| p.ty.is_none());
-        params.push(Param {
-            name: ident(&name, span),
-            ty: p.ty.clone(),
-            optional: p.optional || p.default.is_some() && default.is_none(),
-            default,
-            rest: p.rest,
-            pattern: None,
-            span: p.span,
-        });
-    }
-    let stmt = |kind| Stmt { kind, span };
+    let (params, args) = made::passed_on(m);
     let this = || expr(ExprKind::This, span);
-    let class = itself(class, span);
-    let let_given = StmtKind::Let {
-        kind: LetKind::Const,
-        name: ident("#f", span),
-        ty: None,
-        init: Some(member(class, &replacement_field(&m.name.name), span)),
-    };
-    let is_given = ExprKind::Binary {
-        op: BinaryOp::Ne,
-        lhs: Box::new(name_of("#f", span)),
-        rhs: Box::new(name_of("undefined", span)),
-    };
+    let given = made::member(itself(class, span), &replacement_field(&m.name.name), span);
     let on_this = std::iter::once(this()).chain(args.iter().cloned());
-    let call_given = call(
-        member(name_of("#f", span), "call", span),
-        on_this.collect(),
-        span,
-    );
-    let written = member(this(), written, span);
+    let call = made::member(made::name_of("#f", span), "call", span);
+    let written = made::member(this(), written, span);
     let stmts = vec![
-        stmt(let_given),
-        stmt(StmtKind::If {
-            cond: expr(is_given, span),
-            then: Box::new(stmt(StmtKind::Return(Some(call_given)))),
-            else_: None,
-        }),
-        stmt(StmtKind::Return(Some(call(written, args, span)))),
+        made::let_const("#f", given),
+        made::return_if_given(
+            made::name_of("#f", span),
+            made::call(call, on_this.collect()),
+        ),
+        made::returned(made::call(written, args)),
     ];
+    let entry = made::method(m, m.name.name.clone(), params, stmts);
     MethodDecl {
-        params,
-        body: Some(Block {
-            stmts: stmts.into(),
-            span,
-        }),
-        generator: false,
-        is_async: false,
-        static_this: false,
-        ..m.clone()
+        ret: m.ret.clone(),
+        ..entry
     }
 }

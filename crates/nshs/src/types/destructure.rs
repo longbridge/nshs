@@ -12,7 +12,12 @@
 //! literals copies their fields.
 
 use crate::{
-    diagnostics::{codes, map::HashSet, names::MemberName, Span},
+    diagnostics::{
+        codes,
+        map::HashSet,
+        names::{own_method, MemberName},
+        Span,
+    },
     hir::{self as hir, ExprKind, Ty},
     syntax::ast,
     types::{
@@ -1074,6 +1079,7 @@ impl Checker<'_> {
                 self.is_internal(f) && !named
             };
             let fields = self.classes[c].fields.iter().filter(|f| !hidden(f));
+            let fields = fields.filter(|f| f.name.own_method_of().is_none());
             let names = fields.map(|f| f.name.clone());
             return Some(names.filter(|n| n != ast::CALL_MEMBER).collect());
         }
@@ -1099,9 +1105,23 @@ impl Checker<'_> {
         })
     }
 
+    /// The field for the function an object of class `ty` may have of its
+    /// own for its method `name` (see `crate::driver::methods`).
+    fn own_method_field(&self, ty: Ty, name: &str) -> Option<String> {
+        let own = own_method(name);
+        let class = &self.classes[self.class_index(ty)?];
+        class.field(&own).is_some().then_some(own)
+    }
+
     /// The methods of an interface type, which its objects may have as
     /// properties of their own (`{ m() {} }`): spreading one copies them.
+    /// Those of a class that the program sets on its objects.
     pub(crate) fn interface_methods(&mut self, ty: Ty) -> Vec<String> {
+        if let Some(c) = self.class_index(ty) {
+            let own = self.classes[c].fields.iter();
+            let own = own.filter_map(|f| f.name.own_method_of());
+            return own.map(str::to_owned).collect();
+        }
         let members = self.members_of(ty).filter(|_| ty.is_structural());
         let methods = members.iter().flat_map(|m| &m.methods).map(|m| &m.0);
         let own = methods.filter(|n| !n.starts_with('#') && n.method_of().is_none());
@@ -2181,7 +2201,15 @@ impl Checker<'_> {
                     fs.iter()
                         .any(|(n, t)| *n == f && t.has_member(Ty::Undefined))
                 });
-                let read = if everywhere && !nullable {
+                // (Not the method of its class: only its own is copied.)
+                let own = match objs[..] {
+                    [m] => self.own_method_field(m, &f),
+                    _ => None,
+                };
+                let optional = optional && own.is_none();
+                let read = if let Some(own) = &own {
+                    member(&src, own, sp)
+                } else if everywhere && !nullable {
                     member(&src, &f, sp)
                 } else if everywhere {
                     let link = e(
@@ -2215,7 +2243,7 @@ impl Checker<'_> {
                 // some member) keeps an earlier value of that name when it
                 // reads `undefined`, unless it has it (`{ ...defaults,
                 // ...options }`).
-                let maybe = optional || !everywhere || nullable;
+                let maybe = optional || own.is_some() || !everywhere || nullable;
                 let prior = plain.iter().position(|(k, _)| k.name == f);
                 let read = match prior {
                     Some(i) if maybe => {

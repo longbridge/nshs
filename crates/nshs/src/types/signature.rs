@@ -527,7 +527,7 @@ impl Checker<'_> {
                 || narrow && self.result_narrows(have.ret, want.ret))
     }
 
-    fn method_args(
+    pub(super) fn method_args(
         &mut self,
         params: &Params,
         have: &Signature,

@@ -417,6 +417,12 @@ function __anyCompare(a: unknown, b: unknown): number {
 /** What the call being made is given as `this` (`f.call(x)`), for functions with a `this` parameter. */
 let __receiver: any = undefined;
 
+/** `f`, the function an object has of its own for a method, as one like the method `like` gives. */
+function __ownMethod<F>(f: unknown, like: () => F): F {
+  // @nshs-allow NSHS-P2005
+  return f as F;
+}
+
 /** Leaves `x` as `this` for the function called next. */
 function __giveReceiver(x: any): void {
   __receiver = x;

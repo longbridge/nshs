@@ -4,7 +4,9 @@
 
 use crate::{
     bytecode::{Class, Program},
-    diagnostics::names::{array_index, getter, is_symbol, setter, MemberName, NAMESPACE_MEMBER},
+    diagnostics::names::{
+        array_index, getter, is_symbol, own_method, setter, MemberName, NAMESPACE_MEMBER,
+    },
     interp::{
         functions::{class_value_name, function_info},
         inspect::Inspector,
@@ -102,7 +104,7 @@ pub(crate) unsafe fn program_intrinsic(
             Intrinsic::AnyHasOwn => {
                 Ok(has_own(heap, prog, class_of(heap, a[0]), a[0], a[1]) as u64)
             }
-            Intrinsic::AnyDefine => define(heap, class_of(heap, a[0]), a),
+            Intrinsic::AnyDefine => define(heap, prog, first_class, class_of(heap, a[0]), a),
             Intrinsic::AnyAccessor => Ok(accessor(heap, class_of(heap, a[0]), a[0], a[1])),
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
@@ -367,8 +369,10 @@ unsafe fn has_method(class: &Class, key: Raw) -> bool {
     let name = unsafe { str_ref(key) };
     let (getter, setter) = (getter(&name), setter(&name));
     (class.methods.iter()).any(|(m, _)| *m == *name || *m == getter || *m == setter)
-        // (An object literal has its functions as properties of its own.)
-        && !(class.fields.iter()).any(|f| property_of(&f.0) == Some(&*name))
+        // (An object literal has its functions as properties of its own; one
+        // may have its own function for a method of its class.)
+        && !(class.fields.iter())
+            .any(|f| f.0.own_method_of().is_none() && property_of(&f.0) == Some(&*name))
 }
 
 /// Whether `raw` itself has property `key`.
@@ -499,7 +503,13 @@ fn sets_variable(class: &Class, key: &str) -> bool {
 /// # Safety
 ///
 /// As for [`has_own`], for `a[..5]`.
-unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Raw, RuntimeError> {
+unsafe fn define(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    class: Option<&Class>,
+    a: &[Raw],
+) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let (obj, key) = (a[0], str_ref(a[1]).into_owned());
@@ -512,6 +522,24 @@ unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Ra
                     "a `Record<string, V>` holds values, not accessors (`{key}`): give the object the type `any`"
                 ))),
             };
+        }
+        let own = class.and_then(|c| {
+            let name = own_method(&key);
+            (c.fields.iter().position(|f| f.0 == name)).map(|i| (c, i))
+        });
+        if let Some((class, i)) = own.filter(|_| enumerable && !accessor) {
+            // SAFETY: a field of the object's class, a reference.
+            crate::interp::own::written(heap, class, obj, &class.fields[i].0);
+            crate::interp::dynamic::set_class_field(
+                heap,
+                prog,
+                first_class,
+                obj,
+                class,
+                &class.fields[i],
+                a[2],
+            )?;
+            return Ok(1);
         }
         let area = match heap.kind_of(obj) {
             ValueKind::Object(_) if heap.is_dyn(obj) => Some(obj),
@@ -605,6 +633,10 @@ unsafe fn delete(
             }
             _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == name)) => {
                 delete_field(heap, class.expect("a class"), obj, &name)?;
+            }
+            // (The object has the method of its class again.)
+            _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == own_method(&name))) => {
+                delete_field(heap, class.expect("a class"), obj, &own_method(&name))?;
             }
             ValueKind::Array if array_index(&name).is_some() => {
                 let i = i64::from(array_index(&name).expect("an index"));

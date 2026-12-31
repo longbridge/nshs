@@ -1,7 +1,10 @@
 //! What functions are as JavaScript values: their `name` and `length`.
 
 use crate::{
-    diagnostics::{names::getter, Span},
+    diagnostics::{
+        names::{getter, shown_function},
+        Span,
+    },
     hir::{self as hir, ClosureInfo, ExprKind, FnIdentity, FnKind, FuncId, Ty},
     syntax::ast,
     types::{generator::Mode, hir_build::mk, Checker, FuncSource},
@@ -38,7 +41,7 @@ impl Checker<'_> {
         kind: FnKind,
     ) {
         let info = ClosureInfo {
-            name: crate::diagnostics::names::shown_function(name).to_string(),
+            name: shown_function(name).to_string(),
             length: length(params),
             kind,
             identity: FnIdentity::Object,
@@ -92,6 +95,16 @@ impl Checker<'_> {
         if let Some((_, info)) = info {
             info.name = name.to_string();
             info.identity = FnIdentity::Method;
+        }
+    }
+
+    /// Records that the closures of `value` call method `method` of the
+    /// prototype it was read from.
+    pub(crate) fn note_prototype_method(&mut self, value: FuncId, method: Option<FuncId>) {
+        let info = self.closures.iter_mut().rev().find(|c| c.0 == value);
+        if let Some((_, info)) = info {
+            info.identity = FnIdentity::Prototype;
+            info.method = method.map(|m| m.0);
         }
     }
 

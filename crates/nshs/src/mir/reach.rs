@@ -147,8 +147,9 @@ pub fn drop_unreachable_functions(
         }
     }
     for f in &mut prog.funcs {
-        if let Some(entry) = &mut f.dyn_sig.entry {
-            *entry = places[*entry as usize];
+        let sig = &mut f.dyn_sig;
+        for f in sig.entry.iter_mut().chain(&mut sig.closure.method) {
+            *f = places[*f as usize];
         }
     }
     dropped
@@ -265,6 +266,7 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
             Some(entry) => entries.push(FuncId(entry)),
             None => {}
         }
+        work.extend(prog.funcs[f.0 as usize].dyn_sig.closure.method.map(FuncId));
         let in_init = f == prog.init;
         for b in &prog.funcs[f.0 as usize].blocks {
             for inst in &b.insts {

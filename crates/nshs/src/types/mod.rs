@@ -794,6 +794,9 @@ struct Checker<'a> {
     outer: Vec<FnCtx>,
     /// Adapters that make top-level and host functions usable as values.
     adapters: HashMap<(u8, u32), FuncId>,
+    /// The methods of prototypes used as values, by class (its number when
+    /// the program declares it) and name.
+    prototype_values: HashMap<(Option<usize>, String, String), hir::Expr>,
     /// Bound type parameters, innermost last.
     type_env: Vec<HashMap<String, Ty>>,
     /// The expected type of the call (the member read) being checked, by its
@@ -853,6 +856,8 @@ struct Checker<'a> {
     /// Synthesized getter/setter thunks for plain fields implementing
     /// accessor-backed interface properties or abstract properties.
     field_accessor_thunks: HashMap<(usize, String, bool), FuncId>,
+    /// See `Checker::function_member_thunk`.
+    function_member_thunks: HashMap<(usize, String, signature::Signature), FuncId>,
     /// The `length` accessors of built-in values used as interface values,
     /// by type and whether it is the setter (`proto::length_thunk`).
     length_thunks: HashMap<(Ty, bool), FuncId>,
@@ -1365,6 +1370,7 @@ impl<'a> Checker<'a> {
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::default(),
+            prototype_values: HashMap::default(),
             type_env: Vec::new(),
             call_expected: None,
             of_overloads: false,
@@ -1388,6 +1394,7 @@ impl<'a> Checker<'a> {
             temps: 0,
             accessors: Default::default(),
             field_accessor_thunks: HashMap::default(),
+            function_member_thunks: HashMap::default(),
             length_thunks: HashMap::default(),
             static_receivers: HashMap::default(),
             static_versions: HashMap::default(),

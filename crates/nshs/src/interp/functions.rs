@@ -40,6 +40,11 @@ pub(crate) unsafe fn function_info<'p>(
                     info.length = params.saturating_sub(1);
                     Cow::Owned(info)
                 }
+                _ if shown_function(&info.name).len() < info.name.len() => {
+                    let mut info = info.clone();
+                    info.name = shown_function(&info.name).to_string();
+                    Cow::Owned(info)
+                }
                 _ => Cow::Borrowed(info),
             });
         }

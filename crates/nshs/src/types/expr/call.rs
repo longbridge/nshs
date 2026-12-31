@@ -9,7 +9,7 @@ use crate::{
     types::{
         class::StaticMember,
         hir_build::{error_expr, mk, seq},
-        narrow::NKey,
+        narrow::{Base, NKey},
         overriding::MethodRef,
         Binding, Checker, FnCtx,
     },
@@ -1829,12 +1829,15 @@ impl Checker<'_> {
         } = &callee.kind
         {
             // A function-valued field narrowed to its function type
-            // (`if (o.f) o.f()` with an optional `f`).
-            if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, callee) {
-                if self
-                    .narrowed(ctx, &key)
-                    .is_some_and(|t| t.signature().is_some())
-                {
+            // (`if (o.f) o.f()` with an optional `f`), or a static one.
+            if let Some((key @ NKey::Field(base, path), ty)) = &self.path_of(ctx, callee) {
+                let is_static = matches!((base, &path[..]), (Base::Class(c), [name])
+                    if !matches!(self.classes[*c].statics.get(name), Some(StaticMember::Method { .. })));
+                let ty = self.narrowed(ctx, key).or(is_static.then_some(*ty));
+                if ty.is_some_and(|t| t.signature().is_some()) {
+                    if let Some(object) = self.receiver_of_field(ctx, callee, object) {
+                        return self.narrowed_field_call(ctx, object, callee, args, span);
+                    }
                     let value = self.check_expr(ctx, callee, None);
                     return self.call_value(ctx, value, args, span);
                 }

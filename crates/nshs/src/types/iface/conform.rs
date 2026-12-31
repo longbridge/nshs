@@ -387,26 +387,13 @@ impl Checker<'_> {
                     "cannot assign an abstract class to a concrete constructor type".into(),
                 );
             }
-            // A function-valued property of an object literal's shape for a
-            // method (`{ set: (v: T) => void }` as `{ set(v: T): void }`, as
-            // TypeScript allows): a method of the shape calling it.
-            if self.classes[class].anonymous {
-                if let Some((fi, f)) = self.classes[class].field(name) {
-                    let fty = f.ty;
-                    if let Some((fps, fret)) = fty.signature() {
-                        let ret_ok = fret == *ret
-                            || self.same_repr_subtype(fret, *ret)
-                            || self.retypes_to(fret, *ret)
-                            || self.narrow_results && self.result_narrows(fret, *ret);
-                        let params_ok =
-                            fps.len() <= params.len() && self.params_accept(&fps, params);
-                        if ret_ok && params_ok {
-                            self.shape_method(class, fi, name.clone(), fty);
-                            continue;
-                        }
-                        return why!("method `{name}` has a different signature");
-                    }
+            // A function-valued property for a method (`{ set: (v: T) =>
+            // void }` as `{ set(v: T): void }`, as TypeScript allows).
+            if let Some(have) = self.function_member(class, name) {
+                if self.signature_fits(&have, &members.signature(i), None) {
+                    continue;
                 }
+                return why!("method `{name}` has a different signature");
             }
             return why!("method `{name}` is missing");
         }
@@ -431,9 +418,20 @@ impl Checker<'_> {
     }
 
     /// The type of `class`'s getter `name`.
-    fn class_getter_type(&mut self, class: usize, name: &str) -> Option<Ty> {
+    pub(crate) fn class_getter_type(&mut self, class: usize, name: &str) -> Option<Ty> {
         let func = self.classes[class].method(&getter(name))?.func;
         Some(self.method_ret(func, Span::default()))
+    }
+
+    /// The signature of the function that field or accessor `name` of
+    /// `class` always has.
+    pub(super) fn function_member(&mut self, class: usize, name: &str) -> Option<Signature> {
+        let field = self.classes[class].field(name).map(|(_, f)| f.ty);
+        let ty = match field {
+            Some(ty) => ty,
+            None => self.class_getter_type(class, name)?,
+        };
+        Signature::of(ty)
     }
 
     /// Whether method `m` of `class` stands for an interface's of signature

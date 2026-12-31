@@ -391,6 +391,10 @@ pub struct ClosureInfo {
     pub key: u64,
     /// Of a method: whether it uses the object it is called on.
     pub uses_this: bool,
+    /// Of a method read from a prototype: its function
+    /// ([`FnIdentity::Prototype`]).
+    #[serde(default)]
+    pub method: Option<u32>,
 }
 
 /// When two functions are the same one (`===`).
@@ -408,6 +412,10 @@ pub enum FnIdentity {
     /// It calls a method, its name or (when it has none) its second capture,
     /// of its first capture: the same as another of that method.
     Method,
+    /// It calls a method of the prototype it was read from
+    /// ([`ClosureInfo::method`]): the same as one of an object that has the
+    /// method.
+    Prototype,
 }
 
 impl FnIdentity {
@@ -417,7 +425,8 @@ impl FnIdentity {
             0 => Self::Object,
             1 => Self::Captured,
             2 => Self::Value,
-            _ => Self::Method,
+            3 => Self::Method,
+            _ => Self::Prototype,
         }
     }
 }

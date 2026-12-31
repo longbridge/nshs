@@ -219,7 +219,7 @@ impl Checker<'_> {
             self.resolve_class(c);
             if self.classes[c].state == ResolveState::Fields {
                 let mut fields = self.early_fields(c);
-                fields.retain(|f| !f.0.starts_with('#'));
+                fields.retain(|f| !f.0.starts_with('#') && f.0.own_method_of().is_none());
                 return Some(fields);
             }
             // (A declaration's type: of the fields without one inferred now.)
@@ -230,7 +230,7 @@ impl Checker<'_> {
                 self.classes[c]
                     .fields
                     .iter()
-                    .filter(|f| !f.name.starts_with('#'))
+                    .filter(|f| !f.name.starts_with('#') && f.name.own_method_of().is_none())
                     .map(|f| (f.name.clone(), f.ty))
                     .collect(),
             );

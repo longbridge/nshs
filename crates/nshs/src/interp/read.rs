@@ -9,7 +9,7 @@ use crate::{
     diagnostics::names::{is_hidden_field, is_symbol, MemberName},
     interp::{
         fields::field,
-        own::{each_own_field, is_undefined, with_added},
+        own::{each_own_field, is_undefined, listed_property, with_added},
     },
     mir::{items::Name, ClassKind, ElemKind},
     runtime::{
@@ -158,7 +158,7 @@ pub(crate) unsafe fn own_fields(
         let each_field = |f: &mut dyn FnMut(&str, ElemKind, Raw)| {
             each_own_field(heap, class, raw, &mut |(name, _, elem, _), v| {
                 // (Neither ES private fields nor hidden method fields.)
-                if !is_undefined(*elem, v) && !is_hidden_field(name) {
+                if let Some(name) = listed_property(name).filter(|_| !is_undefined(*elem, v)) {
                     f(name, *elem, v);
                 }
             });

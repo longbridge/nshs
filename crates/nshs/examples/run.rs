@@ -6,8 +6,9 @@
 //!
 //! `--check` only checks it (with the performance notes), `--no-jit`
 //! interprets everything, `--eager` compiles every function before it runs,
-//! `--gc-stw` collects without incremental marking, `--gc-stress` collects
-//! at every safepoint (to find values without a root),
+//! `--gc-stw` collects without incremental marking, `--gc-stress` at every
+//! safepoint (to find values without a root), `--gc-small` in a tiny heap,
+//! `--gc-verify` checks the marking,
 //! `--native` only makes the native code of every function;
 //! `--time`, `--jit-report` and `--heap-dump` tell about the run.
 
@@ -41,6 +42,14 @@ fn real_main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let path = args.next().ok_or("usage: run [options] file.ts [args]")?;
     let source = std::fs::read_to_string(&path)?;
 
+    // (Collections run all the time, with the program between their steps.)
+    let small = nshs::GcConfig {
+        gc_percent: 25,
+        min_heap: 16 << 10,
+        start_heap: 0,
+        burst_heap: 0,
+        ..Default::default()
+    };
     let mut vm = Vm::with_config(VmConfig {
         jit: !on("--no-jit"),
         jit_lazy: !on("--eager"),
@@ -51,7 +60,12 @@ fn real_main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         },
         gc: nshs::GcConfig {
             incremental: !on("--gc-stw"),
-            ..Default::default()
+            verify: on("--gc-verify"),
+            ..if on("--gc-small") {
+                small
+            } else {
+                Default::default()
+            }
         },
         ..Default::default()
     });

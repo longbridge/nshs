@@ -9,7 +9,7 @@ use crate::{
     interp::{
         fields::field,
         functions::{self, class_value_name, function_info},
-        own::{each_own_field, property_of, with_added},
+        own::{each_own_field, listed_property, property_of, with_added},
     },
     mir::{ClassKind, ElemKind, TypedArrayKind},
     runtime::{
@@ -205,7 +205,7 @@ impl<'a> Inspector<'a> {
         // SAFETY: `raw` is a live instance of `class`.
         unsafe {
             each_own_field(self.heap, class, raw, &mut |(name, _, elem, _), v| {
-                if !is_hidden_field(name) {
+                if let Some(name) = listed_property(name) {
                     out.push((name.to_string(), elem_val(*elem, v)));
                 }
             });

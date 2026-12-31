@@ -9,6 +9,8 @@
 //! - `m#code0`, `#proto#m`: method `m` as written, and the static field with
 //!   the function the program gave the class in its place (see
 //!   `crate::driver::prototypes`);
+//! - `m#own`, `m#impl`: the field with an object's own function for method `m`,
+//!   and the method as written (see `crate::driver::methods`);
 //! - `static#x`: that the class value has the static field `x` (its getter
 //!   under another name), in the order the fields were declared;
 //! - `x#cap`: the field with variable `x` captured by a local class;
@@ -96,6 +98,8 @@ const STATIC: &str = "static#";
 const METHOD: &str = "#fn";
 const REPLACED: &str = "#code";
 const REPLACEMENT: &str = "#proto#";
+const OWN_METHOD: &str = "#own";
+const WRITTEN_METHOD: &str = "#impl";
 const CAPTURED: &str = "#cap";
 const CAPTURED_SETTER: &str = "#capset";
 
@@ -143,13 +147,14 @@ pub fn replacement_field(name: &str) -> String {
     format!("{REPLACEMENT}{name}")
 }
 
-/// The name of function `name` as it is shown: of a method as written, that
-/// of the method.
-pub fn shown_function(name: &str) -> &str {
-    match name.rsplit_once(REPLACED) {
-        Some((shown, bases)) if bases.bytes().all(|b| b.is_ascii_digit()) => shown,
-        _ => name,
-    }
+/// The field with an object's own function for method `name` of its class.
+pub fn own_method(name: &str) -> String {
+    format!("{name}{OWN_METHOD}")
+}
+
+/// Method `name` as written, of a class whose objects may have their own.
+pub fn written_method(name: &str) -> String {
+    format!("{name}{WRITTEN_METHOD}")
 }
 
 /// The field with captured variable `name`.
@@ -173,6 +178,8 @@ pub trait MemberName {
     /// The method (or accessor) of an object literal this field has the
     /// function of.
     fn method_of(&self) -> Option<&str>;
+    /// The method of its class this field has an object's own function for.
+    fn own_method_of(&self) -> Option<&str>;
     /// Whether this field has a captured variable, or sets one.
     fn is_captured(&self) -> bool;
 
@@ -193,7 +200,7 @@ pub trait MemberName {
     /// was made: the function of a method or an accessor of an object
     /// literal, a variable captured by a local class. No code names it.
     fn is_compiler_field(&self) -> bool {
-        self.method_of().is_some() || self.is_captured()
+        self.method_of().is_some() || self.own_method_of().is_some() || self.is_captured()
     }
 }
 
@@ -211,6 +218,10 @@ impl MemberName for str {
     }
     fn method_of(&self) -> Option<&str> {
         self.strip_suffix(METHOD)
+    }
+
+    fn own_method_of(&self) -> Option<&str> {
+        self.strip_suffix(OWN_METHOD)
     }
 
     fn is_captured(&self) -> bool {
@@ -261,6 +272,16 @@ pub fn symbol_of(name: &str) -> Option<String> {
         "hasInstance",
     ];
     (known.contains(&symbol)).then(|| format!("Symbol(Symbol.{symbol})"))
+}
+
+/// The name of function `name` as it is shown: of a method as written, that
+/// of the method.
+pub fn shown_function(name: &str) -> &str {
+    let name = name.strip_suffix(WRITTEN_METHOD).unwrap_or(name);
+    match name.rsplit_once(REPLACED) {
+        Some((shown, bases)) if bases.bytes().all(|b| b.is_ascii_digit()) => shown,
+        _ => name,
+    }
 }
 
 /// The member's own name in `name`, that of a function (`Class.method`).

@@ -1151,7 +1151,7 @@ impl Checker<'_> {
                 None => self.dyn_setter_thunk(class, prop, params[0]),
             }
         } else {
-            unreachable!("matched method `{n}`")
+            self.function_member_thunk(class, n, &members.signature(i))
         }
     }
 

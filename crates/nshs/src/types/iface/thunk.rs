@@ -1,7 +1,10 @@
 //! Functions synthesized as entries of itables.
 
 use crate::{
-    diagnostics::{names::setter, Span},
+    diagnostics::{
+        names::{getter, setter},
+        Span,
+    },
     hir,
     hir::{ExprKind, Place, Ty},
     types::{
@@ -129,6 +132,50 @@ impl Checker<'_> {
         let id = self.build_func(name, entry, ret, body, &[]);
         self.opt_method_thunks.insert(key, id);
         Some(id)
+    }
+
+    /// The itable entry of interface method `name` of signature `want` for a
+    /// class with a field or an accessor `name` whose value is a function
+    /// (`Checker::function_member`): it calls that.
+    pub(super) fn function_member_thunk(
+        &mut self,
+        class: usize,
+        name: &str,
+        want: &Signature,
+    ) -> hir::FuncId {
+        let key = (class, name.to_string(), want.clone());
+        if let Some(&id) = self.function_member_thunks.get(&key) {
+            return id;
+        }
+        let span = Span::default();
+        let have = self.function_member(class, name).expect("a function");
+        let params = Params::method(class, self.classes[class].ty, &want.params);
+        let field = self.classes[class].field(name).map(|(i, f)| (i, f.ty));
+        let function = match field {
+            Some((i, ty)) => {
+                let (_, place) = self.field_accessor(class, i, ty, false);
+                mk(ExprKind::Load(place), ty, span)
+            }
+            None => {
+                let get = self.classes[class].method(&getter(name));
+                let func = get.expect("an accessor").func;
+                let ty = self.method_ret(func, span);
+                let args = vec![params.this()];
+                mk(ExprKind::Call { func, args }, ty, span)
+            }
+        };
+        let args = self.method_args(&params, &have, want, None);
+        let (_, args) = args.expect("a function that fits");
+        let callee = Box::new(function);
+        let call = mk(ExprKind::CallClosure { callee, args }, have.ret, span);
+        let body = match self.return_converted(call.clone(), want.ret) {
+            Some(body) => body,
+            None => return_call(self.narrowed_result(call, want.ret), want.ret),
+        };
+        let fname = format!("{}.{name}", self.classes[class].name);
+        let id = self.build_func(fname, params, want.ret, body, &[]);
+        self.function_member_thunks.insert(key, id);
+        id
     }
 
     /// The itable entry of interface setter `set#prop` for a class with

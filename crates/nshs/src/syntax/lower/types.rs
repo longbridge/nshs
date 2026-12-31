@@ -150,39 +150,10 @@ impl Lowerer {
                         // `f?(x?: T, ...r: U[]): R`: an optional
                         // property of type `(x?: T, ...r: U[]) => R`
                         // (optional parameters as in function types).
-                        let rest = params.last().is_some_and(|p| p.rest);
-                        let required = crate::syntax::ast::required_params(&params);
-                        let mut types = Vec::new();
-                        for p in params {
-                            let Some(t) = p.ty else {
-                                self.unsupported(
-                                    codes::IMPLICIT_ANY,
-                                    "a parameter of a method signature needs a type annotation",
-                                    "write the type",
-                                    p.span.into_oxc(),
-                                );
-                                return None;
-                            };
-                            if p.optional || p.default.is_some() {
-                                let span = t.span();
-                                let undefined = TypeExpr::Named(Ident {
-                                    name: "undefined".into(),
-                                    span,
-                                });
-                                types.push(TypeExpr::Union(vec![t, undefined], span));
-                            } else {
-                                types.push(t);
-                            }
-                        }
+                        let ty = self.function_type_of(params, ret, m.span, "method signature")?;
                         out.push(MemberSig::Property {
                             name,
-                            ty: TypeExpr::Func {
-                                params: types,
-                                required,
-                                rest,
-                                ret: Box::new(ret),
-                                span: self.span(m.span),
-                            },
+                            ty,
                             readonly: false,
                             optional: true,
                         });
@@ -844,48 +815,34 @@ impl Lowerer {
         // `this: Foo` is compile-time-only and erased from runtime
         // params.
         let params = self.params(params)?;
-        let rest = params.last().is_some_and(|p| p.rest);
         let ret = self.ret_type(&params, ret)?;
         let untyped = params.iter().find(|p| p.ty.is_none());
         if untyped.is_none() && !type_params.is_empty() {
             return Some(self.generic_function(type_params, params, ret, span));
         }
-        let required = crate::syntax::ast::required_params(&params);
-        let mut tys = Vec::new();
-        for p in params {
-            match p.ty {
-                Some(t) if p.optional => {
-                    let span = t.span();
-                    tys.push(TypeExpr::Union(
-                        vec![
-                            t,
-                            TypeExpr::Named(Ident {
-                                name: "undefined".into(),
-                                span,
-                            }),
-                        ],
-                        span,
-                    ))
-                }
-                Some(t) => tys.push(t),
-                None => {
-                    self.unsupported(
-                        codes::IMPLICIT_ANY,
-                        "a parameter of a function type needs a type annotation",
-                        "write the type",
-                        p.span.into_oxc(),
-                    );
-                    return None;
-                }
+        self.function_type_of(params, ret, span, "function type")
+    }
+
+    /// The type `(params) => ret`, written as a `what`.
+    fn function_type_of(
+        &mut self,
+        params: Vec<Param>,
+        ret: TypeExpr,
+        span: oxc_span::Span,
+        what: &str,
+    ) -> Option<TypeExpr> {
+        match crate::syntax::ast::function_type(params, ret, self.span(span)) {
+            Ok(ty) => Some(ty),
+            Err(param) => {
+                self.unsupported(
+                    codes::IMPLICIT_ANY,
+                    &format!("a parameter of a {what} needs a type annotation"),
+                    "write the type",
+                    param.into_oxc(),
+                );
+                None
             }
         }
-        Some(TypeExpr::Func {
-            params: tys,
-            required,
-            rest,
-            ret: Box::new(ret),
-            span: self.span(span),
-        })
     }
 
     /// Lowers an object type literal (an index signature alone is a `Record`).

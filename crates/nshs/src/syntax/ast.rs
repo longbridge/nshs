@@ -640,6 +640,32 @@ pub fn required_params(params: &[Param]) -> usize {
     last.map_or(0, |i| i + 1)
 }
 
+/// The type `(params) => ret`; where a parameter without a type is, when
+/// there is one.
+pub fn function_type(params: Vec<Param>, ret: TypeExpr, span: Span) -> Result<TypeExpr, Span> {
+    let rest = params.last().is_some_and(|p| p.rest);
+    let required = required_params(&params);
+    let types = params.into_iter().map(|p| {
+        let ty = p.ty.ok_or(p.span)?;
+        if !p.optional && p.default.is_none() {
+            return Ok(ty);
+        }
+        let span = ty.span();
+        let undefined = TypeExpr::Named(Ident {
+            name: "undefined".into(),
+            span,
+        });
+        Ok(TypeExpr::Union(vec![ty, undefined], span))
+    });
+    Ok(TypeExpr::Func {
+        params: types.collect::<Result<_, _>>()?,
+        required,
+        rest,
+        ret: Box::new(ret),
+        span,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     /// A named type: keywords (`number`, `boolean`, ...) are lowered to

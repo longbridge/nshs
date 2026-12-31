@@ -66,6 +66,11 @@ impl Checker<'_> {
             return e;
         }
         if let Some(e) = self.static_member(ctx, object, property, span) {
+            if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
+                if let Some(t) = self.narrowed(ctx, &key) {
+                    return self.narrow_path_read(ctx, &key, e, t);
+                }
+            }
             return e;
         }
         let obj = self.check_expr(ctx, object, None);
@@ -1250,7 +1255,12 @@ impl Checker<'_> {
         let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) else {
             return None;
         };
-        Some(match self.classes[c].statics.get(&property.name).copied() {
+        let statics = &self.classes[c].statics;
+        // (An accessor beside a method of its name reads that: see
+        // `crate::driver::methods`.)
+        let read = statics.contains_key(&getter(&property.name));
+        let own = statics.get(&property.name).filter(|_| !read).copied();
+        Some(match own {
             Some(StaticMember::Field {
                 global,
                 access,

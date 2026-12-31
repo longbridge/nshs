@@ -244,6 +244,7 @@ pub(crate) fn parse_with_prelude(
             ),
         );
     }
+    crate::driver::methods::expand(&mut merged);
     for span in merged.unknown_bases.drain(..) {
         diags.push(
             Diagnostic::error(

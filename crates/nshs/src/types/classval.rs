@@ -920,7 +920,7 @@ impl Checker<'_> {
         let public = |n: &str| !n.starts_with('#') && !statics.hidden.iter().any(|h| h == n);
         let mut members = Vec::new();
         for (i, f) in self.classes[holder].fields.iter().enumerate() {
-            if f.name.starts_with('#') || f.name.is_captured() {
+            if f.name.starts_with('#') || f.name.is_captured() || f.name.own_method_of().is_some() {
                 continue;
             }
             // (A `private` one is a property too.)

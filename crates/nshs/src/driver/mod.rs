@@ -3,6 +3,8 @@
 mod globals;
 mod hosts;
 mod loader;
+mod made;
+mod methods;
 mod mixins;
 mod names;
 mod optimize;

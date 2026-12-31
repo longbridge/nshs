@@ -1174,7 +1174,9 @@ impl Checker<'_> {
             let value = self.coerce_value(ctx, v, ty);
             let key = match &place {
                 Place::Local(l) => Some(NKey::Local(*l)),
-                Place::Global(g) => Some(NKey::Global(*g)),
+                Place::Global(g) if matches!(target.kind, ast::ExprKind::Ident(_)) => {
+                    Some(NKey::Global(*g))
+                }
                 // (A captured variable: read checked when boxed, see
                 // `read_capture`.)
                 Place::Capture(i) | Place::CaptureBox(i) => Some(NKey::Capture(*i)),
@@ -1183,7 +1185,8 @@ impl Checker<'_> {
                 // (Reads check it, as other code may change it, also while
                 // a generator or async function is suspended. The object of
                 // a generator itself changes then.)
-                Place::Field { .. } | Place::IfaceField { .. }
+                // (`C.p = v` of a static field does so too.)
+                Place::Field { .. } | Place::IfaceField { .. } | Place::Global(_)
                     if !crate::types::generator::is_state(target) =>
                 {
                     self.path_of(ctx, target)

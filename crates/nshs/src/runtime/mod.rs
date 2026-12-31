@@ -533,6 +533,9 @@ pub trait ProgramClasses: Send + Sync {
     fn bigint(&self, type_id: u32) -> Option<BigintLayout>;
     /// Whether method `func` uses the object it is called on.
     fn uses_this(&self, func: u32) -> bool;
+    /// The method that a closure of function `func` calls
+    /// ([`FnIdentity::Prototype`]).
+    fn prototype_method(&self, func: u32) -> Option<MethodOf>;
     /// The method of objects of type `type_id` that has the name of the
     /// closures of function `func`, or `name` when they have none; and that
     /// name.
@@ -818,7 +821,15 @@ impl Heap {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let f = self.function_of(f);
-            let f = match self.method_of(f) {
+            let of_prototype = || {
+                let ValueKind::Object(t) = self.kind_of(f) else {
+                    return None;
+                };
+                let is = self.fn_identity(t)?.identity == FnIdentity::Prototype;
+                let classes = self.classes.as_ref().filter(|_| is)?;
+                Some((String::new(), Err(classes.prototype_method(aux_of(f))?)))
+            };
+            let f = match self.method_of(f).or_else(of_prototype) {
                 Some((_, Ok(own))) => self.function_of(own),
                 Some((_, Err(MethodOf::Class { func, seed }))) => {
                     let method = IdentityType {

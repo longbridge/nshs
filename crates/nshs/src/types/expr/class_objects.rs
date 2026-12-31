@@ -156,6 +156,13 @@ impl Checker<'_> {
             },
             _ => None,
         };
+        let key = (class, names[0].clone(), method.name.clone());
+        if let Some(value) = self.prototype_values.get(&key) {
+            return Some(hir::Expr {
+                span,
+                ..value.clone()
+            });
+        }
         // (Of a class of the program, with its types.)
         if let Some(c) = class.filter(|&c| self.classes[c].type_params.is_empty()) {
             self.resolve_class(c);
@@ -173,7 +180,8 @@ impl Checker<'_> {
                     (this, params, of.rest),
                     span,
                 );
-                return Some(self.check_expr(ctx, &function, None));
+                self.any_called.insert(method.name.clone());
+                return Some(self.prototype_value(ctx, key, &function, Some(func)));
             }
         }
         let known = names.iter().any(|n| {
@@ -195,7 +203,26 @@ impl Checker<'_> {
             return None;
         }
         let function = super::fn_methods::method_by_name(method, None, span);
-        Some(self.check_expr(ctx, &function, None))
+        Some(self.prototype_value(ctx, key, &function, None))
+    }
+
+    /// `function`, which calls the method `func` of a prototype, as the value
+    /// of `key` from now on.
+    fn prototype_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        key: (Option<usize>, String, String),
+        function: &ast::Expr,
+        func: Option<hir::FuncId>,
+    ) -> hir::Expr {
+        let value = self.check_expr(ctx, function, None);
+        if let hir::ExprKind::Closure { func: f, captures } = &value.kind {
+            if captures.is_empty() {
+                self.note_prototype_method(*f, func);
+                self.prototype_values.insert(key, value.clone());
+            }
+        }
+        value
     }
 
     /// Whether `class`, or one it extends, declares a method `name`.

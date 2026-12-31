@@ -481,7 +481,12 @@ impl Checker<'_> {
         match self.class_index(ty) {
             Some(c) => {
                 let field = self.classes[c].field(name).map(|f| f.1.ty);
-                field.is_some_and(|t| t.non_null().signature().is_some())
+                let is_method = field.is_some() || self.classes[c].method(name).is_some();
+                let read = match is_method {
+                    true => field,
+                    false => self.class_getter_type(c, name),
+                };
+                read.is_some_and(|t| t.members().iter().any(|t| t.signature().is_some()))
             }
             // (What an interface calls a method may be a property's.)
             None => ty == Ty::Any || ty.is_structural(),
@@ -579,6 +584,28 @@ impl Checker<'_> {
             }
         }
         let f = self.check_expr(ctx, &function, None);
+        let f = self.bind_temp(ctx, f, &mut stmts);
+        let call = self.call_with_receiver(ctx, &f, &object, args.to_vec(), span);
+        ctx.scopes.pop();
+        let ty = call.ty;
+        seq(stmts, call, ty, span)
+    }
+
+    /// `obj.f(args)` where `function`, `obj.f`, is known to be a function
+    /// here (`if (obj.f) obj.f()`), as [`Self::field_call`]. (Names and
+    /// members alone: reading it does nothing.)
+    pub(super) fn narrowed_field_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        function: &ast::Expr,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        ctx.scopes.push(Default::default());
+        let object = self.bind_temp(ctx, obj, &mut stmts);
+        let f = self.check_expr(ctx, function, None);
         let f = self.bind_temp(ctx, f, &mut stmts);
         let call = self.call_with_receiver(ctx, &f, &object, args.to_vec(), span);
         ctx.scopes.pop();
@@ -944,9 +971,19 @@ impl Checker<'_> {
             });
         }
         let call = call_expr(callee, given, span);
+        let of = match &function.kind {
+            ast::ExprKind::Member { property, .. } => self
+                .method_named(ctx, function)
+                .map(|_| property.name.clone()),
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name) {
+                Some(Binding::Func(_)) => Some(id.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
         let lambda = ast::ExprKind::Lambda(Box::new(ast::Lambda {
             name: None,
-            inferred_name: None,
+            inferred_name: of.map(|name| format!("bound {name}")),
             params: names,
             ret: None,
             body: ast::LambdaBody::Expr(Box::new(call)),
