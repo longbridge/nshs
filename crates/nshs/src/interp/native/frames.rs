@@ -6,7 +6,7 @@ use crate::{
     bytecode::Program,
     interp::{
         enter::{outer_frames, Unwind},
-        errors::{fill_stack, has_stack, make_error, Trace},
+        errors::{make_error, Trace},
     },
     runtime::native::{pending, NativeCode, VmCtx},
 };
@@ -125,15 +125,15 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
         // The frames that returned because of the error, then the rest of
         // the call stack.
         let trace = std::slice::from_raw_parts((*ctx).trace, (*ctx).trace_len as usize);
-        let mut frames: Trace = (trace.iter())
-            .map(|&entry| {
-                let (f, loc) = crate::runtime::native::unpack_frame(entry);
-                (f, crate::bytecode::SourceLoc::from_bits(loc))
-            })
-            .collect();
-        chain_frames(ctx, loc, &mut frames);
-        let text = e.vm.traces.text(prog, &frames);
-        fill_stack(env(ctx).heap, prog, e.vm.first_class, obj, &text);
+        let returned = trace.iter().map(|&entry| {
+            let (f, loc) = crate::runtime::native::unpack_frame(entry);
+            (f, crate::bytecode::SourceLoc::from_bits(loc))
+        });
+        let calls = |frames: &mut Trace| {
+            frames.extend(returned);
+            chain_frames(ctx, loc, frames);
+        };
+        (e.vm.stacks).fill(env(ctx).heap, prog, e.vm.first_class, obj, calls);
         (*ctx).trace_len = 0;
         safepoint(ctx, obj)
     }
@@ -142,12 +142,8 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
 pub(super) unsafe extern "C" fn throw(ctx: *mut VmCtx, obj: u64) {
     unsafe {
         let vm = env(ctx).vm;
-        let info = vm.prog.errors.as_ref().expect("error classes");
-        if !has_stack(info, obj) {
-            let mut frames = Trace::new();
-            chain_frames(ctx, 0, &mut frames);
-            let text = vm.traces.text(&vm.prog, &frames);
-            fill_stack(env(ctx).heap, &vm.prog, vm.first_class, obj, &text);
+        let calls = |frames: &mut Trace| chain_frames(ctx, 0, frames);
+        if (vm.stacks).fill(env(ctx).heap, &vm.prog, vm.first_class, obj, calls) {
             safepoint(ctx, obj);
         }
         env(ctx).thrown = obj;

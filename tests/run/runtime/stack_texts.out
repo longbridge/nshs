@@ -1,0 +1,31 @@
+console.log: 15 Error: a0|    at f (stack_texts.ts:6:95)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: b|    at f (stack_texts.ts:6:122)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: é中|    at f (stack_texts.ts:6:145)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 RangeError|    at f (stack_texts.ts:6:169)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: plain|    at f (stack_texts.ts:6:190)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: a0|    at f (stack_texts.ts:6:95)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: b|    at f (stack_texts.ts:6:122)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: é中|    at f (stack_texts.ts:6:145)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 RangeError|    at f (stack_texts.ts:6:169)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: plain|    at f (stack_texts.ts:6:190)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: a0|    at f (stack_texts.ts:6:95)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: b|    at f (stack_texts.ts:6:122)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: é中|    at f (stack_texts.ts:6:145)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 RangeError|    at f (stack_texts.ts:6:169)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: plain|    at f (stack_texts.ts:6:190)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: a0|    at f (stack_texts.ts:6:95)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: b|    at f (stack_texts.ts:6:122)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: é中|    at f (stack_texts.ts:6:145)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 RangeError|    at f (stack_texts.ts:6:169)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 15 Error: plain|    at f (stack_texts.ts:6:190)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at f (stack_texts.ts:6:62)|    at <module> (stack_texts.ts:9:9)
+console.log: 12
+console.log: 109
+console.log: 12
+console.log: 109
+console.log: 12
+console.log: 109
+console.log: Error: m0 true
+console.log: Error: m1 true
+console.log: Error: m2 true
+console.log: Error: one
+console.log: 0

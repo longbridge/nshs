@@ -8,10 +8,7 @@ use super::{
         host_call, in_env, invoke_native, outer_frames, run_safepoint, Loaded, Outer, Stack, State,
         Unwind, MAX_CALL_DEPTH,
     },
-    errors::{
-        array_index_error, fill_stack, fused_null_error, has_stack, make_error, null_use_error,
-        Trace,
-    },
+    errors::{array_index_error, fused_null_error, make_error, null_use_error, Trace},
     fast::Fast,
     fields::{field, iface_read, iface_write, itable, set_field},
     machine::alloc_new,
@@ -217,16 +214,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     // The frames of this run, innermost first.
     macro_rules! trace {
         () => {{
-            let at = |f: u32, pc: usize| {
-                (
-                    f,
-                    prog.infos[f as usize].loc_at(pc.saturating_sub(1) as u32),
-                )
-            };
-            let callers = frames.iter().rev().map(|f| at(f.func, f.pc));
-            std::iter::once(at(cur, pc))
-                .chain(callers)
-                .collect::<Trace>()
+            let calls =
+                std::iter::once((cur, pc)).chain(frames.iter().rev().map(|f| (f.func, f.pc)));
+            calls.map(|(f, pc)| {
+                let loc = prog.infos[f as usize].loc_at(pc.saturating_sub(1) as u32);
+                (f, loc)
+            })
         }};
     }
     // Throws an error object: fills in its stack trace if empty, then
@@ -234,10 +227,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     macro_rules! throw_value {
         ($exc:expr) => {{
             let exc: Raw = $exc;
-            if prog.errors.as_ref().is_some_and(|i| !has_stack(i, exc)) {
-                let mut trace = trace!();
-                outer_frames(prog, ctx, entered_at, outer, &mut trace);
-                fill_stack(heap, prog, first_class, exc, &vm.traces.text(prog, &trace));
+            if prog.errors.is_some() {
+                vm.stacks.fill(heap, prog, first_class, exc, |trace| {
+                    trace.extend(trace!());
+                    outer_frames(prog, ctx, entered_at, outer, trace);
+                });
             }
             loop {
                 let at = pc.wrapping_sub(1) as u32;
@@ -272,7 +266,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 _ => {
                     // Without error classes, and for interrupts (which
                     // handlers do not catch): back to the host.
-                    let mut trace = trace!();
+                    let mut trace: Trace = trace!().collect();
                     outer_frames(prog, ctx, entered_at, outer, &mut trace);
                     for (f, loc) in trace {
                         prog.push_frames(f, loc, &mut err.stack);

@@ -77,6 +77,7 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/runtime/flow_checked.ts", CHECKS),
     ("run/runtime/inline_frames.ts", TEXT),
     ("run/runtime/replaced_array_method.ts", CHECKS),
+    ("run/runtime/stack_texts.ts", TEXT),
     ("run/types/entries_of_other_types.ts", CHECKS),
     ("run/types/any_call_callback_param.ts", CHECKS),
     ("run/types/any_cast_generic_members.ts", CHECKS),

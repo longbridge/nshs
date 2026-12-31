@@ -5,7 +5,7 @@ use std::{cell::RefCell, sync::Arc};
 use native::Env;
 
 use super::{
-    errors::{fill_stack, make_error, Trace, TraceTexts},
+    errors::{fill_stack, make_error, Stacks, Trace},
     host::{HostData, HostFn, SharedPins},
     limits::Limits,
     native,
@@ -51,7 +51,7 @@ pub(crate) struct Loaded {
     pub native: Option<NativeCode>,
     pub gc_stress: bool,
     /// Of the errors made so far.
-    pub traces: TraceTexts,
+    pub stacks: Stacks,
     /// What runs that ended worked with, for those to come.
     pub spare: RefCell<Vec<Stack>>,
 }

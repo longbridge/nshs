@@ -110,6 +110,9 @@ pub(crate) fn function(
     let bail = b.create_block();
     b.append_block_param(bail, types::I32);
     b.set_cold_block(bail);
+    // (Places are kept as their distance from the first one, and 1 less than
+    // that stands for none.)
+    b.func.params.ensure_base_srcloc(ir::SourceLoc::new(0));
     let func_loc = f.source.bits();
     if func_loc != 0 {
         b.set_srcloc(ir::SourceLoc::new(func_loc));

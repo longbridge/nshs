@@ -613,7 +613,7 @@ pub(crate) fn link(
     };
     Linked {
         vm: Loaded {
-            traces: Default::default(),
+            stacks: Default::default(),
             spare: Default::default(),
             prog,
             ptr_globals,
