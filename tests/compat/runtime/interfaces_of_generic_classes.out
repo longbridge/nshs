@@ -1,0 +1,20 @@
+x [ 'e' ] t 1 1
+-5 6 true q
+true 5 true true
+[ 'x', 'e' ]
+3 click 7 true
+9 true
+false true
+3
+6
+z
+[ 5 ]
+8 dd
+1 undefined
+4 click
+1 click
+7 {"type":"click","stopped":false,"time":7,"target":null,"bubbles":false,"x":1,"y":2}
+stopped
+true true
+stopped
+a/b bad true

@@ -1,10 +1,10 @@
-error[TSL2010]: type `string` has no property `size`
+error[NSHS2010]: type `string` has no property `size`
  --> strings.ts:3:14
   |
 3 | print("" + s.size);
   |              ^^^^
 
-error[TSL2011]: a value of type `number` cannot be indexed
+error[NSHS2011]: a value of type `number` cannot be indexed
  --> strings.ts:4:12
   |
 4 | print("" + n[0]);

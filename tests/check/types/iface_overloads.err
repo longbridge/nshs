@@ -1,4 +1,4 @@
-error[TSL2001]: no overload of `send` matches this call
+error[NSHS2001]: no overload of `send` matches this call
  --> iface_overloads.ts:7:3
   |
 7 |   em.send(true);
@@ -6,19 +6,19 @@ error[TSL2001]: no overload of `send` matches this call
   |
   = note: the overloads are `send(number): number`, `send(string, number): string`
 
-error[TSL2001]: expected `number`, found `boolean`
+error[NSHS2001]: expected `number`, found `boolean`
  --> iface_overloads.ts:7:11
   |
 7 |   em.send(true);
   |           ^^^^
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> iface_overloads.ts:8:21
   |
 8 |   const n: number = em.send("a", 2);
   |                     ^^^^^^^^^^^^^^^
 
-error[TSL2001]: no overload of `send` matches this call
+error[NSHS2001]: no overload of `send` matches this call
  --> iface_overloads.ts:9:3
   |
 9 |   em.send("a");
@@ -26,7 +26,7 @@ error[TSL2001]: no overload of `send` matches this call
   |
   = note: the overloads are `send(number): number`, `send(string, number): string`
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> iface_overloads.ts:9:11
   |
 9 |   em.send("a");

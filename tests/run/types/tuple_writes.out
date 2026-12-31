@@ -1,0 +1,7 @@
+console.log: 2 2
+console.log: TypeError cannot store "bad" in a `[string, number]` at index 1 (used as `[string, unknown]`)
+console.log: [ 'a', 5 ] 6
+console.log: TypeError cannot store a boolean in a `[number, boolean]` at index 0 (used as `(number | boolean)[]`)
+console.log: [ 7, false ] 8 true
+console.log: cannot convert an array to `[string, string[]]`
+console.log: JSON.parse: expected a string, got a number at $[0]

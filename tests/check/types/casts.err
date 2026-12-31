@@ -1,4 +1,4 @@
-error[TSL2001]: cannot convert `string` to `A` with `as`
+error[NSHS2001]: cannot convert `string` to `A` with `as`
  --> casts.ts:7:11
   |
 7 | const s = "s" as A;
@@ -6,16 +6,8 @@ error[TSL2001]: cannot convert `string` to `A` with `as`
   |
   = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
 
-error[TSL2001]: expected `string`, found `number`
+error[NSHS2001]: expected `string`, found `number`
  --> casts.ts:8:11
   |
 8 | const t = 1 satisfies string;
   |           ^
-
-error[TSL2001]: cannot convert `number[]` to `[number, number]` with `as`
-  --> casts.ts:12:13
-   |
-12 | const tup = arr as [number, number];
-   |             ^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = help: an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`

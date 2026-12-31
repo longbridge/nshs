@@ -1,10 +1,10 @@
-error[TSL2006]: `Box` takes 1 to 2 type arguments but 3 were given
+error[NSHS2006]: `Box` takes 1 to 2 type arguments but 3 were given
  --> generics_more.ts:4:11
   |
 4 | const x = new Box<number, number, number>(1, 2, 3);
   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2001]: class `NoMap` does not implement interface `Mapper`
+error[NSHS2001]: class `NoMap` does not implement interface `Mapper`
   --> generics_more.ts:12:24
    |
 12 | class NoMap implements Mapper {}
@@ -12,7 +12,7 @@ error[TSL2001]: class `NoMap` does not implement interface `Mapper`
    |
    = note: generic method `map` is missing
 
-error[TSL2006]: `id` takes 1 type argument but 2 were given
+error[NSHS2006]: `id` takes 1 type argument but 2 were given
   --> generics_more.ts:18:11
    |
 18 | const g = id<number, string>;

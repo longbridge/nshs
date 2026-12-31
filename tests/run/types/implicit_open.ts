@@ -1,5 +1,5 @@
 // An object used as an object type with optional properties it lacks:
-// those are read by name at run time (TSL-P2005, design doc 11.17).
+// those are read by name at run time (NSHS-P2005, design doc 11.17).
 const a = { x: 1 };
 const b: { x: number; y?: number } = a;
 console.log(b.x, b.y);

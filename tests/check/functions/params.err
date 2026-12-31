@@ -1,34 +1,34 @@
-error[TSL2006]: `g` takes 1 to 2 arguments but 0 were given
+error[NSHS2006]: `g` takes 1 to 2 arguments but 0 were given
  --> params.ts:5:1
   |
 5 | g();
   | ^^^
 
-error[TSL2006]: `g` takes 1 to 2 arguments but 3 were given
+error[NSHS2006]: `g` takes 1 to 2 arguments but 3 were given
  --> params.ts:6:1
   |
 6 | g(1, 2, 3);
   | ^^^^^^^^^^
 
-error[TSL2001]: a rest parameter must have an array or tuple type, not `number`
+error[NSHS2001]: a rest parameter must have an array or tuple type, not `number`
  --> params.ts:7:12
   |
 7 | function h(...xs: number): void {}
   |            ^^^^^^^^^^^^^
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> params.ts:9:3
   |
 9 | k("a", 1);
   |   ^^^
 
-error[TSL2001]: a spread argument must have a tuple type or be passed to a rest parameter
+error[NSHS2001]: a spread argument must have a tuple type or be passed to a rest parameter
   --> params.ts:11:3
    |
 11 | g(...arr);
    |   ^^^^^^
 
-error[TSL1008]: parameter `x` needs a type annotation
+error[NSHS1008]: parameter `x` needs a type annotation
   --> params.ts:13:12
    |
 13 | function m(x = y): void {}

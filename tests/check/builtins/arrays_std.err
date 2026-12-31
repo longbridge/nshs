@@ -1,10 +1,10 @@
-error[TSL2001]: expected `string[]`, found `number[]`
+error[NSHS2001]: expected `string[]`, found `number[]`
  --> arrays_std.ts:2:21
   |
 2 | const a: string[] = xs.map((x) => x * 2);
   |                     ^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2010]: type `number[]` has no method `nope`
+error[NSHS2010]: type `number[]` has no method `nope`
  --> arrays_std.ts:3:14
   |
 3 | const b = xs.nope();

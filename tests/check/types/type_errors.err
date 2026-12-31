@@ -1,4 +1,4 @@
-error[TSL3001]: cannot assign to `fixed` because it is a constant
+error[NSHS3001]: cannot assign to `fixed` because it is a constant
  --> type_errors.ts:7:1
   |
 7 | fixed = 2;
@@ -6,19 +6,19 @@ error[TSL3001]: cannot assign to `fixed` because it is a constant
   |
   = help: declare it with `let` instead of `const`
 
-error[TSL2003]: cannot find `missing` in this scope
+error[NSHS2003]: cannot find `missing` in this scope
   --> type_errors.ts:10:7
    |
 10 | print(missing);
    |       ^^^^^^^
 
-error[TSL2006]: `print` takes 1 argument but 2 were given
+error[NSHS2006]: `print` takes 1 argument but 2 were given
   --> type_errors.ts:11:1
    |
 11 | print("a", "b");
    | ^^^^^^^^^^^^^^^
 
-error[TSL2008]: function `noReturn` must return a value of type `number` on every path
+error[NSHS2008]: function `noReturn` must return a value of type `number` on every path
   --> type_errors.ts:13:10
    |
 13 | function noReturn(x: number): number {

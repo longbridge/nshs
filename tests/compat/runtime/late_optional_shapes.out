@@ -1,0 +1,14 @@
+1 one e1 [ 'a', 'b' ] 8
+e3 one
+2 two h1 undefined undefined
+h3 two
+3 undefined m1 [ 't' ] undefined
+m3 ?
+4 undefined none undefined 4
+none ?
+3 undefined m1 [ 't' ] undefined
+m3 ?
+1 one e1 [ 'a', 'b' ] 8
+e3 one
+4 undefined none undefined 4
+none ?

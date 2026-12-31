@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Type-checks nsh's app code with `tsl check` and summarizes the errors.
+"""Type-checks nsh's app code with `nshs check` and summarizes the errors.
 
 The corpus is the TS/TSX files of nsh's examples and website demos (design
 doc 11.16); nsh's repository is only read. Every file is checked against the
 declarations of one generated `.nsh` directory (gallery's by default).
 
-usage: nsh-corpus.py [--nsh DIR] [--tsl EXE] [--types DIR] [--top N]
+usage: nsh-corpus.py [--nsh DIR] [--nshs EXE] [--types DIR] [--top N]
                      [--report FILE] [--filter TEXT]
 """
 
@@ -32,10 +32,10 @@ def corpus(nsh):
                     yield os.path.join(dirpath, f)
 
 
-def check(tsl, tsconfig, path):
+def check(nshs, tsconfig, path):
     try:
         out = subprocess.run(
-            [tsl, "check", "--tsconfig", tsconfig, path],
+            [nshs, "check", "--tsconfig", tsconfig, path],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -75,7 +75,7 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
     ap.add_argument("--nsh", default="E:/work/nsh")
-    ap.add_argument("--tsl", default=os.path.join(here, "..", "target", "release", "tsl.exe"))
+    ap.add_argument("--nshs", default=os.path.join(here, "..", "target", "release", "nshs.exe"))
     ap.add_argument("--types", default=None, help="the .nsh directory (gallery's by default)")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--report", default=None, help="write every error to this file")
@@ -86,7 +86,7 @@ def main():
     files = [f for f in corpus(args.nsh) if not args.filter or args.filter in f]
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-        for r in pool.map(lambda f: check(args.tsl, tsconfig, f), files):
+        for r in pool.map(lambda f: check(args.nshs, tsconfig, f), files):
             results.append(r)
     clean = sum(1 for _, errs in results if not errs)
     print(f"{clean}/{len(results)} files check without errors")

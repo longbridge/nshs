@@ -1,28 +1,28 @@
-error[TSL2006]: `id` takes 1 type argument but 2 were given
+error[NSHS2006]: `id` takes 1 type argument but 2 were given
  --> generics.ts:4:1
   |
 4 | id<number, number>(1);
   | ^^^^^^^^^^^^^^^^^^^^^
 
-error[TSL2001]: type `number` does not satisfy the constraint `string` of `T`
+error[NSHS2001]: type `number` does not satisfy the constraint `string` of `T`
  --> generics.ts:8:1
   |
 8 | needs(1);
   | ^^^^^^^^
 
-error[TSL2012]: generic type `Box` needs type arguments
+error[NSHS2012]: generic type `Box` needs type arguments
   --> generics.ts:16:10
    |
 16 | const b: Box = new Box(1);
    |          ^^^
 
-error[TSL2001]: expected `Box<string>`, found `Box<number>`
+error[NSHS2001]: expected `Box<string>`, found `Box<number>`
   --> generics.ts:17:24
    |
 17 | const n: Box<string> = new Box(1);
    |                        ^^^^^^^^^^
 
-error[TSL2001]: class `Plain` is not generic
+error[NSHS2001]: class `Plain` is not generic
   --> generics.ts:19:21
    |
 19 | const p = new Plain<number>();

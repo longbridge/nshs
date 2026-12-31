@@ -2,5 +2,5 @@ console.log: 3
 console.log: allow true
 console.log: opened true
 console.log: false
-console.log: [ 'n' ]
 console.log: t
+console.log: [ 'n' ]

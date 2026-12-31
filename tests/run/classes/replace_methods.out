@@ -1,0 +1,12 @@
+console.log: class TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: inherited TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: literal TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: literal deleted TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: getter TypeError: cannot replace or delete `x`, a method or an accessor of the object: declare it as a property holding a function
+console.log: assign TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: define TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: prototype TypeError: cannot set `f`: a class cannot be modified through its prototype or `constructor`
+console.log: constructor done
+console.log: class deleted done
+console.log: other done
+console.log: 1 1 1 3 [ 'n', 'g' ] [ 'f' ]

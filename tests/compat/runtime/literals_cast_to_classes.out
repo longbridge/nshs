@@ -1,0 +1,143 @@
+true
+201
+x!
+TypeError
+undefined
+undefined
+undefined
+undefined
+TypeError
+TypeError
+false
+TypeError
+false
+{ ok: true, status: 200, headers: { get: [Function: get] } }
+[ 'ok', 'status', 'headers' ]
+{"ok":true,"status":200,"headers":{}}
+true
+true
+false
+undefined
+false
+{
+  ok: true,
+  status: 200,
+  headers: { get: [Function: get] },
+  url: 'new',
+  redirected: false
+}
+new
+tg
+[ 'ok', 'status', 'headers', 'url', 'redirected', 'tag' ]
+{
+  ok: false,
+  status: 404,
+  extra: 5,
+  json: [Function: json],
+  nested: { q: [ 1 ] }
+}
+5
+1
+true 1
+true undefined
+true 200
+[ 1, 2, undefined ]
+[ false, true, false ]
+1
+[
+  { status: 1 },
+  Res {
+    st: 2,
+    n: 3,
+    headers: Hd { m: Map(0) {} },
+    url: 'u',
+    redirected: undefined
+  },
+  {}
+]
+true
+undefined
+true
+false
+undefined
+[ 'abort' ]
+true
+f3
+TypeError
+mock
+f19
+z9
+8
+false
+undefined 8
+true 7
+6
+TypeError
+smm
+4
+true
+5
+TypeError
+undefined
+{ x: 5 }
+undefined
+{ x: 3 }
+3
+2
+4
+s
+TypeError
+w
+true
+undefined
+p!
+true
+true
+1
+500
+3
+2
+TypeError
+litundefinedundefined
+lit1undefined
+litundefinedz
+102
+1undefined
+0
+q2
+q2
+TypeError
+g32
+g32
+[ '3undefined', 'lit3undefined', 'q2' ]
+a2
+{ x: 2, get: [Function: get] }
+true
+2
+a?
+1
+true
+false
+true
+false
+true
+true
+true
+false
+false
+{
+  status: undefined,
+  url: null,
+  ok: undefined,
+  done: undefined,
+  m: undefined
+}
+undefined null undefined undefined undefined true true true true false undefined [ 'status', 'url', 'ok', 'done', 'm' ]
+true
+{ url: 'd', done: true } { url: 'd', status: 4, done: true } { url: undefined, done: true } { url: null, done: true } 6 [ 'url', 'status', 'done' ]
+true
+undefined true true {"url":"d","status":3,"done":true} false true
+{ s: 404 }
+3 ABC
+j2 5
+bj 9

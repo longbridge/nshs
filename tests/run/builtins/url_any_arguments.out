@@ -1,0 +1,11 @@
+console.log: 4 true [ '4' ] false
+console.log: 3=4&3=true&k=null
+console.log: a=1 q=1&r=null z=true 5= true u=1
+console.log: a=1&b=2 a=1&2=false a=1&b=t m=1
+console.log: http://a/x http://q/3
+console.log: a=3&b=k a=3&b=k a=true a=1&2=false
+console.log: a=3&b=x a=1&b=t
+console.log: [ [ 'a', 1 ], [ 2, false ] ] { a: 3, b: 'k' } { a: true } a=1&b=null
+console.log: http://a:3/true#null
+console.log: { '3': 'true', k: 'null' } { '3': 'true', k: 'null' } [ [ '3', '4' ], [ '3', 'true' ], [ 'k', 'null' ] ] Map(2) { '3' => 'true', 'k' => 'null' }
+console.log: TypeError

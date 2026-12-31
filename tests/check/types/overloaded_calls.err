@@ -1,4 +1,4 @@
-error[TSL2001]: no overload of `the function` matches this call
+error[NSHS2001]: no overload of `the function` matches this call
  --> overloaded_calls.ts:5:1
   |
 5 | over(true);
@@ -6,13 +6,13 @@ error[TSL2001]: no overload of `the function` matches this call
   |
   = note: the overloads are `the function(number): number`, `the function(string): string`
 
-error[TSL2001]: expected `string`, found `boolean`
+error[NSHS2001]: expected `string`, found `boolean`
  --> overloaded_calls.ts:5:6
   |
 5 | over(true);
   |      ^^^^
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> overloaded_calls.ts:6:19
   |
 6 | const m: number = over("s");

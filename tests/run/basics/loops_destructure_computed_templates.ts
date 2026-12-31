@@ -43,7 +43,7 @@ const dict: Record<string, number> = { a: 1, b: 2, c: 3, d: 4 };
 const { a, c, ...restDict } = dict;
 print("dictrest:" + a + ":" + c + ":" + Object.keys(restDict).sort().join(",") + ":" + restDict["b"] + ":" + restDict["d"]);
 
-const merged = { ...dict, b: 20, e: 5 };
+const merged: Record<string, number> = { ...dict, b: 20, e: 5 };
 print("dictspread:" + merged["a"] + ":" + merged["b"] + ":" + merged["e"]);
 
 // 4. Computed property names: const string, enum, Symbol, dynamic dict key

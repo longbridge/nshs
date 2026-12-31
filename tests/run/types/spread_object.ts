@@ -22,7 +22,7 @@ const withY: { x: number; y?: number } = o;
 console.log(withY.y);
 const o2 = { ...src, x: 9 };
 console.log(o2.x);
-// A declared field written with another type throws.
+// A declared field is given a value of another type.
 const bad: object = { x: "no" };
 try { const o3 = { x: 0, ...bad }; console.log(o3.x); } catch (e) { console.log(e instanceof TypeError); }
 export {};

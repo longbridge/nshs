@@ -57,9 +57,10 @@ under [What it does not do](#what-it-does-not-do).
 | Web | Type-checked by nshs, then JavaScript in the browser's engine |
 
 > [!NOTE]
-> The integration is under development on NSH's `tsl-integration` branch and is not in an NSH release yet. There,
-> `nsh run`, `nsh dev`, `nsh test` and `nsh package` use nshs with `--vm tsl`. It has been tested on macOS, Linux, an
-> iOS simulator and an Android emulator; apps on Windows have not been tested yet.
+> The integration is under development on NSH's `nshs-integration` branch and is not in an NSH release yet. There,
+> an NSH built with the Cargo feature `nshs` uses nshs when `nsh run`, `nsh dev`, `nsh test` or `nsh package` gets
+> `--nshs`, and QuickJS otherwise. It has been tested on macOS, Linux, an iOS simulator and an Android emulator; apps
+> on Windows have not been tested yet.
 
 ## Performance
 
@@ -121,10 +122,10 @@ The app that embeds nshs decides which of them a program gets. NSH apps use
 
 ## In a Rust app
 
-nshs is also a Rust library, `ts-lite`. A Rust module becomes a TypeScript module, with its types:
+nshs is a Rust library, the crate `nshs`. A Rust module becomes a TypeScript module, with its types:
 
 ```rust
-use ts_lite::{ts_module, Vm};
+use nshs::{ts_module, Vm};
 
 #[ts_module(name = "host:text")]
 mod text {
@@ -134,7 +135,7 @@ mod text {
     }
 }
 
-fn main() -> ts_lite::Result<()> {
+fn main() -> nshs::Result<()> {
     let mut vm = Vm::new();
     vm.register_module(text::module())?;
     vm.load(

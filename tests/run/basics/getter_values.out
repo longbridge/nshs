@@ -1,0 +1,4 @@
+console.log: number 1, boolean true, string x, number 2
+console.log: number 3, boolean false, undefined, undefined
+console.log: number 1, boolean true | number 3, boolean false
+console.log: 1true 1 true

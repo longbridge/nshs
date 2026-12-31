@@ -21,7 +21,7 @@ console.log(JSON.stringify(Buffer.from([1, 2])), Buffer.concat([b, new Uint8Arra
 console.log(Buffer.from(new Uint8Array([1, 2, 3]).buffer, 1, 2).toString("hex"));
 console.log(b.equals(Buffer.from(b)), Buffer.compare(b, Buffer.from("A")));
 const m = b.map((x) => x + 1);
-console.log(m instanceof Buffer, [...Buffer.from("ab")], Buffer.from("ab").toJSON());
+console.log(m instanceof Buffer, [...Buffer.from("ab")], JSON.stringify(Buffer.from("ab")));
 console.log(b);
 console.log(Buffer.alloc(53), [Buffer.from("ab")], { b: Buffer.from("x") }, Buffer.alloc(0));
 let threw = "";

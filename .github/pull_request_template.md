@@ -7,7 +7,7 @@ Please keep **1 PR to solve 1 problem**, and keep **small improvements small** t
 
 ## Public API
 
-List every public item this pull request adds, changes or removes, with its signature and one line on what it is for and why existing API does not do: the Rust API of `ts-lite` and `tsl-native`, the native module ABI, the `.tslc` format, `tsl` commands and options, standard library exports, language extensions. If none, remove this section.
+List every public item this pull request adds, changes or removes, with its signature and one line on what it is for and why existing API does not do: the Rust API of `nshs`, the native module ABI, the `.nshsc` format, standard library exports, language extensions. If none, remove this section.
 
 ## Breaking Changes
 

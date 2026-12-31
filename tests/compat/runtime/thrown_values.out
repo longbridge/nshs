@@ -1,0 +1,20 @@
+1 s null undefined true { a: [ 1 ] } [ 1, 2 ]
+404 nf
+string in
+fin
+string in
+true SyntaxError
+E obj
+true
+c a Error: a true undefined
+EX x
+undefined n
+TypeError true
+1 tt
+E1 E1: x E1 x
+code 5 code 6 Error: code 7
+NotFound NotFound: a true
+NotFound NotFound: b true
+Named Named: c false
+NotFound:q
+given getter

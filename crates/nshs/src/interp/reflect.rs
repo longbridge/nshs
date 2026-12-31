@@ -1,0 +1,674 @@
+//! The functions of the prelude that look into objects by their runtime
+//! representation, using the program's class metadata: `Object.keys`, `in`,
+//! `Object.defineProperty`, `delete` on `any` values, `console.log`, ….
+
+use crate::{
+    bytecode::{Class, Program},
+    diagnostics::names::{array_index, getter, is_symbol, setter, MemberName, NAMESPACE_MEMBER},
+    interp::{
+        functions::{class_value_name, function_info},
+        inspect::Inspector,
+        json,
+        own::{
+            arrange, each_own_field, fixed_member, has_own_field, note_written, own_are,
+            property_of, unlist_added, with_added, Field,
+        },
+        views::View,
+    },
+    mir::{ClassKind, PrimKind},
+    runtime::{
+        array_get, array_len, array_move, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap,
+        Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, NULL, OWN_IF_DEFINED,
+        SETTER_KEY, UNDEFINED,
+    },
+};
+
+/// Whether the elements of array `arr` may take each other's places: it is
+/// not a tuple, each of whose elements has a type of its own.
+///
+/// # Safety
+///
+/// `arr` must be a live array of `heap`.
+unsafe fn elems_alike(heap: &Heap, prog: &Program, arr: Raw) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let k = heap.array_type_index(unsafe { type_id_of(arr) });
+    let checks = k.and_then(|k| prog.array_checks.get(k as usize));
+    checks.is_none_or(|c| c.by_index.is_empty())
+}
+
+/// The functions that need the program: `None` for the others.
+///
+/// # Safety
+///
+/// As for `Heap::intrinsic`.
+pub(crate) unsafe fn program_intrinsic(
+    op: Intrinsic,
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    a: &[Raw],
+) -> Option<Result<Raw, RuntimeError>> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let class_of = |heap: &Heap, raw| match heap.kind_of(raw) {
+            ValueKind::Object(t) => prog.class_of_type(t, first_class),
+            _ => None,
+        };
+        Some(match op {
+            Intrinsic::JsonStringify => {
+                json::stringify(heap, prog, first_class, a[0], a[1], a.get(2).copied())
+            }
+            Intrinsic::JsonParse => json::parse_into(heap, prog, first_class, a[0], a[1] as u32),
+            Intrinsic::Inspect => {
+                let text = Inspector::new(&mut *heap, prog, first_class).top(a[0]);
+                Ok(heap.alloc_str(text))
+            }
+            Intrinsic::ReflectDeepEqual => {
+                let strict = a[2] & 1 != 0;
+                let mut inspector = Inspector::new(&mut *heap, prog, first_class);
+                Ok(inspector.deep_equal(a[0], a[1], strict) as u64)
+            }
+            Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
+                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);
+                let symbols = op == Intrinsic::AnySymbols;
+                keys.retain(|k| is_symbol(k) == symbols);
+                Ok(string_array(heap, keys))
+            }
+            Intrinsic::AnyNames => {
+                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], true);
+                keys.retain(|k| is_symbol(k) == (a[1] & 1 != 0));
+                Ok(string_array(heap, keys))
+            }
+            Intrinsic::FnName => {
+                let name = match function_info(heap, prog, first_class, a[0]) {
+                    Some(info) => info.name.clone(),
+                    None => class_of(heap, a[0])
+                        .and_then(class_value_name)
+                        .unwrap_or("")
+                        .to_string(),
+                };
+                Ok(heap.alloc_str(name))
+            }
+            Intrinsic::FnBound => Ok(heap.bound_object(a[0])),
+            Intrinsic::FnLength => {
+                let info = function_info(heap, prog, first_class, a[0]);
+                Ok(info.map_or(0.0, |i| f64::from(i.length)).to_bits())
+            }
+            Intrinsic::AnyHas => {
+                let class = class_of(heap, a[0]);
+                let own = has_own(heap, prog, class, a[0], a[1]);
+                Ok(u64::from(own || class.is_some_and(|c| has_method(c, a[1]))))
+            }
+            Intrinsic::AnyHasOwn => {
+                Ok(has_own(heap, prog, class_of(heap, a[0]), a[0], a[1]) as u64)
+            }
+            Intrinsic::AnyDefine => define(heap, class_of(heap, a[0]), a),
+            Intrinsic::AnyAccessor => Ok(accessor(heap, class_of(heap, a[0]), a[0], a[1])),
+            Intrinsic::ArrayMove => {
+                let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
+                let alike = elems_alike(heap, prog, array);
+                Ok(u64::from(
+                    alike && { array_move(array, to as u32, from as u32, count as u32) },
+                ))
+            }
+            Intrinsic::ArrayAppend => {
+                let [array, other, from, end] = [a[0], a[1], a[2], a[3]];
+                let ty = type_id_of(array);
+                let alike = ty != crate::runtime::ARRAY_TY
+                    && ty == type_id_of(other)
+                    && elems_alike(heap, prog, array);
+                if alike {
+                    heap.array_append(array, other, from as u32, end as u32)
+                        .map(u64::from)
+                } else {
+                    Ok(0)
+                }
+            }
+            Intrinsic::ClassNames => {
+                let function = function_info(heap, prog, first_class, a[0]).is_some();
+                let names = if function {
+                    vec!["Function".into(), "Object".into()]
+                } else {
+                    class_names(prog, class_of(heap, a[0]), heap.kind_of(a[0]))
+                };
+                Ok(string_array(heap, names))
+            }
+            Intrinsic::AnyBlank => {
+                Ok(blank(heap, prog, first_class, &str_ref(a[0]), a[1]).unwrap_or(0))
+            }
+            Intrinsic::AnyDelete => delete(heap, prog, class_of(heap, a[0]), a[0], a[1]),
+            Intrinsic::AnyOwnAre => Ok(u64::from(are_own(
+                heap,
+                prog,
+                class_of(heap, a[0]),
+                a[0],
+                a[1],
+            ))),
+            Intrinsic::OwnWritten => {
+                note_written(heap, prog, first_class, a[0], a[1]);
+                Ok(0)
+            }
+            Intrinsic::AnyArrange => {
+                if let Some(class) = class_of(heap, a[0]).filter(|_| !heap.is_dyn(a[0])) {
+                    let name = |i| str_ref(array_get(a[1], i).unwrap_or(0)).into_owned();
+                    let names: Vec<String> = (0..array_len(a[1]) as i64).map(name).collect();
+                    arrange(heap, class, a[0], &names);
+                }
+                Ok(0)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The names of the class of a value of kind `kind` and of its base
+/// classes, without type arguments; `class` is that of an object (not a
+/// function).
+fn class_names(prog: &Program, class: Option<&Class>, kind: ValueKind) -> Vec<String> {
+    let builtin = match (kind, class.map(|c| c.kind)) {
+        (ValueKind::Undefined | ValueKind::Null, _) => return Vec::new(),
+        (ValueKind::Str, _) => "String",
+        (ValueKind::Prim(p), _) if p == PrimKind::Bool.tag() => "Boolean",
+        (ValueKind::Prim(_), _) => "Number",
+        (ValueKind::Array, _) | (_, Some(ClassKind::Tuple)) => "Array",
+        (_, Some(ClassKind::ClassValue)) => "Function",
+        (_, None | Some(ClassKind::ObjectLiteral)) => "Object",
+        (_, Some(_)) => "",
+    };
+    let mut names = Vec::new();
+    if builtin.is_empty() {
+        let mut class = class;
+        while let Some(c) = class {
+            names.push(c.name.split('<').next().unwrap_or(&c.name).to_string());
+            class = c.parent.map(|p| &prog.classes[p as usize]);
+        }
+    } else if builtin != "Object" {
+        names.push(builtin.into());
+    }
+    names.push("Object".into());
+    names
+}
+
+/// `Intrinsic::AnyBlank`.
+///
+/// # Safety
+///
+/// `like` must be 0 or a live object of `heap`.
+unsafe fn blank(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    name: &str,
+    like: Raw,
+) -> Option<Raw> {
+    let is = |c: &Class| c.name.split('<').next() == Some(name) && c.kind == ClassKind::Plain;
+    // SAFETY: guaranteed by the caller.
+    let kind = unsafe { heap.kind_of(like) };
+    let same = match kind {
+        ValueKind::Object(t) => prog.class_of_type(t, first_class).filter(|c| is(c)),
+        _ => None,
+    };
+    let at = (0..prog.classes.len()).find(|&i| match same {
+        Some(class) => std::ptr::eq(&prog.classes[i], class),
+        None => is(&prog.classes[i]),
+    })?;
+    let object = crate::interp::machine::alloc_new(heap, prog, first_class, at as u32);
+    // (A property once it holds something, however it is written.)
+    let fields = 0..prog.classes[at].fields.len() as u32;
+    let own: Vec<u32> = fields.map(|i| i | OWN_IF_DEFINED).collect();
+    // SAFETY: a new object of the class.
+    unsafe { heap.set_own_list(object, &own) };
+    Some(object)
+}
+
+/// A new `string[]`.
+fn string_array(heap: &mut Heap, items: Vec<String>) -> Raw {
+    let layout = crate::runtime::ElemLayout::REFS;
+    let arr = heap.alloc_array(layout, items.len() as u32);
+    for (i, s) in items.into_iter().enumerate() {
+        let s = heap.alloc_str(s);
+        // SAFETY: `arr` was just allocated with this length.
+        unsafe { crate::runtime::array_set(arr, i as i64, s) };
+    }
+    arr
+}
+
+/// The properties of dynamic object `d`: accessors by their names, those
+/// that are not enumerable only with `hidden`.
+unsafe fn dyn_keys(heap: &Heap, d: Raw, hidden: bool) -> impl Iterator<Item = String> {
+    // SAFETY: `d` is a live dynamic object.
+    let props = unsafe { heap.dyn_props(d, hidden) };
+    props.into_iter().map(|(name, _)| name)
+}
+
+unsafe fn dict_keys(heap: &mut Heap, dict: Raw) -> Vec<String> {
+    // SAFETY: `dict` is a live dictionary.
+    unsafe {
+        let keys = heap.dict_keys(dict, true);
+        (0..array_len(keys) as i64)
+            .map(|i| str_ref(array_get(keys, i).unwrap_or(0)).to_string())
+            .collect()
+    }
+}
+
+/// The names of the own enumerable properties of `raw`, an instance of
+/// `class` if any: what a spread copies. (`Object.keys(raw)` and `for...in`
+/// leave out those whose keys are symbols.) With `hidden`, also those that
+/// are not enumerable.
+///
+/// # Safety
+///
+/// `raw` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn own_keys(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+    hidden: bool,
+) -> Vec<String> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match heap.kind_of(raw) {
+            // The indices of an array and of a string.
+            // (Then the properties given to it besides.)
+            ValueKind::Array => {
+                let mut keys: Vec<String> = (0..array_len(raw)).map(|i| i.to_string()).collect();
+                keys.extend(hidden.then(|| "length".into()));
+                if let Some(d) = heap.ext_area(raw) {
+                    keys.extend(dyn_keys(heap, d, hidden));
+                }
+                return keys;
+            }
+            ValueKind::Str => {
+                let len = heap.units(raw).len();
+                let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+                keys.extend(hidden.then(|| "length".into()));
+                return keys;
+            }
+            ValueKind::Object(_) if heap.is_dyn(raw) => {
+                return dyn_keys(heap, raw, hidden).collect()
+            }
+            ValueKind::Object(_) if heap.is_dict(raw) => return dict_keys(heap, raw),
+            _ => {}
+        }
+        let mut keys: Vec<String> = Vec::new();
+        if let (None, ValueKind::Object(_)) = (class, heap.kind_of(raw)) {
+            // A function: the properties given to it.
+            if let Some(d) = heap.ext_area(raw) {
+                keys.extend(dyn_keys(heap, d, hidden));
+            }
+        }
+        if let Some(class) = class.filter(|c| c.kind == ClassKind::ClassValue) {
+            let fields = class.methods.iter().filter_map(|m| m.0.static_of());
+            keys.extend(fields.map(str::to_owned));
+        }
+        if let Some(class) = class {
+            // (The fields of a built-in class are none.)
+            match View::of(prog, class, raw) {
+                Some(view) => keys.extend((0..view.len).map(|i| i.to_string())),
+                None if matches!(class.kind, ClassKind::ArrayBuffer | ClassKind::DataView) => {}
+                None => each_own_field(heap, class, raw, &mut |(field, ..), _| {
+                    // (A property may have both a getter and a setter.)
+                    let name = property_of(field).filter(|n| !keys.iter().any(|k| k == n));
+                    keys.extend(name.map(str::to_string));
+                }),
+            }
+            // (Then the properties of its dynamic area, design doc 11.17.)
+            if let Some(d) = heap.ext_area(raw) {
+                let added = dyn_keys(heap, d, hidden).filter(|name| !keys.contains(name));
+                let added = added.collect();
+                keys = with_added(heap, class, raw, keys, added, |k| k);
+            }
+        }
+        keys
+    }
+}
+
+/// `Intrinsic::AnyOwnAre` of any value.
+///
+/// # Safety
+///
+/// As for [`own_keys`]; `names` must be a text of the program.
+unsafe fn are_own(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+    names: Raw,
+) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match class {
+            Some(class)
+                if !heap.is_dyn(raw)
+                    && !heap.is_dict(raw)
+                    && View::of(prog, class, raw).is_none()
+                    && heap.ext_area(raw).is_none() =>
+            {
+                own_are(heap, class, raw, names)
+            }
+            _ => {
+                let keys = own_keys(heap, prog, class, raw, false);
+                let lacks = |n: &str| !n.starts_with(['!', '*']);
+                keys.is_empty() && str_ref(names).split_terminator('\0').all(lacks)
+            }
+        }
+    }
+}
+
+/// Whether objects of `class` have method or accessor `key` of it.
+///
+/// # Safety
+///
+/// `key` must be a live string.
+unsafe fn has_method(class: &Class, key: Raw) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let name = unsafe { str_ref(key) };
+    let (getter, setter) = (getter(&name), setter(&name));
+    (class.methods.iter()).any(|(m, _)| *m == *name || *m == getter || *m == setter)
+        // (An object literal has its functions as properties of its own.)
+        && !(class.fields.iter()).any(|f| property_of(&f.0) == Some(&*name))
+}
+
+/// Whether `raw` itself has property `key`.
+///
+/// # Safety
+///
+/// As for [`own_keys`]; `key` must be a live string.
+unsafe fn has_own(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+    key: Raw,
+) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let name = str_ref(key);
+        let name = name.as_ref();
+        match heap.kind_of(raw) {
+            // `length` and an index below it.
+            ValueKind::Array => {
+                return matches!(name, "length" | "@@iterator")
+                    || name
+                        .parse::<u32>()
+                        .is_ok_and(|i| i.to_string() == name && i < array_len(raw))
+                    || (heap.ext_area(raw)).is_some_and(|d| heap.dyn_prop(d, name).is_some());
+            }
+            ValueKind::Object(_) if heap.is_dyn(raw) => {
+                return heap.dyn_prop(raw, name).is_some();
+            }
+            ValueKind::Object(_) if heap.is_dict(raw) => {
+                return crate::runtime::dict_get(raw, heap.units(key)).is_some();
+            }
+            _ => {}
+        }
+        let Some(class) = class else {
+            // (A function: the properties given to it.)
+            return matches!(heap.kind_of(raw), ValueKind::Object(_))
+                && (heap.ext_area(raw)).is_some_and(|d| heap.dyn_prop(d, name).is_some());
+        };
+        if let Some((view, i)) = crate::interp::dynamic::view_element(prog, class, raw, name) {
+            return i < view.len;
+        }
+        if (class.methods.iter()).any(|m| m.0.static_of() == Some(name)) {
+            return true;
+        }
+        let is_own = |(i, f): (usize, &Field)| {
+            property_of(&f.0) == Some(name) && has_own_field(heap, class, raw, i)
+        };
+        class.fields.iter().enumerate().any(is_own)
+            // (A property of its dynamic area, design doc 11.17.)
+            || heap
+                .ext_area(raw)
+                .is_some_and(|d| heap.dyn_prop(d, name).is_some())
+    }
+}
+
+/// The getter and the setter of `raw`'s own property `key`, in a new array
+/// (`null`: one that is no value of its own, an object literal's), or
+/// `undefined` when it has neither.
+///
+/// # Safety
+///
+/// As for [`has_own`].
+unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -> Raw {
+    // SAFETY: guaranteed by the caller; `pair` was just allocated with this
+    // length, and allocating it moves nothing.
+    unsafe {
+        let name = str_ref(key).into_owned();
+        let area = match heap.kind_of(raw) {
+            ValueKind::Object(_) if heap.is_dyn(raw) => Some(raw),
+            ValueKind::Object(_) if heap.is_dict(raw) => None,
+            ValueKind::Object(_) | ValueKind::Array => heap.ext_area(raw),
+            _ => None,
+        };
+        let (get, set) = match area.map(|d| (d, heap.dyn_prop(d, &name))) {
+            Some((d, Some(DynProp::Accessor { get, set }))) => {
+                let slots = dyn_slots(d);
+                let value = |slot: Option<u32>| {
+                    let v = slot.and_then(|i| array_get(slots, i64::from(i)));
+                    v.filter(|&v| v != NULL).unwrap_or(UNDEFINED)
+                };
+                (value(get), value(set))
+            }
+            _ => {
+                let Some(class) = class else {
+                    return UNDEFINED;
+                };
+                let has = |of: String| {
+                    let is = |f: &Field| f.0.method_of().is_some_and(|m| *m == of);
+                    let field = class.fields.iter().position(is);
+                    field.is_some_and(|i| has_own_field(heap, class, raw, i))
+                };
+                let (get, set) = (has(getter(&name)), has(setter(&name)));
+                if !get && !set {
+                    return UNDEFINED;
+                }
+                let of = |has: bool| if has { NULL } else { UNDEFINED };
+                (of(get), of(set))
+            }
+        };
+        let pair = heap.alloc_array(crate::runtime::ElemLayout::REFS, 2);
+        crate::runtime::array_set(pair, 0, get);
+        crate::runtime::array_set(pair, 1, set);
+        pair
+    }
+}
+
+/// Whether the setter `key` of an instance of `class` sets a variable: a
+/// static field of a class that is a value, or one of a namespace.
+fn sets_variable(class: &Class, key: &str) -> bool {
+    let setter = setter(key);
+    match class.kind {
+        ClassKind::ClassValue => class.methods.iter().any(|m| m.0 == setter),
+        _ => {
+            let is = |f: &str| f.method_of().unwrap_or(f) == setter;
+            (class.fields.iter()).any(|f| f.0 == NAMESPACE_MEMBER)
+                && class.fields.iter().any(|f| is(&f.0))
+        }
+    }
+}
+
+/// `Object.defineProperty(a[0], a[1], …)`: the value `a[2]`, or the getter
+/// `a[3]` and the setter `a[4]`; flags `a[5]`: 1 for an accessor, 2 for
+/// enumerable, 4 for as enumerable as it is. `false` when the value is still
+/// to be set, by name: a dictionary has values of its type only.
+///
+/// # Safety
+///
+/// As for [`has_own`], for `a[..5]`.
+unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Raw, RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let (obj, key) = (a[0], str_ref(a[1]).into_owned());
+        let (accessor, enumerable) = (a[5] & 1 != 0, a[5] & 2 != 0);
+        let type_error = |m: String| RuntimeError::new(ErrorKind::TypeError, m);
+        if matches!(heap.kind_of(obj), ValueKind::Object(_)) && heap.is_dict(obj) {
+            return match accessor {
+                false => Ok(0),
+                true => Err(type_error(format!(
+                    "a `Record<string, V>` holds values, not accessors (`{key}`): give the object the type `any`"
+                ))),
+            };
+        }
+        let area = match heap.kind_of(obj) {
+            ValueKind::Object(_) if heap.is_dyn(obj) => Some(obj),
+            // (A variable of a class or of a namespace that is a value.)
+            _ if !accessor && class.is_some_and(|c| sets_variable(c, &key)) => return Ok(0),
+            _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == key)) => {
+                return Err(type_error(format!(
+                    "cannot redefine property `{key}` declared by the class"
+                )));
+            }
+            ValueKind::Object(_) | ValueKind::Array => {
+                if let Some(err) = class.and_then(|c| fixed_member(c, &key)) {
+                    return Err(err);
+                }
+                heap.ext_area_or_new(obj)
+            }
+            _ => None,
+        };
+        let Some(d) = area else {
+            return Err(type_error(
+                "properties can only be defined on objects".into(),
+            ));
+        };
+        let is = heap.dyn_prop(d, &key);
+        let enumerable = enumerable
+            || a[5] & 4 != 0
+                && is.is_some()
+                && heap.dyn_prop(d, &format!("{HIDDEN_KEY}{key}")).is_none();
+        if let (Some(DynProp::Data(_)), true, false) = (is, enumerable, accessor) {
+            if heap.dyn_prop(d, &format!("{HIDDEN_KEY}{key}")).is_none() {
+                // (It stays where it is.)
+                heap.dyn_put(d, &key, a[2])?;
+                return Ok(1);
+            }
+        }
+        let (mut get, mut set) = (a[3], a[4]);
+        if let Some(DynProp::Accessor { get: g, set: s }) = is {
+            // (What is not given stays.)
+            let slots = dyn_slots(d);
+            let old = |slot: Option<u32>| {
+                let v = slot.and_then(|i| array_get(slots, i64::from(i)));
+                v.filter(|&v| v != NULL).unwrap_or(UNDEFINED)
+            };
+            if get == UNDEFINED {
+                get = old(g);
+            }
+            if set == UNDEFINED {
+                set = old(s);
+            }
+        }
+        heap.dyn_delete(d, &key);
+        if accessor {
+            // (An accessor without functions reads `undefined`.)
+            if get != UNDEFINED || set == UNDEFINED {
+                let get = if get == UNDEFINED { NULL } else { get };
+                heap.dyn_put(d, &format!("{GETTER_KEY}{key}"), get)?;
+            }
+            if set != UNDEFINED {
+                heap.dyn_put(d, &format!("{SETTER_KEY}{key}"), set)?;
+            }
+        } else {
+            heap.dyn_put(d, &key, a[2])?;
+        }
+        if !enumerable {
+            heap.dyn_put(d, &format!("{HIDDEN_KEY}{key}"), NULL)?;
+        }
+        Ok(1)
+    }
+}
+
+/// `delete obj[key]`: whether `obj` is now without it. A declared field is
+/// `undefined` then, and no property of the object any more: a `TypeError`
+/// when it cannot be `undefined`.
+///
+/// # Safety
+///
+/// As for [`has_own`].
+unsafe fn delete(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    obj: Raw,
+    key: Raw,
+) -> Result<Raw, RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let name = str_ref(key).into_owned();
+        match heap.kind_of(obj) {
+            ValueKind::Object(_) if heap.is_dyn(obj) => {
+                heap.dyn_delete(obj, &name);
+            }
+            _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == name)) => {
+                delete_field(heap, class.expect("a class"), obj, &name)?;
+            }
+            ValueKind::Array if array_index(&name).is_some() => {
+                let i = i64::from(array_index(&name).expect("an index"));
+                if i < i64::from(array_len(obj)) {
+                    let Some(missing) =
+                        crate::runtime::missing_elem(crate::runtime::layout_of(obj).prim)
+                    else {
+                        let text =
+                            format!("Cannot delete property '{name}' of an array of integers");
+                        return Err(RuntimeError::new(ErrorKind::TypeError, text));
+                    };
+                    heap.array_set_shaded(obj, i, missing);
+                }
+            }
+            ValueKind::Object(_) | ValueKind::Array => {
+                // (A method of a class is no property of its objects.)
+                let own = has_own(heap, prog, class, obj, key);
+                if let Some(err) = class.filter(|_| own).and_then(|c| fixed_member(c, &name)) {
+                    return Err(err);
+                }
+                if let Some(d) = heap.ext_area(obj) {
+                    let at = dyn_keys(heap, d, false).position(|n| n == name);
+                    if heap.dyn_delete(d, &name) {
+                        if let Some(at) = at.filter(|_| class.is_some()) {
+                            unlist_added(heap, obj, at);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(1)
+    }
+}
+
+/// Deletes field `name` of `obj`, an instance of `class` (see [`delete`]).
+///
+/// # Safety
+///
+/// `obj` must be a live instance of `class` of `heap`.
+unsafe fn delete_field(
+    heap: &mut Heap,
+    class: &Class,
+    obj: Raw,
+    name: &str,
+) -> Result<(), RuntimeError> {
+    let position = class.fields.iter().position(|f| f.0 == name);
+    let field = position.expect("a field of the class");
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let member = &class.fields[field];
+        // (A number or boolean read after it is `undefined` too.)
+        let (_, offset, elem, _) = *member;
+        let prim = elem.prim().map_or(crate::runtime::PRIM_REF, |p| p.tag());
+        let Some(missing) = crate::runtime::missing_value(prim, false) else {
+            let text = format!("Cannot delete property '{name}' of #<Object>");
+            return Err(RuntimeError::new(ErrorKind::TypeError, text));
+        };
+        crate::interp::json::write_field(obj, offset, elem, missing);
+        let mut own: Vec<u32> = match heap.own_list(obj) {
+            Some(list) => list.to_vec(),
+            None => (0..class.fields.len() as u32).collect(),
+        };
+        own.retain(|e| e & !OWN_IF_DEFINED != field as u32);
+        heap.set_own_list(obj, &own);
+    }
+    Ok(())
+}

@@ -1,0 +1,10 @@
+export {};
+function f(o: { b?: string }) { o.b || (o.b = "d"); return o.b.length; } console.log(f({}));
+function g(o: { b?: string }) { o.b ?? (o.b = "d"); return o.b.length; } console.log(g({}));
+function h(o: { b?: string }) { if (!o.b) o.b = "d"; return o.b.length; } console.log(h({}));
+function k(o: { b?: number }) { o.b || (o.b = 3); return o.b.toFixed(); } console.log(k({}));
+function p(o: { a: number | null; b?: string | number }) { o.b = "s"; o.a ?? (o.b = 5); const v: string | number = o.b; return typeof v; } console.log(p({ a: 1 }), p({ a: null }));
+function q(o: { a: boolean; b?: string }) { o.b = "s"; o.a && (o.b = undefined); return o.b?.length ?? "none"; } console.log(q({ a: true }), q({ a: false }));
+function r2(o: { a: boolean; b?: string }) { o.b = undefined; o.a || (o.b = "xyz"); return o.b ? o.b.length : "none"; } console.log(r2({ a: true }), r2({ a: false }));
+function s2(x: string | undefined, y: string | null) { x || (x = "dd"); y ?? (y = "e"); return x.length + y.length; } console.log(s2(undefined, null), s2("a", "bbb"));
+function t2(o: { b?: string }) { o.b || fail(); return o.b!.length; } function fail(): never { throw new Error("no"); } console.log(t2({ b: "q" }));

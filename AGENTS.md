@@ -1,30 +1,31 @@
 # Working on nshs
 
 nshs is the TypeScript runtime for [NSH](https://github.com/longbridge/nsh): a type checker, compiler, interpreter,
-JIT, garbage collector and standard library in Rust. The library crate is `ts-lite`, the command is `tsl`, and the
-other crates start with `tsl-`. In the documents the project is "nshs"; `ts-lite` is only the crate.
+JIT, garbage collector and standard library in Rust. It is always used as a library: the crate is
+`nshs`, and `nshs-macros` has its procedural macros. There is no command.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first, above all its scope, before you implement or review a change.
 
 ## Where things are
 
-A program goes through the crates in this order:
+A program goes through the modules of `crates/nshs/src` in this order:
 
-| Crate | What it does |
+| Module | What it does |
 |---|---|
-| `tsl-syntax` | Parsing (with oxc), the AST, syntax transforms |
-| `tsl-types`, `tsl-hir` | Type checking, the typed tree |
-| `tsl-mir` | The intermediate representation and its optimizations |
-| `tsl-bytecode`, `tsl-interp` | Bytecode and the interpreter |
-| `tsl-jit` | Native code (Cranelift) |
-| `tsl-js` | JavaScript output |
-| `tsl-runtime`, `tsl-gc`, `tsl-mem`, `tsl-regex` | Values, the heap, regular expressions |
-| `tsl-driver` | Puts the phases together; the built-ins, in TypeScript, are in its `prelude/` |
-| `ts-lite` | The embedding API and the pure TypeScript modules |
-| `tsl-native`, `tsl-abi`, `tsl-macros` | Modules written in Rust |
-| `tsl-std-*` | Standard library modules on Rust |
-| `tsl-cli`, `tsl-doc` | The `tsl` command, for developing and testing nshs (not released on its own); documentation output |
-| `nsh-jsx` | NSH's JSX compiler as a syntax transform |
+| `syntax` | Parsing (with oxc), the AST, syntax transforms |
+| `types`, `hir` | Type checking, the typed tree |
+| `mir` | The intermediate representation and its optimizations |
+| `bytecode`, `interp` | Bytecode and the interpreter |
+| `jit` | Native code (Cranelift) |
+| `js` | JavaScript output |
+| `runtime`, `gc`, `mem`, `regex` | Values, the heap, regular expressions |
+| `driver` | Puts the phases together |
+| `vm` | The embedding API |
+| `native`, `abi` | Modules written in Rust |
+| `modules` | Standard library modules on Rust |
+
+Next to `src`, `prelude/` has the built-ins and `ts/` the TypeScript part of the standard library. `examples/run.rs`
+runs a program, for developing and testing nshs. NSH's JSX compiler is in NSH's repository (`crates/nsh-nshs/src/jsx`).
 
 | Document | What |
 |---|---|
@@ -58,11 +59,11 @@ These are long: search for the section you need instead of reading them whole.
 cargo test --workspace
 cargo +nightly fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p ts-lite --no-default-features   # without the JIT, as on iOS
+cargo test -p nshs --no-default-features --features vm   # without the JIT, as on iOS
 ```
 
 - Add a case to `tests/run`, `tests/check` or `tests/compat` for each change in behavior
-  ([which one](CONTRIBUTING.md#tests)). Review what `TSL_BLESS=1` writes; never bless a result you cannot explain.
+  ([which one](CONTRIBUTING.md#tests)). Review what `NSHS_BLESS=1` writes; never bless a result you cannot explain.
 - Changes to hot paths need numbers from before and after ([Performance](CONTRIBUTING.md#performance)).
 - Report what you could not check, such as another platform.
 

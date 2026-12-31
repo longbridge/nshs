@@ -1,16 +1,16 @@
-error[TSL2004]: operator `+` cannot be applied to `bigint` and `number`
+error[NSHS2004]: operator `+` cannot be applied to `bigint` and `number`
  --> bigint.ts:1:11
   |
 1 | const a = 1n + 1;
   |           ^^^^^^
 
-error[TSL2004]: operator `>>>` cannot be applied to `bigint` and `bigint`
+error[NSHS2004]: operator `>>>` cannot be applied to `bigint` and `bigint`
  --> bigint.ts:2:11
   |
 2 | const b = 5n >>> 1n;
   |           ^^^^^^^^^
 
-error[TSL2001]: expected `bigint`, found `number`
+error[NSHS2001]: expected `bigint`, found `number`
  --> bigint.ts:3:19
   |
 3 | const c: bigint = 3;

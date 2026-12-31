@@ -43,7 +43,7 @@ Open an issue and wait for a maintainer to agree before writing any of these:
 
 - a new language feature, or an extension TypeScript does not have
 - a new standard library module, or a new crate
-- a change to the embedding API (`ts-lite`), the native module ABI (`tsl-abi`), the `.tslc` format or the command line
+- a change to the embedding API (`nshs::vm`), the native module ABI (`nshs::abi`) or the `.nshsc` format
 - a new dependency
 
 ### What nshs does not accept
@@ -77,11 +77,10 @@ Commit subjects and pull request titles name the area first, then say what chang
 <area>: <What the change does>
 ```
 
-- The area is the part of nshs the change is about, in lower case: a crate without its `tsl-` prefix (`syntax`,
-  `types`, `mir`, `bytecode`, `interp`, `jit`, `gc`, `runtime`, `regex`, `js`, `driver`, `native`, `cli`, `doc`),
-  `api` for the embedding API of `ts-lite`, a standard library module by its name (`fs`, `net`, `crypto`), `jsx` for
-  `nsh-jsx`, or `docs`, `tests`, `benchmarks`, `ci`. Name one area only: when a change spans several, name the one it
-  is mostly about.
+- The area is the part of nshs the change is about, in lower case: a module of the crate (`syntax`,
+  `types`, `mir`, `bytecode`, `interp`, `jit`, `gc`, `runtime`, `regex`, `js`, `driver`, `native`),
+  `api` for the embedding API, a standard library module by its name (`fs`, `net`, `crypto`), or `docs`, `tests`,
+  `benchmarks`, `ci`. Name one area only: when a change spans several, name the one it is mostly about.
 - The sentence starts with a capital letter, uses the imperative mood, has no trailing period and fits in about 72
   characters with its area. It says what the change does for a program or an embedder, not which files moved.
 - Do not use conventional prefixes (`fix:`, `feat:`, `chore:`). Commits before this guide have them.
@@ -103,9 +102,8 @@ commit subject.
 ### Describe public API changes
 
 A pull request that adds, changes or removes something public lists it under `## Public API` in its description, with
-the signature and one line on what it is for and why existing API does not do. Public means the Rust API of `ts-lite`
-and `tsl-native`, the native module ABI, the `.tslc` format, `tsl` commands and options, standard library exports, and
-language extensions.
+the signature and one line on what it is for and why existing API does not do. Public means the Rust API of `nshs`,
+the native module ABI, the `.nshsc` format, standard library exports, and language extensions.
 
 Changes to existing items also go under `## Breaking Changes`, with a `diff` of the old and the new usage. NSH pins
 nshs by commit, so say what NSH has to change when it moves to the new one.
@@ -128,8 +126,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 A change to the interpreter, the JIT or the regular expressions is also tested without the JIT, as on iOS:
 
 ```sh
-cargo test -p ts-lite --no-default-features
-cargo test -p tsl-regex --no-default-features
+cargo test -p nshs --no-default-features --features vm
 ```
 
 ### Tests
@@ -142,7 +139,7 @@ A change in behavior comes with a test that fails without it. Most are a TypeScr
 | `tests/check` | A program that must be rejected | `.err`: the diagnostics |
 | `tests/compat` | A program that must behave as in Node.js | `.out`: written by `tsc` and Node.js, never by nshs |
 
-`TSL_BLESS=1 cargo test -p ts-lite --test lang` writes the current results of the first two as the expected ones. Read
+`NSHS_BLESS=1 cargo test -p nshs --test lang` writes the current results of the first two as the expected ones. Read
 the diff before you commit it. The results of `tests/compat` come from `node tests/compat/bless.mjs`, which needs
 Node.js and TypeScript.
 

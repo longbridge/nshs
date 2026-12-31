@@ -1,4 +1,4 @@
-error[TSL2001]: expected `number`, found `undefined`
+error[NSHS2001]: expected `number`, found `undefined`
  --> generators.ts:2:21
   |
 2 |   const x: number = yield 1;
@@ -6,37 +6,37 @@ error[TSL2001]: expected `number`, found `undefined`
   |
   = help: `number` does not include `undefined`; use `number | undefined`
 
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> generators.ts:3:9
   |
 3 |   yield "s";
   |         ^^^
 
-error[TSL2001]: `yield*` needs an array or generator of `number`, found `string[]`
+error[NSHS2001]: `yield*` needs an array or generator of `number`, found `string[]`
  --> generators.ts:6:10
   |
 6 |   yield* ["a"];
   |          ^^^^^
 
-error[TSL2001]: expected `undefined`, found `number`
+error[NSHS2001]: expected `undefined`, found `number`
   --> generators.ts:10:10
    |
 10 |   return 42;
    |          ^^
 
-error[TSL2008]: function `missingRet` must return a value of type `string` on every path
+error[NSHS2008]: function `missingRet` must return a value of type `string` on every path
   --> generators.ts:12:11
    |
 12 | function* missingRet(): Generator<number, string> {
    |           ^^^^^^^^^^
 
-error[TSL2001]: `yield*` target expects `next()` values of type `number`, but this generator receives `undefined`
+error[NSHS2001]: `yield*` target expects `next()` values of type `number`, but this generator receives `undefined`
   --> generators.ts:20:10
    |
 20 |   yield* wantNext();
    |          ^^^^^^^^^^
 
-error[TSL2013]: a value of type `number` cannot be iterated with `for await...of`
+error[NSHS2013]: a value of type `number` cannot be iterated with `for await...of`
   --> generators.ts:23:25
    |
 23 |   for await (const x of 42) {

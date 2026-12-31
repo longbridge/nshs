@@ -1,22 +1,22 @@
-error[TSL2001]: expected `number`, found `string`
+error[NSHS2001]: expected `number`, found `string`
  --> async.ts:6:10
   |
 6 |   return "s";
   |          ^^^
 
-error[TSL2008]: function `k` must return a value of type `string` on every path
+error[NSHS2008]: function `k` must return a value of type `string` on every path
  --> async.ts:8:16
   |
 8 | async function k(): Promise<string> {
   |                ^
 
-error[TSL2007]: async function `fact` needs an explicit return type: it calls itself
+error[NSHS2007]: async function `fact` needs an explicit return type: it calls itself
   --> async.ts:11:16
    |
 11 | async function fact(n: number) {
    |                ^^^^
 
-error[TSL2007]: async function `f2` needs an explicit return type: it calls itself
+error[NSHS2007]: async function `f2` needs an explicit return type: it calls itself
   --> async.ts:15:15
    |
 15 | const fact2 = async function f2(n: number) {

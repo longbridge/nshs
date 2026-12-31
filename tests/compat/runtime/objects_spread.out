@@ -1,0 +1,64 @@
+{ a: 'x', b: 1 } [ 'a', 'b' ] {"a":"x","b":1,"c":1}
+{ n: 1, extra: 'e' } {"n":1,"extra":"e"}
+{ n: 1, m: 2 }
+{ n: 2, extra: 'e' }
+{ c: true, a: 1 } [ 'c', 'a' ] false
+{ c: true, a: 1, b: 'x' }
+{ x: 1, y: 's' } [ 'x', 'y' ]
+{ x: 1, y: 2 } [ 'x', 'y' ]
+{ n: 1 } [ 'n' ]
+1 { b: 'b' } [ 'b' ]
+{ b: 'x', a: 1, c: [ 1 ], z: 1 } [ 'b', 'a', 'c', 'z' ]
+{ first: 0, b: 'x', a: 5, c: [ 1 ] }
+{ b: 'x' } false
+{ a: undefined, b: 'y' } { a: undefined, b: 'y' } [ 'a', 'b' ]
+{ h: 2, extra: true, w: 1 } {"h":2,"extra":true,"w":1}
+h,extra,w h,extra,w
+{ a: 1, b: 'd', c: false } { a: 1, b: 'x', c: false } { a: 2, b: 'd', c: true } { a: undefined, b: 'd', c: false } { a: 1, b: 'q', c: false, d: 9 }
+{ k: 'a', x: 1, n: 1 } { y: 's', k: 'b', n: 1 } [ 'y', 'k', 'n' ]
+{ a: 1, b: 3, z: 4 } [ 'a', 'b', 'z' ]
+{ r: 1 } false
+{ r: 1 }
+{ a: 9, m: 1, z: 5, y: 6 } [ 'a', 'm', 'z', 'y' ]
+{ q: 2, p: 7 }
+{ v: 1, w: 1 } 1 1 1
+{ v: 2, w: 1 } 2
+{ a: 2, c: 1, d: 1, b: 7 } false true
+a
+c
+d
+b
+{ n: 5, items: [ { id: 1, done: true } ], f: 'x' } {"n":5,"items":[{"id":1,"done":true}],"f":"x"}
+{ '1': 'o', '2': 't', b: 1, a: 0 } [ '1', '2', 'z', 'b' ]
+{ b: 2, Symbol(s): 1 } 1 1
+[ { id: 1, tag: 't', name: 'n1' }, { tag: 'u', id: 2, name: 'n2' } ] [ { id: 2, tag: 't', name: 'n1' }, { tag: 'u', id: 4, name: 'n2' } ]
+{ a: 1, s: 'p', b: undefined } [ 'a', 's', 'b', 'z' ]
+{ a: 1, s: 'p', b: undefined } { a: 2, s: 'p', b: undefined }
+1 { z: 1, y: 's', b: 2 } [ 'z', 'y', 'b' ]
+{ z: 1, y: 's', b: 2, a: 2 }
+[ { a: 2, i: 0 }, { a: 3, i: 1 } ] [{"a":2,"i":0},{"a":3,"i":1}]
+[ { a: 2, i: 0 }, { a: 3, i: 1 } ]
+{ a: 5, b: 2, x: [Getter/Setter], y: [Getter] } 5 [ 'a', 'b', 'x', 'y' ]
+{ extra: true, name: 'n', id: 1, list: [ 1, 2 ] } {"extra":true,"name":"n","id":1,"list":[1,2]} [ 'extra', 'name', 'id', 'list' ]
+{"id":2,"name":"k","x":{"y":1}} 1
+{"items":[{"id":1,"t":"a"},{"t":"b","id":2}],"n":3} 2
+[{"id":7,"t":"a"},{"t":"b","id":2}]
+{ id: 8, t: 'a' }
+{ c: 'x', b: 1 } [ 'c', 'b' ] false
+{ c: 'x', b: 1, a: 5 }
+{"version":3,"theme":"light","plugins":{"a":1},"size":2}
+2020 [ { n: 1, at: 2020-01-01T00:00:00.000Z, z: null } ] [{"n":1,"at":"2020-01-01T00:00:00.000Z","z":null}]
+[ 'neg', 'sq' ] [ 'neg', 'sq' ] true
+[ 'n', 'f', 'm' ] { n: 1, f: [Function (anonymous)], m: 2 }
+neg
+sq
+2 { neg: [Function: neg], sq: [Function (anonymous)] } ["neg","sq"]
+false true
+2 no
+false true
+a true
+b false
+q true
+a true
+b false
+q true

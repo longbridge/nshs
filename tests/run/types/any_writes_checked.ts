@@ -1,5 +1,5 @@
 // Writes and deletes through any are checked against the types values keep
-// in ts-lite.
+// in nshs.
 const o: any = { a: 1, b: "s", c: null };
 class K {
   v = 1;

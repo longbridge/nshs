@@ -1,4 +1,4 @@
-error[TSL0001]: Numeric separators must appear between digits
+error[NSHS0001]: Numeric separators must appear between digits
  --> numeric_separators.ts:1:14
   |
 1 | const sep = 1__000;

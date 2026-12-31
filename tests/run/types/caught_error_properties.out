@@ -1,6 +1,6 @@
 console.log: ERR
 console.log: no 1 ERR
-console.log: TypeError: cannot convert a number to `string`
+console.log: 5
 console.log: no 2 5
 console.log: undefined
 console.log: no 0 undefined

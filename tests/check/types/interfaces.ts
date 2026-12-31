@@ -14,7 +14,7 @@ const c: P = { x: "1", y: 2 };
 class K {
   constructor(public x: number) {}
 }
-const d: K = { x: 1 };
+const d: K = { y: 1 };
 interface R {
   readonly id: number;
 }

@@ -1,6 +1,6 @@
 // The expected type of a generic call gives the type parameters the
 // callbacks return (TypeScript infers them from the callback and relies on
-// array covariance; ts-lite converts each returned value instead).
+// array covariance; nshs converts each returned value instead).
 class Animal {
   name() {
     return "animal";

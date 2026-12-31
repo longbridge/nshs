@@ -1,28 +1,28 @@
-error[TSL2006]: `Math.sqrt` takes 1 argument but 0 were given
+error[NSHS2006]: `Math.sqrt` takes 1 argument but 0 were given
  --> math.ts:1:11
   |
 1 | const a = Math.sqrt();
   |           ^^^^^^^^^^^
 
-error[TSL2003]: cannot find function `Math.nope` in this scope
+error[NSHS2003]: cannot find function `Math.nope` in this scope
  --> math.ts:2:11
   |
 2 | const b = Math.nope(1);
   |           ^^^^^^^^^
 
-error[TSL2003]: cannot find `Math.TAU` in this scope
+error[NSHS2003]: cannot find `Math.TAU` in this scope
  --> math.ts:3:11
   |
 3 | const c = Math.TAU;
   |           ^^^^^^^^
 
-error[TSL2001]: expected `string`, found `number`
+error[NSHS2001]: expected `string`, found `number`
  --> math.ts:4:19
   |
 4 | const d: string = Math.floor(1.5);
   |                   ^^^^^^^^^^^^^^^
 
-error[TSL2003]: cannot find function `Number.parse` in this scope
+error[NSHS2003]: cannot find function `Number.parse` in this scope
  --> math.ts:5:11
   |
 5 | const e = Number.parse(1);

@@ -36,7 +36,7 @@ console.log(
 );
 
 // 2. Anonymous export default: class, object expression, arrow function.
-const g: Greeter = new Greeter("ts-lite");
+const g: Greeter = new Greeter("nshs");
 console.log("defaults:", g.greet(), cfg.label, cfg.count, mul(6, 7));
 
 // 3. Named re-exports, default re-exports, export * as ns, override of export *.

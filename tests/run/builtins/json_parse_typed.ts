@@ -44,5 +44,7 @@ console.log(Object.keys(r), r["a"]!.length);
 for (const bad of ['[null]', '[{"name": 1}]', '["x", [true]]']) {
   try { JSON.parse<(string | Item | number[])[]>(bad); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
 }
-try { JSON.parse<Record<string, number>>('{"a": 1, "b": "2"}'); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
-try { JSON.parse<Record<string, number>>('[1]'); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
+// (Values of other types are what they are, as in JavaScript: not as numbers.)
+const mixed = JSON.parse<Record<string, number>>('{"a": 1, "b": "2"}');
+console.log(JSON.stringify(mixed), mixed.a);
+try { console.log(mixed.b + 1); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }

@@ -1,0 +1,25 @@
+DYN dyn,s dyn none none
+3 dyn
+dyn
+br
+3 4
+0 7
+1 3
+2 3
+three!? [ 'dyn', 'two' ] true true true
+[ 'three!?', 1 ]
+three!? 7 [ 'three!?' ]
+three!? 1
+a three!?
+three!?
+three!? three!?
+three!?
+a three!?
+three!?21
+three!? [ 'three!?' ]
+three!? three!?
+three!? three!?
+three!? three!?
+1 2
+p three!?
+f 7

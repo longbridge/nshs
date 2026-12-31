@@ -1,0 +1,10 @@
+["s",1] [1,2] ["p","q"] number string
+string number string
+string string number true true
+string,string string,string number,string stringundefined numberstring stringstring bnumber astring
+[ 1, 2 ] true [ 'p' ]
+string number string number boolean s string
+string number string number string number
+object number string string
+2 4 [ 1, 3 ] [ 1, 3 ]
+s 3 1

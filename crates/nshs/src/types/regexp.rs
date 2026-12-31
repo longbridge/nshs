@@ -1,0 +1,453 @@
+//! Regular expressions in the checker (C6b).
+//!
+//! `RegExp` is a prelude class (`prelude/regexp.ts`). This module adds what
+//! the class cannot express by itself:
+//!
+//! - the match result types `RegExpMatchArray` / `RegExpExecArray`
+//!   (`TyKind::MatchArray`): arrays of `string | undefined` whose `index`,
+//!   `input` and `groups` are read from the `__MatchInfo` in the array's extra
+//!   reference;
+//! - the string methods taking a pattern (`match`, `matchAll`, `search`,
+//!   `replace`, `replaceAll`, `split`), rewritten to methods of the `RegExp` (a
+//!   string pattern of `match` / `matchAll` / `search` is a regular expression,
+//!   as in JavaScript; `replace` with a function uses the escaped string);
+//! - the runtime functions the prelude calls (`__regexCompile`, ...).
+
+use crate::{
+    diagnostics::{codes, Span},
+    hir::{self as hir, Const, ExprKind, Intrinsic, Ty},
+    syntax::ast,
+    types::{
+        hir_build::{error_expr, mk, seq},
+        prelude::{PreludeClass, PreludeFn},
+        Binding, Checker, FnCtx,
+    },
+};
+
+/// The flags of a regular expression literal (lowered to
+/// `new RegExp("p", "f")`) or of `new RegExp(p, "f")` / `new RegExp(p)`.
+fn literal_flags(e: &ast::Expr) -> Option<&str> {
+    let ast::ExprKind::New { class, args, .. } = &e.kind else {
+        return None;
+    };
+    if class
+        .name
+        .strip_prefix(ast::PRELUDE_REF)
+        .unwrap_or(&class.name)
+        != "RegExp"
+    {
+        return None;
+    }
+    match args.as_slice() {
+        [_, f] => match &f.kind {
+            ast::ExprKind::Str(s) => Some(s),
+            _ => None,
+        },
+        [_] => Some(""),
+        _ => None,
+    }
+}
+
+/// What a string method's pattern-related call becomes.
+pub(crate) enum PatternCall {
+    /// Fully handled.
+    Done(hir::Expr),
+    /// A string pattern with a string replacement: the receiver and the
+    /// arguments (bound to temporaries by `stmts`) for the runtime string
+    /// functions.
+    Plain {
+        obj: hir::Expr,
+        args: Vec<ast::Expr>,
+        stmts: Vec<hir::Stmt>,
+    },
+}
+
+impl Checker<'_> {
+    /// The prelude class `RegExp` (when the program uses it).
+    pub(crate) fn regexp_class(&self) -> Option<usize> {
+        match self.prelude_get("RegExp") {
+            Some(Binding::Class(c)) if self.classes[c].name == "RegExp" => Some(c),
+            _ => None,
+        }
+    }
+
+    fn is_regexp(&self, t: Ty) -> bool {
+        self.regexp_class().is_some_and(|c| self.classes[c].ty == t)
+    }
+
+    /// Whether `from` is a match array type that is a `to` (an array of
+    /// its elements, or `RegExpMatchArray` for `RegExpExecArray`).
+    pub(crate) fn match_array_upcast(from: Ty, to: Ty) -> bool {
+        match from.kind() {
+            hir::TyKind::MatchArray(exec) => {
+                from.elem().is_some_and(|el| to == Ty::array(el))
+                    || (exec && to == Ty::match_array(false))
+            }
+            hir::TyKind::MatchGroups => from.elem().is_some_and(|el| to == Ty::array(el)),
+            hir::TyKind::MatchIndices(el) => to == Ty::array(el),
+            hir::TyKind::TemplateStrings => to == Ty::array(Ty::Str),
+            _ => false,
+        }
+    }
+
+    /// `m.index` / `m.input` / `m.groups` / `m.indices` of a match array, or
+    /// `m.indices.groups` of a `RegExpIndicesArray` (`Err` for other
+    /// properties).
+    pub(crate) fn match_info_read(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> Result<hir::Expr, hir::Expr> {
+        if obj.ty == Ty::template_strings() && property.name == "raw" {
+            let raw = ExprKind::Intrinsic {
+                op: Intrinsic::ArrayExtra,
+                args: vec![obj],
+            };
+            return Ok(mk(raw, Ty::readonly_array(Ty::Str), span));
+        }
+        if let hir::TyKind::MatchIndices(_) = obj.ty.kind() {
+            if property.name == "groups" {
+                let pair = crate::types::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
+                let entry = Ty::union([pair, Ty::Undefined]);
+                let ty = Ty::union([Ty::dict(entry), Ty::Undefined]);
+                return Ok(mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::ArrayExtra,
+                        args: vec![obj],
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            return Err(obj);
+        }
+        let hir::TyKind::MatchArray(exec) = obj.ty.kind() else {
+            return Err(obj);
+        };
+        if !matches!(
+            property.name.as_str(),
+            "index" | "input" | "groups" | "indices"
+        ) {
+            return Err(obj);
+        }
+        let Some(Binding::Class(c)) = self.prelude_get("__MatchInfo") else {
+            return Err(obj);
+        };
+        // Every match array the prelude makes has its `__MatchInfo`.
+        let info = mk(
+            ExprKind::Intrinsic {
+                op: Intrinsic::ArrayExtra,
+                args: vec![obj],
+            },
+            self.classes[c].ty,
+            span,
+        );
+        let field = self.field_read(ctx, info, c, property, span);
+        // `__MatchInfo.index` is stored unboxed (`-1` when absent in global
+        // `match()`).
+        if !exec && property.name == "index" && field.ty == Ty::F64 {
+            let mut stmts = Vec::new();
+            let idx = self.temp(ctx, field, &mut stmts);
+            let cond = mk(
+                ExprKind::Compare {
+                    op: hir::CmpOp::Lt,
+                    lhs: Box::new(idx.clone()),
+                    rhs: Box::new(mk(ExprKind::Const(hir::Const::F64(0.0)), Ty::F64, span)),
+                },
+                Ty::Bool,
+                span,
+            );
+            let ty = Ty::union([Ty::F64, Ty::Undefined]);
+            let undef = mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span);
+            let val = mk(
+                ExprKind::Cond {
+                    cond: Box::new(cond),
+                    then: Box::new(undef),
+                    else_: Box::new(self.coerce(idx, ty)),
+                },
+                ty,
+                span,
+            );
+            return Ok(seq(stmts, val, ty, span));
+        }
+        // `exec` results always have `index` and `input`.
+        if exec && !matches!(property.name.as_str(), "groups" | "indices") && field.ty.is_nullable()
+        {
+            let ty = field.ty.non_null();
+            return Ok(self.narrow_checked(field, ty));
+        }
+        Ok(field)
+    }
+
+    /// Whether a value of type `t` is a regular expression or a string
+    /// known only at run time: `string | RegExp`, `any`.
+    fn is_some_pattern(&self, t: Ty) -> bool {
+        self.regexp_class().is_some()
+            && (t == Ty::Any
+                || t.is_union()
+                    && (t.members().iter()).all(|&m| m.widened() == Ty::Str || self.is_regexp(m)))
+    }
+
+    /// [`Self::string_pattern_call`] with a pattern
+    /// [known at run time](Self::is_some_pattern): `p instanceof RegExp ?
+    /// s.name(p, ...) : s.name(p, ...)`, each checked with the pattern it has.
+    #[allow(clippy::too_many_arguments)]
+    fn string_pattern_test(
+        &mut self,
+        ctx: &mut FnCtx,
+        recv: hir::Expr,
+        pattern: hir::Expr,
+        name: &str,
+        args: &[ast::Expr],
+        mut stmts: Vec<hir::Stmt>,
+        span: Span,
+    ) -> PatternCall {
+        let any = pattern.ty == Ty::Any;
+        let recv = self.bind_temp(ctx, recv, &mut stmts);
+        let pattern = self.bind_temp(ctx, pattern, &mut stmts);
+        let at = |kind| ast::Expr { kind, span };
+        let call = |pattern: ast::Expr| {
+            let mut all = vec![pattern];
+            all.extend(args.iter().skip(1).cloned());
+            let callee = crate::types::destructure::member(&recv, name, span);
+            at(ast::ExprKind::Call {
+                callee: Box::new(callee),
+                type_args: Vec::new(),
+                args: all,
+                optional: false,
+            })
+        };
+        let text = match any {
+            true => at(ast::ExprKind::Template {
+                quasis: vec![String::new(), String::new()],
+                exprs: vec![pattern.clone()],
+            }),
+            false => pattern.clone(),
+        };
+        let choice = at(ast::ExprKind::Cond {
+            cond: Box::new(at(ast::ExprKind::InstanceOf {
+                expr: Box::new(pattern.clone()),
+                class: ast::Ident::prelude("RegExp", span),
+            })),
+            then: Box::new(call(pattern)),
+            else_: Box::new(call(text)),
+        });
+        let value = self.check_expr(ctx, &choice, None);
+        let ty = value.ty;
+        PatternCall::Done(seq(stmts, value, ty, span))
+    }
+
+    /// `s.match(p)`, `s.matchAll(p)`, `s.search(p)`, `s.replace(p, r)`,
+    /// `s.replaceAll(p, r)`, `s.split(p, limit)` with a pattern that is not
+    /// a string literal (or a replacement function).
+    pub(crate) fn string_pattern_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> PatternCall {
+        let mut stmts = Vec::new();
+        let recv_hir = self.temp(ctx, obj, &mut stmts);
+        let mut first = self.check_expr(ctx, &args[0], None);
+        if first.ty == Ty::Error {
+            return PatternCall::Done(error_expr(span));
+        }
+        // (One of some literals, `"," | ";"`.)
+        if first.ty.widened() == Ty::Str {
+            first.ty = Ty::Str;
+        }
+        let is_re = self.is_regexp(first.ty);
+        if self.is_some_pattern(first.ty) {
+            return self.string_pattern_test(ctx, recv_hir, first, name, args, stmts, span);
+        }
+        // (`any` in a program without regular expressions: its text.)
+        if first.ty == Ty::Any {
+            first = match self.converted_any(first, Ty::Str) {
+                Ok(text) | Err(text) => text,
+            };
+        }
+        if !is_re && first.ty != Ty::Str {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!(
+                    "`{name}` takes a string or a `RegExp`, found `{}`",
+                    first.ty
+                ),
+                args[0].span,
+            );
+            return PatternCall::Done(error_expr(span));
+        }
+        if !is_re
+            && self.regexp_class().is_none()
+            && matches!(name, "match" | "matchAll" | "search")
+        {
+            // The prelude part is only parsed for programs that mention
+            // `RegExp` or use a regular expression literal.
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "`{name}` with a string pattern needs `RegExp`: write `new RegExp(pattern)`"
+                ),
+                span,
+            );
+            return PatternCall::Done(error_expr(span));
+        }
+        let all = name == "replaceAll";
+        let value = match name {
+            // A regular expression literal (or `new RegExp(p, "...")`)
+            // whose flags are known: `match` gives the matched strings
+            // (`string[]`) with `g`, and an `exec` result without.
+            "match" if is_re && literal_flags(&args[0]).is_some() => {
+                let global = literal_flags(&args[0]).is_some_and(|f| f.contains('g'));
+                let m = if global { "__matchGlobal" } else { "exec" };
+                self.call_prelude_method_hir(PreludeClass::RegExp, first, m, vec![recv_hir], span)
+            }
+            "match" | "search" | "matchAll" => {
+                let re = if is_re {
+                    first
+                } else if name == "matchAll" {
+                    let g = mk(ExprKind::Const(Const::Str("g".into())), Ty::Str, span);
+                    self.new_prelude_class_hir(PreludeClass::RegExp, vec![first, g], span)
+                } else {
+                    self.new_prelude_class_hir(PreludeClass::RegExp, vec![first], span)
+                };
+                self.call_prelude_method_hir(
+                    PreludeClass::RegExp,
+                    re,
+                    &format!("__{name}"),
+                    vec![recv_hir],
+                    span,
+                )
+            }
+            "split" if is_re => {
+                let mut call_args = vec![recv_hir];
+                for a in args.iter().skip(1) {
+                    call_args.push(self.check_expr(ctx, a, None));
+                }
+                self.call_prelude_method_hir(
+                    PreludeClass::RegExp,
+                    first,
+                    "__split",
+                    call_args,
+                    span,
+                )
+            }
+            "replace" | "replaceAll" if args.len() == 2 => {
+                // Determine whether `args[1]` is a string or a replacement
+                // callback (and its parameter count).
+                let is_lambda = matches!(&args[1].kind, ast::ExprKind::Lambda(_));
+                let (rep_hir, arity) = if let ast::ExprKind::Lambda(l) = &args[1].kind {
+                    let rest = l.params.last().is_some_and(|p| p.rest);
+                    (None, Some(if rest { usize::MAX } else { l.params.len() }))
+                } else {
+                    let mut r = self.check_expr(ctx, &args[1], None);
+                    if r.ty == Ty::Any {
+                        let text = PreludeFn::ReplacementText;
+                        r = self.call_prelude_fn_hir(text, &[], vec![r], span);
+                    }
+                    if r.ty == Ty::Error {
+                        return PatternCall::Done(error_expr(span));
+                    }
+                    let arity = r.ty.signature().map(|(p, _)| p.len());
+                    if arity.is_none() && r.ty != Ty::Str {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!(
+                                "the replacement must be a string or a function, found `{}`",
+                                r.ty
+                            ),
+                            args[1].span,
+                        );
+                        return PatternCall::Done(error_expr(span));
+                    }
+                    (Some(r), arity)
+                };
+                match arity {
+                    None if is_re => {
+                        let rep = rep_hir.expect("checked string replacement");
+                        let all_hir = mk(ExprKind::Const(Const::Bool(all)), Ty::Bool, span);
+                        self.call_prelude_method_hir(
+                            PreludeClass::RegExp,
+                            first,
+                            "__replace",
+                            vec![recv_hir, rep, all_hir],
+                            span,
+                        )
+                    }
+                    None => {
+                        let pat = self.bind_temp(ctx, first, &mut stmts);
+                        let rep = self.bind_temp(
+                            ctx,
+                            rep_hir.expect("checked string replacement"),
+                            &mut stmts,
+                        );
+                        return PatternCall::Plain {
+                            obj: recv_hir,
+                            args: vec![pat, rep],
+                            stmts,
+                        };
+                    }
+                    Some(n) => {
+                        let helper_name = match n {
+                            7.. => "__strReplaceAll".to_string(),
+                            _ => format!("__strReplace{}", n.max(1)),
+                        };
+                        let rep = if is_lambda {
+                            let expected_cb = self
+                                .prelude_static_func(PreludeClass::RegExp, &helper_name)
+                                .and_then(|f| self.funcs[f.0 as usize].params.get(3).copied());
+                            self.check_expr(ctx, &args[1], expected_cb)
+                        } else {
+                            rep_hir.expect("checked callback")
+                        };
+                        let re = if is_re {
+                            first
+                        } else {
+                            let escaped = self.call_prelude_static_hir(
+                                PreludeClass::RegExp,
+                                "__escape",
+                                &[],
+                                vec![first],
+                                span,
+                            );
+                            let flags = mk(
+                                ExprKind::Const(Const::Str(if all { "g" } else { "" }.into())),
+                                Ty::Str,
+                                span,
+                            );
+                            self.new_prelude_class_hir(
+                                PreludeClass::RegExp,
+                                vec![escaped, flags],
+                                span,
+                            )
+                        };
+                        let all_hir = mk(ExprKind::Const(Const::Bool(all)), Ty::Bool, span);
+                        self.call_prelude_static_hir(
+                            PreludeClass::RegExp,
+                            &helper_name,
+                            &[],
+                            vec![recv_hir, re, all_hir, rep],
+                            span,
+                        )
+                    }
+                }
+            }
+            _ => {
+                let pat = self.bind_temp(ctx, first, &mut stmts);
+                let mut rest = vec![pat];
+                rest.extend(args.iter().skip(1).cloned());
+                return PatternCall::Plain {
+                    obj: recv_hir,
+                    args: rest,
+                    stmts,
+                };
+            }
+        };
+        let ty = value.ty;
+        PatternCall::Done(seq(stmts, value, ty, span))
+    }
+}
