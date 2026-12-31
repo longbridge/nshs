@@ -554,6 +554,23 @@ class Map<K, V> {
       }
     }
   }
+  /** `Set.prototype.forEach` of `set`, whose map this is. */
+  __eachKey<S>(f: (x: K, y: K, set: S) => void, set: S): void {
+    let moves = this.followed();
+    for (let i: i32 = 0; ; i++) {
+      if (moves.next !== null) {
+        i = moves.now(i);
+        moves = this.followed();
+      }
+      if (i >= this.ks.length) {
+        return;
+      }
+      if (this.live[i]) {
+        const k = this.ks[i];
+        f(k, k, set);
+      }
+    }
+  }
   /** The keys, as the elements of the `Set` this is the map of. */
   *__elements(): Generator<K> {
     ("Set Iterator");
@@ -615,7 +632,11 @@ class Map<K, V> {
    * }
    * ```
    */
-  *entries(): Generator<[K, V]> {
+  entries(): Generator<[K, V]> {
+    return this.__pairs();
+  }
+  /** The entries, whatever a class made of this one says they are. */
+  private *__pairs(): Generator<[K, V]> {
     ("Map Iterator");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
@@ -638,9 +659,8 @@ class Map<K, V> {
    *
    * @returns Generator of `[key, value]` entry tuples.
    */
-  *[Symbol.iterator](): Generator<[K, V]> {
-    ("Map Iterator");
-    yield* this.entries();
+  [Symbol.iterator](): Generator<[K, V]> {
+    return this.__pairs();
   }
 }
 
@@ -760,9 +780,7 @@ class Set<T> {
    * ```
    */
   forEach(f: (x: T, y: T, s: Set<T>) => void): void {
-    for (const x of this.map.keys()) {
-      f(x, x, this);
-    }
+    this.map.__eachKey(f, this);
   }
   /**
    * Returns a generator yielding every element in the set in insertion order.
@@ -798,9 +816,8 @@ class Set<T> {
    *
    * @returns Generator of set elements.
    */
-  *[Symbol.iterator](): Generator<T> {
-    ("Set Iterator");
-    yield* this.map.keys();
+  [Symbol.iterator](): Generator<T> {
+    return this.map.__elements();
   }
 }
 

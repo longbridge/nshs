@@ -1,0 +1,18 @@
+console.log: a 1
+console.log: b 2
+console.log: 2 2 {"a":1,"b":2}
+console.log: 3,1,2 3 6,2,4
+console.log: 3 3 true
+console.log: 1 1 true
+console.log: 2 2 true
+console.log: 1
+console.log: 3
+console.log: 4
+console.log: 11
+console.log: c 1
+console.log: c 99
+console.log: [object Set Iterator] [object Map Iterator] [object Map Iterator]
+console.log: { value: 1, done: false } [ 2 ] { value: undefined, done: true }
+console.log: 12830 14
+console.log: 11780 0
+console.log: in
