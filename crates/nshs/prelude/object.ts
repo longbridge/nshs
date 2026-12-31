@@ -483,8 +483,8 @@ namespace Object {
   }
 
   /**
-   * The values of the own properties of `o`, in order (but not one its type
-   * does not have, of another type).
+   * The values of the own properties of `o`, in order. One of another type
+   * than those of `o` have (`JSON.parse` gave it) is a `TypeError`.
    */
   export function values<O>(o: O): __ValueOf<O>[] {
     return entries(o).map((e) => e[1]);
@@ -496,13 +496,18 @@ namespace Object {
     const from: any = o;
     for (const k of keys(o)) {
       const value: any = from[k];
+      let e: [string, __ValueOf<O>] | undefined;
       try {
-        const e: [string, __ValueOf<O>] = [k, value as __ValueOf<O>];
-        const got: any = e[1];
-        if (typeof got === typeof value) out.push(e);
-      } catch (e) {
-        if (!(e instanceof TypeError)) throw e;
+        e = [k, value as __ValueOf<O>];
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
       }
+      const got: any = e?.[1];
+      if (e === undefined || typeof got !== typeof value) {
+        const is = value === null ? "null" : typeof value;
+        throw new TypeError(`property \`${k}\` (${is}) is of another type than the object's properties: take the object as \`any\``);
+      }
+      out.push(e);
     }
     return out;
   }

@@ -1,0 +1,5 @@
+console.log: [ [ 'id', 1 ], [ 'name', 'n' ], [ 'extra', true ] ] [ 1, 'n', true ]
+console.log: TypeError: property `b` (number) is of another type than the object's properties: take the object as `any`
+console.log: TypeError: property `b` (number) is of another type than the object's properties: take the object as `any`
+console.log: TypeError: property `extra` (boolean) is of another type than the object's properties: take the object as `any`
+console.log: [ [ 'a', 'x' ], [ 'b', 2 ] ]
