@@ -12,6 +12,7 @@ use crate::{
     types::{
         destructure::{member, name_expr},
         hir_build::{error_expr, mk, seq},
+        narrow::{Base, NKey},
         Binding, Checker, FnCtx,
     },
 };
@@ -21,7 +22,7 @@ fn num(x: f64, span: Span) -> hir::Expr {
 }
 
 /// `e` without `as any`.
-fn plain(e: &ast::Expr) -> &ast::Expr {
+pub(crate) fn plain(e: &ast::Expr) -> &ast::Expr {
     match &e.kind {
         ast::ExprKind::As { expr, .. } => plain(expr),
         _ => e,
@@ -58,6 +59,18 @@ pub(crate) fn global_aliases(module: &ast::Module) -> Vec<String> {
         _ => None,
     };
     module.items.iter().filter_map(alias).collect()
+}
+
+/// The object that has the properties programs add to the global object.
+fn global_object(span: Span) -> ast::Expr {
+    let object = ast::Ident::prelude("__globalObject", span);
+    name_expr(&object.name, span)
+}
+
+/// Whether `e` is [`global_object`].
+pub(crate) fn is_global_object(e: &ast::Expr) -> bool {
+    matches!(&e.kind, ast::ExprKind::Ident(id)
+        if id.name.strip_prefix(ast::PRELUDE_REF) == Some("__globalObject"))
 }
 
 impl Checker<'_> {
@@ -163,13 +176,15 @@ impl Checker<'_> {
                 r.kind = named(property.name);
                 return Some(out);
             }
-            let added = ast::Ident::prelude("__globalObject", object.span);
             let name = property.name;
-            r.kind = member(&name_expr(&added.name, object.span), &name, r.span).kind;
+            r.kind = member(&global_object(object.span), &name, r.span).kind;
             // (Of its declared type but where it is written.)
-            if let Some(ty) = self.global_var(&name).filter(|_| !(whole && written)) {
-                let expr = Box::new(r.clone());
-                r.kind = ast::ExprKind::As { expr, ty };
+            if !(whole && written) {
+                if let Some(ty) = self.global_read(ctx, &name) {
+                    let expr = Box::new(r.clone());
+                    let ty = ast::TypeExpr::Internal(ty.to_raw(), r.span);
+                    r.kind = ast::ExprKind::As { expr, ty };
+                }
             }
             return Some(out);
         };
@@ -192,12 +207,47 @@ impl Checker<'_> {
         Some(ast::TypeExpr::Internal(ty.to_raw(), span))
     }
 
+    /// The type of the variable `name` that `declare global` declares.
+    pub(crate) fn global_type(&mut self, name: &str) -> Option<Ty> {
+        let declared = self.global_var(name)?;
+        Some(self.resolve_type(&declared))
+    }
+
+    /// The path of the variable `name` that `declare global` declares, a
+    /// property of the global object, with its type (narrowed).
+    pub(crate) fn global_path(&mut self, ctx: &FnCtx, name: &str) -> Option<(NKey, Ty)> {
+        let declared = self.global_type(name)?;
+        let object = ast::Ident::prelude("__globalObject", Span::default());
+        let Some(Binding::Global { id, .. }) = self.module_get(&object.name) else {
+            return None;
+        };
+        let key = NKey::Field(Base::Global(id), vec![name.to_owned()]);
+        let ty = self.narrowed(ctx, &key).unwrap_or(declared);
+        Some((key, ty))
+    }
+
+    /// The type the variable `name` that `declare global` declares is read as.
+    fn global_read(&mut self, ctx: &FnCtx, name: &str) -> Option<Ty> {
+        let (_, ty) = self.global_path(ctx, name)?;
+        // (One last known to have no value: a call may have given it one.)
+        let none = |t: &Ty| matches!(*t, Ty::Undefined | Ty::Null | Ty::Void);
+        match ty.members().iter().all(none) {
+            true => self.global_type(name),
+            false => Some(ty),
+        }
+    }
+
     /// `x` declared by `declare global`, not found otherwise: as
     /// `globalThis.x`, of its type but where it is `written`.
-    pub(crate) fn global_var_named(&mut self, id: &ast::Ident, written: bool) -> Option<ast::Expr> {
-        let ty = self.global_var(&id.name)?;
-        let object = ast::Ident::prelude("__globalObject", id.span);
-        let e = member(&name_expr(&object.name, id.span), &id.name, id.span);
+    pub(crate) fn global_var_named(
+        &mut self,
+        ctx: &FnCtx,
+        id: &ast::Ident,
+        written: bool,
+    ) -> Option<ast::Expr> {
+        let ty = self.global_read(ctx, &id.name)?;
+        let ty = ast::TypeExpr::Internal(ty.to_raw(), id.span);
+        let e = member(&global_object(id.span), &id.name, id.span);
         if written {
             return Some(e);
         }

@@ -1285,6 +1285,8 @@ impl<'a> Checker<'a> {
             match self.lookup(ctx, name) {
                 Some(Binding::Local { id, .. }) => ids.push(id),
                 Some(Binding::Global { id, .. }) => globals.push(id),
+                // (Of `declare global`.)
+                None => self.forget_field(ctx, name),
                 _ => {}
             }
         }

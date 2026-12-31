@@ -17,6 +17,7 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, seq},
+        stdlib::{is_global_object, plain},
         Binding, Checker, FnCtx,
     },
 };
@@ -466,7 +467,7 @@ impl Checker<'_> {
 
     /// The type of property `name` of class or object type `of`, a field's
     /// or a getter's.
-    fn property_type(&mut self, of: Ty, name: &str) -> Option<Ty> {
+    pub(crate) fn property_type(&mut self, of: Ty, name: &str) -> Option<Ty> {
         let Some(class) = self.class_index(of) else {
             let members = self.members_of(of)?;
             return members.property(name).or(members.index);
@@ -485,6 +486,30 @@ impl Checker<'_> {
                 ctx.fresh.insert(k.clone(), ctx.effects);
             }
             ctx.narrow.insert(k.clone(), *t);
+        }
+    }
+
+    /// After the right operand of `a || b` (and the like) was checked, which
+    /// may not run: what holds is what does in both cases. `saved`: what did
+    /// before; `before`: with what the right operand could rely on;
+    /// `skipped`: what is known where it does not run.
+    pub(crate) fn after_operand(
+        &self,
+        ctx: &mut FnCtx,
+        saved: HashMap<NKey, Ty>,
+        before: &HashMap<NKey, Ty>,
+        skipped: Facts,
+        rhs: Ty,
+    ) {
+        let ran = std::mem::replace(&mut ctx.narrow, saved);
+        // (It writes nothing.)
+        if ran == *before {
+            return;
+        }
+        ctx.narrow.extend(skipped);
+        if rhs != Ty::Never {
+            let skipped = std::mem::take(&mut ctx.narrow);
+            ctx.narrow = Self::merge_states(Some(skipped), Some(ran));
         }
     }
 
@@ -656,32 +681,62 @@ impl Checker<'_> {
                 },
                 _ => None,
             },
-            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                // (A boxed variable closures assign is read with a check,
-                // see `ident`.)
-                Binding::Local { id: l, .. } => {
-                    let key = NKey::Local(l);
-                    let ty = self
-                        .narrowed(ctx, &key)
-                        .unwrap_or(ctx.locals[l.0 as usize].ty);
-                    Some((key, ty))
-                }
-                // (Boxed: read with a check, see `read_capture`.)
-                Binding::Captured(i) => {
-                    let key = NKey::Capture(i);
-                    let ty = self
-                        .narrowed(ctx, &key)
-                        .unwrap_or(ctx.captures[i as usize].ty);
-                    Some((key, ty))
-                }
-                Binding::Global { id: g, .. } => {
-                    let declared = self.globals[g.0 as usize].ty?;
-                    let key = NKey::Global(g);
-                    let ty = self.narrowed(ctx, &key).unwrap_or(declared);
-                    Some((key, ty))
-                }
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name) {
+                None if self.is_class_capture(ctx, &id.name) => None,
+                None => self.global_path(ctx, &id.name),
+                Some(b) => match b {
+                    // (A boxed variable closures assign is read with a check,
+                    // see `ident`.)
+                    Binding::Local { id: l, .. } => {
+                        let key = NKey::Local(l);
+                        let ty = self
+                            .narrowed(ctx, &key)
+                            .unwrap_or(ctx.locals[l.0 as usize].ty);
+                        Some((key, ty))
+                    }
+                    // (Boxed: read with a check, see `read_capture`.)
+                    Binding::Captured(i) => {
+                        let key = NKey::Capture(i);
+                        let ty = self
+                            .narrowed(ctx, &key)
+                            .unwrap_or(ctx.captures[i as usize].ty);
+                        Some((key, ty))
+                    }
+                    Binding::Global { id: g, .. } => {
+                        let declared = self.globals[g.0 as usize].ty?;
+                        let key = NKey::Global(g);
+                        let ty = self.narrowed(ctx, &key).unwrap_or(declared);
+                        Some((key, ty))
+                    }
+                    _ => None,
+                },
+            },
+            // (`globalThis.x`, also as `strip_global_this` leaves it.)
+            ast::ExprKind::As { expr, .. } => match &expr.kind {
+                ast::ExprKind::Member {
+                    object, property, ..
+                } if is_global_object(object) => self.global_path(ctx, &property.name),
                 _ => None,
             },
+            ast::ExprKind::Member {
+                object,
+                optional: false,
+                ..
+            }
+            | ast::ExprKind::Index {
+                object,
+                optional: false,
+                ..
+            } if self.is_global_this(ctx, plain(object)) => {
+                let named = self.strip_global_this(ctx, e, false)?;
+                match (&named.kind, &e.kind) {
+                    (ast::ExprKind::Ident(_), _) => self.path_of(ctx, &named),
+                    (_, ast::ExprKind::Member { property, .. }) => {
+                        self.global_path(ctx, &property.name)
+                    }
+                    _ => None,
+                }
+            }
             ast::ExprKind::Member {
                 object,
                 property,
@@ -2288,13 +2343,14 @@ impl Checker<'_> {
             self.keep_literals = keep;
             d.has_errors()
         };
+        let (_, present) = self.null_facts(ctx, lhs, Ty::Undefined, true);
         let saved = ctx.narrow.clone();
         let r = if own {
             self.check_expr(ctx, rhs, None)
         } else {
             self.check_expr(ctx, rhs, expected.or(Some(inner)))
         };
-        ctx.join(saved);
+        self.after_operand(ctx, saved.clone(), &saved, present, r.ty);
         let present = self.narrow_expr(tmp.clone(), inner);
         // Both converting to the expected type: of that type (literal
         // types kept, `s?.d ?? t.d` for `"a" | "b" | undefined`).

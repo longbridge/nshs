@@ -515,9 +515,20 @@ impl Lowerer {
         let asserted = matches!(a.left, o::AssignmentTarget::TSNonNullExpression(_));
         let (op, value) = match op {
             Some(AssignOp::Binary(op)) if asserted => (Some(AssignOp::Asserted(op)), value),
-            // `a ||= b` is `a = a || b`.
+            // `a ||= b` is `a = a || b`, `o.a ||= b` is `o.a || (o.a = b)`:
+            // no setter is called for a property that keeps its value.
             Some(AssignOp::Logical(op)) if is_path(&target) => {
                 let lhs = Box::new(target.clone());
+                if of_member {
+                    let set = ExprKind::Assign {
+                        op: None,
+                        target: Box::new(target),
+                        value,
+                    };
+                    let rhs = Box::new(Expr { kind: set, span });
+                    let kind = ExprKind::Logical { op, lhs, rhs };
+                    return Some(Expr { kind, span });
+                }
                 let kind = ExprKind::Logical {
                     op,
                     lhs,

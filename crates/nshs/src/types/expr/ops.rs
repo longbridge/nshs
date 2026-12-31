@@ -180,7 +180,9 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let saved = ctx.narrow.clone();
-        self.apply_facts(ctx, if and { &t } else { &f });
+        let (taken, skipped) = if and { (t, f) } else { (f, t) };
+        self.apply_facts(ctx, &taken);
+        let before = ctx.narrow.clone();
         // (Not for the object of `x && { … }`: it is one of its own.)
         let own = and
             && matches!(
@@ -192,7 +194,7 @@ impl Checker<'_> {
             (left.is_value() && !own).then_some(left)
         });
         let rhs = self.check_expr(ctx, r, hint);
-        ctx.join(saved);
+        self.after_operand(ctx, saved, &before, skipped, rhs.ty);
         if rhs.ty == Ty::Error {
             return error_expr(span);
         }

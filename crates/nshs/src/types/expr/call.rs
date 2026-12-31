@@ -1969,7 +1969,7 @@ impl Checker<'_> {
             None if intrinsic_fn.is_some() => {
                 self.dispatch_intrinsic_fn(ctx, intrinsic_fn.unwrap(), type_args, args, span)
             }
-            None => match self.global_var_named(name, false) {
+            None => match self.global_var_named(ctx, name, false) {
                 Some(f) => {
                     let f = self.check_expr(ctx, &f, None);
                     self.call_value(ctx, f, args, span)

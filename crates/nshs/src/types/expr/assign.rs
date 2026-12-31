@@ -9,7 +9,7 @@ use crate::{
     types::{
         accessor::Write,
         class::StaticMember,
-        destructure::e,
+        destructure::{e, prelude_call},
         evolve,
         hir_build::{error_expr, mk, seq},
         narrow::NKey,
@@ -22,6 +22,23 @@ use crate::{
 fn binary(op: ast::BinaryOp, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> ast::Expr {
     let (lhs, rhs) = (Box::new(lhs.clone()), Box::new(rhs.clone()));
     e(ast::ExprKind::Binary { op, lhs, rhs }, span)
+}
+
+/// `target op= value` with a logical operator: `target op (target = value)`.
+fn assign_missing(
+    op: ast::LogicalOp,
+    target: &ast::Expr,
+    value: &ast::Expr,
+    span: Span,
+) -> ast::Expr {
+    let lhs = Box::new(target.clone());
+    let set = ast::ExprKind::Assign {
+        op: None,
+        target: lhs.clone(),
+        value: Box::new(value.clone()),
+    };
+    let rhs = Box::new(e(set, span));
+    e(ast::ExprKind::Logical { op, lhs, rhs }, span)
 }
 
 impl Checker<'_> {
@@ -742,9 +759,70 @@ impl Checker<'_> {
             if !declared || self.resolve_name(ctx, &id.name).is_some() {
                 return None;
             }
-            return self.global_var_named(id, true);
+            return self.global_var_named(ctx, id, true);
         }
         self.strip_global_this(ctx, target, true)
+    }
+
+    /// The type of `target`, a property of the global object: that `declare
+    /// global` gives it, or that of the type the object is seen as (`None`:
+    /// any).
+    fn declared_of_global(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<Ty> {
+        let (object, name) = match &target.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } => (object, property.name.clone()),
+            ast::ExprKind::Index { object, index, .. } => {
+                (object, self.static_prop_key(ctx, index)?)
+            }
+            ast::ExprKind::Ident(id) => return self.global_type(&id.name),
+            _ => return None,
+        };
+        let of = match &object.kind {
+            ast::ExprKind::As { ty, .. } => self.resolve_type(ty),
+            ast::ExprKind::Ident(id) => match self.lookup(ctx, &id.name) {
+                Some(Binding::Global { id, .. }) => self.globals[id.0 as usize].ty?,
+                _ => return self.global_type(&name),
+            },
+            _ => return None,
+        };
+        let ty = match of.is_dynamic() {
+            true => None,
+            false => (self.property_type(of, &name))
+                .or(of.dict_value())
+                .or_else(|| self.index_type(of)),
+        };
+        ty.filter(|t| !t.is_dynamic() && *t != Ty::Error)
+    }
+
+    /// `target = value`, `target` being `set` of the global object.
+    fn assign_global(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        set: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        // (`(globalThis as { hook?: F }).hook = (x) => …`: an `F`.)
+        let declared = self.declared_of_global(ctx, target).unwrap_or(Ty::Any);
+        let mut value = self.check_expr(ctx, value, Some(declared));
+        if !value.ty.is_dynamic() {
+            let mut members = declared.members().into_iter();
+            if let Some(to) = members.find(|m| self.extends_ty(value.ty, *m)) {
+                value = self.coerce(value, to);
+            }
+        }
+        let ty = value.ty;
+        let mut stmts = Vec::new();
+        let value = self.bind_temp(ctx, value, &mut stmts);
+        let set = self.assign(ctx, None, set, &value, span);
+        stmts.push(hir::Stmt::Expr(set));
+        // (What is written as any says nothing of the type.)
+        let known = if declared.is_dynamic() { declared } else { ty };
+        self.property_written(ctx, target, known);
+        let value = self.check_expr(ctx, &value, None);
+        seq(stmts, value, ty, span)
     }
 
     pub(crate) fn assign(
@@ -756,7 +834,36 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let global = self.global_target(ctx, target);
-        if let Some(t) = global.or_else(|| self.ns_rewrite(ctx, target)) {
+        if let Some(t) = global {
+            if let Some(ast::AssignOp::Logical(op)) = op {
+                let whole = assign_missing(op, target, value, span);
+                return self.check_expr(ctx, &whole, None);
+            }
+            if let (None, ast::ExprKind::Member { .. }) = (op, &t.kind) {
+                return self.assign_global(ctx, target, &t, value, span);
+            }
+            // (A class or a function that cannot have a variable in its
+            // place. At run time: what writes it only where it is missing
+            // never does.)
+            let fixed = match &t.kind {
+                ast::ExprKind::Ident(id) => matches!(
+                    self.module_get(&id.name),
+                    Some(Binding::Class(_) | Binding::Func(_) | Binding::Namespace(_))
+                )
+                .then_some(id),
+                _ => None,
+            };
+            let (None, Some(id)) = (op, fixed) else {
+                return self.assign(ctx, op, &t, value, span);
+            };
+            let name = id.name.trim_start_matches(ast::GLOBAL_REF);
+            let value = self.check_expr(ctx, value, None);
+            let name = e(ast::ExprKind::Str(name.to_owned()), span);
+            let call = prelude_call("__refuseWrite", vec![name], span);
+            let call = self.check_expr(ctx, &call, None);
+            return seq(vec![hir::Stmt::Expr(value)], call, Ty::Never, span);
+        }
+        if let Some(t) = self.ns_rewrite(ctx, target) {
             return self.assign(ctx, op, &t, value, span);
         }
         if op.is_some() {
@@ -772,15 +879,8 @@ impl Checker<'_> {
         }
         let op = match op {
             Some(ast::AssignOp::Logical(op)) => {
-                let value = e(
-                    ast::ExprKind::Logical {
-                        op,
-                        lhs: Box::new(target.clone()),
-                        rhs: Box::new(value.clone()),
-                    },
-                    span,
-                );
-                return self.assign(ctx, None, target, &value, span);
+                let whole = assign_missing(op, target, value, span);
+                return self.check_expr(ctx, &whole, None);
             }
             Some(ast::AssignOp::Asserted(op)) => {
                 let read = e(ast::ExprKind::NonNull(Box::new(target.clone())), span);
@@ -1233,7 +1333,7 @@ impl Checker<'_> {
     fn property_written(&mut self, ctx: &mut FnCtx, target: &ast::Expr, value: Ty) {
         self.forget_target(ctx, target);
         if let Some((key @ NKey::Field(..), declared)) = self.path_of(ctx, target) {
-            if value != declared && self.extends_ty(value, declared) {
+            if value != declared && !value.is_dynamic() && self.extends_ty(value, declared) {
                 ctx.narrow.insert(key, value);
             }
         }
@@ -1250,9 +1350,10 @@ impl Checker<'_> {
                     self.forget_field(ctx, &name);
                 }
             }
-            ast::ExprKind::Ident(_) => match self.path_of(ctx, target) {
+            ast::ExprKind::Ident(id) => match self.path_of(ctx, target) {
                 Some((NKey::Local(l), _)) => self.forget_local(ctx, l),
                 Some((NKey::Global(g), _)) => self.forget_global(ctx, g),
+                Some((NKey::Field(..), _)) => self.forget_field(ctx, &id.name),
                 _ => {}
             },
             _ => {}

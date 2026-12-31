@@ -1351,7 +1351,7 @@ impl Checker<'_> {
                 "Infinity" => mk(ExprKind::Const(Const::F64(f64::INFINITY)), Ty::F64, span),
                 "undefined" => mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span),
                 _ => {
-                    if let Some(e) = self.global_var_named(id, false) {
+                    if let Some(e) = self.global_var_named(ctx, id, false) {
                         return self.check_expr(ctx, &e, None);
                     }
                     self.error(
