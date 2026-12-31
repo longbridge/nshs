@@ -231,10 +231,12 @@ impl Checker<'_> {
         let (fns, rest): (Vec<Ty>, Vec<Ty>) = members
             .into_iter()
             .partition(|m| m.signature().is_some() && !m.is_structural());
-        // (A parameter of `never` is no value: nothing calls the function.)
+        // (A parameter of `never` is no value: nothing calls the function. One
+        // of no known type is of a lambda in a call that is being inferred.)
         for f in &fns {
-            let (params, _) = f.signature()?;
-            if params.iter().any(|&p| matches!(p, Ty::Never | Ty::Void)) {
+            let (params, ret) = f.signature()?;
+            let no_value = |&p: &Ty| matches!(p, Ty::Never | Ty::Void | Ty::Error);
+            if params.iter().any(no_value) || ret == Ty::Error {
                 return None;
             }
         }
