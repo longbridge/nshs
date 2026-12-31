@@ -673,6 +673,7 @@ struct Checker<'a> {
     runs: Vec<(crate::diagnostics::FileId, GlobalId)>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    literal_shapes: HashMap<Ty, std::rc::Rc<iface::object::LiteralShape>>,
     /// The hidden interfaces with the signatures of the generic methods
     /// classes declare, by class (see `Checker::class_members`).
     class_ifaces: HashMap<usize, usize>,
@@ -1376,6 +1377,7 @@ impl<'a> Checker<'a> {
             lambda_parents: HashMap::default(),
             runs: Vec::new(),
             shape_classes: HashMap::default(),
+            literal_shapes: HashMap::default(),
             class_ifaces: HashMap::default(),
             casting_literal: false,
             partial_views: Vec::new(),

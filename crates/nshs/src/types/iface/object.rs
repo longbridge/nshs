@@ -1,10 +1,12 @@
 //! Object literals.
 
+use std::rc::Rc;
+
 use super::{IfaceInfo, Members};
 use crate::{
     diagnostics::{
         codes,
-        map::HashMap,
+        map::{HashMap, HashSet},
         names::{array_index, getter, method_field, setter, sort_index_names, MemberName},
         Diagnostic, Span,
     },
@@ -665,8 +667,9 @@ impl Checker<'_> {
             let (i, _) = self.classes[class].field(name).expect("shape field");
             i as u32
         };
+        let if_defined: HashSet<&str> = if_defined.iter().map(String::as_str).collect();
         let own = order.iter().map(|n| {
-            let optional = if_defined.contains(n);
+            let optional = if_defined.contains(n.as_str());
             field(n) | if optional { hir::OWN_IF_DEFINED } else { 0 }
         });
         let own = own.collect();
@@ -804,6 +807,59 @@ impl Checker<'_> {
             Some(ty) if self.generic_function(e.ty).is_none() => self.coerce(e, ty),
             _ => e,
         }
+    }
+
+    /// See [`LiteralShape`].
+    fn literal_shape(&mut self, t: Ty) -> Rc<LiteralShape> {
+        let members = self.members_of(t).unwrap_or_default();
+        let known = self.literal_shapes.get(&t);
+        if let Some(known) = known.filter(|s| Rc::ptr_eq(&s.members, &members)) {
+            return known.clone();
+        }
+        // Combine direct fields and accessor-backed properties (`get#x`) so
+        // plain object literals `{ x: 1 }` satisfy accessor-backed
+        // interfaces seamlessly.
+        let mut fields: Vec<(String, Ty)> = (members.fields.iter())
+            .map(|(n, ty, _)| (n.clone(), *ty))
+            .collect();
+        let mut by_name: HashMap<String, LiteralPart> = HashMap::default();
+        for (n, ty) in &fields {
+            by_name.entry(n.clone()).or_insert(LiteralPart::Field(*ty));
+        }
+        for (n, _, ret) in &members.methods {
+            if let Some(p) = n.getter_of() {
+                by_name.entry(p.to_string()).or_insert_with(|| {
+                    fields.push((p.to_string(), *ret));
+                    LiteralPart::Field(*ret)
+                });
+            }
+        }
+        let methods: Vec<(String, String, Ty)> = (members.methods.iter())
+            .filter(|(n, _, _)| !n.is_getter() && !n.is_setter())
+            .map(|(n, p, r)| {
+                let rest = members.rest_methods.contains(n);
+                (
+                    n.clone(),
+                    method_field(n),
+                    Ty::func_rest(p.clone(), *r, rest),
+                )
+            })
+            .collect();
+        for (n, hidden, ty) in &methods {
+            let method = || LiteralPart::Method(hidden.clone(), *ty);
+            by_name.entry(n.clone()).or_insert_with(method);
+        }
+        let mut shape = LiteralShape {
+            members,
+            fields,
+            methods,
+            by_name,
+            shape: Ty::Error,
+        };
+        shape.shape = Ty::object(shape.properties().collect());
+        let shape = Rc::new(shape);
+        self.literal_shapes.insert(t, shape.clone());
+        shape
     }
 
     fn object_literal_inner(
@@ -1025,37 +1081,8 @@ impl Checker<'_> {
         }
         let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
             Some(t) => {
-                let members = self.members_of(t).unwrap_or_default();
-                // Combine direct fields and accessor-backed properties
-                // (`get#x`) so plain object literals `{ x: 1 }` satisfy
-                // accessor-backed interfaces seamlessly.
-                let mut all_fields: Vec<(String, Ty)> = members
-                    .fields
-                    .iter()
-                    .map(|(n, fty, _)| (n.clone(), *fty))
-                    .collect();
-                for (n, _, ret) in &members.methods {
-                    if let Some(p) = n.getter_of() {
-                        if !all_fields.iter().any(|(f, _)| f == p) {
-                            all_fields.push((p.to_string(), *ret));
-                        }
-                    }
-                }
-                let plain_methods: Vec<(String, Vec<Ty>, Ty)> = members
-                    .methods
-                    .iter()
-                    .filter(|(n, _, _)| !n.is_getter() && !n.is_setter())
-                    .cloned()
-                    .collect();
-                // Methods are stored as function values in hidden fields
-                // `name#fn`; the shape class gets methods calling them.
-                let method_fields: Vec<(String, Ty)> = plain_methods
-                    .iter()
-                    .map(|(n, p, r)| {
-                        let rest = members.rest_methods.contains(n);
-                        (method_field(n), Ty::func_rest(p.clone(), *r, rest))
-                    })
-                    .collect();
+                let of = self.literal_shape(t);
+                let members = &of.members;
                 let mut values = Vec::new();
                 let partial = self.casting_literal && self.partial_views.contains(&t);
                 // (Properties an index signature covers: more fields of the
@@ -1063,19 +1090,16 @@ impl Checker<'_> {
                 let index = members.index;
                 let mut extra: Vec<(String, Ty)> = Vec::new();
                 for (name, v) in props {
-                    let hidden = method_field(&name.name);
-                    let method = method_fields.iter().find(|m| m.0 == hidden).map(|m| m.1);
-                    match all_fields.iter().find(|f| f.0 == name.name) {
-                        Some((_, ty)) => {
-                            let ty = *ty;
+                    match of.by_name.get(&name.name) {
+                        Some(&LiteralPart::Field(ty)) => {
                             let e = match partial {
                                 true => self.partial_value(ctx, v, ty),
                                 false => self.check_expr_coerce(ctx, v, ty),
                             };
                             values.push((name.name.clone(), e));
                         }
-                        None if method.is_some() => {
-                            let ty = method.expect("method");
+                        Some(LiteralPart::Method(hidden, ty)) => {
+                            let ty = *ty;
                             let e = match partial {
                                 true if !name.name.starts_with("@@") => {
                                     self.partial_value(ctx, v, ty)
@@ -1085,10 +1109,10 @@ impl Checker<'_> {
                             if matches!(v.kind, ast::ExprKind::IfDefined(_)) {
                                 if_defined.push(hidden.clone());
                             }
-                            values.push((hidden, e));
+                            values.push((hidden.clone(), e));
                         }
-                        None if generic_member(&members, &name.name).is_some() => {
-                            let sig = generic_member(&members, &name.name).expect("checked");
+                        None if generic_member(members, &name.name).is_some() => {
+                            let sig = generic_member(members, &name.name).expect("checked");
                             let e = self.generic_member_value(ctx, v, sig);
                             extra.push((name.name.clone(), e.ty));
                             values.push((name.name.clone(), e));
@@ -1114,8 +1138,9 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let lacks = |name: &str| !partial && !props.iter().any(|(n, _)| n.name == name);
-                for (name, fty) in &all_fields {
+                let given: HashSet<&str> = props.iter().map(|(n, _)| n.name.as_str()).collect();
+                let lacks = |name: &str| !partial && !given.contains(name);
+                for (name, fty) in &of.fields {
                     if lacks(name) {
                         if fty.is_nullable() {
                             // An omitted optional property reads as
@@ -1154,13 +1179,11 @@ impl Checker<'_> {
                         );
                     }
                 }
-                for (name, _, _) in &plain_methods {
-                    let hidden = method_field(name);
-                    let method = method_fields.iter().find(|m| m.0 == hidden);
-                    if let Some((_, ty)) = method.filter(|_| self.casting_literal && lacks(name)) {
+                for (name, hidden, ty) in of.methods.iter().filter(|m| lacks(&m.0)) {
+                    if self.casting_literal {
                         if_defined.push(hidden.clone());
-                        values.push((hidden, self.missing_value(*ty, span)));
-                    } else if lacks(name) {
+                        values.push((hidden.clone(), self.missing_value(*ty, span)));
+                    } else {
                         self.error(
                             codes::NO_PROPERTY,
                             format!("method `{name}` is missing in an object of type `{t}`"),
@@ -1168,13 +1191,10 @@ impl Checker<'_> {
                         );
                     }
                 }
-                let shape = Ty::object(
-                    all_fields
-                        .into_iter()
-                        .chain(method_fields)
-                        .chain(extra)
-                        .collect(),
-                );
+                let shape = match extra.is_empty() {
+                    true => of.shape,
+                    false => Ty::object(of.properties().chain(extra).collect()),
+                };
                 (shape, values)
             }
             None => {
@@ -1217,6 +1237,37 @@ impl Checker<'_> {
             object.ty = t;
         }
         object
+    }
+}
+
+/// What the object literals of a type have.
+pub(crate) struct LiteralShape {
+    /// Those of the type this was made of.
+    members: Rc<Members>,
+    fields: Vec<(String, Ty)>,
+    /// Name, the hidden field `name#fn` that stores it as a function value
+    /// (the shape class gets methods calling them), and its type.
+    methods: Vec<(String, String, Ty)>,
+    by_name: HashMap<String, LiteralPart>,
+    /// The type of an object with these only.
+    shape: Ty,
+}
+
+/// What a name is in a [`LiteralShape`].
+enum LiteralPart {
+    Field(Ty),
+    /// The hidden field and the type.
+    Method(String, Ty),
+}
+
+impl LiteralShape {
+    /// The fields of the objects.
+    fn properties(&self) -> impl Iterator<Item = (String, Ty)> + '_ {
+        let methods = self
+            .methods
+            .iter()
+            .map(|(_, hidden, ty)| (hidden.clone(), *ty));
+        self.fields.iter().cloned().chain(methods)
     }
 }
 
