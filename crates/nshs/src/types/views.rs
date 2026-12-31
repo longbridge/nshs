@@ -1259,9 +1259,52 @@ impl Checker<'_> {
         }
     }
 
+    /// Has `e`, when it is a use of what an object used as a view has from a
+    /// class that is not generic ([`Checker::shared_members`]), use it as
+    /// one of that class: the object is of another instance, which may have
+    /// a method of its own there.
+    fn use_base(&self, e: &mut hir::Expr, exact: &Exact) {
+        let base = |object: &hir::Expr| {
+            let class = self.viewed_class(object, exact)?;
+            let base = self.classes[class].parent?;
+            self.views.has(class).then_some((class, base))
+        };
+        match &mut e.kind {
+            ExprKind::CallVirtual { slot, args } => {
+                let Some((class, base)) = args.first().and_then(base) else {
+                    return;
+                };
+                if (*slot as usize) < self.shared_members(class).1 {
+                    args[0].ty = self.classes[base].ty;
+                }
+            }
+            ExprKind::Load(place)
+            | ExprKind::Assign { place, .. }
+            | ExprKind::CompoundAssign { place, .. }
+            | ExprKind::Update { place, .. } => {
+                let Place::Field {
+                    object,
+                    class: of,
+                    field,
+                } = place
+                else {
+                    return;
+                };
+                let Some((class, base)) = base(object) else {
+                    return;
+                };
+                if (*field as usize) < self.shared_members(class).0 {
+                    *of = ClassId(base as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn dispatch_in(&self, f: &mut hir::Function, exact: &Exact) {
         for s in &mut f.body {
             visit_stmt_mut(s, &mut |e| {
+                self.use_base(e, exact);
                 let Some(d) =
                     (self.view_access(e, exact)).and_then(|a| self.views.dispatchers.get(&a))
                 else {

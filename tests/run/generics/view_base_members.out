@@ -1,0 +1,10 @@
+console.log: <number 1.5> <number 1.5><number 1.5> 3 3 kid of one
+console.log: set
+console.log: <string s> <string s><string s> undefined 3 kid of none
+console.log: set
+console.log: deep <boolean true> deep <boolean true>deep <boolean true> 1 3 kid of d
+console.log: set
+console.log: <object null> <object null><object null> undefined 3 kid of none
+console.log: set
+console.log: <number 2.5> undefined 0
+console.log: <number 3> nothing <string t>
