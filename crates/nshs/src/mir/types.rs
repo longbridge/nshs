@@ -387,6 +387,32 @@ pub enum CastTarget {
 }
 
 impl CastTarget {
+    /// Calls `f` with it and those in it.
+    pub(crate) fn each(&self, f: &mut impl FnMut(&Self)) {
+        f(self);
+        match self {
+            Self::OrNullish { inner, .. } => inner.each(f),
+            Self::Array { elem, .. } | Self::Dict(elem) => elem.iter().for_each(|t| t.each(f)),
+            Self::Union(ts) => ts.iter().for_each(|t| t.each(f)),
+            Self::Tuple { elems, .. } => elems.iter().flatten().for_each(|t| t.each(f)),
+            Self::ArrayTuple { array, elems, .. } => {
+                array.each(f);
+                elems.iter().flatten().for_each(|t| t.each(f));
+            }
+            Self::Func { .. }
+            | Self::Prim(_)
+            | Self::Str
+            | Self::Class(_)
+            | Self::Null
+            | Self::Undefined
+            | Self::Iface(..)
+            | Self::StrIn(_)
+            | Self::Object
+            | Self::Function
+            | Self::Rec(_) => {}
+        }
+    }
+
     /// Calls `f` with the adapters ([`CastTarget::Func`]) in it.
     pub(crate) fn each_adapter(&mut self, f: &mut impl FnMut(&mut u32)) {
         match self {

@@ -212,11 +212,11 @@ pub enum ClassKind {
 
 impl ClassKind {
     /// Whether it is the class of objects that only the program makes: one
-    /// declared, or of an object literal or a function.
+    /// declared, or of an object literal, a function or a generator.
     pub fn is_plain(self) -> bool {
         matches!(
             self,
-            ClassKind::Plain | ClassKind::ObjectLiteral | ClassKind::Function
+            Self::Plain | Self::ObjectLiteral | Self::Function | Self::Generator
         )
     }
 }

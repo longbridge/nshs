@@ -6,8 +6,8 @@
 use crate::{
     diagnostics::map::{HashMap, HashSet},
     mir::{
-        Block, ClassKind, DynRet, DynSig, FuncId, Function, Inst, Intrinsic, Program, SourceLoc,
-        Terminator, TypeDesc,
+        Block, CastTarget, ClassKind, DynParam, DynRet, DynSig, FuncId, Function, Inst, Intrinsic,
+        Program, SourceLoc, Terminator, TypeDesc,
     },
 };
 
@@ -79,15 +79,13 @@ pub fn drop_unreachable_functions(
         keep[i - 1]
     });
     // One function without a body stands for all dropped ones.
-    if prog
-        .classes
-        .iter()
-        .any(|c| has_dropped(&c.vtable, &places, unused))
-        || prog
-            .itables
-            .iter()
-            .any(|t| has_dropped(&t.methods, &places, unused))
-    {
+    let dropped_of = |funcs: &[FuncId]| funcs.iter().any(|f| places[f.0 as usize] == unused);
+    let mut named = (prog.classes.iter().any(|c| dropped_of(&c.vtable)))
+        || prog.itables.iter().any(|t| dropped_of(&t.methods));
+    for t in &mut prog.casts {
+        t.each_adapter(&mut |f| named |= places[*f as usize] == unused);
+    }
+    if named {
         let mut f = Function {
             name: "<unused>".into(),
             params: Vec::new(),
@@ -155,10 +153,6 @@ pub fn drop_unreachable_functions(
     dropped
 }
 
-fn has_dropped(funcs: &[FuncId], places: &[u32], unused: u32) -> bool {
-    funcs.iter().any(|f| places[f.0 as usize] == unused)
-}
-
 /// Gives `f` a body of one unreachable block.
 fn drop_body(f: &mut Function) {
     f.vars.truncate(f.params.len());
@@ -187,6 +181,39 @@ fn constant_made(prog: &Program, func: FuncId) -> Option<u32> {
         Inst::GlobalSet { global, .. } if !read(*global) => Some(*global),
         _ => None,
     })
+}
+
+/// The casts ([`Program::casts`]) that code uses.
+struct Casts<'p> {
+    prog: &'p Program,
+    used: Vec<bool>,
+}
+
+impl Casts<'_> {
+    /// Cast `i` is used: the functions it makes values with may be called.
+    fn reach(&mut self, i: u32, work: &mut Vec<FuncId>) {
+        let Some(used) = self.used.get_mut(i as usize) else {
+            return;
+        };
+        if std::mem::replace(used, true) {
+            return;
+        }
+        let mut within = Vec::new();
+        self.prog.casts[i as usize].each(&mut |t| match t {
+            CastTarget::Rec(i) => within.push(*i),
+            CastTarget::Func { adapter, .. } => work.extend(adapter.map(FuncId)),
+            _ => {}
+        });
+        for i in within {
+            self.reach(i, work);
+        }
+    }
+
+    fn reach_of(&mut self, param: &DynParam, work: &mut Vec<FuncId>) {
+        if let DynParam::Cast(i) = param {
+            self.reach(*i, work);
+        }
+    }
 }
 
 /// By function, whether a call can reach it, and by class, whether it has
@@ -222,14 +249,26 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
                 .map(FuncId),
         );
     }
-    for t in &prog.casts {
-        t.clone().each_adapter(&mut |f| work.push(FuncId(*f)));
+    let mut casts = Casts {
+        prog,
+        used: vec![false; prog.casts.len()],
+    };
+    for t in &prog.array_types {
+        for i in t.index_checks.iter().chain([&t.check]).flatten() {
+            casts.reach(*i, &mut work);
+        }
+    }
+    for i in &prog.ifaces {
+        let fields = i.fields.iter().map(|f| &f.cast);
+        for p in fields.chain(i.methods.iter().filter_map(|m| m.ret.as_ref())) {
+            casts.reach_of(p, &mut work);
+        }
     }
     for (c, layout) in prog.classes.iter().enumerate() {
         // (The others the runtime makes, too: tuples of arrays, say. Typed
         // arrays only their constructors make.)
-        let made = |kind: ClassKind| !kind.is_plain() && !matches!(kind, ClassKind::TypedArray(_));
-        if made(layout.kind) {
+        let by_code = matches!(layout.kind, ClassKind::TypedArray(_));
+        if !layout.kind.is_plain() && !by_code {
             classes.push(c);
         }
     }
@@ -250,6 +289,9 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
                 continue;
             }
             work.extend(&prog.classes[c].vtable);
+            for p in &prog.classes[c].field_casts {
+                casts.reach_of(p, &mut work);
+            }
             for &i in &itables[c] {
                 work.extend(&prog.itables[i].methods);
             }
@@ -260,6 +302,9 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
         match reached.get_mut(f.0 as usize) {
             Some(r) if !*r => *r = true,
             _ => continue,
+        }
+        for p in &prog.funcs[f.0 as usize].dyn_sig.params {
+            casts.reach_of(p, &mut work);
         }
         match prog.funcs[f.0 as usize].dyn_sig.entry {
             Some(entry) if dynamic => work.push(FuncId(entry)),
@@ -290,6 +335,7 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
                         work.extend(builtin.remove(iface).into_iter().flatten());
                     }
                     Inst::NewObject { class, .. } => classes.push(*class as usize),
+                    Inst::CheckedCast { target, .. } => casts.reach(*target, &mut work),
                     // (An object of any class.)
                     Inst::Intrinsic {
                         op: Intrinsic::AnyBlank,
