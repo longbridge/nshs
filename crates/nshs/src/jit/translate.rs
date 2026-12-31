@@ -491,6 +491,17 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.b.ins().jump(join, NO_ARGS);
             c.b.switch_to_block(join);
         }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::AnyOwnAre,
+            args,
+        } => {
+            let value = c.get_raw(args[0]);
+            let names = c.get(args[1]);
+            let are = c.rt1(Helper::OwnAre, &[ctx, value, names]);
+            let are = c.nonzero(are);
+            c.set(*d, are);
+        }
         Inst::Intrinsic { dst, op, args } if is_bytes_op(*op) => {
             c.bytes_op(ctx, *op, args, *dst);
         }

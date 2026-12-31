@@ -160,6 +160,15 @@ pub(super) unsafe extern "C" fn own_written(ctx: *mut VmCtx, object: u64, name: 
     }
 }
 
+pub(super) unsafe extern "C" fn own_are(ctx: *mut VmCtx, value: u64, names: u64) -> u32 {
+    unsafe {
+        let e = env(ctx);
+        let first_class = e.vm.first_class;
+        let are = crate::interp::reflect::own_are(e.heap, &e.vm.prog, first_class, value, names);
+        u32::from(are)
+    }
+}
+
 pub(super) unsafe extern "C" fn array_store_check(
     ctx: *mut VmCtx,
     arr: u64,

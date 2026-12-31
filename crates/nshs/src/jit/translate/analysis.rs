@@ -193,6 +193,7 @@ pub(super) fn helper_may_collect(h: Helper) -> bool {
                 | Helper::NullFail
                 | Helper::ArrayIndexFail
                 | Helper::OwnWritten
+                | Helper::OwnAre
                 | Helper::Tick
                 | Helper::Shade
         )

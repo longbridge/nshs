@@ -8,7 +8,8 @@
 pub use crate::hir::OWN_IF_DEFINED;
 use crate::{
     diagnostics::map::HashMap,
-    runtime::{aux_of, Heap, Raw, EXT_BIT},
+    mir::ElemKind,
+    runtime::{aux_of, missing_value, Heap, Raw, EXT_BIT},
 };
 
 /// In a list of own properties: a property of the object's dynamic area is
@@ -51,9 +52,41 @@ pub struct OwnLists {
     /// The list after a field is written, by the number of the one before,
     /// the field and whether the object had it.
     written: HashMap<(u32, u32, bool), u32>,
+    /// Of `names`, those last asked for that [`OwnKnown::Are`], each at
+    /// [`alike_at`].
+    alike: Vec<Alike>,
     /// Of lists, the types of the objects and the names (texts of the
     /// program) of fields: some that are in the list whatever they hold.
     certain: Vec<(u32, u32, Raw)>,
+}
+
+/// Objects whose own properties are `names`, unless one of `fields` is
+/// `undefined`.
+#[derive(Clone, Default)]
+struct Alike {
+    /// The header they all have: their type and their list.
+    header: u64,
+    names: Raw,
+    /// The offset of each, whether it is a byte, and its `undefined`.
+    fields: Box<[(u32, bool, Raw)]>,
+}
+
+/// How many [`OwnLists::alike`] keeps.
+const ALIKE: usize = 64;
+
+/// Where it keeps those of a header and names.
+fn alike_at(header: u64, names: Raw) -> usize {
+    ((header ^ header >> 32 ^ names >> 4) as usize) % ALIKE
+}
+
+/// The header of `obj`: its type, its list and [`EXT_BIT`].
+///
+/// # Safety
+///
+/// `obj` must be a live object.
+unsafe fn header_of(obj: Raw) -> u64 {
+    // SAFETY: guaranteed by the caller; the header has 8 bytes.
+    unsafe { (obj as *const u64).read() }
 }
 
 /// How many [`OwnLists::certain`] keeps.
@@ -198,6 +231,60 @@ impl Heap {
 
     pub(crate) fn own_spreads(&mut self) -> &mut HashMap<Box<[u64]>, Option<OwnSpread>> {
         &mut self.own_lists.spreads
+    }
+
+    /// Whether the own properties of `obj` are `names`, when that is known
+    /// of objects like it (see [`Heap::note_alike`]).
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live object of this heap.
+    pub(crate) unsafe fn own_are(&self, obj: Raw, names: Raw) -> Option<bool> {
+        // SAFETY: guaranteed by the caller; objects of that header have the
+        // fields.
+        unsafe {
+            let header = header_of(obj);
+            let known = self.own_lists.alike.get(alike_at(header, names))?;
+            (known.header == header && known.names == names).then(|| {
+                known.fields.iter().all(|&(offset, byte, undefined)| {
+                    let at = obj as usize + offset as usize;
+                    undefined
+                        != match byte {
+                            true => u64::from((at as *const u8).read()),
+                            false => (at as *const u64).read(),
+                        }
+                })
+            })
+        }
+    }
+
+    /// Notes that the own properties of objects like `obj` are `names`,
+    /// unless one of `fields` is `undefined`: the offset of each and its
+    /// kind.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live object of this heap, an instance of a class with
+    /// these fields that has no dynamic area.
+    pub(crate) unsafe fn note_alike(
+        &mut self,
+        obj: Raw,
+        names: Raw,
+        fields: impl Iterator<Item = (u32, ElemKind)>,
+    ) {
+        // SAFETY: guaranteed by the caller.
+        let header = unsafe { header_of(obj) };
+        let field = |(offset, elem): (u32, ElemKind)| {
+            let undefined = missing_value(elem.prim_tag(), false)?;
+            Some((offset, elem == ElemKind::Bool, undefined))
+        };
+        let alike = &mut self.own_lists.alike;
+        alike.resize(ALIKE, Alike::default());
+        alike[alike_at(header, names)] = Alike {
+            header,
+            names,
+            fields: fields.filter_map(field).collect(),
+        };
     }
 
     /// The list of the own properties of `obj` among the fields of its

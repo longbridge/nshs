@@ -369,6 +369,8 @@ helpers! {
     ArrayTag = "nshs_array_tag"(Ptr, Ptr, I32) -> Void;
     /// `Intrinsic::OwnWritten`: `(ctx, object, name)`.
     OwnWritten = "nshs_own_written"(Ptr, Ptr, Ptr) -> Void;
+    /// `Intrinsic::AnyOwnAre`: `(ctx, value, names)`.
+    OwnAre = "nshs_own_are"(Ptr, Ptr, Ptr) -> I32;
     /// Checks a write to an array through a site of another array type:
     /// `(ctx, array, index, value, site array type)`, giving what to write
     /// (`crate::mir::Inst::ArrayStoreCheck`).

@@ -13,8 +13,8 @@ use crate::{
         inspect::Inspector,
         json,
         own::{
-            arrange, arrange_as, each_own_field, fixed_member, has_own_field, note_written,
-            own_are, property_of, unlist_added, with_added, Field,
+            arrange, arrange_as, each_own_field, fixed_member, has_own_field, instance_own_are,
+            note_written, property_of, unlist_added, with_added, Field,
         },
         views::View,
     },
@@ -159,13 +159,7 @@ pub(crate) unsafe fn program_intrinsic(
                 Ok(blank(heap, prog, first_class, &str_ref(a[0]), a[1]).unwrap_or(0))
             }
             Intrinsic::AnyDelete => delete(heap, prog, class_of(heap, a[0]), a[0], a[1]),
-            Intrinsic::AnyOwnAre => Ok(u64::from(are_own(
-                heap,
-                prog,
-                class_of(heap, a[0]),
-                a[0],
-                a[1],
-            ))),
+            Intrinsic::AnyOwnAre => Ok(u64::from(own_are(heap, prog, first_class, a[0], a[1]))),
             Intrinsic::OwnWritten => {
                 note_written(heap, prog, first_class, a[0], a[1]);
                 Ok(0)
@@ -389,20 +383,29 @@ pub(crate) unsafe fn own_keys(
     }
 }
 
-/// `Intrinsic::AnyOwnAre` of any value.
+/// `Intrinsic::AnyOwnAre` of any value. (Nothing is allocated.)
 ///
 /// # Safety
 ///
 /// As for [`own_keys`]; `names` must be a text of the program.
-unsafe fn are_own(
+pub(crate) unsafe fn own_are(
     heap: &mut Heap,
     prog: &Program,
-    class: Option<&Class>,
+    first_class: u32,
     raw: Raw,
     names: Raw,
 ) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        if !crate::runtime::is_nullish(raw) {
+            if let Some(are) = heap.own_are(raw, names) {
+                return are;
+            }
+        }
+        let class = match heap.kind_of(raw) {
+            ValueKind::Object(t) => prog.class_of_type(t, first_class),
+            _ => None,
+        };
         match class {
             Some(class)
                 if !heap.is_dyn(raw)
@@ -410,7 +413,7 @@ unsafe fn are_own(
                     && View::of(prog, class, raw).is_none()
                     && heap.ext_area(raw).is_none() =>
             {
-                own_are(heap, class, raw, names)
+                instance_own_are(heap, class, raw, names)
             }
             _ => {
                 let keys = own_keys(heap, prog, class, raw, false);

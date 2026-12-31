@@ -467,7 +467,12 @@ fn match_names<'a>(own: impl Iterator<Item = (&'a str, bool)>, names: &str) -> b
 ///
 /// `raw` must be a live instance of `class` of `heap`, `names` a text of the
 /// program.
-pub(crate) unsafe fn own_are(heap: &mut Heap, class: &Class, raw: Raw, names: Raw) -> bool {
+pub(crate) unsafe fn instance_own_are(
+    heap: &mut Heap,
+    class: &Class,
+    raw: Raw,
+    names: Raw,
+) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let list = crate::runtime::aux_of(raw);
@@ -475,6 +480,11 @@ pub(crate) unsafe fn own_are(heap: &mut Heap, class: &Class, raw: Raw, names: Ra
         if !heap.own_names().contains_key(&key) {
             let found = know(heap, class, raw, &str_ref(names));
             heap.own_names().insert(key, found);
+        }
+        if let Known::Are(defined) = &heap.own_names()[&key] {
+            let field = |&i: &u32| (class.fields[i as usize].1, class.fields[i as usize].2);
+            let defined: Vec<_> = defined.iter().map(field).collect();
+            heap.note_alike(raw, names, defined.into_iter());
         }
         match &heap.own_names()[&key] {
             Known::Are(defined) => defined.iter().all(|&i| {
@@ -499,11 +509,11 @@ pub(crate) unsafe fn own_are(heap: &mut Heap, class: &Class, raw: Raw, names: Ra
     }
 }
 
-/// What is known of the objects like `raw` (see [`own_are`]).
+/// What is known of the objects like `raw` (see [`instance_own_are`]).
 ///
 /// # Safety
 ///
-/// As for [`own_are`].
+/// As for [`instance_own_are`].
 unsafe fn know(heap: &Heap, class: &Class, raw: Raw, names: &str) -> Known {
     let fields = &class.fields;
     // (Their order depends on their names; the `name` of an error; a function

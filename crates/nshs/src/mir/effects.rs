@@ -222,6 +222,8 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::BytesSetI64
         | I::BytesElemIndex
         | I::BytesElemSlot => CHECK,
+        // (It reads the object's list of properties and fields.)
+        I::AnyOwnAre => RUNTIME,
         // Converting to text or from JSON may call `toString` / `toJSON`.
         I::JsonStringify
         | I::Inspect
@@ -234,7 +236,6 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyDefine
         | I::AnyAccessor
         | I::AnyDelete
-        | I::AnyOwnAre
         | I::AnyArrange
         | I::AnyArrangeAs
         | I::FnBound
