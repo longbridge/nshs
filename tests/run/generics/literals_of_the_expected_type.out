@@ -1,0 +1,6 @@
+console.log: Box { v: [ 1, 'a' ] } Box { v: { a: 1, z: 3 } } [ { a: 1, c: 's' }, { b: 2 } ]
+console.log: [ 1, 2, 'k' ] [ 1, 2 ]
+console.log: [ 4, 6 ] [ 'A' ]
+console.log: { a: 1, b: 2 }
+console.log: { b: 3, a: 1 }
+console.log: [ 1, 'a' ]

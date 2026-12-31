@@ -1146,6 +1146,7 @@ impl Checker<'_> {
                 let mut ty: Option<Ty> = None;
                 // (Inside an `unknown` value, `[]` is an `unknown[]`.)
                 let open = expected.filter(|t| matches!(*t, Ty::Unknown | Ty::Any));
+                let mark = self.diags.len();
                 for item in items {
                     let hint = ty.filter(|t| t.is_numeric()).or(open.filter(|_| {
                         matches!(
@@ -1170,6 +1171,7 @@ impl Checker<'_> {
                 // missing in some `T | undefined`, as TypeScript normalizes
                 // them (checked again with it).
                 if let Some(n) = self.normalized_array_items(items, &out) {
+                    self.diags.truncate(mark);
                     out = items
                         .iter()
                         .map(|item| self.check_expr_coerce(ctx, item, n))
@@ -1197,24 +1199,19 @@ impl Checker<'_> {
         mk(ExprKind::ArrayLit(out), Ty::array(elem), span)
     }
 
-    /// The normalized type of array items that are object literals of
-    /// simple values with different properties (see `array_literal`).
+    /// The normalized type of array items that are object literals with
+    /// different properties (see `array_literal`).
     fn normalized_array_items(&self, items: &[ast::Expr], checked: &[hir::Expr]) -> Option<Ty> {
         if items.len() < 2 {
             return None;
         }
         // (Getters, `get count() { ... }`, are properties of their result
         // types.)
-        let simple = |e: &ast::Expr| match &e.kind {
-            ast::ExprKind::Object(props) => props.iter().all(|(k, v)| {
-                k.name.is_getter()
-                    || (k.name != "..."
-                        && !k.name.is_setter()
-                        && crate::types::defaults::simple_operand(v))
-            }),
+        let literal = |e: &ast::Expr| match &e.kind {
+            ast::ExprKind::Object(props) => props.iter().all(|(k, _)| !k.name.is_setter()),
             _ => false,
         };
-        if !items.iter().all(simple) {
+        if !items.iter().all(literal) {
             return None;
         }
         // (A literal with getters is of a class of its own: its fields.)

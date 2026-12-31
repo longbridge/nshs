@@ -835,6 +835,10 @@ impl Checker<'_> {
         // the other arguments, with the parameter types inferred so far.
         // So are object literals for parameters whose types use them, to be
         // checked against those types once the type parameters are known.
+        let untyped = |e: &ast::Expr| match &e.kind {
+            ast::ExprKind::Lambda(l) => l.params.iter().any(|p| p.ty.is_none()),
+            _ => false,
+        };
         let deferred = |this: &mut Self, ctx: &mut FnCtx, a: &ast::Expr, i: usize| match &a.kind {
             ast::ExprKind::Lambda(_) => true,
             ast::ExprKind::Ident(id) => matches!(
@@ -847,7 +851,9 @@ impl Checker<'_> {
             // (An empty array: typed by the type parameters the others or
             // the expected type give, `Promise.resolve([])` for
             // `Promise<number[]>`.)
-            ast::ExprKind::Array(items) if items.is_empty() => this
+            // (Or one of lambdas, whose parameters they give: `[(x) => x + 1]`
+            // for `((x: T) => T)[]`.)
+            ast::ExprKind::Array(items) if items.is_empty() || items.iter().any(untyped) => this
                 .arg_type_expr(sig.params, i + offset)
                 .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default())),
             _ => false,
@@ -1244,7 +1250,7 @@ impl Checker<'_> {
                     continue;
                 }
             }
-            if let (ast::ExprKind::Object(_), Some(te)) =
+            if let (ast::ExprKind::Object(_) | ast::ExprKind::Array(_), Some(te)) =
                 (&a.kind, self.arg_type_expr(sig.params, i + offset))
             {
                 // Against the parameter type once its type parameters are
@@ -1417,6 +1423,21 @@ impl Checker<'_> {
         // literals where the expected type is wider, but one the receiver
         // gives: `Promise.resolve(null)` for a `Promise<T | null>`, which
         // TypeScript accepts as a subtype.)
+        // (Or one that only array and object literals give, which are made for
+        // this call: `Promise.resolve([1])` for a `Promise<(number |
+        // string)[]>`. They are checked again, as that type.)
+        let made = |c: &Self, k: &String| {
+            let vars: HashSet<String> = HashSet::from_iter([k.clone()]);
+            let mut of = (args.iter().enumerate()).filter(|(i, _)| {
+                let te = c.arg_type_expr(sig.params, i + offset);
+                te.is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default()))
+            });
+            let literal = |a: &ast::Expr| {
+                matches!(a.kind, ast::ExprKind::Array(_) | ast::ExprKind::Object(_))
+            };
+            let of: Vec<usize> = of.by_ref().map(|(i, _)| i).collect();
+            (!of.is_empty() && of.iter().all(|&i| literal(&args[i]))).then_some(of)
+        };
         let narrow = |t: Ty| t.members().iter().all(|m| m.is_nullish() || m.is_literal());
         for (k, &c) in &contextual {
             let Some(&b) = bindings.get(k) else {
@@ -1431,8 +1452,30 @@ impl Checker<'_> {
             } else {
                 (anon(b) && !b.is_union()) || narrow(b)
             };
-            if b != c && c != Ty::Error && !c.is_dynamic() && widen && self.can_coerce_to(b, c) {
+            let made = made(self, k).filter(|_| !fixed.contains_key(k));
+            let widen = widen || made.is_some();
+            if b == c || c == Ty::Error || c.is_dynamic() || !widen {
+                continue;
+            }
+            let fits = self.can_coerce_to(b, c)
+                || made.as_ref().is_some_and(|made| {
+                    let mut with = bindings.clone();
+                    with.insert(k.clone(), c);
+                    made.iter().all(|&i| {
+                        let te = self.arg_type_expr(sig.params, i + offset);
+                        te.filter(|te| !mentions_unbound(te, &vars, &with))
+                            .is_some_and(|te| {
+                                let t = self.type_with(sig, &with, te);
+                                let check = |c: &mut Self| c.check_expr_coerce(ctx, &args[i], t);
+                                !self.speculate(check).1.has_errors()
+                            })
+                    })
+                });
+            if fits {
                 bindings.insert(k.clone(), c);
+                for i in made.into_iter().flatten() {
+                    checked[i] = None;
+                }
             }
         }
         // Type parameters not inferred from the arguments: from the
