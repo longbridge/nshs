@@ -17,6 +17,7 @@ mod destructure;
 mod enums;
 mod evolve;
 mod expr;
+mod flow;
 mod fn_value;
 mod generator;
 mod generics;
@@ -1126,6 +1127,10 @@ struct FnCtx {
     /// found when it first uses them: so not in `narrow`, which goes back to
     /// what it was before a branch.
     inherited: HashMap<narrow::NKey, Ty>,
+    /// What was known at the jumps out of the statements being checked.
+    jumps: flow::Jumps,
+    /// What the code checked so far of the innermost loop assigns.
+    given: flow::Given,
     /// Counts the code checked so far that may run other code or write
     /// state (calls, assignments, `await`, `yield`, and entering loops and
     /// `try`); see `fresh`.
@@ -1230,6 +1235,8 @@ impl FnCtx {
             self_used: false,
             narrow: HashMap::default(),
             inherited: HashMap::default(),
+            jumps: Default::default(),
+            given: Default::default(),
             effects: 0,
             fresh: HashMap::default(),
             var_scope: 0,

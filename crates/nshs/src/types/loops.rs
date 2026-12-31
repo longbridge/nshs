@@ -1,6 +1,6 @@
 //! Loops, and jumps out of them.
 
-use super::{generator, prelude, Binding, Checker, FnCtx, Label};
+use super::{flow::Pass, generator, prelude, Binding, Checker, FnCtx, Label};
 use crate::{
     diagnostics::{
         codes,
@@ -72,37 +72,14 @@ impl VisitMut for OwnKeyUses<'_> {
     }
 }
 
-/// Whether a loop body contains a `break` (conservatively, at any depth).
-fn contains_break(s: &ast::Stmt) -> bool {
-    use ast::StmtKind as S;
-    match &s.kind {
-        S::Break(_) => true,
-        S::Block(b) => b.stmts.iter().any(contains_break),
-        S::If { then, else_, .. } => {
-            contains_break(then) || else_.as_deref().is_some_and(contains_break)
-        }
-        S::While { body, .. }
-        | S::DoWhile { body, .. }
-        | S::For { body, .. }
-        | S::ForOf { body, .. }
-        | S::ForIn { body, .. } => contains_break(body),
-        S::Switch { cases, .. } => cases.iter().any(|c| c.body.iter().any(contains_break)),
-        S::Labeled { body, .. } => contains_break(body),
-        S::Try {
-            body,
-            catch,
-            finally,
-        } => {
-            body.stmts.iter().any(contains_break)
-                || catch
-                    .as_ref()
-                    .is_some_and(|c| c.body.stmts.iter().any(contains_break))
-                || finally
-                    .as_ref()
-                    .is_some_and(|b| b.stmts.iter().any(contains_break))
-        }
-        _ => false,
-    }
+/// Whether a loop's condition assigns nothing itself.
+fn assigns_nothing(cond: &ast::Expr) -> bool {
+    let stmt = ast::Stmt {
+        kind: ast::StmtKind::Expr(cond.clone()),
+        span: cond.span,
+    };
+    let (names, properties) = crate::types::narrow::assigned_paths(&[stmt]);
+    names.is_empty() && properties.is_empty()
 }
 
 impl<'a> Checker<'a> {
@@ -131,26 +108,70 @@ impl<'a> Checker<'a> {
         labels: Vec<String>,
         out: &mut Vec<hir::Stmt>,
     ) {
-        self.forget_assigned(ctx, std::slice::from_ref(stmt));
-        let (t, f) = self.cond_facts(ctx, c);
-        let cond = self.check_cond(ctx, c);
-        let entry = ctx.narrow.clone();
-        self.apply_facts(ctx, &t);
-        let label = self.push_loop(ctx, labels);
-        let body_ast = body;
-        let body = self.check_body(ctx, body);
-        ctx.labels.retain(|l| l.id != label);
-        ctx.narrow = entry;
-        if !contains_break(body_ast) {
-            self.apply_facts(ctx, &f);
-        }
-        out.push(hir::Stmt::Loop {
-            label,
-            pre_cond: Some(cond),
-            body,
-            update: None,
-            post_cond: None,
+        let ends_at_start = assigns_nothing(c);
+        let checked = self.check_repeated(ctx, stmt, |this, ctx| {
+            let (t, f) = this.cond_facts(ctx, c);
+            let cond = this.check_cond(ctx, c);
+            let ends = this.ends(ctx, &cond, &f);
+            this.apply_facts(ctx, &t);
+            let label = this.push_loop(ctx, labels.clone());
+            let body = this.check_body(ctx, body);
+            ctx.labels.retain(|l| l.id != label);
+            Pass {
+                again: this.end_of_body(ctx, label, &body),
+                ends,
+                ends_at_start,
+                left: this.left_by_break(ctx, label),
+                value: hir::Stmt::Loop {
+                    label,
+                    pre_cond: Some(cond),
+                    body,
+                    update: None,
+                    post_cond: None,
+                },
+            }
         });
+        out.push(checked);
+    }
+
+    /// Checks `do body while (c)`.
+    pub(super) fn check_do_while(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        body: &ast::Stmt,
+        c: &ast::Expr,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let checked = self.check_repeated(ctx, stmt, |this, ctx| {
+            let label = this.push_loop(ctx, labels.clone());
+            let body = this.check_body(ctx, body);
+            ctx.labels.retain(|l| l.id != label);
+            let end = this.end_of_body(ctx, label, &body);
+            let completes = end.is_some();
+            if let Some(end) = end {
+                ctx.narrow = end;
+            }
+            let (t, f) = this.cond_facts(ctx, c);
+            let cond = this.check_cond(ctx, c);
+            let ends = this.ends(ctx, &cond, &f).filter(|_| completes);
+            this.apply_facts(ctx, &t);
+            Pass {
+                again: completes.then(|| ctx.narrow.clone()),
+                ends,
+                ends_at_start: false,
+                left: this.left_by_break(ctx, label),
+                value: hir::Stmt::Loop {
+                    label,
+                    pre_cond: None,
+                    body,
+                    update: None,
+                    post_cond: Some(cond),
+                },
+            }
+        });
+        out.push(checked);
     }
 
     /// Checks `for (init; cond; update) body`, giving each iteration its own
@@ -185,21 +206,6 @@ impl<'a> Checker<'a> {
         for s in inits {
             self.check_stmt(ctx, s, &mut stmts);
         }
-        self.forget_assigned(ctx, std::slice::from_ref(stmt));
-        let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
-        let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
-        let entry = ctx.narrow.clone();
-        // (After the body: the condition held, for what the body does not
-        // assign.)
-        if let Some((t, _)) = &facts {
-            self.apply_facts(ctx, t);
-            self.forget_assigned(ctx, std::slice::from_ref(body));
-        }
-        let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
-        ctx.narrow = entry.clone();
-        if let Some((t, _)) = &facts {
-            self.apply_facts(ctx, t);
-        }
         // `let` variables of the loop captured by closures (boxed):
         // each iteration has its own, as in JavaScript. Declaring
         // a boxed local again makes a new box, so `let i = i;` runs
@@ -221,41 +227,59 @@ impl<'a> Checker<'a> {
                 _ => None,
             })
             .collect();
-        let update = if rebox.is_empty() {
-            update
-        } else {
-            let value = update.unwrap_or(hir::Expr {
-                kind: ExprKind::Const(hir::Const::Bool(false)),
-                ty: Ty::Bool,
-                span: stmt.span,
-            });
-            Some(hir::Expr {
-                ty: value.ty,
-                span: value.span,
-                kind: ExprKind::Seq {
-                    stmts: rebox,
-                    value: Box::new(value),
-                },
-            })
-        };
-        let label = self.push_loop(ctx, labels);
-        let body_ast = body;
-        let body = self.check_body(ctx, body);
-        ctx.labels.retain(|l| l.id != label);
-        ctx.scopes.pop();
-        ctx.narrow = entry;
-        if let Some((_, f)) = &facts {
-            if !contains_break(body_ast) {
-                self.apply_facts(ctx, f);
+        let ends_at_start = cond.as_ref().is_none_or(assigns_nothing);
+        let checked = self.check_repeated(ctx, stmt, |this, ctx| {
+            let facts = cond.as_ref().map(|c| this.cond_facts(ctx, c));
+            let cond = cond.as_ref().map(|c| this.check_cond(ctx, c));
+            let ends = match (&cond, &facts) {
+                (Some(cond), Some((_, f))) => this.ends(ctx, cond, f),
+                _ => None,
+            };
+            if let Some((t, _)) = &facts {
+                this.apply_facts(ctx, t);
             }
-        }
-        stmts.push(hir::Stmt::Loop {
-            label,
-            pre_cond: cond,
-            body,
-            update,
-            post_cond: None,
+            let label = this.push_loop(ctx, labels.clone());
+            let body = this.check_body(ctx, body);
+            ctx.labels.retain(|l| l.id != label);
+            let end = this.end_of_body(ctx, label, &body);
+            let completes = end.is_some();
+            if let Some(end) = end {
+                ctx.narrow = end;
+            }
+            let update = update.as_ref().map(|u| this.check_expr(ctx, u, None));
+            let update = if rebox.is_empty() {
+                update
+            } else {
+                let value = update.unwrap_or(hir::Expr {
+                    kind: ExprKind::Const(hir::Const::Bool(false)),
+                    ty: Ty::Bool,
+                    span: stmt.span,
+                });
+                Some(hir::Expr {
+                    ty: value.ty,
+                    span: value.span,
+                    kind: ExprKind::Seq {
+                        stmts: rebox.clone(),
+                        value: Box::new(value),
+                    },
+                })
+            };
+            Pass {
+                again: completes.then(|| ctx.narrow.clone()),
+                ends,
+                ends_at_start,
+                left: this.left_by_break(ctx, label),
+                value: hir::Stmt::Loop {
+                    label,
+                    pre_cond: cond,
+                    body,
+                    update,
+                    post_cond: None,
+                },
+            }
         });
+        ctx.scopes.pop();
+        stmts.push(checked);
         out.push(hir::Stmt::Block(stmts));
     }
 
@@ -529,7 +553,6 @@ impl<'a> Checker<'a> {
         labels: Vec<String>,
         out: &mut Vec<hir::Stmt>,
     ) {
-        self.forget_assigned(ctx, std::slice::from_ref(stmt));
         if is_await {
             self.check_for_await(ctx, stmt, kind, name, iterable, body, labels, out);
             return;
@@ -664,7 +687,7 @@ impl<'a> Checker<'a> {
                 }
             },
         };
-        out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt.span));
+        out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt));
     }
 
     /// Checks `for await (kind name of iterable) body`: over an async
@@ -918,8 +941,9 @@ impl<'a> Checker<'a> {
         it: hir::Expr,
         elem_ty: Ty,
         body: &ast::Stmt,
-        span: Span,
+        stmt: &ast::Stmt,
     ) -> hir::Stmt {
+        let span = stmt.span;
         use hir::{CmpOp, CompoundOp, Const, ExprKind, Place};
         let mk = |kind: ExprKind, ty: Ty| hir::Expr { kind, ty, span };
         let is_str = it.ty == Ty::Str;
@@ -977,28 +1001,38 @@ impl<'a> Checker<'a> {
             },
             Ty::I32,
         );
-        let label = self.push_loop(ctx, labels);
-        ctx.scopes.push(HashMap::default());
-        let var = ctx.add_local(&name.name, elem_ty);
-        if it.ty.is_match() {
-            ctx.narrow
-                .insert(crate::types::narrow::NKey::Assumed(var), Ty::Str);
-        }
-        self.declare_local(
-            ctx,
-            name,
-            Binding::Local {
-                id: var,
-                mutable: kind != ast::LetKind::Const,
-            },
-        );
-        let mut stmts = vec![hir::Stmt::Let {
-            local: var,
-            init: element,
-        }];
-        stmts.extend(self.check_body(ctx, body));
-        ctx.scopes.pop();
-        ctx.labels.retain(|l| l.id != label);
+        let (label, stmts) = self.check_repeated(ctx, stmt, |this, ctx| {
+            let ends = Some(ctx.narrow.clone());
+            let label = this.push_loop(ctx, labels.clone());
+            ctx.scopes.push(HashMap::default());
+            let var = ctx.add_local(&name.name, elem_ty);
+            if it.ty.is_match() {
+                ctx.narrow
+                    .insert(crate::types::narrow::NKey::Assumed(var), Ty::Str);
+            }
+            this.declare_local(
+                ctx,
+                name,
+                Binding::Local {
+                    id: var,
+                    mutable: kind != ast::LetKind::Const,
+                },
+            );
+            let mut stmts = vec![hir::Stmt::Let {
+                local: var,
+                init: element.clone(),
+            }];
+            stmts.extend(this.check_body(ctx, body));
+            ctx.scopes.pop();
+            ctx.labels.retain(|l| l.id != label);
+            Pass {
+                again: this.end_of_body(ctx, label, &stmts),
+                ends,
+                ends_at_start: true,
+                left: this.left_by_break(ctx, label),
+                value: (label, stmts),
+            }
+        });
         hir::Stmt::Block(vec![
             hir::Stmt::Let {
                 local: tmp,

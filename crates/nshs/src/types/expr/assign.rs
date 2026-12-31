@@ -1207,11 +1207,14 @@ impl Checker<'_> {
             // any call may change it.)
             let closure_assigned = matches!(&place, Place::Local(_))
                 && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.assigned.by_closure(&id.name));
+            let given = ctx.given.clone();
             self.forget_target(ctx, target);
             let mut narrowed = None;
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
                 if let Some(n) = self.declared_narrowing(vt, ty) {
+                    ctx.given = given;
+                    ctx.given.add(key.clone(), Some(n));
                     match (closure_assigned, &place) {
                         (true, Place::Local(l)) => ctx.narrow.insert(NKey::Assumed(*l), n),
                         _ => ctx.narrow.insert(key, n),
@@ -1334,9 +1337,12 @@ impl Checker<'_> {
     /// Property `target` got a value of type `value`, which it now has, as
     /// in TypeScript.
     fn property_written(&mut self, ctx: &mut FnCtx, target: &ast::Expr, value: Ty) {
+        let given = ctx.given.clone();
         self.forget_target(ctx, target);
         if let Some((key @ NKey::Field(..), declared)) = self.path_of(ctx, target) {
             if value != declared && !value.is_dynamic() && self.extends_ty(value, declared) {
+                ctx.given = given;
+                ctx.given.add(key.clone(), Some(value));
                 ctx.narrow.insert(key, value);
             }
         }
@@ -1345,6 +1351,9 @@ impl Checker<'_> {
     /// Drops what is known of `target`, which is written: of a property,
     /// through whatever name; of a variable's properties.
     pub(super) fn forget_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
+        if let Some((key, _)) = self.path_of(ctx, target) {
+            ctx.given.add(key, None);
+        }
         match &target.kind {
             ast::ExprKind::Member { property, .. } => self.forget_field(ctx, &property.name),
             ast::ExprKind::Index { index, .. } => {

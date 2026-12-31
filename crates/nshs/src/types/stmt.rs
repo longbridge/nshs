@@ -26,7 +26,7 @@ fn ends_clause(stmts: &[hir::Stmt], label: LabelId) -> bool {
 
 /// Whether control never continues after `stmts`: they terminate, or
 /// jump with `break` / `continue` (for narrowing after an `if`).
-fn leaves(stmts: &[hir::Stmt]) -> bool {
+pub(super) fn leaves(stmts: &[hir::Stmt]) -> bool {
     terminates(stmts)
         || stmts.iter().any(|s| match s {
             hir::Stmt::Break(_) | hir::Stmt::Continue(_) => true,
@@ -88,6 +88,15 @@ fn breaks_to(stmts: &[hir::Stmt], label: LabelId) -> bool {
         hir::Stmt::Block(b) | hir::Stmt::Labeled { body: b, .. } => breaks_to(b, label),
         hir::Stmt::If { then, else_, .. } => breaks_to(then, label) || breaks_to(else_, label),
         hir::Stmt::Loop { body, .. } => breaks_to(body, label),
+        hir::Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            breaks_to(body, label)
+                || (catch.as_ref()).is_some_and(|(_, c)| breaks_to(c, label))
+                || (finally.as_ref()).is_some_and(|f| breaks_to(f, label))
+        }
         _ => false,
     })
 }
@@ -558,7 +567,7 @@ impl<'a> Checker<'a> {
                 None => narrowing,
             };
             let saved: Vec<_> = (narrowing.into_iter())
-                .map(|(key, t)| (key.clone(), ctx.narrow.insert(key, t)))
+                .map(|(key, t)| (key.clone(), t, ctx.narrow.insert(key, t)))
                 .collect();
             let clause = ast::Stmt {
                 kind: ast::StmtKind::If {
@@ -596,11 +605,19 @@ impl<'a> Checker<'a> {
                 entered.clear();
                 entries.clear();
             }
-            for (key, old) in saved.into_iter().rev() {
-                match old {
-                    Some(t) => ctx.narrow.insert(key, t),
-                    None => ctx.narrow.remove(&key),
+            // (Where the clause was not entered, what was known before it.)
+            let always = entry < n && k == n - 1;
+            for (key, within, old) in saved.into_iter().rev() {
+                let now = ctx.narrow.remove(&key);
+                let after = match (now, old) {
+                    (Some(now), old) if now == within => old,
+                    (now, _) if always => now,
+                    (Some(now), Some(old)) => Some(Ty::union([now, old])),
+                    _ => None,
                 };
+                if let Some(t) = after {
+                    ctx.narrow.insert(key, t);
+                }
             }
         }
         // Cases for every member of a discriminated union, without a
@@ -638,6 +655,7 @@ impl<'a> Checker<'a> {
         }
         ctx.scopes.pop();
         ctx.labels.retain(|l| l.id != label);
+        self.after_labeled(ctx, label, &body);
         out.push(hir::Stmt::Labeled { label, body });
     }
 
@@ -780,18 +798,7 @@ impl<'a> Checker<'a> {
                 self.check_while(ctx, stmt, c, body, labels, out);
             }
             ast::StmtKind::DoWhile { body, cond } => {
-                self.forget_assigned(ctx, std::slice::from_ref(stmt));
-                let label = self.push_loop(ctx, labels);
-                let body = self.check_body(ctx, body);
-                ctx.labels.retain(|l| l.id != label);
-                let cond = self.check_cond(ctx, cond);
-                out.push(hir::Stmt::Loop {
-                    label,
-                    pre_cond: None,
-                    body,
-                    update: None,
-                    post_cond: Some(cond),
-                });
+                self.check_do_while(ctx, stmt, body, cond, labels, out);
             }
             ast::StmtKind::For {
                 init,
@@ -834,11 +841,17 @@ impl<'a> Checker<'a> {
                 self.check_for_in(ctx, stmt, kind, name, object, body, labels, out);
             }
             ast::StmtKind::Break(label) => match self.find_label(ctx, label.as_ref(), false) {
-                Some(id) => out.push(hir::Stmt::Break(id)),
+                Some(id) => {
+                    self.note_jump(ctx, id, false);
+                    out.push(hir::Stmt::Break(id));
+                }
                 None => self.bad_jump(label.as_ref(), "break", stmt.span),
             },
             ast::StmtKind::Continue(label) => match self.find_label(ctx, label.as_ref(), true) {
-                Some(id) => out.push(hir::Stmt::Continue(id)),
+                Some(id) => {
+                    self.note_jump(ctx, id, true);
+                    out.push(hir::Stmt::Continue(id));
+                }
                 None => self.bad_jump(label.as_ref(), "continue", stmt.span),
             },
             ast::StmtKind::Block(b) => {
@@ -1100,23 +1113,9 @@ impl<'a> Checker<'a> {
             None => Vec::new(),
         };
         let else_state = (!leaves(&else_)).then(|| ctx.narrow.clone());
-        ctx.narrow = Self::merge_states(then_state, else_state);
-        // (A class and its subclasses merged: the class, as in tsc, where
-        // `if (o instanceof Sub) { ... }` leaves `o` a `Base`.)
-        for t in ctx.narrow.values_mut() {
-            let members = t.members();
-            if members.len() < 2 || members.iter().any(|m| self.class_index(*m).is_none()) {
-                continue;
-            }
-            let kept: Vec<Ty> = members
-                .iter()
-                .copied()
-                .filter(|m| !members.iter().any(|o| o != m && self.upcasts_to(*m, *o)))
-                .collect();
-            if kept.len() < members.len() {
-                *t = Ty::union(kept);
-            }
-        }
+        ctx.narrow = self.meet(then_state, else_state).unwrap_or_default();
+        // (What one branch found may have changed in the other.)
+        ctx.effects += 1;
         out.push(hir::Stmt::If { cond, then, else_ });
     }
 
@@ -1153,6 +1152,7 @@ impl<'a> Checker<'a> {
             });
             let body = self.check_body(ctx, body);
             ctx.labels.pop();
+            self.after_labeled(ctx, id, &body);
             out.push(hir::Stmt::Labeled { label: id, body });
         }
     }
@@ -1187,31 +1187,16 @@ impl<'a> Checker<'a> {
             Some((_, stmts)) => (!leaves(stmts)).then(|| ctx.narrow.clone()),
             None => None,
         };
-        // Variables assigned on every way out of the statement: by the body
-        // when it completes, and by the `catch` when it does (without one,
-        // the statement completes only when the body does; a `finally`
-        // rethrows).
-        let assigned_after: Vec<narrow::NKey> = entry
-            .keys()
-            .filter(|k| matches!(k, narrow::NKey::Unassigned(_)))
-            .filter(|k| {
-                let by_body = body_state.as_ref().is_none_or(|s| !s.contains_key(*k));
-                let by_catch =
-                    catch.is_none() || catch_state.as_ref().is_none_or(|s| !s.contains_key(*k));
-                by_body && by_catch && (body_state.is_some() || catch_state.is_some())
-            })
-            .cloned()
-            .collect();
-        // (A `catch` that always leaves: what the body established holds
-        // after the statement, `try { x = f(); } catch { return; }`.)
-        ctx.narrow = match (&catch, &body_state, finally) {
-            (Some((_, stmts)), Some(state), None) if leaves(stmts) => state.clone(),
-            _ => entry,
-        };
-        let finally = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
-        for k in assigned_after {
-            ctx.narrow.remove(&k);
+        let completes = self.meet(body_state, catch_state);
+        ctx.narrow = entry;
+        let checked = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
+        match (completes, finally) {
+            (Some(state), Some(block)) => self.after_finally(ctx, state, block),
+            (Some(state), None) => ctx.narrow = state,
+            (None, _) => {}
         }
+        ctx.effects += 1;
+        let finally = checked;
         out.push(hir::Stmt::Try {
             body,
             catch,

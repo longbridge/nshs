@@ -314,33 +314,9 @@ impl Checker<'_> {
         copy.probing = true;
         copy.evolving.clear();
         copy.evolve_uses.clear();
-        let globals: Vec<(Option<Ty>, bool)> =
-            self.globals.iter().map(|g| (g.ty, g.maybe_unset)).collect();
-        let (temps, before) = (self.temps, self.diags.len());
-        let funcs_before: Vec<(crate::types::CheckState, Option<Ty>)> =
-            self.funcs.iter().map(|f| (f.state, f.ret)).collect();
+        let before = self.before_check();
         crate::diagnostics::timing::add("evolve probe: snapshot", snapshot.elapsed());
         check(self, &mut copy);
-        let restore = std::time::Instant::now();
-        // Functions checked during the probe saw its provisional types:
-        // they are checked again later (their diagnostics then).
-        for (i, (state, ret)) in funcs_before.into_iter().enumerate() {
-            if state == crate::types::CheckState::Pending && self.funcs[i].state != state {
-                if let Some(span) = self.funcs[i].hir.as_ref().map(|h| h.span) {
-                    self.drop_diags(before, Some(span));
-                    self.body_diags.retain(|d| {
-                        d.span.is_none_or(|s| {
-                            s.file != span.file || s.end <= span.start || s.start >= span.end
-                        })
-                    });
-                }
-                let f = &mut self.funcs[i];
-                f.state = crate::types::CheckState::Pending;
-                f.ret = ret;
-                f.hir = None;
-            }
-        }
-        crate::diagnostics::timing::add("evolve probe: restore", restore.elapsed());
         for &(slot, at) in &copy.evolving {
             let ty = match slot {
                 Slot::Local(id) => Some(copy.locals[id.0 as usize].ty),
@@ -360,13 +336,9 @@ impl Checker<'_> {
             }
             ctx.evolved.insert(at, ty);
         }
-        for (g, (ty, unset)) in self.globals.iter_mut().zip(globals) {
-            g.ty = ty;
-            g.maybe_unset = unset;
-        }
-        self.temps = temps;
-        // Errors inside the statements are reported by the second pass.
-        self.drop_diags(before, probed);
+        let restore = std::time::Instant::now();
+        self.undo_check(&before, probed);
+        crate::diagnostics::timing::add("evolve probe: restore", restore.elapsed());
     }
 
     /// Drops the diagnostics added since `before` that are inside `range`

@@ -1,0 +1,153 @@
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:10:12
+   |
+10 |   } while (x.length > 2);
+   |            ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:21:10
+   |
+21 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:27:10
+   |
+27 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:34:10
+   |
+34 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:46:10
+   |
+46 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2010]: type `number | string` has no method `toFixed`
+  --> flow_meets.ts:53:16
+   |
+53 |       return x.toFixed();
+   |                ^^^^^^^
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:64:10
+   |
+64 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:76:10
+   |
+76 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:84:10
+   |
+84 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> flow_meets.ts:91:10
+   |
+91 |   return x.length;
+   |          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2004]: operator `<` cannot be applied to `number | undefined` and `number | undefined`
+  --> flow_meets.ts:95:10
+   |
+95 |   while (n < 3) {
+   |          ^^^^^
+
+error[NSHS2004]: operator `+` cannot be applied to `number | undefined` and `number | undefined`
+  --> flow_meets.ts:96:9
+   |
+96 |     n = n + 1;
+   |         ^^^^^
+
+error[NSHS2004]: operator `>` cannot be applied to `number | undefined` and `number | undefined`
+  --> flow_meets.ts:97:9
+   |
+97 |     if (n > 1) n = undefined;
+   |         ^^^^^
+
+error[NSHS2001]: the value may be `null` (its type is `string | null`)
+   --> flow_meets.ts:105:7
+    |
+105 |       x.length;
+    |       ^
+    |
+    = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `null` (its type is `string | null`)
+   --> flow_meets.ts:109:10
+    |
+109 |   return x.length;
+    |          ^
+    |
+    = help: check it first, or use `?.` or `!`
+
+error[NSHS3005]: `x` is used before being assigned
+   --> flow_meets.ts:114:10
+    |
+114 |   return x;
+    |          ^
+
+error[NSHS3005]: `x` is used before being assigned
+   --> flow_meets.ts:122:10
+    |
+122 |   return x;
+    |          ^
+
+error[NSHS3005]: `x` is used before being assigned
+   --> flow_meets.ts:133:10
+    |
+133 |   return x;
+    |          ^
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+   --> flow_meets.ts:140:10
+    |
+140 |   return a.p.length;
+    |          ^^^
+    |
+    = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+   --> flow_meets.ts:147:10
+    |
+147 |   return a.p.length;
+    |          ^^^
+    |
+    = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+   --> flow_meets.ts:158:10
+    |
+158 |   return x.length;
+    |          ^
+    |
+    = help: check it first, or use `?.` or `!`
