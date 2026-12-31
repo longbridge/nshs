@@ -183,6 +183,8 @@ function __jsonGap(space: number | string | undefined): string {
  * values to JSON text.
  */
 class JSON {
+  static readonly [Symbol.toStringTag] = "JSON";
+
   /**
    * Parses a JSON string and constructs the value described by the text.
    *

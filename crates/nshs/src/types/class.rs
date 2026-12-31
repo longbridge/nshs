@@ -4,7 +4,7 @@ use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::{getter, own_version, setter, shown_function, MemberName},
+        names::{getter, is_symbol, own_version, setter, shown_function, MemberName},
         Diagnostic, Span,
     },
     hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty},
@@ -2334,6 +2334,22 @@ impl Checker<'_> {
         Some(self.classes[known].name.clone())
     }
 
+    /// [`hir::Class::own_methods`] of class `c`.
+    fn own_methods(&self, c: usize) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if !self.lists_methods || self.classes[c].item == usize::MAX {
+            return names;
+        }
+        for m in self.class_decl(c).methods.iter().filter(|m| !m.is_static) {
+            let name = &m.name.name;
+            let name = name.accessor_of().unwrap_or(name);
+            if !name.starts_with('#') && !is_symbol(name) && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        names
+    }
+
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
         let prelude = self.prelude_class_kinds();
         let shapes = self.shape_classes.iter();
@@ -2360,6 +2376,7 @@ impl Checker<'_> {
                     .collect(),
                 vtable: c.vtable.clone(),
                 any_methods: (self.any_methods.get(&i)).map_or_else(Vec::new, |m| m.clone()),
+                own_methods: self.own_methods(i),
                 is_abstract: c.is_abstract,
                 error: self.known_error(i),
                 viewed: self.viewed_as(i),

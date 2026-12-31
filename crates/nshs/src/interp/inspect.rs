@@ -3,9 +3,11 @@
 //! 3, at most 100 array items): `{ a: 1, b: 'x' }`, `[ 1, 2 ]`,
 //! `Point { x: 1 }`, `Map(1) { 'a' => 1 }`, long arrays grouped in columns.
 
+use std::borrow::Cow;
+
 use crate::{
-    bytecode::Program,
-    diagnostics::names::{is_hidden_field, is_symbol, symbol_of, MemberName},
+    bytecode::{Class, Program},
+    diagnostics::names::{is_hidden_field, is_symbol, symbol_of, MemberName, BUILTIN_MEMBER},
     interp::{
         fields::field,
         functions::{self, class_value_name, function_info},
@@ -405,6 +407,24 @@ impl<'a> Inspector<'a> {
         }
     }
 
+    /// The name of the object `raw`, of `class`, of the standard library that
+    /// is no function: `Math`, `JSON`.
+    unsafe fn builtin_object<'c>(&self, raw: Raw, class: &'c Class) -> Option<Cow<'c, str>> {
+        if class.kind == ClassKind::ClassValue {
+            return None;
+        }
+        if let Some(name) = class.name.strip_prefix("#class:") {
+            return Some(name.into());
+        }
+        class.fields.first().filter(|f| f.0 == BUILTIN_MEMBER)?;
+        // SAFETY: guaranteed by the caller.
+        match unsafe { self.field_named(raw, class, "@@toStringTag") } {
+            // SAFETY: a field that holds a string.
+            Some(Val::Ref(tag)) => Some(unsafe { str_ref(tag) }.into_owned().into()),
+            _ => None,
+        }
+    }
+
     unsafe fn value(&mut self, v: Val, recurse: usize) -> String {
         let raw = match v {
             Val::Prim(k, r) => return prim(k, r),
@@ -522,6 +542,9 @@ impl<'a> Inspector<'a> {
                         }
                         if let Some(text) = self.binary_text(raw, class, recurse) {
                             return text;
+                        }
+                        if let Some(name) = self.builtin_object(raw, class) {
+                            return format!("Object [{name}] {{}}");
                         }
                         if matches!(class.kind, ClassKind::Map | ClassKind::Set) {
                             let map_raw = if class.kind == ClassKind::Set {

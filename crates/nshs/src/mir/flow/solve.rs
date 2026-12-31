@@ -917,6 +917,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::AnySymbols
         | I::AnyNames
         | I::ClassNames
+        | I::ClassMethods
         | I::StrSplit
         | I::RegexExec
         | I::RegexExecParts

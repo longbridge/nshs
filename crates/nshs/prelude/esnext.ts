@@ -226,7 +226,7 @@ namespace Object {
     if (o === null || o === undefined) {
       throw new TypeError("Cannot convert undefined or null to object");
     }
-    return __ownNames(o, false);
+    return o instanceof __Prototype ? __prototypeNames(o) : __ownNames(o, false);
   }
 
   /** What property `key` of `o` is. */
@@ -235,6 +235,7 @@ namespace Object {
       return undefined;
     }
     const from: any = o;
+    if (o instanceof __Prototype) return __prototypeProperty(o, __propertyName(key));
     const functions: any = __objectAccessor(o, __propertyName(key));
     const enumerable = __isEnumerable(o, key);
     if (functions === undefined) {

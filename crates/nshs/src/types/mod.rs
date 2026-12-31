@@ -1017,6 +1017,8 @@ struct Checker<'a> {
     /// By class, its generic methods of these names: the slots of their
     /// instances of `any` ([`hir::Class::any_methods`]).
     any_methods: HashMap<usize, Vec<(String, u32)>>,
+    /// Whether the program asks for the names of the methods of classes.
+    lists_methods: bool,
     /// The functions of those: one whose body does not fit `any` throws.
     any_method_fns: HashSet<FuncId>,
     /// Instances of generic methods by (class, method index, type
@@ -1481,6 +1483,7 @@ impl<'a> Checker<'a> {
             any_called: HashSet::default(),
             any_called_by_key: false,
             any_methods: HashMap::default(),
+            lists_methods: false,
             any_method_fns: HashSet::default(),
             method_instances: HashMap::default(),
             class_instances: HashMap::default(),

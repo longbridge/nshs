@@ -324,6 +324,8 @@ pub struct ClassLayout {
     /// Method names and their vtable slots, for dynamic calls.
     pub methods: Vec<(String, u32)>,
     pub vtable: Vec<FuncId>,
+    /// See `hir::Class::own_methods`.
+    pub own_methods: Vec<String>,
     /// What it is, in a program that others can go on from (`hir::Class::
     /// key`); else 0.
     pub key: u64,

@@ -8,6 +8,7 @@ use crate::{
         array_index, getter, is_symbol, own_method, setter, MemberName, NAMESPACE_MEMBER,
     },
     interp::{
+        dynamic::dyn_get_field,
         functions::{class_value_name, function_info},
         inspect::Inspector,
         json,
@@ -98,6 +99,15 @@ pub(crate) unsafe fn program_intrinsic(
             }
             Intrinsic::AnyHas => {
                 let class = class_of(heap, a[0]);
+                if class.is_some_and(|c| &*c.name == PROTOTYPE) {
+                    return Some(Ok(u64::from(prototype_has(
+                        heap,
+                        prog,
+                        first_class,
+                        a[0],
+                        a[1],
+                    ))));
+                }
                 let own = has_own(heap, prog, class, a[0], a[1]);
                 Ok(u64::from(own || class.is_some_and(|c| has_method(c, a[1]))))
             }
@@ -134,6 +144,15 @@ pub(crate) unsafe fn program_intrinsic(
                 } else {
                     class_names(prog, class_of(heap, a[0]), heap.kind_of(a[0]))
                 };
+                Ok(string_array(heap, names))
+            }
+            Intrinsic::ClassMethods => {
+                let name = str_ref(a[0]);
+                let mut classes = (0..prog.classes.len()).map(|i| &prog.classes[i]);
+                let class = classes.find(|c| c.name.split('<').next() == Some(&*name));
+                let names = class.map_or_else(Vec::new, |c| {
+                    c.own_methods.iter().map(|n| n.to_string()).collect()
+                });
                 Ok(string_array(heap, names))
             }
             Intrinsic::AnyBlank => {
@@ -190,6 +209,42 @@ fn class_names(prog: &Program, class: Option<&Class>, kind: ValueKind) -> Vec<St
     }
     names.push("Object".into());
     names
+}
+
+/// The class of the prototypes of classes (`prelude/object.ts`).
+const PROTOTYPE: &str = "__Prototype";
+
+/// Whether `prototype`, that of a class, has a property called `name`, a
+/// string: a method or an accessor of the class or of one it extends.
+///
+/// # Safety
+///
+/// `prototype` must be a live object of `heap`, `name` a live string.
+unsafe fn prototype_has(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    prototype: Raw,
+    name: Raw,
+) -> bool {
+    // SAFETY: guaranteed by the caller; what is read is live as its object is.
+    unsafe {
+        let name = str_ref(name);
+        let mut read = |of, field| dyn_get_field(heap, prog, first_class, of, field, u32::MAX);
+        let key = read(prototype, "of").and_then(|of| read(of, "key"));
+        let Some(key) = key.map(|k| str_ref(k)) else {
+            return false;
+        };
+        let mut classes = (0..prog.classes.len()).map(|i| &prog.classes[i]);
+        let mut class = classes.find(|c| c.name.split('<').next() == Some(&*key));
+        while let Some(c) = class {
+            if c.own_methods.iter().any(|m| **m == *name) {
+                return true;
+            }
+            class = c.parent.map(|p| &prog.classes[p as usize]);
+        }
+        *name == *"constructor"
+    }
 }
 
 /// `Intrinsic::AnyBlank`.

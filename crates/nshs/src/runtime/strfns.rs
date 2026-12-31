@@ -846,6 +846,7 @@ impl Heap {
                 | I::OwnWritten
                 | I::FnBound
                 | I::ClassNames
+                | I::ClassMethods
                 | I::ArrayMove
                 | I::ArrayAppend
                 | I::Inspect

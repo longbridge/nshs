@@ -48,6 +48,10 @@ pub const ITSELF: &str = "#itself";
 /// whose accessors are those of its variables.
 pub const NAMESPACE_MEMBER: &str = "#namespace";
 
+/// The hidden member, before all others, of the object of a namespace of the
+/// standard library: none of its properties are listed.
+pub const BUILTIN_MEMBER: &str = "#builtin";
+
 /// The name of the built-in function `name` (`Math.random`) where a variable
 /// has that.
 pub fn builtin(name: &str) -> String {

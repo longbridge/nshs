@@ -644,6 +644,16 @@ impl Checker<'_> {
         let mut props = Vec::new();
         let whole = expected.is_none_or(|t| t.is_dynamic());
         let builtin = self.prelude_get(&ns) == self.module_get(&ns);
+        let marker = |name: &str, value| {
+            let name = name.to_owned();
+            (ast::Ident { name, span }, ast::Expr { kind: value, span })
+        };
+        if whole && self.is_prelude_namespace(&ns) {
+            props.push(marker(names::BUILTIN_MEMBER, ast::ExprKind::Bool(true)));
+            if self.prelude_get(&names::builtin(&ns)).is_none() {
+                props.push(marker("@@toStringTag", ast::ExprKind::Str(ns.clone())));
+            }
+        }
         if whole && builtin {
             for (member, function) in [
                 (ast::CALL_MEMBER, names::builtin(&ns)),
@@ -662,12 +672,7 @@ impl Checker<'_> {
                     ));
                 }
             }
-            let marked = ast::Ident {
-                name: names::NAMESPACE_MEMBER.into(),
-                span,
-            };
-            let yes = ast::ExprKind::Bool(true);
-            props.push((marked, ast::Expr { kind: yes, span }));
+            props.push(marker(names::NAMESPACE_MEMBER, ast::ExprKind::Bool(true)));
         }
         let members: Vec<String> = self
             .module
@@ -913,6 +918,15 @@ impl Checker<'_> {
             self.error(codes::NOT_IMPLEMENTED, what, span);
             crate::hir::Ty::Error
         })
+    }
+
+    /// Whether the standard library declares namespace `ns`.
+    fn is_prelude_namespace(&self, ns: &str) -> bool {
+        let of = |item: &&ast::Item| self.item_decl_ns(item) == ns;
+        let first = self.module.items.iter().find(of);
+        first
+            .and_then(item_name_span)
+            .is_some_and(|span| self.in_prelude(span))
     }
 
     /// Whether namespace `ns` (or a nested one) declares any value.

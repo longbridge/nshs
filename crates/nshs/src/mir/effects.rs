@@ -235,6 +235,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyArrange
         | I::FnBound
         | I::ClassNames
+        | I::ClassMethods
         | I::ReflectDeepEqual => CALL,
         _ => RUNTIME,
     }

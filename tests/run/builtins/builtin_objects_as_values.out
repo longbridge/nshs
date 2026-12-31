@@ -1,0 +1,10 @@
+console.log: [object JSON] [object Math] [object Math] [object JSON] [object Math] [object JSON]
+console.log: Math JSON [object Math] [object JSON] object object 2 [1]
+console.log: [] [] {}
+console.log: Object [Math] {} Object [JSON] {}
+console.log: Object [JSON] {}
+console.log: Object [Math] {}
+console.log: [ Object [JSON] {}, Object [Math] {} ] { a: Object [JSON] {} }
+console.log: [Function: Array] [ [Function: Array] ] function Array []
+console.log: function Array() { [native code] } function Map() { [native code] } function Number() { [native code] } function Array() { [native code] } function Map() { [native code] } function Map() { [native code] } function Object() { [native code] }
+console.log: [object Function] [object Function]

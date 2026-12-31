@@ -158,6 +158,9 @@ pub struct Class {
     /// their instances of `any`; and the static fields of a class value
     /// (`static_field` of their names), with the slots of their getters.
     pub any_methods: Vec<(String, u32)>,
+    /// The names of the methods and accessors it declares itself, in order,
+    /// in a program that asks for them ([`Intrinsic::ClassMethods`]).
+    pub own_methods: Vec<String>,
     pub is_abstract: bool,
     /// The class of the standard library its objects are errors by (`Error`
     /// itself or the nearest one it extends).
@@ -1088,6 +1091,9 @@ pub enum Intrinsic {
     /// `ClassNames(obj)` (`native:object`): the names of the object's class
     /// and of its base classes, without type arguments, as a `string[]`.
     ClassNames,
+    /// `ClassMethods(name)`: the names of the methods and accessors that the
+    /// class called `name` declares itself, as a `string[]`.
+    ClassMethods,
     /// `Date.now()`: milliseconds since the Unix epoch; `performance.now()`:
     /// milliseconds (with a fraction) since the process started (S6).
     DateNow,
@@ -1212,6 +1218,7 @@ impl Intrinsic {
                 | AnyAccessor
                 | FnBound
                 | ClassNames
+                | ClassMethods
                 | Inspect
                 | RegexExec
                 | RegexExecParts
@@ -1228,7 +1235,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 95] = {
+    pub const ALL: [Intrinsic; 96] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1285,6 +1292,7 @@ impl Intrinsic {
             OwnWritten,
             AnyBlank,
             ClassNames,
+            ClassMethods,
             DateNow,
             PerfNow,
             DateLocalOffset,

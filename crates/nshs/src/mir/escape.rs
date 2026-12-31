@@ -1278,6 +1278,7 @@ mod tests {
             assigned: Vec::new(),
             methods: Vec::new(),
             vtable: Vec::new(),
+            own_methods: Vec::new(),
             key: 0,
         }
     }

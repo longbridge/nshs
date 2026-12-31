@@ -1194,6 +1194,8 @@ pub struct Class {
     pub error: Option<Name>,
     /// Method names and vtable slots (for dynamic calls).
     pub methods: Items<(Name, u32)>,
+    /// See [`crate::hir::Class::own_methods`].
+    pub own_methods: Box<[Name]>,
     /// What listing the own properties of its objects needs, made when it
     /// first is.
     #[serde(skip)]

@@ -1,0 +1,10 @@
+console.log: [ 'constructor', 'm', 'g' ] [ 'constructor', 'n', 'm' ] []
+console.log: function undefined 2 2 m true true false
+console.log: function true function 2
+console.log: 2
+console.log: n function 2
+console.log: m function 5
+console.log: [ 'n', 'm', 'm', 'g' ]
+console.log: function false true
+console.log: [ 'constructor', 'm', 'g' ]
+console.log: function function [object JSON] [object Math]

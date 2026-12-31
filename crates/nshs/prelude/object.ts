@@ -3,6 +3,7 @@
 import {
   accessor as __objectAccessor,
   arrange as __arrange,
+  classMethods as __classMethods,
   classNames as __classNames,
   blank as __blank,
   define as __objectDefine,
@@ -199,6 +200,8 @@ class __ClassObject {
   constructor(
     readonly name: string,
     readonly base: __ClassObject | null,
+    /** Its name in the program. */
+    readonly key: string,
   ) {
     this.prototype = base === null ? Object.prototype : new __Prototype(this);
   }
@@ -206,7 +209,55 @@ class __ClassObject {
 
 /** The prototype of the instances of a class. */
 class __Prototype {
-  constructor(readonly of: __ClassObject) {}
+  /** An object of the class, whose methods the prototype has. */
+  like: any = undefined;
+
+  constructor(readonly of: __ClassObject) {
+    __ofPrototype = __prototypeMember;
+  }
+}
+
+/** The names of the properties that the prototype `o` has itself. */
+function __prototypeNames(o: __Prototype): string[] {
+  return ["constructor", ...__classMethods(o.of.key)];
+}
+
+/** The descriptor of property `name`, one that prototype `o` has itself. */
+function __prototypeProperty(o: __Prototype, name: string): PropertyDescriptor {
+  if (o.like === undefined) o.like = __blankOf(o);
+  const like: any = o.like;
+  const get = `get#${name}` in like;
+  if (!get && !(`set#${name}` in like)) {
+    const value: any = name === "constructor" ? (o as any)[name] : __prototypeMember(o, name);
+    return { value, writable: true, enumerable: false, configurable: true };
+  }
+  return {
+    get: get
+      ? function (this: any): any {
+        return this[name];
+      }
+      : undefined,
+    set: `set#${name}` in like
+      ? function (this: any, v: any): void {
+        this[name] = v;
+      }
+      : undefined,
+    enumerable: false,
+    configurable: true,
+  };
+}
+
+/** What prototype `o` of a class has as its property `name`. */
+function __prototypeMember(o: any, name: string): any {
+  if (!(o instanceof __Prototype)) return undefined;
+  for (let of: __ClassObject | null = o.of; of !== null; of = of.base) {
+    if (__classMethods(of.key).includes(name)) {
+      if (o.like === undefined) o.like = __blankOf(o);
+      const read: any = o.like[name];
+      return __methodOr(read, o.like, name);
+    }
+  }
+  return undefined;
 }
 
 /** The classes asked for, by the names in the program. */
@@ -233,9 +284,9 @@ function __classAt(names: string[], from: number): __ClassObject {
     : last === "__TypedArray" ? "TypedArray"
     : last;
   if (name !== last) {
-    return (__classObjects[name] ??= new __ClassObject(name, base));
+    return (__classObjects[name] ??= new __ClassObject(name, base, key));
   }
-  const made = new __ClassObject(name, base);
+  const made = new __ClassObject(name, base, key);
   __classObjects[key] = made;
   return made;
 }
@@ -262,10 +313,8 @@ let __asked: any = undefined;
 /** A new object of the class of which `o` is the prototype. */
 function __blankOf(o: any): any {
   if (o instanceof __Prototype) {
-    for (const name of Object.keys(__classObjects)) {
-      const made = __classObjects[name] === o.of ? __blank(name, __asked) : null;
-      if (made !== null) return made;
-    }
+    const made = __blank(o.of.key, __asked);
+    if (made !== null) return made;
   }
   throw new TypeError("Object.create takes the prototype of a class or null: other objects are no prototypes");
 }
@@ -376,6 +425,7 @@ function __hasOwnProperty(o: unknown, key: string | number | symbol): boolean {
   if (o === null || o === undefined) {
     throw new TypeError("Cannot convert undefined or null to object");
   }
+  if (o instanceof __Prototype) return __prototypeNames(o).includes(__propertyName(key));
   return __hasOwn(o, __propertyName(key));
 }
 

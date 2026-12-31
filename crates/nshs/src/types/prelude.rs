@@ -544,6 +544,8 @@ impl Checker<'_> {
                 *arg = seq(Vec::new(), copy, ty, span);
             }
         }
+        let does = self.hosts[host.0 as usize].prim;
+        self.lists_methods |= does == Some(hir::Prim::Intrinsic(hir::Intrinsic::ClassMethods));
         mk(ExprKind::CallHost { host, args }, ret, span)
     }
 

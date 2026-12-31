@@ -307,12 +307,20 @@ const __STRING_METHODS =
   " at charAt charCodeAt codePointAt concat endsWith includes indexOf isWellFormed lastIndexOf localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search slice split startsWith substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimStart valueOf @@iterator ";
 const __NUMBER_METHODS = " toExponential toFixed toLocaleString toPrecision toString valueOf ";
 
+/** What the prototype `o` of a class has as its property `name`, once there is
+ * such an object (`prelude/object.ts`). */
+let __ofPrototype: ((o: any, name: string) => any) | null = null;
+
 /** `typeof o.name` (`optional`: `typeof o?.name`): a method reads
  * `undefined` from an `any` value, and is a function all the same. */
 function __typeofMember(o: any, name: string, optional: boolean): string {
   if (optional && (o === null || o === undefined)) return "undefined";
   const v: any = o[name];
   if (v !== undefined) return typeof v;
+  if (__ofPrototype !== null) {
+    const of: any = __ofPrototype(o, name);
+    if (of !== undefined) return typeof of;
+  }
   let methods = "";
   switch (typeof o) {
     case "string":
@@ -411,7 +419,9 @@ function __anyText(v: unknown): string {
   if (primitive !== v) return String(primitive);
   const o: any = v;
   const own: any = Object.hasOwn(o, "toString") ? o.toString : undefined;
-  return typeof own === "function" ? String(own()) : __objectTag(o);
+  if (typeof own === "function") return String(own());
+  // (A class: as a function, whose source is not kept either.)
+  return typeof o === "function" ? `function ${o.name}() { [native code] }` : __objectTag(o);
 }
 
 /** The arrays whose elements are made text. */
@@ -471,6 +481,7 @@ function __lender(of: any, self: any, name: string): any {
 
 /** `read`, what the property or element `name` of `of` reads as: a method of its class as a function of its own. */
 function __methodOr(read: any, of: any, name: any): any {
+  if (read === undefined && __ofPrototype !== null && typeof name === "string") read = __ofPrototype(of, name);
   if (read !== undefined || typeof name !== "string" || __typeofMember(of, name, true) !== "function") return read;
   return (...args: any[]): any => of[name](...args);
 }

@@ -3,7 +3,7 @@
 
 use crate::{
     bytecode::{Class, OwnFields, Program},
-    diagnostics::names::{getter, is_hidden_field, MemberName},
+    diagnostics::names::{getter, is_hidden_field, MemberName, BUILTIN_MEMBER},
     mir::{items::Name, DynParam, ElemKind},
     runtime::{
         array_index, sort_index_names, str_ref, ErrorKind, Heap, OwnKnown as Known, Raw,
@@ -96,6 +96,9 @@ pub(crate) unsafe fn each_own_field<'c>(
     raw: Raw,
     f: &mut dyn FnMut(&'c Field, Raw),
 ) {
+    if class.fields.first().is_some_and(|f| f.0 == BUILTIN_MEMBER) {
+        return;
+    }
     // (An error's constructor sets its `name` after its fields have their
     // first values.)
     let mut error_name = None;
