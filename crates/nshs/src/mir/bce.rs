@@ -369,10 +369,10 @@ impl Facts {
         }
     }
 
-    fn refine_branch(&self, cond: Var, taken: bool) -> Facts {
-        let mut out = self.clone();
+    /// What is known besides where the branch on `cond` is taken (or is not).
+    fn refine_branch(&mut self, cond: Var, taken: bool) {
         let Some(&(op, ty, lhs, rhs)) = self.cmps.get(&cond) else {
-            return out;
+            return;
         };
         let eff = if taken {
             op
@@ -403,13 +403,13 @@ impl Facts {
                     .map(|&(_, arr)| arr)
                     .collect();
                 for arr in arrs {
-                    out.lt_len.insert((a, arr));
-                    out.le_len.insert((a, arr));
+                    self.lt_len.insert((a, arr));
+                    self.le_len.insert((a, arr));
                 }
                 // If `a >= 0`, then `b >= 0` (in fact `> 0`; but an `F64` may
                 // be no whole number).
                 if ty == MTy::I32 && self.non_neg.contains(&a) {
-                    out.non_neg.insert(b);
+                    self.non_neg.insert(b);
                 }
             }
             // `a <= b`
@@ -423,7 +423,7 @@ impl Facts {
                     .map(|&(_, arr)| arr)
                     .collect();
                 for arr in le_arrs {
-                    out.le_len.insert((a, arr));
+                    self.le_len.insert((a, arr));
                 }
                 let lt_arrs: Vec<Var> = self
                     .lt_len
@@ -432,15 +432,14 @@ impl Facts {
                     .map(|&(_, arr)| arr)
                     .collect();
                 for arr in lt_arrs {
-                    out.lt_len.insert((a, arr));
+                    self.lt_len.insert((a, arr));
                 }
                 if ty == MTy::I32 && self.non_neg.contains(&a) {
-                    out.non_neg.insert(b);
+                    self.non_neg.insert(b);
                 }
             }
             _ => {}
         }
-        out
     }
 }
 
@@ -489,10 +488,11 @@ fn run_dataflow(
                     propagate(t.0 as usize, cur);
                 }
                 Terminator::Branch { cond, then, else_ } => {
-                    let t_facts = cur.refine_branch(cond, true);
-                    let e_facts = cur.refine_branch(cond, false);
-                    propagate(then.0 as usize, t_facts);
-                    propagate(else_.0 as usize, e_facts);
+                    let mut taken = cur.clone();
+                    taken.refine_branch(cond, true);
+                    cur.refine_branch(cond, false);
+                    propagate(then.0 as usize, taken);
+                    propagate(else_.0 as usize, cur);
                 }
                 _ => {}
             }
@@ -532,21 +532,24 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
         }
     }
 
-    let in_facts = loop {
+    let mut in_facts = loop {
         let in_facts = run_dataflow(f, &assumed_sets);
         let mut to_remove = Vec::new();
+        // By block, where its last one is.
+        let mut last: Vec<Option<usize>> = vec![None; f.blocks.len()];
         for &(bi, ii) in &assumed_sets {
-            let Some(mut cur) = in_facts[bi].clone() else {
+            last[bi] = last[bi].max(Some(ii));
+        }
+        for (bi, block) in f.blocks.iter().enumerate() {
+            let (Some(last), Some(facts)) = (last[bi], &in_facts[bi]) else {
                 continue;
             };
-            for (k, inst) in f.blocks[bi].insts.iter().enumerate() {
-                if k == ii {
-                    if let Inst::ArraySet { array, index, .. } = *inst {
-                        if !cur.is_in_bounds(array, index) {
-                            to_remove.push((bi, ii));
-                        }
+            let mut cur = facts.clone();
+            for (k, inst) in block.insts.iter().enumerate().take(last + 1) {
+                if let Inst::ArraySet { array, index, .. } = *inst {
+                    if assumed_sets.contains(&(bi, k)) && !cur.is_in_bounds(array, index) {
+                        to_remove.push((bi, k));
                     }
-                    break;
                 }
                 cur.apply_inst(bi, k, inst, &assumed_sets);
             }
@@ -561,7 +564,7 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
 
     // Apply proven bounds-check eliminations.
     for bi in 0..f.blocks.len() {
-        let Some(mut cur) = in_facts[bi].clone() else {
+        let Some(mut cur) = in_facts[bi].take() else {
             continue;
         };
         for (ii, inst) in f.blocks[bi].insts.iter_mut().enumerate() {
