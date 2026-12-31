@@ -289,6 +289,7 @@ fn null_checks(f: &mut Function, once: &[bool]) {
     let mut exit = Blocks::full(nb, n);
     let mut k = Known::empty(n);
     let mut edge = Known::empty(n);
+    let facts = BranchFacts::of(f);
     let mut changed = true;
     // (Without a jump back, one round in order finds it all.)
     let again = cfg::goes_back(f);
@@ -303,15 +304,15 @@ fn null_checks(f: &mut Function, once: &[bool]) {
             } else {
                 k.0.fill(u64::MAX);
                 for &p in &preds[bi] {
-                    match branch_fact(&f.blocks[p], BlockId(bi as u32)) {
-                        Some(vs) => {
-                            edge.0.copy_from_slice(exit.at(p));
-                            for v in vs {
-                                edge.set(v, true);
-                            }
-                            k.meet(&edge.0);
+                    let proven = facts.on_edge(p, bi);
+                    if proven.is_empty() {
+                        k.meet(exit.at(p));
+                    } else {
+                        edge.0.copy_from_slice(exit.at(p));
+                        for &v in proven {
+                            edge.set(v, true);
                         }
-                        None => k.meet(exit.at(p)),
+                        k.meet(&edge.0);
                     }
                 }
             }
@@ -325,60 +326,111 @@ fn null_checks(f: &mut Function, once: &[bool]) {
             }
         }
     }
-    // Rewrite each block from its entry state.
-    let mut missing = Vec::new();
+    // Rewrite each block from its entry state: the checks to take out, and
+    // those to put before an instruction.
+    let mut redundant: Vec<usize> = Vec::new();
+    let mut missing: Vec<(usize, Var)> = Vec::new();
     for (bi, block) in f.blocks.iter_mut().enumerate() {
         k.0.copy_from_slice(entry.at(bi));
-        let old = std::mem::take(&mut block.insts);
-        let old_locs = std::mem::take(&mut block.locs);
-        let mut insts = Vec::with_capacity(old.len());
-        let mut locs = Vec::with_capacity(old.len());
-        for (i, inst) in old.into_iter().enumerate() {
-            let loc = old_locs.get(i).copied().unwrap_or_default();
-            if let Inst::CheckNonNull { src, .. } = inst {
+        redundant.clear();
+        missing.clear();
+        // (Those of instructions added without one are at the end.)
+        block.locs.resize(block.insts.len(), Default::default());
+        for (i, inst) in block.insts.iter().enumerate() {
+            if let Inst::CheckNonNull { src, .. } = *inst {
                 if k.has(src) {
+                    redundant.push(i);
                     continue;
                 }
             }
-            derefs(&inst, |v| {
-                if !k.has(v) && !missing.contains(&v) {
-                    missing.push(v);
+            derefs(inst, |v| {
+                let mut before = missing.iter().rev().take_while(|m| m.0 == i);
+                if !k.has(v) && before.all(|m| m.1 != v) {
+                    missing.push((i, v));
                 }
             });
-            for v in missing.drain(..) {
-                insts.push(Inst::CheckNonNull {
-                    src: v,
+            step(inst, &mut k, g);
+        }
+        if redundant.is_empty() && missing.is_empty() {
+            continue;
+        }
+        if missing.is_empty() {
+            let mut redundant = redundant.iter().peekable();
+            block.retain(|i, _| redundant.next_if_eq(&&i).is_none());
+            continue;
+        }
+        let len = block.insts.len() + missing.len() - redundant.len();
+        let old = std::mem::replace(&mut block.insts, Vec::with_capacity(len));
+        let old_locs = std::mem::replace(&mut block.locs, Vec::with_capacity(len));
+        let mut redundant = redundant.iter().peekable();
+        let mut missing = missing.iter().peekable();
+        for (i, inst) in old.into_iter().enumerate() {
+            if redundant.next_if_eq(&&i).is_some() {
+                continue;
+            }
+            let loc = old_locs[i];
+            while let Some(&(_, src)) = missing.next_if(|m| m.0 == i) {
+                let check = Inst::CheckNonNull {
+                    src,
                     op: NullOp::Use,
                     key: NullKey::None,
-                });
-                locs.push(loc);
-                k.set(v, true);
+                };
+                block.push(check, loc);
             }
-            step(&inst, &mut k, g);
-            insts.push(inst);
-            locs.push(loc);
+            block.push(inst, loc);
         }
-        block.insts = insts;
-        block.locs = locs;
     }
     f.non_null = always_non_null(f);
 }
 
-/// The variables a branch at the end of `block` proves non-null on its
-/// edge to `succ`: the tested variable (and the copies of it the block
-/// made) when the condition is a type test that fails on `undefined` and
-/// `null` and the edge is taken when it passes, or `x == null` and the edge
-/// is taken when it fails (through `!`).
-fn branch_fact(block: &crate::mir::Block, succ: BlockId) -> Option<Vec<Var>> {
+/// What the branches at the ends of the blocks prove.
+struct BranchFacts {
+    /// By block: the one it goes to when what it tests is not `undefined`
+    /// or `null`, and where the variables holding that end in `vars`.
+    edges: Vec<(Option<BlockId>, usize)>,
+    vars: Vec<Var>,
+}
+
+impl BranchFacts {
+    fn of(f: &Function) -> Self {
+        let mut facts = Self {
+            edges: Vec::with_capacity(f.blocks.len()),
+            vars: Vec::new(),
+        };
+        for b in &f.blocks {
+            let to = branch_fact(b, &mut facts.vars);
+            facts.edges.push((to, facts.vars.len()));
+        }
+        facts
+    }
+
+    /// The variables known to be non-null where block `from` goes to `to`.
+    fn on_edge(&self, from: usize, to: usize) -> &[Var] {
+        let (proves, end) = self.edges[from];
+        if proves != Some(BlockId(to as u32)) {
+            return &[];
+        }
+        let start = from.checked_sub(1).map_or(0, |b| self.edges[b].1);
+        &self.vars[start..end]
+    }
+}
+
+/// The block that the branch at the end of `block` goes to when it proves a
+/// variable non-null, which is added to `vars` with the copies of it the
+/// block made: when the condition is a type test that fails on `undefined`
+/// and `null` and passes, or `x == null` and fails (through `!`).
+fn branch_fact(block: &crate::mir::Block, vars: &mut Vec<Var>) -> Option<BlockId> {
     let Terminator::Branch { cond, then, else_ } = block.term else {
         return None;
     };
     if then == else_ {
         return None;
     }
-    let mut positive = then == succ;
+    // Whether the condition is what was found to be tested, not its
+    // opposite.
+    let mut positive = true;
     let mut c = cond;
-    let mut at = None;
+    let mut found = None;
     for (i, inst) in block.insts.iter().enumerate().rev() {
         match *inst {
             Inst::Unary {
@@ -392,38 +444,43 @@ fn branch_fact(block: &crate::mir::Block, succ: BlockId) -> Option<Vec<Var>> {
             }
             Inst::Copy { dst, src } if dst == c => c = src,
             Inst::TypeTest { dst, src, test } if dst == c => {
-                let proves = match test {
-                    TypeTest::Nullish => !positive,
-                    TypeTest::Null | TypeTest::Undefined => false,
-                    _ => positive,
+                let passes = match test {
+                    TypeTest::Nullish => false,
+                    TypeTest::Null | TypeTest::Undefined => return None,
+                    _ => true,
                 };
-                if !proves {
-                    return None;
-                }
-                at = Some((i, src));
+                found = Some((i, src, if passes == positive { then } else { else_ }));
                 break;
             }
             _ if inst.def() == Some(c) => return None,
             _ => {}
         }
     }
-    let (at, x) = at?;
+    let (at, x, to) = found?;
     // The variables holding the tested value at the end of the block: `x`
     // and its copies, made before or after the test, while not reassigned.
-    let mut same = vec![x];
+    let start = vars.len();
+    vars.push(x);
     for (i, inst) in block.insts.iter().enumerate() {
         let Some(d) = inst.def() else { continue };
         match *inst {
-            Inst::Copy { src, .. } if same.contains(&src) => {
-                if !same.contains(&d) {
-                    same.push(d);
+            Inst::Copy { src, .. } if vars[start..].contains(&src) => {
+                if !vars[start..].contains(&d) {
+                    vars.push(d);
                 }
             }
-            _ if d == x && i < at => same = vec![x],
-            _ => same.retain(|&v| v != d),
+            _ if d == x && i < at => {
+                vars.truncate(start);
+                vars.push(x);
+            }
+            _ => {
+                if let Some(i) = vars[start..].iter().position(|&v| v == d) {
+                    vars.remove(start + i);
+                }
+            }
         }
     }
-    Some(same)
+    Some(to)
 }
 
 /// The variables every assignment of which makes a non-null value
