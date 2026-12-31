@@ -206,35 +206,45 @@ impl Regex {
         }
     }
 
+    /// As [`Regex::find_into_ascii`], of Latin-1 (`0..=255`) single-byte text.
+    pub fn find_into_latin1(
+        &self,
+        text: &[u8],
+        start: usize,
+        sticky: bool,
+        slots: &mut [usize],
+    ) -> bool {
+        vm::find_into(&self.prog, Latin1Input(text), start, sticky, slots)
+    }
+
+    /// As [`Regex::find_into_ascii`], of UTF-16 text: by code points with the
+    /// flag `u` or `v`, else by units.
+    pub fn find_into_units(
+        &self,
+        text: &[u16],
+        start: usize,
+        sticky: bool,
+        slots: &mut [usize],
+    ) -> bool {
+        if self.is_unicode() {
+            vm::find_into(&self.prog, Utf16Input(text), start, sticky, slots)
+        } else {
+            vm::find_into(&self.prog, Ucs2Input(text), start, sticky, slots)
+        }
+    }
+
     /// Finds a match in Latin-1 (`0..=255`) single-byte `text` starting at
     /// `start`.
     pub fn find_latin1(&self, text: &[u8], start: usize, sticky: bool) -> Option<Match> {
-        let n = self.num_slots();
-        let mut slots = vec![usize::MAX; n];
-        if !vm::find_into(&self.prog, Latin1Input(text), start, sticky, &mut slots) {
-            return None;
-        }
-        Some(slots_to_match(&slots))
+        let mut slots = vec![usize::MAX; self.num_slots()];
+        (self.find_into_latin1(text, start, sticky, &mut slots)).then(|| slots_to_match(&slots))
     }
 
-    /// Finds a match in UTF-16 `text` using code-point (`u`/`v`) semantics.
-    pub fn find_utf16(&self, text: &[u16], start: usize, sticky: bool) -> Option<Match> {
-        let n = self.num_slots();
-        let mut slots = vec![usize::MAX; n];
-        if !vm::find_into(&self.prog, Utf16Input(text), start, sticky, &mut slots) {
-            return None;
-        }
-        Some(slots_to_match(&slots))
-    }
-
-    /// Finds a match in UTF-16 `text` using legacy UCS-2 code-unit semantics.
-    pub fn find_ucs2(&self, text: &[u16], start: usize, sticky: bool) -> Option<Match> {
-        let n = self.num_slots();
-        let mut slots = vec![usize::MAX; n];
-        if !vm::find_into(&self.prog, Ucs2Input(text), start, sticky, &mut slots) {
-            return None;
-        }
-        Some(slots_to_match(&slots))
+    /// Finds a match in UTF-16 `text`: by code points with the flag `u` or
+    /// `v`, else by units.
+    pub fn find_units(&self, text: &[u16], start: usize, sticky: bool) -> Option<Match> {
+        let mut slots = vec![usize::MAX; self.num_slots()];
+        (self.find_into_units(text, start, sticky, &mut slots)).then(|| slots_to_match(&slots))
     }
 
     /// Convenience matcher for a Rust `&str` (indices are in UTF-16 code units,
@@ -244,11 +254,7 @@ impl Regex {
             self.find_ascii(text.as_bytes(), start, sticky)
         } else {
             let units: Vec<u16> = text.encode_utf16().collect();
-            if self.is_unicode() {
-                self.find_utf16(&units, start, sticky)
-            } else {
-                self.find_ucs2(&units, start, sticky)
-            }
+            self.find_units(&units, start, sticky)
         }
     }
 }

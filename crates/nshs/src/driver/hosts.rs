@@ -195,6 +195,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "vacate"(UNKNOWN, F64) -> VOID, I::ArrayVacate;
             "move"(UNKNOWN, I32, I32, I32) -> BOOL, I::ArrayMove;
             "append"(UNKNOWN, UNKNOWN, I32, I32) -> BOOL, I::ArrayAppend;
+            "joined"(UNKNOWN, STR) -> UNKNOWN, I::ArrayJoined;
             "templateStrings"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
         }
         "native:regexp" {

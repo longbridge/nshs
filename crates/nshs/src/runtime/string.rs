@@ -151,7 +151,11 @@ impl<'a> Units<'a> {
             return Some(from);
         }
         if let (Units::One(h), Units::One(p)) = (self, pat) {
-            return h[from..].windows(m).position(|w| w == *p).map(|i| i + from);
+            let found = match p {
+                [unit] => memchr::memchr(*unit, &h[from..]),
+                _ => memchr::memmem::find(&h[from..], p),
+            };
+            return found.map(|i| i + from);
         }
         (from..=n - m).find(|&i| self.starts_with_at(pat, i))
     }
@@ -940,7 +944,7 @@ impl Heap {
 
 /// Appends `String(x)` of primitive `p` of `kind`: the primitive's tag
 /// (boxed primitives, `crate::mir::PrimKind::tag`) plus 1.
-fn push_prim(out: &mut Vec<u8>, kind: u64, p: Raw) {
+pub(crate) fn push_prim(out: &mut Vec<u8>, kind: u64, p: Raw) {
     match kind {
         1 => crate::runtime::num::push_f64(out, f64::from_bits(p)),
         2 => out.extend_from_slice(

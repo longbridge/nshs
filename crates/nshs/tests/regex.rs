@@ -375,21 +375,21 @@ fn surrogates_and_tricky_backtracking() {
 
     let re_hi_ucs2 = compile(r"\uD83D", "");
     assert_eq!(
-        re_hi_ucs2.find_ucs2(&pair, 0, false).map(|m| m.range),
+        re_hi_ucs2.find_units(&pair, 0, false).map(|m| m.range),
         Some(0..1)
     );
 
     let re_hi_u = compile(r"\uD83D", "u");
-    assert_eq!(re_hi_u.find_utf16(&pair, 0, false), None);
+    assert_eq!(re_hi_u.find_units(&pair, 0, false), None);
     assert_eq!(
-        re_hi_u.find_utf16(&lone_hi, 0, false).map(|m| m.range),
+        re_hi_u.find_units(&lone_hi, 0, false).map(|m| m.range),
         Some(0..1)
     );
 
     let re_lo_u = compile(r"\uDE00", "u");
-    assert_eq!(re_lo_u.find_utf16(&pair, 0, false), None);
+    assert_eq!(re_lo_u.find_units(&pair, 0, false), None);
     assert_eq!(
-        re_lo_u.find_utf16(&lone_lo, 0, false).map(|m| m.range),
+        re_lo_u.find_units(&lone_lo, 0, false).map(|m| m.range),
         Some(0..1)
     );
 

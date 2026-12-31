@@ -1134,6 +1134,9 @@ pub enum Intrinsic {
     /// Appends the elements `from..end` of another array:
     /// `ArrayAppend(array, other, from, end)`; false as `ArrayMove`.
     ArrayAppend,
+    /// The elements' strings joined: `ArrayJoined(array, separator)`;
+    /// `undefined` when code of the program may have to make them.
+    ArrayJoined,
     /// The extra reference of an array (`RegExpMatchArray` details) and
     /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)` (the
     /// result is the array).
@@ -1230,6 +1233,7 @@ impl Intrinsic {
                 | RegexNames
                 | RegexReplace
                 | ArrayExtra
+                | ArrayJoined
                 | ArraySetExtra
                 | WeakRefNew
                 | WeakRefDeref
@@ -1240,7 +1244,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 96] = {
+    pub const ALL: [Intrinsic; 97] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1312,6 +1316,7 @@ impl Intrinsic {
             ArrayVacate,
             ArrayMove,
             ArrayAppend,
+            ArrayJoined,
             ArrayExtra,
             ArraySetExtra,
             WeakRefNew,

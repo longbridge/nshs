@@ -7,8 +7,10 @@
 use crate::{
     hir::Intrinsic,
     runtime::{
-        array::ElemLayout, num, str_ref, string::MAX_LENGTH, Heap, Raw, RuntimeError, StrBuilder,
-        Units,
+        array::{array_prim, ElemLayout, PRIM_REF},
+        array_get, array_len, num, str_ref,
+        string::{push_all_units, push_prim, MAX_LENGTH},
+        Heap, Raw, RuntimeError, StrBuilder, Units, ValueKind, UNDEFINED,
     },
 };
 
@@ -160,15 +162,6 @@ fn change_case(u: Units<'_>, upper: bool) -> StrBuilder {
         }
     };
     let mut out = StrBuilder::new();
-    if let Units::One(b) = u {
-        if b.is_ascii() {
-            return StrBuilder::from(if upper {
-                b.to_ascii_uppercase()
-            } else {
-                b.to_ascii_lowercase()
-            });
-        }
-    }
     let mut run = String::new();
     for c in char::decode_utf16(u.iter()) {
         match c {
@@ -569,6 +562,56 @@ impl Heap {
         arr
     }
 
+    /// The strings of the elements of `array` joined by `sep`, unless one is
+    /// an object, whose code makes its string.
+    ///
+    /// # Safety
+    ///
+    /// `array` must be a live array and `sep` a live string.
+    unsafe fn array_joined(&mut self, array: Raw, sep: Raw) -> Result<Option<Raw>, RuntimeError> {
+        // SAFETY: guaranteed by the caller (no collection happens here); the
+        // elements are of the array's representation.
+        unsafe {
+            let sep = self.units(sep);
+            let prim = array_prim(array);
+            let missing = crate::runtime::missing_value(prim, false);
+            let mut out = std::mem::take(&mut self.scratch);
+            out.clear();
+            let mut whole = true;
+            for i in 0..array_len(array) as i64 {
+                if i > 0 {
+                    out.push_units(sep);
+                }
+                if !whole || out.len() > MAX_LENGTH {
+                    break;
+                }
+                let v = array_get(array, i).unwrap_or(UNDEFINED);
+                let mut number = |tag: u8, v: Raw| {
+                    out.push_ascii_with(|b| push_prim(b, u64::from(tag) + 1, v));
+                };
+                if prim != PRIM_REF {
+                    if missing != Some(v) {
+                        number(prim, v);
+                    }
+                    continue;
+                }
+                match self.kind_of(v) {
+                    ValueKind::Undefined | ValueKind::Null => {}
+                    ValueKind::Str => push_all_units(v, &mut out),
+                    ValueKind::Prim(k) => number(k, *((v as *const u8).add(8) as *const u64)),
+                    _ => whole = false,
+                }
+            }
+            let joined = match whole {
+                true if out.len() > MAX_LENGTH => Err(length_error()),
+                true => Ok(Some(self.alloc_built(&out))),
+                false => Ok(None),
+            };
+            self.scratch = out;
+            joined
+        }
+    }
+
     /// `s.split(sep, limit)` with a string separator and `limit > 0`: the
     /// pieces (an empty separator splits every code unit).
     ///
@@ -584,7 +627,7 @@ impl Heap {
                     .map(|i| self.unit_string(t.at(i)))
                     .collect();
             }
-            let mut parts = Vec::new();
+            let mut parts = Vec::with_capacity(8);
             let mut at = 0;
             while parts.len() < limit {
                 let end = t.index_of(&sep, at);
@@ -678,8 +721,29 @@ impl Heap {
                     self.substring(a[0], x.min(y), x.max(y))
                 }
                 I::StrUpper | I::StrLower => {
-                    let r = change_case(self.units(a[0]), op == I::StrUpper);
-                    self.alloc_built(&r)
+                    let (t, upper) = (self.units(a[0]), op == I::StrUpper);
+                    let has = match upper {
+                        true => u8::is_ascii_lowercase,
+                        false => u8::is_ascii_uppercase,
+                    };
+                    match t {
+                        Units::One(b) if b.is_ascii() => {
+                            if !b.iter().any(has) {
+                                return Ok(a[0]);
+                            }
+                            let to = match upper {
+                                true => u8::to_ascii_uppercase,
+                                false => u8::to_ascii_lowercase,
+                            };
+                            let mut out = std::mem::take(&mut self.scratch);
+                            out.clear();
+                            out.push_ascii_with(|text| text.extend(b.iter().map(to)));
+                            let changed = self.alloc_built(&out);
+                            self.scratch = out;
+                            changed
+                        }
+                        _ => self.alloc_built(&change_case(t, upper)),
+                    }
                 }
                 I::StrTrim | I::StrTrimStart | I::StrTrimEnd => {
                     let t = self.units(a[0]);
@@ -879,6 +943,7 @@ impl Heap {
                     0
                 }
                 I::ArrayExtra => self.array_extra(a[0]),
+                I::ArrayJoined => self.array_joined(a[0], a[1])?.unwrap_or(UNDEFINED),
                 I::ArraySetExtra => {
                     self.set_array_extra(a[0], a[1]);
                     a[0]

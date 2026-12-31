@@ -120,13 +120,7 @@ impl Heap {
         match text {
             Units::One(b) if ascii => re.find_ascii(b, start, sticky),
             Units::One(b) => re.find_latin1(b, start, sticky),
-            Units::Two(t) => {
-                if re.is_unicode() {
-                    re.find_utf16(t, start, sticky)
-                } else {
-                    re.find_ucs2(t, start, sticky)
-                }
-            }
+            Units::Two(t) => re.find_units(t, start, sticky),
         }
     }
 
@@ -328,7 +322,7 @@ impl Heap {
         mode: f64,
     ) -> Result<Raw, RuntimeError> {
         // SAFETY: string arguments of an intrinsic.
-        let (t, rep) = unsafe { (to_vec(self.units(text)), to_vec(self.units(replacement))) };
+        let (t, rep) = unsafe { (self.units(text), self.units(replacement)) };
         let re = self.compiled(handle)?;
         let global = mode == 1.0 || mode < 0.0;
         let sticky = mode < 0.0 || mode >= 2.0;
@@ -342,10 +336,23 @@ impl Heap {
             0
         };
         let mut replaced = false;
-        while let Some(m) = Self::find(re, Units::Two(&t), at, sticky, false) {
-            let (s, e) = (m.range.start, m.range.end);
-            out.push_units(Units::Two(&t[last..s]));
-            substitute(&mut out, &t, &m, names, &rep);
+        let ascii = matches!(t, Units::One(b) if is_ascii_fast(b));
+        let plain = (0..rep.len()).all(|i| rep.at(i) != u16::from(b'$'));
+        let mut slots = vec![usize::MAX; re.num_slots().max(MAX_FAST_SLOTS)];
+        let find = |at: usize, slots: &mut [usize]| match t {
+            _ if at > t.len() => false,
+            Units::One(b) if ascii => re.find_into_ascii(b, at, sticky, slots),
+            Units::One(b) => re.find_into_latin1(b, at, sticky, slots),
+            Units::Two(w) => re.find_into_units(w, at, sticky, slots),
+        };
+        while find(at, &mut slots) {
+            let (s, e) = (slots[0], slots[1]);
+            out.push_units(t.slice(last, s));
+            if plain {
+                out.push_units(rep);
+            } else {
+                substitute(&mut out, t, &slots[..re.num_slots()], names, rep);
+            }
             last = e;
             replaced = true;
             if !global {
@@ -354,7 +361,7 @@ impl Heap {
             // An empty match advances by one position (one code point in
             // `u`/`v` mode).
             at = if e == s {
-                let step = if unicode && e + 1 < t.len() && is_pair(t[e], t[e + 1]) {
+                let step = if unicode && e + 1 < t.len() && is_pair(t.at(e), t.at(e + 1)) {
                     2
                 } else {
                     1
@@ -367,7 +374,7 @@ impl Heap {
         if !replaced {
             return Ok(text);
         }
-        out.push_units(Units::Two(&t[last.min(t.len())..]));
+        out.push_units(t.slice(last.min(t.len()), t.len()));
         if out.len() > MAX_LENGTH {
             return Err(RuntimeError::range("Invalid string length"));
         }
@@ -379,47 +386,57 @@ fn is_pair(a: u16, b: u16) -> bool {
     (0xD800..0xDC00).contains(&a) && (0xDC00..0xE000).contains(&b)
 }
 
-/// Appends `rep` with its `$` patterns substituted (GetSubstitution).
-fn substitute(out: &mut StrBuilder, t: &[u16], m: &Match, names: &[Option<String>], rep: &[u16]) {
-    let (s, e) = (m.range.start, m.range.end);
-    let num_groups = m.captures.len();
+/// Appends `rep` with its `$` patterns substituted (GetSubstitution) for a
+/// match in `t` whose and whose groups' starts and ends are `slots`.
+fn substitute(
+    out: &mut StrBuilder,
+    t: Units<'_>,
+    slots: &[usize],
+    names: &[Option<String>],
+    rep: Units<'_>,
+) {
+    let (s, e) = (slots[0], slots[1]);
+    let num_groups = slots.len() / 2 - 1;
+    let captured = |n: usize| match slots[2 * n..] {
+        [s, e, ..] if s != usize::MAX && e != usize::MAX => Some((s, e)),
+        _ => None,
+    };
     let has_names = names.iter().any(Option::is_some);
     let group = |out: &mut StrBuilder, n: usize| {
-        if let Some(Some(r)) = m.captures.get(n - 1) {
-            out.push_units(Units::Two(&t[r.start..r.end]));
+        if let Some((s, e)) = captured(n) {
+            out.push_units(t.slice(s, e));
         }
     };
     let digit = |i: usize| {
-        rep.get(i).and_then(|&c| {
-            (b'0' as u16..=b'9' as u16)
-                .contains(&c)
-                .then(|| (c - b'0' as u16) as usize)
-        })
+        let c = (i < rep.len()).then(|| rep.at(i))?;
+        (b'0' as u16..=b'9' as u16)
+            .contains(&c)
+            .then(|| (c - b'0' as u16) as usize)
     };
     let mut i = 0;
     while i < rep.len() {
-        let c = rep[i];
+        let c = rep.at(i);
         if c != b'$' as u16 || i + 1 >= rep.len() {
             out.push_unit(c);
             i += 1;
             continue;
         }
-        let next = rep[i + 1];
+        let next = rep.at(i + 1);
         match char::from_u32(next as u32) {
             Some('$') => {
                 out.push_unit(b'$' as u16);
                 i += 2;
             }
             Some('&') => {
-                out.push_units(Units::Two(&t[s..e]));
+                out.push_units(t.slice(s, e));
                 i += 2;
             }
             Some('`') => {
-                out.push_units(Units::Two(&t[..s]));
+                out.push_units(t.slice(0, s));
                 i += 2;
             }
             Some('\'') => {
-                out.push_units(Units::Two(&t[e.min(t.len())..]));
+                out.push_units(t.slice(e.min(t.len()), t.len()));
                 i += 2;
             }
             Some('0'..='9') => {
@@ -442,16 +459,15 @@ fn substitute(out: &mut StrBuilder, t: &[u16], m: &Match, names: &[Option<String
                 i += 2;
             }
             Some('<') if has_names => {
-                let close = rep[i + 2..].iter().position(|&c| c == b'>' as u16);
+                let close = (i + 2..rep.len()).position(|i| rep.at(i) == b'>' as u16);
                 match close {
                     Some(k) => {
-                        let name = String::from_utf16_lossy(&rep[i + 2..i + 2 + k]);
+                        let name = rep.slice(i + 2, i + 2 + k).to_string_lossy();
                         // Support ES2025 duplicate named capture groups by
                         // picking the participating group with this name (if
                         // any).
                         if let Some((idx, _)) = names.iter().enumerate().find(|(idx, x)| {
-                            x.as_deref() == Some(name.as_str())
-                                && m.captures.get(*idx).is_some_and(Option::is_some)
+                            x.as_deref() == Some(name.as_str()) && captured(*idx + 1).is_some()
                         }) {
                             group(out, idx + 1);
                         }

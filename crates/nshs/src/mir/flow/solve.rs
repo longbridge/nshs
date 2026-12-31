@@ -876,6 +876,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         // (The library's functions also have the loop that does the same.)
         | I::ArrayMove
         | I::ArrayAppend
+        | I::ArrayJoined
         | I::SetLength
         | I::RegexCompile
         | I::RegexReplace => Keeps::Nothing,

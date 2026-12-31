@@ -21,6 +21,7 @@ vm = [
     "dep:foldhash",
     "dep:idna",
     "dep:libc",
+    "dep:memchr",
     "dep:memmap2",
     "dep:oxc_allocator",
     "dep:oxc_ast",
@@ -154,6 +155,7 @@ foldhash = { version = "0.2", optional = true }
 idna = { version = "1", optional = true }
 # Local time (`localtime_r`).
 libc = { version = "0.2", optional = true }
+memchr = { version = "2", optional = true }
 oxc_allocator = { version = "0.162", optional = true }
 oxc_ast = { version = "0.162", optional = true }
 oxc_ast_visit = { version = "0.162", optional = true }

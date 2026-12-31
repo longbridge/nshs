@@ -917,9 +917,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
                             *slot = r!(func.arg_pool[args as usize + i]);
                         }
-                        let console = data
-                            .get_mut(&std::any::TypeId::of::<crate::runtime::Console>())
-                            .and_then(|b| b.downcast_mut::<crate::runtime::Console>());
+                        let console = super::host::console_of(op, data);
                         let argv = &argv[..n as usize];
                         // SAFETY: the checker gives the arguments their types.
                         let result = match unsafe {

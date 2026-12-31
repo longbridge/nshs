@@ -9,12 +9,23 @@ use super::{
 use crate::{
     interp::{enter::Unwind, read::ValueRef},
     mir::ElemKind,
-    runtime::{aux_of, native::VmCtx, str_ref, ErrorKind, Heap, Raw, RuntimeError},
+    runtime::{
+        aux_of, native::VmCtx, str_ref, Console, ErrorKind, Heap, Intrinsic, Raw, RuntimeError,
+    },
 };
 
 /// Values of any type the host makes available to its functions, one per
 /// type ([`HostCx::data`]).
 pub type HostData = crate::diagnostics::map::HashMap<std::any::TypeId, Box<dyn std::any::Any>>;
+
+/// Where `op` writes, when it does and the VM has a place of its own for that.
+pub(crate) fn console_of(op: Intrinsic, data: &mut HostData) -> Option<&mut Console> {
+    if !matches!(op, Intrinsic::ConsoleLog | Intrinsic::ConsoleError) {
+        return None;
+    }
+    let console = data.get_mut(&std::any::TypeId::of::<Console>())?;
+    console.downcast_mut()
+}
 
 /// Objects pinned by the host (`Root` handles): GC roots until unpinned.
 #[derive(Debug, Default)]

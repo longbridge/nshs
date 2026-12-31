@@ -336,11 +336,8 @@ pub(super) unsafe extern "C" fn intrinsic(
     unsafe {
         let e = env(ctx);
         let args = std::slice::from_raw_parts(args, n as usize);
-        let console = e
-            .data
-            .get_mut(&std::any::TypeId::of::<crate::runtime::Console>())
-            .and_then(|b| b.downcast_mut::<crate::runtime::Console>());
         let op = crate::runtime::Intrinsic::ALL[op as usize];
+        let console = crate::interp::host::console_of(op, e.data);
         let result = match crate::interp::reflect::program_intrinsic(
             op,
             e.heap,

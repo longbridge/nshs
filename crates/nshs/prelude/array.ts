@@ -35,10 +35,14 @@ declare module "native:array" {
    * False: they have to be pushed one by one (stored in another way).
    */
   export function append<T, U>(array: readonly T[], other: readonly U[], from: i32, end: i32): boolean;
+  /** The elements' strings joined by `separator`; `undefined` when it takes
+   * code of the program to make them. */
+  export function joined<T>(array: readonly T[], separator: string): unknown;
 }
 
 import {
   append as __arrayAppend,
+  joined as __arrayJoined,
   move as __arrayMove,
   reserve as __arrayReserve,
   vacate as __arrayVacate,
@@ -407,6 +411,10 @@ Array.prototype.includes = function <T>(
 
 /** The elements' strings joined by `separator`. */
 Array.prototype.join = function <T>(this: readonly T[], separator: string = ","): string {
+  const joined = __arrayJoined(this, separator);
+  if (typeof joined === "string") {
+    return joined;
+  }
   let out = "";
   for (let i: i32 = 0; i < this.length; i++) {
     if (i > 0) {
