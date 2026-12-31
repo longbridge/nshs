@@ -35,7 +35,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    diagnostics::names::{getter, own_method, setter, written_method, MemberName},
+    diagnostics::names::{getter, own_method, setter, written_method, MemberName, ITSELF},
     driver::{
         made::{self, expr, ident},
         names::{item_name, namespace, Names},
@@ -66,6 +66,8 @@ struct Methods {
     /// The methods without a body that a field of a subclass implements, by
     /// the classes declaring them.
     implemented: HashSet<(String, String)>,
+    /// Whether the program reads `x.constructor` or `C.prototype`.
+    constructors: bool,
 }
 
 /// Splits the methods of the classes in `module` that the program sets.
@@ -96,6 +98,9 @@ pub(crate) fn expand(module: &mut Module) {
     }
     for item in items.iter_mut().filter(|item| of_program(module, item)) {
         methods.set_in_type(item);
+        if let (true, Item::Class(c)) = (methods.constructors, item) {
+            add_itself(c);
+        }
     }
     let split = methods.split();
     if !split.is_empty() {
@@ -160,6 +165,7 @@ impl Methods {
             ns: String::new(),
             this: None,
             implemented: HashSet::new(),
+            constructors: false,
         }
     }
 
@@ -337,11 +343,55 @@ impl VisitMut for Methods {
     }
 
     fn visit_expr(&mut self, e: &mut Expr) {
-        if let ExprKind::Assign { target, .. } = &e.kind {
-            self.note(target);
+        match &e.kind {
+            ExprKind::Assign { target, .. } => self.note(target),
+            ExprKind::Member { property, .. } => {
+                self.constructors |= matches!(&*property.name, "constructor" | "prototype");
+            }
+            _ => {}
         }
         visit::walk_expr(self, e);
     }
+}
+
+/// Gives class `c`, if it captures variables, the method [`ITSELF`], and as a
+/// value the property `prototype`.
+fn add_itself(c: &mut ClassDecl) {
+    if c.captures.is_empty() || !c.type_params.is_empty() {
+        return;
+    }
+    let span = c.name.span;
+    let class = || expr(ExprKind::Ident(ident(&c.name.name, span)), span);
+    let prototype = ExprKind::Member {
+        object: Box::new(class()),
+        property: ident("prototype", span),
+        optional: false,
+    };
+    let method = |name: &str, is_static, value| MethodDecl {
+        name: ident(name, span),
+        type_params: Vec::new(),
+        params: Vec::new(),
+        ret: Some(TypeExpr::Named(ident("any", span))),
+        overloads: Vec::new(),
+        body: Some(Block {
+            stmts: vec![Stmt {
+                kind: StmtKind::Return(Some(value)),
+                span,
+            }]
+            .into(),
+            span,
+        }),
+        is_static,
+        access: Access::Public,
+        generator: false,
+        is_async: false,
+        static_this: false,
+        decorators: Vec::new(),
+        span,
+    };
+    let itself = method(ITSELF, false, class());
+    let prototype = method(&getter("prototype"), true, expr(prototype, span));
+    c.methods.extend([itself, prototype]);
 }
 
 /// Visits the members of class `c`, `set` giving `v` what `this` is in each

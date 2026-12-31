@@ -6,7 +6,7 @@
 
 use crate::{
     diagnostics::{
-        names::{getter, setter, MemberName},
+        names::{getter, setter, MemberName, ITSELF},
         Span,
     },
     hir::{self as hir, Ty},
@@ -15,12 +15,12 @@ use crate::{
         hir_build::{error_expr, mk, seq},
         narrow::PropPresence,
         prelude::PreludeFn,
-        Binding, Checker, FnCtx,
+        Binding, Checker, FnCtx, GlobalInfo, RetMode,
     },
 };
 
 /// The built-in classes the prelude has no class of the same name for.
-const BUILTIN_CLASSES: [&str; 8] = [
+pub(crate) const BUILTIN_CLASSES: [&str; 8] = [
     "Array", "Object", "String", "Number", "Boolean", "Function", "BigInt", "Symbol",
 ];
 
@@ -308,15 +308,146 @@ impl Checker<'_> {
                 span,
                 "give the value a type",
             );
-            PreludeFn::AnyConstructor
+            self.constructors_of_any += usize::from(!self.in_prelude(span));
+            PreludeFn::AnyConstructorValue
         } else if obj.ty == Ty::Unknown
             || self.type_has_prop(obj.ty, "constructor") != PropPresence::Never
         {
             return None;
         } else {
-            PreludeFn::ConstructorOf
+            PreludeFn::ConstructorValue
         };
-        Some(self.call_prelude_fn_hir(which, &[], vec![obj.clone()], span))
+        let args = vec![obj.clone(), self.classes_used(span)];
+        Some(self.call_prelude_fn_hir(which, &[], args, span))
+    }
+
+    /// The array with the classes that are values, for the prelude
+    /// (`__useClasses`): made at the start of the program, when all are known.
+    fn classes_used(&mut self, span: Span) -> hir::Expr {
+        let ty = Ty::array(Ty::Unknown);
+        let global = match self.classes_used {
+            Some((global, _)) => global,
+            None => {
+                self.globals.push(GlobalInfo {
+                    name: "#classes".into(),
+                    ty: Some(ty),
+                    span: Span::default(),
+                    maybe_unset: false,
+                });
+                let global = hir::GlobalId(self.globals.len() as u32 - 1);
+                // (`Boolean`, no namespace as `Number` is, but a function.)
+                let of = ast::Ident::prelude("Boolean", Span::default());
+                let of = ast::Expr {
+                    kind: ast::ExprKind::Ident(of),
+                    span: Span::default(),
+                };
+                let mut ctx = FnCtx::new(RetMode::Known(Ty::Any), false, self.globals.len());
+                let boolean = self.check_expr(&mut ctx, &of, Some(Ty::Any));
+                self.classes_used = Some((global, boolean));
+                global
+            }
+        };
+        mk(hir::ExprKind::Load(hir::Place::Global(global)), ty, span)
+    }
+
+    /// Whether class `class` uses variables of the function around it.
+    pub(crate) fn captures(&self, class: usize) -> bool {
+        let captured = self.class_captures.get(&class);
+        self.has_captured_fields(class) || captured.is_some_and(|c| !c.is_empty())
+    }
+
+    /// The statement that makes the array of [`Self::classes_used`], if
+    /// something asks for it.
+    pub(crate) fn init_classes_used(&mut self) -> Option<hir::Stmt> {
+        let (global, boolean) = self.classes_used.take()?;
+        let span = Span::default();
+        let mut values: Vec<(usize, hir::GlobalId)> = (self.class_values.iter())
+            .map(|(&class, &(_, value))| (class, value))
+            .collect();
+        values.sort_unstable();
+        let names = |c: &mut Self, names: &[String]| {
+            let names = names.iter().map(|n| Self::str_const(n, span)).collect();
+            let names = mk(hir::ExprKind::ArrayLit(names), Ty::array(Ty::Str), span);
+            c.coerce(names, Ty::Unknown)
+        };
+        let of_boolean = names(self, &["Boolean".into(), "Object".into()]);
+        let boolean = self.coerce(boolean, Ty::Unknown);
+        let one = mk(
+            hir::ExprKind::Const(hir::Const::Bool(false)),
+            Ty::Bool,
+            span,
+        );
+        let mut items = vec![of_boolean, boolean, self.coerce(one, Ty::Unknown)];
+        for (class, value) in values {
+            let mut of = self.class_names(Some(class));
+            of.push("Object".into());
+            let ty = self.globals[value.0 as usize].ty.unwrap_or(Ty::Error);
+            let value = mk(hir::ExprKind::Load(hir::Place::Global(value)), ty, span);
+            items.push(names(self, &of));
+            let value = self.coerce(value, Ty::Unknown);
+            items.push(value);
+            let several = hir::Const::Bool(self.classes[class].method(ITSELF).is_some());
+            let several = mk(hir::ExprKind::Const(several), Ty::Bool, span);
+            items.push(self.coerce(several, Ty::Unknown));
+        }
+        let init = mk(hir::ExprKind::ArrayLit(items), Ty::array(Ty::Unknown), span);
+        Some(hir::Stmt::InitGlobal { global, init })
+    }
+
+    /// Makes values of the program's classes when it takes the constructor of
+    /// an `any` value, to call it or to read its static members: it may be of
+    /// any of them. Whether there were new ones.
+    pub(crate) fn value_constructors_of_any(&mut self) -> bool {
+        if self.constructors_of_any == 0 {
+            return false;
+        }
+        let mut made = false;
+        for class in 0..self.classes.len() {
+            let c = &self.classes[class];
+            if c.item == usize::MAX
+                || !c.type_params.is_empty()
+                || c.template.is_some()
+                || self.class_values.contains_key(&class)
+            {
+                continue;
+            }
+            let span = self.class_decl(class).name.span;
+            if self.in_prelude(span) || self.captures(class) {
+                continue;
+            }
+            self.resolve_class(class);
+            self.ensure_class_value(class, span);
+            made = true;
+        }
+        made
+    }
+
+    /// `obj`, whose `property` is read or which is compared with a class:
+    /// what `x.constructor` gives as the prelude's object, for which the class
+    /// need not be a value.
+    pub(super) fn as_class_object(&mut self, obj: hir::Expr) -> hir::Expr {
+        let hir::ExprKind::Call { func, args } = &obj.kind else {
+            return obj;
+        };
+        let is = |c: &Self, which: PreludeFn| {
+            c.prelude_get(which.symbol()) == Some(Binding::Func(*func))
+        };
+        let which = if is(self, PreludeFn::ConstructorValue) {
+            PreludeFn::ConstructorOf
+        } else if is(self, PreludeFn::AnyConstructorValue) {
+            self.constructors_of_any -= usize::from(!self.in_prelude(obj.span));
+            PreludeFn::AnyConstructor
+        } else {
+            return obj;
+        };
+        let args = args[..1].to_vec();
+        self.call_prelude_fn_hir(which, &[], args, obj.span)
+    }
+
+    /// `prototype` of `obj`, an `any` value that may be a class.
+    pub(super) fn any_prototype(&mut self, obj: hir::Expr, span: Span) -> hir::Expr {
+        let args = vec![obj, self.classes_used(span)];
+        self.call_prelude_fn_hir(PreludeFn::AnyPrototype, &[], args, span)
     }
 
     /// `x.constructor as typeof C` (or as any type with a constructor, or
@@ -413,7 +544,10 @@ impl Checker<'_> {
         } else {
             return None;
         };
-        let (ty, _) = self.speculate(|c| c.check_expr(ctx, value, None).ty);
+        let (ty, _) = self.speculate(|c| {
+            let value = c.check_expr(ctx, value, None);
+            c.as_class_object(value).ty
+        });
         let is_object = self.class_index(ty).is_some_and(|c| {
             crate::types::classval::short_class_name(&self.classes[c].name) == "__ClassObject"
         });
@@ -421,6 +555,7 @@ impl Checker<'_> {
             return None;
         }
         let value = self.check_expr(ctx, value, None);
+        let value = self.as_class_object(value);
         let object = self.class_object(ctx, class)?;
         // (An `any` value may also be the class itself.)
         let as_any = ast::Expr {

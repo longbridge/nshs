@@ -685,6 +685,13 @@ struct Checker<'a> {
     class_typeofs: HashMap<usize, Ty>,
     /// Companion class & singleton global for classes used as values.
     class_values: HashMap<usize, (usize, GlobalId)>,
+    /// The global with the values of the classes, for `x.constructor`
+    /// (`expr/class_objects.rs`), and `Boolean` as a value, once something asks
+    /// for it.
+    classes_used: Option<(GlobalId, hir::Expr)>,
+    /// How many times the program takes the constructor of an `any` value as
+    /// more than its name.
+    constructors_of_any: usize,
     /// The resolved non-generic overload signatures of functions/methods.
     overloads: HashMap<FuncId, Vec<overload::Overload>>,
     /// The call or value being checked is of a function with a `this`
@@ -1349,6 +1356,8 @@ impl<'a> Checker<'a> {
             ctor_ifaces: HashMap::default(),
             class_typeofs: HashMap::default(),
             class_values: HashMap::default(),
+            classes_used: None,
+            constructors_of_any: 0,
             overloads: HashMap::default(),
             generic_overloads: HashMap::default(),
             overloaded_types: HashMap::default(),
@@ -1899,10 +1908,12 @@ impl<'a> Checker<'a> {
             let generics = self.instantiate_iface_generics();
             let builtins = self.instantiate_builtin_impls();
             let named = self.instantiate_any_methods();
+            let values = self.value_constructors_of_any();
             let entries = self.build_any_entries();
             if !generics
                 && !builtins
                 && !named
+                && !values
                 && !entries
                 && !self.build_method_adapters()
                 && !self.build_views()

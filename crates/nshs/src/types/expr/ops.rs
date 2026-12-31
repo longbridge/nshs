@@ -1255,6 +1255,9 @@ impl Checker<'_> {
         else {
             return None;
         };
+        if matches!(property.name.as_str(), "constructor" | "prototype") {
+            return None;
+        }
         if let Some(method) = self.prototype_method(ctx, object, property, span) {
             return Some(self.type_of(method, span));
         }

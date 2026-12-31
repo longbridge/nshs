@@ -185,6 +185,13 @@ impl Checker<'_> {
         if let Some(e) = self.constructor_of(&obj, property, span) {
             return e;
         }
+        let obj = match property.name.as_str() {
+            "name" | "prototype" => self.as_class_object(obj),
+            _ => obj,
+        };
+        if property.name == "prototype" && obj.ty == Ty::Any && !self.in_prelude(span) {
+            return self.any_prototype(obj, span);
+        }
         let obj = if property.name == "length" {
             let obj = self.as_one_array(obj);
             let access = |c: &mut Self, ctx: &mut FnCtx, m| c.member_access(ctx, m, property, span);

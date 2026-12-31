@@ -189,6 +189,12 @@ interface __ObjectPrototype {
  */
 class __ClassObject {
   readonly prototype: object;
+  /** What the class is as a value, if it is one in the program. */
+  value: unknown = undefined;
+  /** Whether there are several: a class that uses variables of the function
+   * around it is another one in each run of that. Its instances have a method
+   * that gives theirs. */
+  several: boolean = false;
 
   constructor(
     readonly name: string,
@@ -270,9 +276,60 @@ function __anyConstructor(o: any): any {
   return o !== null && o !== undefined && __hasOwn(o, key) ? o[key] : __constructorOf(o);
 }
 
+/** The classes that are values in the program, as of the last call. */
+let __classesUsed: unknown[] = [];
+
+/** Notes the values of `classes`: the names of each class and of its base
+ * classes, its value, and whether it has several. */
+function __useClasses(classes: unknown[]): void {
+  if (classes === __classesUsed) return;
+  __classesUsed = classes;
+  for (let i = 0; i < classes.length; i += 3) {
+    const of = __classNamed(classes[i] as string[]);
+    if (classes[i + 2] === true) of.several = true;
+    else if (of.value === undefined) of.value = classes[i + 1];
+  }
+}
+
+/** Notes `value`, what the built-in class `name` is as a value. */
+function __useBuiltin(name: string, value: unknown): void {
+  __classNamed(name === "Object" ? ["Object"] : [name, "Object"]).value = value;
+}
+
+/** `__constructorOf(o)` as programs see it: the value of the class, so that it
+ * is what the class's name gives. */
+function __constructorValue(o: unknown, classes: unknown[]): any {
+  __useClasses(classes);
+  const of = __constructorOf(o);
+  if (of.several && !(o instanceof __Prototype)) {
+    const x: any = o;
+    return x["#itself"]();
+  }
+  return of.value === undefined ? of : of.value;
+}
+
+/** `__anyConstructor(o)` as programs see it. */
+function __anyConstructorValue(o: any, classes: unknown[]): any {
+  const key: string = "constructor";
+  return o !== null && o !== undefined && __hasOwn(o, key) ? o[key] : __constructorValue(o, classes);
+}
+
+/** `o.prototype` of an `any` value. */
+function __anyPrototype(o: any, classes: unknown[]): any {
+  if (typeof o === "function" && !(o instanceof __ClassObject)) {
+    __useClasses(classes);
+    for (let i = 0; i < classes.length; i += 3) {
+      const of = __classNamed(classes[i] as string[]);
+      if (of.value === o) return of.prototype;
+    }
+  }
+  const key: string = "prototype";
+  return o[key];
+}
+
 /** Whether `value` is the class `object`, or `itself` (the class's value). */
 function __isClass(value: unknown, object: __ClassObject, itself: unknown): boolean {
-  return value === object || value === itself;
+  return value === object || value === itself || (value !== undefined && value === object.value);
 }
 
 /** The built-in classes with a tag of their own, as in `[object Map]`. */

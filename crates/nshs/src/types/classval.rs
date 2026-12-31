@@ -1382,6 +1382,7 @@ impl Checker<'_> {
                 stmts.push(made);
             }
         }
+        stmts.extend(self.init_classes_used());
         if !stmts.is_empty() {
             if let Some(init) = &mut self.init {
                 stmts.append(&mut init.body);

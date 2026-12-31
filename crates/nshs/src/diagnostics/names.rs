@@ -40,6 +40,10 @@ pub const EXPANDO_NS: &str = "#local0";
 /// variable in its place (see the driver's `globals`).
 pub const BUILTIN: &str = "__builtin_";
 
+/// The hidden method that gives the class of an object of one that captures
+/// variables, as a value: each run of the function around it has its own.
+pub const ITSELF: &str = "#itself";
+
 /// The hidden member of the object of a namespace of the standard library,
 /// whose accessors are those of its variables.
 pub const NAMESPACE_MEMBER: &str = "#namespace";

@@ -12,7 +12,9 @@ use crate::{
     syntax::ast,
     types::{
         destructure::prelude_call,
+        expr::class_objects::BUILTIN_CLASSES,
         hir_build::{error_expr, mk, seq},
+        prelude::PreludeFn,
         Binding, Checker, FnCtx, FuncId, FuncSource, GlobalInfo,
     },
 };
@@ -589,7 +591,13 @@ impl Checker<'_> {
         let yes = mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span);
         let object = self.coerce(object, self.globals[global.0 as usize].ty.unwrap_or(ty));
         let ty = object.ty;
-        let first = vec![init(global, object), init(made, yes)];
+        let mut first = vec![init(global, object), init(made, yes)];
+        let ns = self.module.namespaces[i].clone();
+        if BUILTIN_CLASSES.contains(&ns.as_str()) {
+            let args = vec![Self::str_const(&ns, span), load(global, ty)];
+            let noted = self.call_prelude_fn_hir(PreludeFn::UseBuiltin, &[], args, span);
+            first.push(hir::Stmt::Expr(noted));
+        }
         let kind = ExprKind::Cond {
             cond: Box::new(load(made, Ty::Bool)),
             then: Box::new(load(global, ty)),
