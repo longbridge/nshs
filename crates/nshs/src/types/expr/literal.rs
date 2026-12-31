@@ -1119,7 +1119,10 @@ impl Checker<'_> {
         }
         if items.is_empty() {
             return match expected_elem {
-                Some(e) => mk(ExprKind::ArrayLit(Vec::new()), Ty::array(e), span),
+                Some(e) => {
+                    self.elements_adapted(e);
+                    mk(ExprKind::ArrayLit(Vec::new()), Ty::array(e), span)
+                }
                 // Where any value goes (`expect(xs).toEqual([])`; `never[]`
                 // in TypeScript): an `unknown[]` (read back as `unknown[]`).
                 None if self.literal_to_any || matches!(expected, Some(Ty::Unknown | Ty::Any)) => {
@@ -1190,6 +1193,7 @@ impl Checker<'_> {
         if elem == Ty::Error {
             return error_expr(span);
         }
+        self.elements_adapted(elem);
         mk(ExprKind::ArrayLit(out), Ty::array(elem), span)
     }
 

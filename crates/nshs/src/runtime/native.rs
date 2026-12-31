@@ -370,9 +370,9 @@ helpers! {
     /// `Intrinsic::OwnWritten`: `(ctx, object, name)`.
     OwnWritten = "nshs_own_written"(Ptr, Ptr, Ptr) -> Void;
     /// Checks a write to an array through a site of another array type:
-    /// `(ctx, array, index, value, site array type)`
+    /// `(ctx, array, index, value, site array type)`, giving what to write
     /// (`crate::mir::Inst::ArrayStoreCheck`).
-    ArrayStoreCheck = "nshs_array_store_check"(Ptr, Ptr, I32, Ptr, I32) -> Void;
+    ArrayStoreCheck = "nshs_array_store_check"(Ptr, Ptr, I32, Ptr, I32) -> Ptr;
     /// Records an out-of-range error: `(ctx, array, index)`.
     ArrayIndexFail = "nshs_array_index_fail"(Ptr, Ptr, Ptr) -> Void;
     /// A write outside `0..length`: appends at `length`, fails otherwise.

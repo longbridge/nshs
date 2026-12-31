@@ -104,7 +104,14 @@ impl Checker<'_> {
     /// dictionary values and union members, and in their properties.
     pub(super) fn open_dynamic_target(&mut self, t: Ty, seen: &mut Vec<Ty>) {
         for m in t.flat().members() {
-            if m.is_nullish() || m.signature().is_some() || seen.contains(&m) {
+            if m.is_nullish() || seen.contains(&m) {
+                continue;
+            }
+            if m.signature().is_some() {
+                // (Its adapter, for functions in the value.)
+                if !m.is_structural() {
+                    self.any_to_callable(m);
+                }
                 continue;
             }
             seen.push(m);
@@ -168,10 +175,11 @@ impl Checker<'_> {
         self.opened_impls.extend(more);
     }
 
-    /// Opens the parameters of the functions a value of type `t` holds,
-    /// which becomes `any`: itself, a member of a union (an optional
-    /// callback), and those in its properties and elements (`props.onOpen`,
-    /// `props` being `any`).
+    /// Opens what code that has a value of type `t` as `any` may give it:
+    /// the parameters of the functions it holds: itself, a member of a union
+    /// (an optional callback), and those in its properties and elements
+    /// (`props.onOpen`, `props` being `any`); and its properties and the
+    /// elements of the arrays it holds (`props.items.push(x)`).
     pub(super) fn open_called_dynamically(&mut self, t: Ty) {
         if self.probing > 0 || self.called_dynamically.contains(&t) {
             return;
@@ -182,30 +190,40 @@ impl Checker<'_> {
             if !self.called_dynamically.insert(t) {
                 continue;
             }
+            let mut given = Vec::new();
             for m in t.flat().members() {
                 if m.is_nullish() || m.is_dynamic() {
                     continue;
                 }
                 if let Some((params, ret)) = m.signature() {
-                    for p in params {
-                        self.open_dynamic_target(p, &mut Vec::new());
-                    }
+                    given.extend(params);
                     // (A function it returns is called so too.)
                     todo.push(ret);
                 } else if let Some(e) = m.elem().or_else(|| m.dict_value()) {
+                    if !m.is_readonly_array() {
+                        given.push(e);
+                    }
                     todo.push(e);
                 } else if let Some(es) = m.tuple_fields() {
+                    given.extend(&es);
                     todo.extend(es);
                 } else if m.is_structural() {
                     let members = self.members_of(m).unwrap_or_default();
+                    given.extend(members.fields.iter().map(|f| f.1));
                     todo.extend(members.fields.iter().map(|f| f.1));
                     for (_, params, r) in &members.methods {
                         todo.push(*r);
-                        for &p in params {
-                            self.open_dynamic_target(p, &mut Vec::new());
-                        }
+                        given.extend(params);
                     }
+                } else if let Some(c) = self.class_index(m) {
+                    // (Its methods convert what they take themselves.)
+                    let fields = self.classes[c].fields.iter().map(|f| f.ty);
+                    given.extend(fields.clone());
+                    todo.extend(fields);
                 }
+            }
+            for t in given {
+                self.open_dynamic_target(t, &mut Vec::new());
             }
         }
         // (Not looked at again: a speculation's undo keeps them.)
@@ -1294,11 +1312,11 @@ impl Checker<'_> {
         if t.is_nullish() || simple(t) || t.is_literal() {
             return true;
         }
-        // (A function in an array or a dictionary, which is not converted:
-        // one called as the type is. Others get an adapter, see
-        // `any_to_callable`.)
+        // (A function in an array or a dictionary: one called in another way
+        // becomes an adapter there, see `CastTarget::Func`. Others are
+        // converted by code, see `any_to_callable`.)
         if t.signature().is_some() {
-            return !seen.is_empty() && !t.has_rest();
+            return !seen.is_empty();
         }
         if let Some(e) = t.elem() {
             if seen.contains(&t) {

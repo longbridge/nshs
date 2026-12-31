@@ -459,10 +459,14 @@ impl<'a> FnBuilder<'a> {
                     Some(kind) => self.box_prim(kind, v),
                     None => v,
                 };
+                let stored = match check {
+                    Some(_) => self.new_var(self.vars[v.0 as usize]),
+                    None => v,
+                };
                 let set = Inst::ArraySet {
                     array,
                     index,
-                    value: v,
+                    value: stored,
                     elem,
                     checked: true,
                     ty: site,
@@ -470,6 +474,7 @@ impl<'a> FnBuilder<'a> {
                 let check = check.map(|ty| {
                     let value = v;
                     [Inst::ArrayStoreCheck {
+                        dst: stored,
                         array,
                         index,
                         value,

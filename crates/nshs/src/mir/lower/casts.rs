@@ -202,6 +202,7 @@ fn cast_target_in(
                 params: ps.iter().map(|&p| mty(p)).collect::<Option<Vec<_>>>()?,
                 ret: mty(r),
                 name: t.to_string(),
+                adapter: prog.any_adapters.get(&t).map(|f| f.0),
             }
         }
         t if t.is_structural() => {

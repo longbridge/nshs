@@ -224,12 +224,21 @@ impl<'p> Types<'p> {
                 }
                 None => when(!matches!(o, Origin::Num | Origin::Int | Origin::Bool)),
             },
-            CastTarget::Func { params, ret, .. } => match o {
+            CastTarget::Func {
+                params,
+                ret,
+                adapter,
+                ..
+            } => match o {
                 Origin::Func(f) => {
                     let f = &self.prog.funcs[f as usize];
                     let tys: Vec<_> = f.params.iter().map(|p| f.vars[p.0 as usize]).collect();
                     let own = tys.get(1..);
-                    when(own.is_some_and(|own| called_alike(own, f.ret, params, *ret)))
+                    match own.is_some_and(|own| called_alike(own, f.ret, params, *ret)) {
+                        true => SAME,
+                        false if adapter.is_some() => MADE,
+                        false => FAILS,
+                    }
                 }
                 _ => FAILS,
             },

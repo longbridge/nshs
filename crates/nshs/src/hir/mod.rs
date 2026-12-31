@@ -458,6 +458,9 @@ pub struct Program {
     /// them: a function making the callbacks given ones of the parameters'
     /// types.
     pub any_entries: Vec<(FuncId, FuncId)>,
+    /// By function type, the function of closures of the type that call the
+    /// one they capture, an `any` value, at run time.
+    pub any_adapters: crate::diagnostics::map::HashMap<Ty, FuncId>,
     /// Runs the module's top-level statements.
     pub init: FuncId,
     pub exports: Vec<Export>,

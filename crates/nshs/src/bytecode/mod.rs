@@ -943,8 +943,10 @@ pub enum ExtOp {
         ty: u32,
     },
     /// Checks the write of `v` at index `i` of array `a` through a site of
-    /// array type `ty` (`crate::mir::Inst::ArrayStoreCheck`).
+    /// array type `ty`; `d` is what to write
+    /// (`crate::mir::Inst::ArrayStoreCheck`).
     ArrStoreCheck {
+        d: Reg,
         a: Reg,
         i: Reg,
         v: Reg,

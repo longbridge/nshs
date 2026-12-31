@@ -1416,7 +1416,7 @@ impl Checker<'_> {
             if !union_of_arrays && prims > 0 && prims < elems.len() && te.is_reference() {
                 continue;
             }
-            if !readonly && !elems.iter().all(|&x| x == te) && !self.store_target(te) {
+            if !readonly && !elems.iter().all(|&x| x == te) && !Self::store_target(te) {
                 continue;
             }
             let mut opened = Vec::new();
@@ -1425,7 +1425,7 @@ impl Checker<'_> {
                     continue;
                 }
                 if !self.elem_upcasts(x, te, &mut opened)
-                    || (!readonly && (x.is_dynamic() || !self.castable(x)))
+                    || (!readonly && (x.is_dynamic() || !self.castable(Ty::array(x))))
                 {
                     continue 'arrays;
                 }
@@ -1550,34 +1550,21 @@ impl Checker<'_> {
 
     /// Whether writes to arrays of `te` are checked at run time (see
     /// `crate::mir::Inst::ArrayStoreCheck`), so that an array of subtypes
-    /// may be used as one: not numbers, strings, arrays or functions.
-    fn store_target(&self, te: Ty) -> bool {
-        te.is_reference()
-            && !te.is_nullish()
-            && !matches!(
-                te.kind_ref(),
-                TyKind::Array(_)
-                    | TyKind::ReadonlyArray(_)
-                    | TyKind::MatchArray(_)
-                    | TyKind::MatchGroups
-                    | TyKind::MatchIndices(_)
-                    | TyKind::TemplateStrings
-                    | TyKind::Func(..)
-            )
+    /// may be used as one: not numbers.
+    fn store_target(te: Ty) -> bool {
+        te.is_reference() && !te.is_nullish()
     }
 
     /// Whether an array of `fe` may be used as an array of `te` (a
     /// supertype with the same representation): writes through it are
     /// checked at run time against `fe` (see
     /// `crate::mir::Inst::ArrayStoreCheck`), so `fe` must be checkable, and
-    /// `te` a type whose arrays are checked (not numbers, arrays or
-    /// functions; strings are, as an array of string
-    /// literals may be used as one of `string`).
+    /// `te` a type whose arrays are checked.
     pub(crate) fn store_covariant(&self, fe: Ty, te: Ty) -> bool {
-        self.store_target(te)
+        Self::store_target(te)
             && !fe.is_dynamic()
             && self.same_repr_subtype(fe, te)
-            && self.castable(fe)
+            && self.castable(Ty::array(fe))
     }
 
     /// Whether the extra properties of `to` (a `C & { ... }` type) are

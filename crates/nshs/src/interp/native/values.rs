@@ -166,10 +166,10 @@ pub(super) unsafe extern "C" fn array_store_check(
     index: i32,
     v: u64,
     ty: u32,
-) {
+) -> u64 {
     unsafe {
         let e = env(ctx);
-        if let Err(err) = crate::interp::arrays::array_store_check(
+        let stored = crate::interp::arrays::array_store_check(
             e.heap,
             &e.vm.prog,
             e.vm.first_class,
@@ -177,8 +177,13 @@ pub(super) unsafe extern "C" fn array_store_check(
             index as i64,
             v,
             Some(ty),
-        ) {
-            raise(ctx, err);
+        );
+        match stored {
+            Ok(v) => v,
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
         }
     }
 }

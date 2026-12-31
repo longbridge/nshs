@@ -282,8 +282,10 @@ pub enum Inst {
     /// for an append) through a site of array type `ty`: when the array
     /// has another type (a `Dog[]` used as an `Animal[]`), `value` must be
     /// a value of its element type (of its element at `index` for a tuple),
-    /// otherwise a `TypeError`.
+    /// otherwise a `TypeError`. `dst` is what to write: the value, or for a
+    /// function called in another way an adapter ([`CastTarget::Func`]).
     ArrayStoreCheck {
+        dst: Var,
         array: Var,
         index: Var,
         value: Var,

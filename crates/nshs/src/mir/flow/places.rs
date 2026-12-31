@@ -425,7 +425,7 @@ impl<'p> Flow<'p> {
     pub(super) fn rewrite_elems(&mut self, s: Set, v: Set) {
         for o in self.sets.get(s).to_vec() {
             if let Origin::Array(t) = o {
-                let v = self.held(v, self.elem_type(t));
+                let v = self.stored(v, self.elem_type(t));
                 self.write(Cell::Elem(t), v);
             }
         }
@@ -447,12 +447,12 @@ impl<'p> Flow<'p> {
 
     /// What [`Self::stray_elem`] may have put in arrays of type `t`.
     fn strayed(&mut self, t: u32) -> Set {
-        let mut all = self.held(self.any_strays, self.elem_type(t));
+        let mut all = self.stored(self.any_strays, self.elem_type(t));
         let mut sites: Vec<(u32, Set)> = self.elem_strays.iter().map(|(&s, &v)| (s, v)).collect();
         sites.sort_unstable();
         for (site, v) in sites {
             if site == t || self.seen_as(t, site) {
-                let v = self.held(v, self.elem_type(t));
+                let v = self.stored(v, self.elem_type(t));
                 all = self.join(all, v);
             }
         }
@@ -512,6 +512,21 @@ impl<'p> Flow<'p> {
     pub(super) fn elem_type(&self, t: u32) -> Option<&'p CastTarget> {
         let check = self.prog.array_types[t as usize].check?;
         self.prog.casts.get(check as usize)
+    }
+
+    /// What an element of type `ty` holds after a write of `s`: a function
+    /// called in another way becomes one of an adapter.
+    pub(super) fn stored(&mut self, s: Set, ty: Option<&CastTarget>) -> Set {
+        let held = self.held(s, ty);
+        let Some(ty) = ty else { return held };
+        let func = |o: &Origin| matches!(o, Origin::Func(_));
+        let adapted = |o: &Origin| func(o) && self.types.cast(*o, ty).1;
+        if !self.sets.get(held).iter().any(adapted) {
+            return held;
+        }
+        self.lose(held);
+        let made = self.sets.any(Source::Cast);
+        self.join(held, made)
     }
 
     /// The origins of `s` that a place of type `ty` may hold: others only

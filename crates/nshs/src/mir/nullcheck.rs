@@ -549,6 +549,7 @@ pub fn plain_bools(f: &Function) -> Vec<bool> {
                 | Inst::DictNew { .. }
                 | Inst::DictDelete { .. }
                 | Inst::DictHas { .. }
+                | Inst::ArrayStoreCheck { .. }
                 | Inst::DictKeys { .. } => {}
                 // (They write no variable.)
                 Inst::GlobalSet { .. }
@@ -561,7 +562,6 @@ pub fn plain_bools(f: &Function) -> Vec<bool> {
                 | Inst::CaptureSet { .. }
                 | Inst::CheckNonNull { .. }
                 | Inst::ArrayTag { .. }
-                | Inst::ArrayStoreCheck { .. }
                 | Inst::DictSet { .. } => {}
             }
         }

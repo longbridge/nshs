@@ -637,12 +637,15 @@ impl<'p> Flow<'p> {
                 }
                 self.each(at(array), vars, &[*value], |c, o, _| match o {
                     Origin::Array(t) => {
+                        let v = c.stored(v, c.elem_type(t));
                         c.write(Cell::Elem(t), v);
                         Some(Sets::EMPTY)
                     }
                     _ => Some(Sets::EMPTY),
                 })
             }
+            // (An adapter for it is seen where it is written.)
+            Inst::ArrayStoreCheck { value, .. } if is_ref(value) => at(value),
             // (The value itself, or a new one made of what is in it.)
             Inst::CheckedCast { src, dst, target } if is_ref(dst) => {
                 let to = prog.casts.get(*target as usize);

@@ -347,6 +347,10 @@ impl<'p> Flow<'p> {
                 self.open_function(f, None);
             }
         }
+        for t in &prog.casts {
+            t.clone()
+                .each_adapter(&mut |f| self.open_function(*f, None));
+        }
         // (The methods of strings and arrays.)
         for t in &prog.itables {
             if t.class as usize >= prog.classes.len() {

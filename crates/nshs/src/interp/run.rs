@@ -981,7 +981,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         // SAFETY: array registers hold live arrays.
                         unsafe { crate::runtime::set_array_type(r!(a), heap.array_type_id(ty)) };
                     }
-                    ExtOp::ArrStoreCheck { a, i, v, ty } => {
+                    ExtOp::ArrStoreCheck { d, a, i, v, ty } => {
                         // SAFETY: array registers hold live arrays, reference
                         // registers 0 or live objects.
                         let r = unsafe {
@@ -995,9 +995,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                                 Some(ty),
                             )
                         };
-                        if let Err(e) = r {
-                            fail!(e);
+                        match r {
+                            Ok(v) => set!(d, v),
+                            Err(e) => fail!(e),
                         }
+                        safepoint!();
                     }
                     ExtOp::Call {
                         d,

@@ -1,0 +1,20 @@
+console.log: true true true 1 true
+console.log: 0 any1 [
+  'any 1',    'rest 1 1',
+  'none',     'num 1',
+  'any 0',    'rest 1 1',
+  'none',     'num 3',
+  'rest 3 1'
+]
+console.log: [
+  'any 7',    'any 7',
+  'num 7',    'rest 1 7',
+  'none',     'any 7',
+  'rest 1 7', 'num 7',
+  'none',     'any 7'
+]
+console.log: 4 1
+console.log: [ 'text', 'abc!', 3, 2 ]
+console.log: 8 double 10
+console.log: 2 3 3
+console.log: 4500 3000

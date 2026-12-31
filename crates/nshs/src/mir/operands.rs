@@ -26,6 +26,7 @@ macro_rules! def {
             | StrCharLen { dst, .. }
             | ToIndex { dst, .. }
             | ArrayNew { dst, .. }
+            | ArrayStoreCheck { dst, .. }
             | ArrayLen { dst, .. }
             | ArrayGet { dst, .. }
             | ArrayPop { dst, .. }
@@ -68,7 +69,6 @@ macro_rules! def {
             | CaptureSet { .. }
             | CheckNonNull { .. }
             | ArrayTag { .. }
-            | ArrayStoreCheck { .. }
             | DictSet { .. } => None,
         }
     }};

@@ -723,6 +723,18 @@ impl Heap {
         })
     }
 
+    /// Whether `v`, 0 or a live object of the heap, is a function.
+    pub(crate) fn is_function(&self, v: Raw) -> bool {
+        // SAFETY: as said.
+        matches!(unsafe { self.kind_of(v) }, ValueKind::Object(t) if self.is_closure_type(t))
+    }
+
+    /// The type of the closures of entry `i` of the program's list of them
+    /// (see [`ProgramTypes::closures`]).
+    pub(crate) fn closure_type(&self, i: u32) -> crate::gc::TypeId {
+        crate::gc::TypeId(self.closure_types.start + i)
+    }
+
     /// The function `f` is in JavaScript: what an adapter for another
     /// signature stands for; any other value itself.
     ///

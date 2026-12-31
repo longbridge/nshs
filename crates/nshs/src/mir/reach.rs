@@ -130,6 +130,9 @@ pub fn drop_unreachable_functions(
             *a = places[*a as usize];
         }
     }
+    for t in &mut prog.casts {
+        t.each_adapter(&mut |f| *f = places[*f as usize]);
+    }
     for l in &mut prog.inline_locs {
         to_new(&mut l.func);
     }
@@ -217,6 +220,9 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
                 .flatten()
                 .map(FuncId),
         );
+    }
+    for t in &prog.casts {
+        t.clone().each_adapter(&mut |f| work.push(FuncId(*f)));
     }
     for (c, layout) in prog.classes.iter().enumerate() {
         // (The others the runtime makes, too: tuples of arrays, say. Typed

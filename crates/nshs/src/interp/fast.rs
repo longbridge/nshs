@@ -725,9 +725,12 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
             ExtOp::ArrTag { a, ty } => {
                 crate::runtime::set_array_type(at.get(a), heap.array_type_id(ty));
             }
-            ExtOp::ArrStoreCheck { a, i, v, ty } => {
+            ExtOp::ArrStoreCheck { d, a, i, v, ty } => {
                 let (array, i, v) = (at.get(a), at.i32(i) as i64, at.get(v));
-                return array_store_check(heap, prog, first_class, array, i, v, Some(ty)).is_ok();
+                match array_store_check(heap, prog, first_class, array, i, v, Some(ty)) {
+                    Ok(v) => at.set(d, v),
+                    Err(_) => return false,
+                }
             }
             ExtOp::TypeTest { d, s, test, prim } => {
                 let v = at.get(s);

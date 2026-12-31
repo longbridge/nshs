@@ -744,6 +744,8 @@ struct Checker<'a> {
     /// The functions converting an `any` value to a type with function
     /// members (see `any_to_callable`), by type (`None`: it does not convert).
     any_casts: HashMap<Ty, Option<FuncId>>,
+    /// See [`hir::Program::any_adapters`].
+    any_adapters: HashMap<Ty, FuncId>,
     /// The functions converting an `any` value given for one of the type to
     /// a function of the standard library (see `argument_cast`).
     argument_casts: HashMap<Ty, FuncId>,
@@ -1344,6 +1346,7 @@ impl<'a> Checker<'a> {
             lazy_runs: HashMap::default(),
             rest_specs: HashMap::default(),
             any_casts: HashMap::default(),
+            any_adapters: HashMap::default(),
             argument_casts: HashMap::default(),
             primitives_in: HashMap::default(),
             rest_arity: HashMap::default(),
@@ -2010,6 +2013,7 @@ impl<'a> Checker<'a> {
                 .collect(),
             closures: std::mem::take(&mut self.closures),
             any_entries: std::mem::take(&mut self.any_entries),
+            any_adapters: std::mem::take(&mut self.any_adapters),
             funcs,
             classes,
             ifaces,

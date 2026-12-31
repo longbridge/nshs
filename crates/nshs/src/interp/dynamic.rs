@@ -165,6 +165,41 @@ pub(crate) unsafe fn checked_cast(
     }
 }
 
+/// Whether closure `f` is called as those of `target` are.
+///
+/// # Safety
+///
+/// `f` must be a live closure.
+unsafe fn called_as(prog: &Program, f: Raw, target: &CastTarget) -> bool {
+    let CastTarget::Func { params, ret, .. } = target else {
+        return false;
+    };
+    // SAFETY: guaranteed by the caller.
+    let f = unsafe { crate::runtime::aux_of(f) } as usize;
+    let (own, own_ret) = (prog.infos[f].param_tys.get(1..), prog.funcs[f].ret);
+    own.is_some_and(|own| crate::mir::called_alike(own, own_ret, params, *ret))
+}
+
+/// A closure of `func`, an adapter ([`CastTarget::Func`]), for `f`.
+///
+/// # Safety
+///
+/// `f` must be a live object of `heap`.
+unsafe fn new_adapter(heap: &mut Heap, prog: &Program, func: u32, f: Raw) -> Raw {
+    let (mut from, mut to) = (0, prog.closures.len());
+    while from < to {
+        let at = (from + to) / 2;
+        match prog.closures[at][0] < func {
+            true => from = at + 1,
+            false => to = at,
+        }
+    }
+    let adapter = heap.alloc_object_aux(heap.closure_type(from as u32), 16, func);
+    // SAFETY: a new closure of one captured reference.
+    unsafe { crate::interp::fields::set_field::<u64>(adapter, 8, f) };
+    adapter
+}
+
 /// A value of this kind is none of this type.
 pub(super) struct CastError<'p>(ValueKind, &'p CastTarget);
 
@@ -270,6 +305,11 @@ pub(super) unsafe fn cast<'p>(
                 ValueKind::Object(t) => !heap.is_closure_type(t),
                 _ => false,
             };
+            // (A function is of the type it is called as already, if any.)
+            // SAFETY: as above.
+            if heap.is_function(v) && members.iter().any(|m| unsafe { called_as(prog, v, m) }) {
+                return Ok(v);
+            }
             for m in members {
                 if matches!(m, CastTarget::Dict(_)) && !object {
                     continue;
@@ -336,16 +376,20 @@ pub(super) unsafe fn cast<'p>(
             }
             Ok(obj)
         }
-        // A closure whose function is called as the target's are.
-        CastTarget::Func { params, ret, .. } if matches!(kind, ValueKind::Object(t) if heap.is_closure_type(t)) =>
-        {
-            // SAFETY: a live closure.
-            let f = unsafe { crate::runtime::aux_of(v) } as usize;
-            let (own, own_ret) = (prog.infos[f].param_tys.get(1..), prog.funcs[f].ret);
-            if own.is_some_and(|own| crate::mir::called_alike(own, own_ret, params, *ret)) {
-                Ok(v)
-            } else {
-                Err(fail())
+        CastTarget::Func { adapter, .. } if heap.is_function(v) => {
+            // SAFETY: a live closure, as what it stands for is.
+            unsafe {
+                if called_as(prog, v, target) {
+                    return Ok(v);
+                }
+                let own = heap.function_of(v);
+                if heap.is_function(own) && called_as(prog, own, target) {
+                    return Ok(own);
+                }
+                match adapter {
+                    Some(f) => Ok(new_adapter(heap, prog, *f, own)),
+                    None => Err(fail()),
+                }
             }
         }
         CastTarget::Prim(p) => {
@@ -807,8 +851,7 @@ pub(crate) unsafe fn dyn_set(
             let v = match crate::runtime::dict_value_prim(obj) {
                 PRIM_REF => {
                     let (_, values) = crate::runtime::dict_entries(obj);
-                    array_store_check(heap, prog, first_class, values, 0, value, None)?;
-                    value
+                    array_store_check(heap, prog, first_class, values, 0, value, None)?
                 }
                 tag => checked_cast(
                     heap,
@@ -1006,10 +1049,7 @@ pub(crate) unsafe fn dyn_set_element(
     // SAFETY: guaranteed by the caller.
     unsafe {
         let v = match array_prim(arr) {
-            PRIM_REF => {
-                array_store_check(heap, prog, first_class, arr, index, value, None)?;
-                value
-            }
+            PRIM_REF => array_store_check(heap, prog, first_class, arr, index, value, None)?,
             tag => {
                 let elem = CastTarget::Prim(PrimKind::ALL[tag as usize]);
                 checked_cast(heap, prog, first_class, value, &elem)?

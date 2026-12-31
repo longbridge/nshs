@@ -694,6 +694,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.rt(Helper::ArrayTag, &[ctx, a, ty]);
         }
         Inst::ArrayStoreCheck {
+            dst,
             array,
             index,
             value,
@@ -716,14 +717,17 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let fast = c.b.ins().bor(is_own, is_plain);
             let slow = c.b.create_block();
             let done = c.b.create_block();
+            let stored = c.b.append_block_param(done, clif_ty(c.ty(*dst)));
             c.b.set_cold_block(slow);
-            c.b.ins().brif(fast, done, NO_ARGS, slow, NO_ARGS);
+            c.b.ins()
+                .brif(fast, done, &[BlockArg::Value(v)], slow, NO_ARGS);
             c.b.switch_to_block(slow);
             let ty = c.i32c(*ty as i64);
-            c.rt(Helper::ArrayStoreCheck, &[ctx, a, i, v, ty]);
+            let r = c.rt1(Helper::ArrayStoreCheck, &[ctx, a, i, v, ty]);
             c.check_pending();
-            c.b.ins().jump(done, NO_ARGS);
+            c.b.ins().jump(done, &[BlockArg::Value(r)]);
             c.b.switch_to_block(done);
+            c.set(*dst, stored);
         }
         Inst::ArrayLen { dst, array } => {
             let a = c.get(*array);

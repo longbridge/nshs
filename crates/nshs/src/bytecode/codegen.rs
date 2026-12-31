@@ -965,6 +965,7 @@ impl Emitter<'_> {
                 },
             )),
             Inst::ArrayStoreCheck {
+                dst,
                 array,
                 index,
                 value,
@@ -972,6 +973,7 @@ impl Emitter<'_> {
             } => code.push(push_ext(
                 ext,
                 ExtOp::ArrStoreCheck {
+                    d: reg(*dst),
                     a: reg(*array),
                     i: reg(*index),
                     v: reg(*value),

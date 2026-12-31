@@ -650,10 +650,15 @@ impl<'a> FnBuilder<'a> {
                 let (view, array) = (self.is_view(array.ty), vs[0]);
                 for &v in &vs[1..] {
                     let index = self.new_var(MTy::I32);
+                    let stored = match check {
+                        Some(_) => self.new_var(self.vars[v.0 as usize]),
+                        None => v,
+                    };
                     let check = check.map(|ty| {
                         let value = v;
                         let len = Inst::ArrayLen { dst: index, array };
                         let check = Inst::ArrayStoreCheck {
+                            dst: stored,
                             array,
                             index,
                             value,
@@ -664,7 +669,7 @@ impl<'a> FnBuilder<'a> {
                     let push = Inst::ArrayPush {
                         dst: Some(len),
                         array,
-                        value: v,
+                        value: stored,
                         elem,
                         ty,
                     };

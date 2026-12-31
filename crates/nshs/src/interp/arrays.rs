@@ -13,7 +13,8 @@ use crate::{
 /// `any`): when the array has
 /// another type (a `Dog[]` used as an `Animal[]`), `v` must be a value of
 /// its element type (of its element at `index` for a tuple), with the same
-/// representation.
+/// representation. Gives what to write: `v`, or for a function called in
+/// another way than its elements are an adapter.
 ///
 /// # Safety
 ///
@@ -26,12 +27,13 @@ pub(crate) unsafe fn array_store_check(
     index: i64,
     v: Raw,
     ty: Option<u32>,
-) -> Result<(), RuntimeError> {
+) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     let tid = unsafe { type_id_of(arr) };
     if tid == ARRAY_TY || ty.is_some_and(|ty| tid == heap.array_type_id(ty)) {
-        return Ok(());
+        return Ok(v);
     }
+    let mut stored = v;
     // SAFETY: as above.
     for k in unsafe { heap.array_types_of(arr) } {
         let ArrayChecks { elem, by_index, .. } = &prog.array_checks[k as usize];
@@ -47,10 +49,16 @@ pub(crate) unsafe fn array_store_check(
         let target = &prog.casts[t as usize];
         let mut uses = Vec::new();
         // SAFETY: as above.
-        let cast = unsafe { cast(heap, prog, first_class, v, target, true, &mut uses) };
-        if cast.is_ok_and(|x| x == v) {
+        let cast = unsafe { cast(heap, prog, first_class, stored, target, true, &mut uses) };
+        // (One adapter does for one type: a second is of a function that the
+        // first is not.)
+        if let Some(x) = cast
+            .ok()
+            .filter(|&x| x == stored || stored == v && heap.is_function(x))
+        {
             // SAFETY: arrays of the value cast.
             unsafe { use_arrays_as(heap, prog, uses) };
+            stored = x;
             continue;
         }
         // SAFETY: as above.
@@ -78,7 +86,7 @@ pub(crate) unsafe fn array_store_check(
             ),
         ));
     }
-    Ok(())
+    Ok(stored)
 }
 
 /// The arrays `uses` are used as arrays of these types from now on: what is

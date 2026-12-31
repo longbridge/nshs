@@ -373,12 +373,45 @@ pub enum CastTarget {
     Rec(u32),
     /// A closure called as function type `name` is: its function takes
     /// parameters of these machine types (after the closure object) and
-    /// returns `ret` (`None`: any result, ignored, for `void`).
+    /// returns `ret` (`None`: any result, ignored, for `void`). Other
+    /// closures become ones of `adapter`, a function called so that calls the
+    /// one it captures at run time (`None`: they do not convert).
     Func {
         params: Vec<MTy>,
         ret: Option<MTy>,
         name: String,
+        adapter: Option<u32>,
     },
+}
+
+impl CastTarget {
+    /// Calls `f` with the adapters ([`CastTarget::Func`]) in it.
+    pub(crate) fn each_adapter(&mut self, f: &mut impl FnMut(&mut u32)) {
+        match self {
+            Self::Func { adapter, .. } => adapter.iter_mut().for_each(f),
+            Self::OrNullish { inner, .. } => inner.each_adapter(f),
+            Self::Array { elem, .. } | Self::Dict(elem) => {
+                elem.iter_mut().for_each(|t| t.each_adapter(f));
+            }
+            Self::Union(ts) => ts.iter_mut().for_each(|t| t.each_adapter(f)),
+            Self::Tuple { elems, .. } => {
+                elems.iter_mut().flatten().for_each(|t| t.each_adapter(f));
+            }
+            Self::ArrayTuple { array, elems, .. } => {
+                array.each_adapter(f);
+                elems.iter_mut().flatten().for_each(|t| t.each_adapter(f));
+            }
+            Self::Prim(_)
+            | Self::Str
+            | Self::Class(_)
+            | Self::Null
+            | Self::Undefined
+            | Self::Iface(..)
+            | Self::StrIn(_)
+            | Self::Object
+            | Self::Rec(_) => {}
+        }
+    }
 }
 
 /// Whether a function taking `own` (after the closure object) and returning

@@ -465,6 +465,16 @@ impl Checker<'_> {
         Some(self.build_func(name, params, target, body, &[]))
     }
 
+    /// An array of elements of type `elem` is made: code that has it as `any`
+    /// may add functions called in another way than those of `elem` are.
+    pub(crate) fn elements_adapted(&mut self, elem: Ty) {
+        for m in elem.flat().members() {
+            if m.signature().is_some() && !m.is_structural() {
+                self.any_to_callable(m);
+            }
+        }
+    }
+
     /// A closure of function type `fty` calling `f` (an `any` value) at
     /// run time: its arguments as `any`, its result converted to the
     /// type's.
@@ -506,6 +516,7 @@ impl Checker<'_> {
         let adapter = self.build_closure(&format!("<any as {fty}>"), params, f, body);
         if let ExprKind::Closure { func, .. } = &adapter.kind {
             self.note_adapter(*func);
+            self.any_adapters.entry(fty).or_insert(*func);
         }
         adapter
     }
