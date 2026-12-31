@@ -10,7 +10,7 @@ use crate::{
         own::property_of,
         read::{own_fields, Own},
     },
-    mir::{ClassKind, ElemKind},
+    mir::{ClassKind, ElemKind, TypeOfTag},
     runtime::{
         array_get, array_len, array_prim, num, str_ref, ErrorKind, Heap, Raw, RuntimeError,
         StrBuilder, Units, ValueKind, NULL, PRIM_REF, UNDEFINED,
@@ -204,7 +204,9 @@ impl Writer<'_> {
                 return dynamic(raw);
             }
             let Some(class) = self.prog.class_of_type(t, self.first_class) else {
-                return false;
+                // (A function, which may be given one.)
+                let area = self.heap.ext_area(raw);
+                return area.is_some_and(|d| self.heap.dyn_prop(d, TO_JSON).is_some());
             };
             let by_class = || {
                 let field = |name: &str| {
@@ -320,6 +322,11 @@ impl Writer<'_> {
                     self.calls = self.calls || self.calls_code(raw, t);
                     if self.calls {
                         return Ok(true);
+                    }
+                    // (Nor has a function that has properties a JSON form.)
+                    let class = self.prog.class_of_type(t, self.first_class);
+                    if class.is_some_and(|c| c.type_of == TypeOfTag::Function) {
+                        return Ok(false);
                     }
                     let start = out.len();
                     let heap = self.heap;

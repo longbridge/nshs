@@ -224,6 +224,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::Inspect
         | I::AnyKeys
         | I::AnySymbols
+        | I::AnyNames
         | I::AnyBlank
         | I::AnyHas
         | I::AnyHasOwn

@@ -7,6 +7,7 @@ import {
   blank as __blank,
   define as __objectDefine,
   hasOwn as __hasOwn,
+  ownNames as __ownNames,
   ownAre as __ownAre,
   symbolNames as __symbolNames,
 } from "native:object";
@@ -277,7 +278,7 @@ function __isClass(value: unknown, object: __ClassObject, itself: unknown): bool
 /** The built-in classes with a tag of their own, as in `[object Map]`. */
 const __TAGGED: string[] = [
   "Array", "Function", "Error", "Boolean", "Number", "String", "Date", "RegExp",
-  "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "Promise", "Symbol", "BigInt",
+  "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Promise", "Symbol", "BigInt",
   "ArrayBuffer", "DataView", "Generator", "AsyncGenerator",
 ];
 
@@ -415,9 +416,8 @@ namespace Object {
   }
 
   /**
-   * `target` with the properties of `source`. A function gets them as a new
-   * function value; an object itself, those it does not declare in its
-   * dynamic area (design doc 11.17).
+   * `target`, given the properties of `source`: those it does not declare
+   * in its dynamic area (design doc 11.17).
    */
   export function assign<F extends (...args: never[]) => unknown, U>(
     target: F,
@@ -439,15 +439,7 @@ namespace Object {
     T extends object, U, V, W, X,
   >(target: T, source1: U, source2: V, source3: W, source4: X): T & U & V & W & X;
   export function assign(target: object, ...sources: any[]): any;
-  export function assign<T, U, V = {}, W = {}, X = {}>(target: T, ...sources: any[]): any {
-    if (typeof target === "function") {
-      const given = (i: i32): any => (i < sources.length ? sources[i] : {});
-      const a = given(0) as U;
-      const b = given(1) as V;
-      const c = given(2) as W;
-      const d = given(3) as X;
-      return { "#call": target, ...target, ...a, ...b, ...c, ...d };
-    }
+  export function assign(target: unknown, ...sources: any[]): any {
     for (const source of sources) {
       __assign(target, source);
     }

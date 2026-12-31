@@ -1019,6 +1019,10 @@ pub enum Intrinsic {
     AnyKeys,
     /// The names of the properties of an object whose keys are symbols.
     AnySymbols,
+    /// The names of all own properties of an object, also of those that are
+    /// not enumerable: with `true` of those whose keys are symbols, else of
+    /// the others.
+    AnyNames,
     /// `"prop" in obj` on union / `any` values (returns boolean 0/1).
     AnyHas,
     /// `AnyHasOwn(obj, key)` (`native:object`): whether `obj` itself, not
@@ -1184,6 +1188,7 @@ impl Intrinsic {
                 | JsonStringify
                 | AnyKeys
                 | AnySymbols
+                | AnyNames
                 | AnyBlank
                 | AnyAccessor
                 | FnBound
@@ -1204,7 +1209,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 94] = {
+    pub const ALL: [Intrinsic; 95] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1249,6 +1254,7 @@ impl Intrinsic {
             JsonParse,
             AnyKeys,
             AnySymbols,
+            AnyNames,
             AnyHas,
             AnyHasOwn,
             AnyDefine,

@@ -80,20 +80,47 @@ class _PendingWrite {
 }
 
 export class Writable extends Stream {
+  _writable: boolean = true;
   /** Whether it is safe to call {@link Writable.write} on this stream. */
-  writable: boolean = true;
+  get writable(): boolean {
+    return this._writable;
+  }
+  set writable(value: boolean) {
+    this._writable = value;
+  }
+  _writableEnded: boolean = false;
   /** Whether {@link Writable.end} has been called on this stream. */
-  writableEnded: boolean = false;
+  get writableEnded(): boolean {
+    return this._writableEnded;
+  }
+  _writableFinished: boolean = false;
   /** Whether the `"finish"` event has been emitted. */
-  writableFinished: boolean = false;
+  get writableFinished(): boolean {
+    return this._writableFinished;
+  }
+  _writableHighWaterMark: number = 16384;
   /** Configured high-water mark threshold used to signal backpressure. */
-  writableHighWaterMark: number = 16384;
+  get writableHighWaterMark(): number {
+    return this._writableHighWaterMark;
+  }
+  _writableLength: number = 0;
   /** Current number of buffered bytes or items awaiting write completion. */
-  writableLength: number = 0;
+  get writableLength(): number {
+    return this._writableLength;
+  }
+  _writableNeedDrain: boolean = false;
   /** Whether the stream hit its high-water mark and will emit `"drain"` once cleared. */
-  writableNeedDrain: boolean = false;
+  get writableNeedDrain(): boolean {
+    return this._writableNeedDrain;
+  }
+  _destroyed: boolean = false;
   /** Whether {@link Writable.destroy} has been called on this stream. */
-  destroyed: boolean = false;
+  get destroyed(): boolean {
+    return this._destroyed;
+  }
+  set destroyed(value: boolean) {
+    this._destroyed = value;
+  }
   _writeFn: ((chunk: unknown, encoding: string, cb: (err?: Error | null) => void) => void) | null;
   _finalFn: ((cb: (err?: Error | null) => void) => void) | null;
 
@@ -121,7 +148,7 @@ export class Writable extends Stream {
   constructor(options?: WritableOptions) {
     super();
     if (options !== undefined && options.highWaterMark !== undefined) {
-      this.writableHighWaterMark = options.highWaterMark;
+      this._writableHighWaterMark = options.highWaterMark;
     }
     this._writeFn =
       options !== undefined && options.write !== undefined ? options.write : null;
@@ -232,7 +259,7 @@ export class Writable extends Stream {
    * ```
    */
   write(chunk: unknown, encodingOrCb?: unknown, maybeCb?: unknown): boolean {
-    if (this.writableEnded || this.destroyed) {
+    if (this._writableEnded || this._destroyed) {
       const err = new Error("write after end");
       this.emit("error", err);
       return false;
@@ -251,10 +278,10 @@ export class Writable extends Stream {
         : typeof chunk === "string"
           ? chunk.length
           : 1;
-    this.writableLength += chunkLen;
-    const belowHwm = this.writableLength < this.writableHighWaterMark;
+    this._writableLength += chunkLen;
+    const belowHwm = this._writableLength < this._writableHighWaterMark;
     if (!belowHwm) {
-      this.writableNeedDrain = true;
+      this._writableNeedDrain = true;
     }
     // (As in Node: one `_write` at a time, the others buffered.)
     if (this._writing) {
@@ -279,7 +306,7 @@ export class Writable extends Stream {
     this._writing = true;
     this._write(w.chunk, w.encoding, (err?: Error | null) => {
       this._writing = false;
-      this.writableLength = Math.max(0, this.writableLength - w.length);
+      this._writableLength = Math.max(0, this._writableLength - w.length);
       if (err !== undefined && err !== null) {
         this.emit("error", err);
       }
@@ -290,8 +317,8 @@ export class Writable extends Stream {
         return;
       }
       // (No "drain" once ending, as in Node.)
-      if (this.writableNeedDrain && !this.writableEnded && this.writableLength < this.writableHighWaterMark) {
-        this.writableNeedDrain = false;
+      if (this._writableNeedDrain && !this._writableEnded && this._writableLength < this._writableHighWaterMark) {
+        this._writableNeedDrain = false;
         Promise.resolve(undefined).then(() => {
           this.emit("drain");
         });
@@ -345,17 +372,17 @@ export class Writable extends Stream {
       if (typeof encodingOrCb === "function") cb = encodingOrCb;
       else if (typeof maybeCb === "function") cb = maybeCb;
     }
-    if (this.writableEnded) {
+    if (this._writableEnded) {
       if (cb !== null) call0(cb);
       return this;
     }
-    this.writableEnded = true;
+    this._writableEnded = true;
     const finish = (err?: Error | null) => {
       if (err !== undefined && err !== null) {
         this.emit("error", err);
       }
-      this.writableFinished = true;
-      this.writable = false;
+      this._writableFinished = true;
+      this._writable = false;
       this.emit("finish");
       if (cb !== null) call0(cb);
     };
@@ -385,9 +412,9 @@ export class Writable extends Stream {
    * ```
    */
   destroy(err?: Error): Writable {
-    if (this.destroyed) return this;
-    this.destroyed = true;
-    this.writable = false;
+    if (this._destroyed) return this;
+    this._destroyed = true;
+    this._writable = false;
     if (err !== undefined) {
       this.emit("error", err);
     }
@@ -410,12 +437,27 @@ export class Writable extends Stream {
  * ```
  */
 export class Readable extends Stream {
+  _readable: boolean = true;
   /** Whether data can still be read from this stream. */
-  readable: boolean = true;
+  get readable(): boolean {
+    return this._readable;
+  }
+  set readable(value: boolean) {
+    this._readable = value;
+  }
+  _readableEnded: boolean = false;
   /** Whether the `"end"` event has been emitted. */
-  readableEnded: boolean = false;
+  get readableEnded(): boolean {
+    return this._readableEnded;
+  }
+  _destroyed: boolean = false;
   /** Whether {@link Readable.destroy} has been called on this stream. */
-  destroyed: boolean = false;
+  get destroyed(): boolean {
+    return this._destroyed;
+  }
+  set destroyed(value: boolean) {
+    this._destroyed = value;
+  }
   _buffer: unknown[] = [];
   _eof: boolean = false;
   _flowing: boolean = false;
@@ -603,33 +645,33 @@ export class Readable extends Stream {
     }
     if (this._buffer.length > 0) {
       const item: unknown = this._buffer.shift();
-      if (this._buffer.length === 0 && this._eof && !this.readableEnded) {
-        this.readableEnded = true;
-        this.readable = false;
+      if (this._buffer.length === 0 && this._eof && !this._readableEnded) {
+        this._readableEnded = true;
+        this._readable = false;
         this.emit("end");
       }
       return item;
     }
-    if (this._eof && !this.readableEnded) {
-      this.readableEnded = true;
-      this.readable = false;
+    if (this._eof && !this._readableEnded) {
+      this._readableEnded = true;
+      this._readable = false;
       this.emit("end");
     }
     return null;
   }
 
   private _drain(): void {
-    if (!this._flowing || this.destroyed) return;
+    if (!this._flowing || this._destroyed) return;
     if (this._buffer.length === 0 && !this._eof) {
       this._read(16384);
     }
-    while (this._flowing && this._buffer.length > 0 && !this.destroyed) {
+    while (this._flowing && this._buffer.length > 0 && !this._destroyed) {
       const item: unknown = this._buffer.shift();
       this.emit("data", item);
     }
-    if (this._flowing && this._buffer.length === 0 && this._eof && !this.readableEnded) {
-      this.readableEnded = true;
-      this.readable = false;
+    if (this._flowing && this._buffer.length === 0 && this._eof && !this._readableEnded) {
+      this._readableEnded = true;
+      this._readable = false;
       this.emit("end");
     }
   }
@@ -776,9 +818,9 @@ export class Readable extends Stream {
    * @returns This {@link Readable} instance for chaining.
    */
   destroy(err?: Error): Readable {
-    if (this.destroyed) return this;
-    this.destroyed = true;
-    this.readable = false;
+    if (this._destroyed) return this;
+    this._destroyed = true;
+    this._readable = false;
     this._flowing = false;
     if (err !== undefined) {
       this.emit("error", err);
@@ -804,12 +846,24 @@ export class Readable extends Stream {
  * ```
  */
 export class Transform extends Readable {
+  _writable: boolean = true;
   /** Whether the writable side still accepts chunks. */
-  writable: boolean = true;
+  get writable(): boolean {
+    return this._writable;
+  }
+  set writable(value: boolean) {
+    this._writable = value;
+  }
+  _writableEnded: boolean = false;
   /** Whether {@link Transform.end} has been called on this stream. */
-  writableEnded: boolean = false;
+  get writableEnded(): boolean {
+    return this._writableEnded;
+  }
+  _writableFinished: boolean = false;
   /** Whether the writable side has emitted `"finish"`. */
-  writableFinished: boolean = false;
+  get writableFinished(): boolean {
+    return this._writableFinished;
+  }
   _transformFn: ((chunk: unknown, encoding: string, cb: (err?: Error | null, data?: unknown) => void) => void) | null;
   _flushFn: ((cb: (err?: Error | null, data?: unknown) => void) => void) | null;
 
@@ -959,7 +1013,7 @@ export class Transform extends Readable {
    * ```
    */
   write(chunk: unknown, encodingOrCb?: unknown, maybeCb?: unknown): boolean {
-    if (this.writableEnded || this.destroyed) {
+    if (this._writableEnded || this.destroyed) {
       this.emit("error", new Error("write after end"));
       return false;
     }
@@ -1015,11 +1069,11 @@ export class Transform extends Readable {
       if (typeof encodingOrCb === "function") cb = encodingOrCb;
       else if (typeof maybeCb === "function") cb = maybeCb;
     }
-    if (this.writableEnded) {
+    if (this._writableEnded) {
       if (cb !== null) call0(cb);
       return this;
     }
-    this.writableEnded = true;
+    this._writableEnded = true;
     this._flush((err?: Error | null, data?: unknown) => {
       if (err !== undefined && err !== null) {
         this.emit("error", err);
@@ -1027,8 +1081,8 @@ export class Transform extends Readable {
         this.push(data);
       }
       this.push(null);
-      this.writableFinished = true;
-      this.writable = false;
+      this._writableFinished = true;
+      this._writable = false;
       this.emit("finish");
       if (cb !== null) call0(cb);
     });

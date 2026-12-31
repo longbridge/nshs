@@ -149,6 +149,17 @@ pub(crate) fn refers_in_closure(name: &str, e: &ast::Expr) -> bool {
     w.nested.contains(own_name(name))
 }
 
+/// What one of several calls, whose results are `rets`, gives: nothing when
+/// none does, else `undefined` for those (`void | number`).
+pub(crate) fn result_of_one(rets: impl Iterator<Item = Ty>) -> Ty {
+    let given = |t| if t == Ty::Void { Ty::Undefined } else { t };
+    let rets: Vec<Ty> = rets.collect();
+    match rets.iter().all(|t| *t == Ty::Void) {
+        true => Ty::Void,
+        false => Ty::union(rets.into_iter().map(given)),
+    }
+}
+
 /// `x` of `N.x`: what a variable of module or namespace `N` is called in it.
 pub(crate) fn own_name(name: &str) -> &str {
     crate::diagnostics::names::own_part(name)
@@ -2580,14 +2591,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let members = callee.ty.flat().members();
         let rets = members.iter().filter_map(|m| m.signature().map(|s| s.1));
-        let ret = if members
-            .iter()
-            .any(|m| m.signature().is_some_and(|s| s.1 == Ty::Void))
-        {
-            Ty::Void
-        } else {
-            Ty::union(rets)
-        };
+        let ret = result_of_one(rets);
         let mut stmts = Vec::new();
         let f = self.bind_temp(ctx, callee, &mut stmts);
         let args = self.check_args(ctx, "the function", params, args, span);
@@ -2619,11 +2623,7 @@ impl Checker<'_> {
                 r,
                 span,
             );
-            let call = if ret == Ty::Void {
-                call
-            } else {
-                self.coerce(call, ret)
-            };
+            let call = self.as_result(call, ret);
             out = Some(match out {
                 None => call,
                 Some(rest) => mk(
@@ -2638,6 +2638,18 @@ impl Checker<'_> {
             });
         }
         crate::types::hir_build::seq(stmts, out.expect("a member"), ret, span)
+    }
+
+    /// `call`, one of several of which one runs, as their result `ty`
+    /// ([`result_of_one`]).
+    pub(crate) fn as_result(&mut self, call: hir::Expr, ty: Ty) -> hir::Expr {
+        match ty {
+            Ty::Void => call,
+            _ => {
+                let call = self.storable(call);
+                self.coerce(call, ty)
+            }
+        }
     }
 
     /// The source text of a called function value, as JavaScript's "is not

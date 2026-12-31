@@ -267,14 +267,26 @@ function extractKeyInput(key: KeyInput): ExtractedKey {
  * ```
  */
 export class KeyObject {
+  _type: string;
   /** Key category: `"secret"`, `"public"`, or `"private"`. */
-  type: string;
+  get type(): string {
+    return this._type;
+  }
+  _asymmetricKeyType: string | undefined;
   /** Algorithm identifier for asymmetric keys (e.g. `"rsa"`, `"ec"`, `"ed25519"`, `"x25519"`), or `undefined` for secret keys. */
-  asymmetricKeyType: string | undefined;
+  get asymmetricKeyType(): string | undefined {
+    return this._asymmetricKeyType;
+  }
+  _symmetricKeySize: number | undefined;
   /** Size of a symmetric secret key in bytes, or `undefined` for asymmetric keys. */
-  symmetricKeySize: number | undefined;
+  get symmetricKeySize(): number | undefined {
+    return this._symmetricKeySize;
+  }
+  _asymmetricKeyDetails: AsymmetricKeyDetails | undefined;
   /** Algorithm-specific key parameters for asymmetric keys, or `undefined` for secret keys. */
-  asymmetricKeyDetails: AsymmetricKeyDetails | undefined;
+  get asymmetricKeyDetails(): AsymmetricKeyDetails | undefined {
+    return this._asymmetricKeyDetails;
+  }
   _bytes: u8[];
   _format: string;
 
@@ -296,22 +308,22 @@ export class KeyObject {
     modulusLength?: number,
     namedCurve?: string
   ) {
-    this.type = keyType;
+    this._type = keyType;
     this._bytes = bytes;
     this._format = format;
     if (keyType === "secret") {
-      this.symmetricKeySize = f64(bytes.length);
-      this.asymmetricKeyType = undefined;
-      this.asymmetricKeyDetails = undefined;
+      this._symmetricKeySize = f64(bytes.length);
+      this._asymmetricKeyType = undefined;
+      this._asymmetricKeyDetails = undefined;
     } else {
-      this.symmetricKeySize = undefined;
-      this.asymmetricKeyType = asymType;
+      this._symmetricKeySize = undefined;
+      this._asymmetricKeyType = asymType;
       if (asymType === "rsa" && modulusLength !== undefined && modulusLength > 0) {
-        this.asymmetricKeyDetails = { modulusLength: modulusLength, publicExponent: 65537 };
+        this._asymmetricKeyDetails = { modulusLength: modulusLength, publicExponent: 65537 };
       } else if (asymType === "ec" && namedCurve !== undefined && namedCurve.length > 0) {
-        this.asymmetricKeyDetails = { namedCurve: namedCurve };
+        this._asymmetricKeyDetails = { namedCurve: namedCurve };
       } else {
-        this.asymmetricKeyDetails = {};
+        this._asymmetricKeyDetails = {};
       }
     }
   }
@@ -336,10 +348,10 @@ export class KeyObject {
    * ```
    */
   export(options?: KeyExportOptions): BinaryLike {
-    if (this.type === "secret") {
+    if (this._type === "secret") {
       return new Buffer(this._bytes);
     }
-    let outType = this.type === "private" ? "pkcs8" : "spki";
+    let outType = this._type === "private" ? "pkcs8" : "spki";
     let outFormat = "pem";
     if (options !== undefined) {
       if (options.type !== undefined) outType = options.type;
@@ -347,7 +359,7 @@ export class KeyObject {
     }
     const raw = _crypto.exportKey(
       this._bytes,
-      this.type === "private",
+      this._type === "private",
       this._format,
       outType,
       outFormat
@@ -366,10 +378,10 @@ export class KeyObject {
    * @returns PEM-encoded key string.
    */
   exportPem(type?: string): string {
-    const outType = type !== undefined ? type : this.type === "private" ? "pkcs8" : "spki";
+    const outType = type !== undefined ? type : this._type === "private" ? "pkcs8" : "spki";
     const raw = _crypto.exportKey(
       this._bytes,
-      this.type === "private",
+      this._type === "private",
       this._format,
       outType,
       "pem"
@@ -384,18 +396,22 @@ export class KeyObject {
    * @returns `Buffer` containing the DER-encoded or raw key bytes.
    */
   exportDer(type?: string): Buffer {
-    if (this.type === "secret") {
+    if (this._type === "secret") {
       return new Buffer(this._bytes);
     }
-    const outType = type !== undefined ? type : this.type === "private" ? "pkcs8" : "spki";
+    const outType = type !== undefined ? type : this._type === "private" ? "pkcs8" : "spki";
     const raw = _crypto.exportKey(
       this._bytes,
-      this.type === "private",
+      this._type === "private",
       this._format,
       outType,
       "der"
     );
     return new Buffer(raw);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "KeyObject";
   }
 }
 

@@ -1139,13 +1139,10 @@ impl Checker<'_> {
         });
         ctx.scopes.pop();
         let calls = calls?;
-        let ty = match calls.iter().any(|c| c.ty == Ty::Void) {
-            true => Ty::Void,
-            false => Ty::union(calls.iter().map(|c| c.ty)),
-        };
+        let ty = crate::types::closure::result_of_one(calls.iter().map(|c| c.ty));
         let mut calls = members.into_iter().zip(calls).rev();
         let (_, last) = calls.next()?;
-        let last = self.coerced_unless_void(last, ty);
+        let last = self.as_result(last, ty);
         let call = calls.fold(last, |rest, (m, call)| {
             let test = ExprKind::TypeTest {
                 expr: Box::new(f.clone()),
@@ -1153,20 +1150,12 @@ impl Checker<'_> {
             };
             let kind = ExprKind::Cond {
                 cond: Box::new(mk(test, Ty::Bool, span)),
-                then: Box::new(self.coerced_unless_void(call, ty)),
+                then: Box::new(self.as_result(call, ty)),
                 else_: Box::new(rest),
             };
             mk(kind, ty, span)
         });
         Some(seq(stmts, call, ty, span))
-    }
-
-    /// `e` as a `ty`; a call whose result is not used (`void`) as it is.
-    fn coerced_unless_void(&mut self, e: hir::Expr, ty: Ty) -> hir::Expr {
-        match ty {
-            Ty::Void => e,
-            _ => self.coerce(e, ty),
-        }
     }
 
     /// `f.call` (`apply`, `bind`) of function `obj` without a call.

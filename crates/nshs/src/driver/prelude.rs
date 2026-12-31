@@ -173,13 +173,12 @@ fn uses_binary(text: &str) -> bool {
 
 /// Whether `text` mentions something of `prelude/esnext.ts`.
 fn uses_esnext(text: &str) -> bool {
-    const NAMES: [&str; 45] = [
+    const NAMES: [&str; 44] = [
         "with(",
         "toReversed",
         "toSorted",
         "toSpliced",
         "copyWithin",
-        "toLocaleString",
         ".flat(",
         "fromAsync",
         "WellFormed",

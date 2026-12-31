@@ -340,20 +340,22 @@ class URIError extends Error {
  * itself. As an error nobody caught, it says what the value is. */
 class __Thrown extends Error {
   constructor(public value: any) {
-    super(__anyText(value));
+    super();
     this.name = "";
     // (It has none; an empty one would be filled in.)
     this.stack = " ";
   }
 
-  /** Says what an object has, for a rejection nobody handled. */
-  describe(): void {
+  /** What the value is, as text: called by the VM once nobody caught it (it
+   * may run code of the program, which throwing a value does not). */
+  describe(): string {
     const value: any = this.value;
-    if (typeof value !== "object" || value === null) return;
     try {
-      this.message = JSON.stringify(value) ?? this.message;
+      const has = typeof value === "object" && value !== null ? JSON.stringify(value) : undefined;
+      return has ?? String(value);
     } catch {
-      // (A cycle, or what a `toJSON` threw.)
+      // (A cycle, or what a `toJSON` or a `toString` threw.)
+      return __objectTag(value);
     }
   }
 }

@@ -118,6 +118,10 @@ export class ReadableStreamDefaultController<T> {
   error(e: Error): void {
     this._stream._error(e);
   }
+
+  get [Symbol.toStringTag](): string {
+    return "ReadableStreamDefaultController";
+  }
 }
 
 /**
@@ -220,7 +224,7 @@ export class ReadableStreamDefaultReader<T> {
    * ```
    */
   releaseLock(): void {
-    this._stream.locked = false;
+    this._stream._locked = false;
   }
 
   /**
@@ -232,6 +236,10 @@ export class ReadableStreamDefaultReader<T> {
    */
   async cancel(reason?: string): Promise<void> {
     await this._stream.cancel(reason);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "ReadableStreamDefaultReader";
   }
 }
 
@@ -255,8 +263,11 @@ export class ReadableStreamDefaultReader<T> {
  * ```
  */
 export class ReadableStream<T> {
+  _locked: boolean = false;
   /** Whether this stream is currently locked to an active reader. */
-  locked: boolean = false;
+  get locked(): boolean {
+    return this._locked;
+  }
   _queue: T[] = [];
   _closed: boolean = false;
   _errored: Error | null = null;
@@ -392,10 +403,10 @@ export class ReadableStream<T> {
    * ```
    */
   getReader(): ReadableStreamDefaultReader<T> {
-    if (this.locked) {
+    if (this._locked) {
       throw new TypeError("ReadableStream is already locked to a reader");
     }
-    this.locked = true;
+    this._locked = true;
     return new ReadableStreamDefaultReader<T>(this);
   }
 
@@ -503,6 +514,10 @@ export class ReadableStream<T> {
     this.pipeTo(transform.writable);
     return transform.readable;
   }
+
+  get [Symbol.toStringTag](): string {
+    return "ReadableStream";
+  }
 }
 
 /**
@@ -590,7 +605,11 @@ export class WritableStreamDefaultWriter<T> {
    * another writer can be acquired.
    */
   releaseLock(): void {
-    this._stream.locked = false;
+    this._stream._locked = false;
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "WritableStreamDefaultWriter";
   }
 }
 
@@ -613,8 +632,11 @@ export class WritableStreamDefaultWriter<T> {
  * ```
  */
 export class WritableStream<T> {
+  _locked: boolean = false;
   /** Whether this stream is currently locked to an active writer. */
-  locked: boolean = false;
+  get locked(): boolean {
+    return this._locked;
+  }
   _closed: boolean = false;
   _sink: UnderlyingSink<T> | null;
 
@@ -706,11 +728,15 @@ export class WritableStream<T> {
    * ```
    */
   getWriter(): WritableStreamDefaultWriter<T> {
-    if (this.locked) {
+    if (this._locked) {
       throw new TypeError("WritableStream is already locked to a writer");
     }
-    this.locked = true;
+    this._locked = true;
     return new WritableStreamDefaultWriter<T>(this);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "WritableStream";
   }
 }
 
@@ -765,6 +791,10 @@ export class TransformStreamDefaultController<O> {
   terminate(): void {
     this._readable._close();
   }
+
+  get [Symbol.toStringTag](): string {
+    return "TransformStreamDefaultController";
+  }
 }
 
 /**
@@ -807,10 +837,16 @@ export interface Transformer<I, O> {
  * ```
  */
 export class TransformStream<I, O> {
+  _readable: ReadableStream<O>;
   /** Readable side yielding transformed output chunks. */
-  readable: ReadableStream<O>;
+  get readable(): ReadableStream<O> {
+    return this._readable;
+  }
+  _writable: WritableStream<I>;
   /** Writable side accepting input chunks to transform. */
-  writable: WritableStream<I>;
+  get writable(): WritableStream<I> {
+    return this._writable;
+  }
 
   /**
    * Creates a new {@link TransformStream} configured with an optional
@@ -844,10 +880,10 @@ export class TransformStream<I, O> {
   constructor(transformer?: Transformer<I, O>) {
     const readable = new ReadableStream<O>();
     const ctrl = new TransformStreamDefaultController<O>(readable);
-    this.readable = readable;
+    this._readable = readable;
     const transformFn = transformer !== undefined ? transformer.transform : undefined;
     const flushFn = transformer !== undefined ? transformer.flush : undefined;
-    this.writable = new WritableStream<I>({
+    this._writable = new WritableStream<I>({
       write: (chunk: I): void => {
         if (transformFn !== undefined) {
           transformFn!(chunk, ctrl);
@@ -860,5 +896,9 @@ export class TransformStream<I, O> {
         readable._close();
       },
     });
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "TransformStream";
   }
 }

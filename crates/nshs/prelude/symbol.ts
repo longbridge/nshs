@@ -40,7 +40,9 @@ class __symbol {
   /** The name of the property this is the key of. */
   #name: string = "";
   constructor(readonly description: string | undefined, name?: string) {
-    this.named(name ?? `@@sym:~${__symCount++}:${description ?? ""}`);
+    // (`-`: without a description, which is not an empty one.)
+    const none = description === undefined ? "-" : "";
+    this.named(name ?? `@@sym:~${__symCount++}${none}:${description ?? ""}`);
   }
   named(name: string): void {
     this.#name = name;
@@ -48,6 +50,15 @@ class __symbol {
   }
   static nameOf(sym: __symbol): string {
     return sym.#name;
+  }
+  /** The symbol that is the key of properties named `name`: another when
+   * only they were left of it, which nothing tells from the first. */
+  static ofName(name: string): __symbol {
+    const sym = __symNames.get(name)?.deref();
+    if (sym !== undefined) return sym;
+    const at = name.indexOf(":", name.indexOf(":") + 1);
+    const none = name.charAt(at - 1) === "-" || at === name.length - 1 && !name.includes("~");
+    return new __symbol(none ? undefined : name.slice(at + 1), name);
   }
   toString(): string {
     return "Symbol(" + (this.description ?? "") + ")";

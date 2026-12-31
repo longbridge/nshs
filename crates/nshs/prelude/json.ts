@@ -64,9 +64,9 @@ function __jsonRevive(holder: any, key: string, reviver: (key: string, value: an
   return reviver(key, value);
 }
 
-/** Whether `val` is an object (not an array) with a `toJSON` method. */
+/** Whether `val` is an object (not an array) or a function with a `toJSON` method. */
 function __jsonHasToJson(val: unknown): boolean {
-  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+  if (val === null || (typeof val !== "object" && typeof val !== "function") || Array.isArray(val)) {
     return false;
   }
   return __reflectHas(val, "toJSON");

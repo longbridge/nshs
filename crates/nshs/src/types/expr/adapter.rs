@@ -217,10 +217,11 @@ impl Checker<'_> {
     }
 
     /// The function converting an `any` value to `target`, a function type
-    /// or a union with one function member whose other members `any`
-    /// converts to: a function value becomes a closure of the type calling
-    /// it at run time (its arguments as `any`, its result checked); other
-    /// values convert to the other members (a `TypeError` when none fits).
+    /// or a union with function members whose other members `any` converts
+    /// to: a function value becomes a closure of the type calling it at run
+    /// time (its arguments as `any`, its result checked), unless it was made
+    /// as one of them; other values convert to the other members (a
+    /// `TypeError` when none fits).
     /// `None` when they do not convert.
     pub(crate) fn any_to_callable(&mut self, target: Ty) -> Option<hir::FuncId> {
         if let Some(&f) = self.any_casts.get(&target) {
@@ -230,14 +231,17 @@ impl Checker<'_> {
         let (fns, rest): (Vec<Ty>, Vec<Ty>) = members
             .into_iter()
             .partition(|m| m.signature().is_some() && !m.is_structural());
-        let [fty] = fns[..] else {
-            return None;
-        };
         // (A parameter of `never` is no value: nothing calls the function.)
-        let (params, _) = fty.signature()?;
-        if params.iter().any(|&p| matches!(p, Ty::Never | Ty::Void)) {
-            return None;
+        for f in &fns {
+            let (params, _) = f.signature()?;
+            if params.iter().any(|&p| matches!(p, Ty::Never | Ty::Void)) {
+                return None;
+            }
         }
+        // (A closure of a type without a result would lose it.)
+        let has_result = |f: &&Ty| f.signature().is_some_and(|(_, ret)| ret != Ty::Void);
+        let called_as = *fns.iter().find(has_result).or(fns.first())?;
+        let fty = Ty::union(fns.iter().copied());
         let rest = Ty::union(rest);
         if rest != Ty::Never && !(self.castable(rest) || rest.non_null().is_structural()) {
             return None;
@@ -257,22 +261,21 @@ impl Checker<'_> {
         let opened_before = self.opened_ifaces.len();
         let mark = self.diags.len();
         let value = || mk(ExprKind::Load(Place::Local(hir::LocalId(0))), Ty::Any, span);
-        let adapter = self.any_fn_adapter(value(), fty);
-        // (A function made as one of the type is itself.)
-        let same = seq(Vec::new(), value(), fty, span);
+        let adapter = self.any_fn_adapter(value(), called_as);
+        let adapter = seq(Vec::new(), adapter, fty, span);
         let test = |test| {
             let expr = Box::new(value());
             Box::new(mk(ExprKind::TypeTest { expr, test }, Ty::Bool, span))
         };
-        let adapter = mk(
-            ExprKind::Cond {
-                cond: test(hir::TypeTest::FnType(fty)),
-                then: Box::new(same),
+        // (A function made as one of the type is itself.)
+        let adapter = fns.iter().rfold(adapter, |adapter, f| {
+            let kind = ExprKind::Cond {
+                cond: test(hir::TypeTest::FnType(*f)),
+                then: Box::new(seq(Vec::new(), value(), fty, span)),
                 else_: Box::new(adapter),
-            },
-            fty,
-            span,
-        );
+            };
+            mk(kind, fty, span)
+        });
         let result = if rest == Ty::Never {
             // `undefined` stays that, as an unset variable of the type
             // has it; other values are a `TypeError`, as for other types.

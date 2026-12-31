@@ -64,8 +64,14 @@ export class AbortSignal {
   private _aborted: boolean = false;
   private _reason: Error | undefined = undefined;
   private _listeners: AbortListener[] = [];
+  _onabort: AbortListener | null = null;
   /** Optional handler invoked when the signal is aborted. */
-  onabort: AbortListener | null = null;
+  get onabort(): AbortListener | null {
+    return this._onabort;
+  }
+  set onabort(value: AbortListener | null) {
+    this._onabort = value;
+  }
 
   /**
    * Whether this signal has already been aborted.
@@ -159,8 +165,8 @@ export class AbortSignal {
     if (this._aborted) return;
     this._aborted = true;
     this._reason = reason ?? new AbortError();
-    if (this.onabort !== null) {
-      this.onabort();
+    if (this._onabort !== null) {
+      this._onabort();
     }
     const copy = this._listeners.slice();
     for (const fn of copy) {
@@ -264,6 +270,10 @@ export class AbortSignal {
     }
     return out;
   }
+
+  get [Symbol.toStringTag](): string {
+    return "AbortSignal";
+  }
 }
 
 /**
@@ -279,14 +289,17 @@ export class AbortSignal {
  * ```
  */
 export class AbortController {
+  _signal: AbortSignal;
   /** The {@link AbortSignal} associated with this controller. */
-  readonly signal: AbortSignal;
+  get signal(): AbortSignal {
+    return this._signal;
+  }
 
   /**
    * Creates a new `AbortController` with an un-aborted {@link signal}.
    */
   constructor() {
-    this.signal = new AbortSignal();
+    this._signal = new AbortSignal();
   }
 
   /**
@@ -315,7 +328,11 @@ export class AbortController {
    * ```
    */
   abort(reason?: Error): void {
-    this.signal._trigger(reason);
+    this._signal._trigger(reason);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "AbortController";
   }
 }
 
@@ -512,51 +529,49 @@ export class Headers {
     this._entries = next;
   }
 
-  /**
-   * Returns an array of unique lowercase header names in insertion order.
-   *
-   * @returns Array of header names.
-   */
-  keys(): string[] {
-    const seen: string[] = [];
-    for (const p of this._entries) {
-      if (!seen.includes(p[0])) {
-        seen.push(p[0]);
+  /** The headers as they are iterated over: sorted by name, the values of
+   * one name joined, but for `set-cookie`, whose are apart. */
+  private _sorted(): [string, string][] {
+    const out: [string, string][] = [];
+    for (const name of new Set(this._entries.map((p) => p[0]))) {
+      const values = name === "set-cookie" ? this.getSetCookie() : [this.get(name) ?? ""];
+      for (const value of values) {
+        out.push([name, value]);
       }
     }
-    return seen;
+    return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   }
 
   /**
-   * Returns an array of combined header values corresponding to {@link keys}.
+   * Returns an iterator over the lowercase header names, sorted.
    *
-   * @returns Array of header values.
+   * @returns An iterator of header names.
    */
-  values(): string[] {
-    const out: string[] = [];
-    for (const k of this.keys()) {
-      const v = this.get(k);
-      if (v !== null) out.push(v);
-    }
-    return out;
+  keys(): IterableIterator<string> {
+    return this._sorted().map((p) => p[0]).values();
   }
 
   /**
-   * Returns an array of `[name, value]` pairs with combined values per header name.
+   * Returns an iterator over the combined header values, in the order of {@link keys}.
    *
-   * @returns Array of `[name, value]` tuples.
+   * @returns An iterator of header values.
    */
-  entries(): [string, string][] {
-    const out: [string, string][] = [];
-    for (const k of this.keys()) {
-      const v = this.get(k);
-      if (v !== null) out.push([k, v]);
-    }
-    return out;
+  values(): IterableIterator<string> {
+    return this._sorted().map((p) => p[1]).values();
   }
 
   /**
-   * Invokes `cb` once for each unique header entry in insertion order, with combined values.
+   * Returns an iterator over `[name, value]` pairs with combined values per
+   * header name, in the order of {@link keys}.
+   *
+   * @returns An iterator of `[name, value]` tuples.
+   */
+  entries(): IterableIterator<[string, string]> {
+    return this._sorted().values();
+  }
+
+  /**
+   * Invokes `cb` once for each pair of {@link entries}.
    *
    * @param cb - Callback receiving `(value, key, parent)`.
    *
@@ -571,25 +586,27 @@ export class Headers {
    * ```
    */
   forEach(cb: (value: string, key: string, parent: Headers) => void): void {
-    for (const pair of this.entries()) {
+    for (const pair of this._sorted()) {
       cb(pair[1], pair[0], this);
     }
   }
 
   /**
-   * Iterates over `[name, value]` pairs in this headers collection.
+   * {@link entries}: `for (const [name, value] of headers)`.
    *
-   * @returns A generator yielding `[name, value]` tuples.
+   * @returns An iterator of `[name, value]` tuples.
    */
-  *[Symbol.iterator](): Generator<[string, string]> {
-    for (const pair of this.entries()) {
-      yield pair;
-    }
+  [Symbol.iterator](): IterableIterator<[string, string]> {
+    return this.entries();
   }
 
   /** @internal */
   _rawPairs(): [string, string][] {
     return this._entries.slice();
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "Headers";
   }
 }
 
@@ -650,20 +667,41 @@ function bodyToBytes(body: BodyInit | undefined): u8[] {
  * Immutable representation of an outgoing HTTP request for use with {@link fetch}.
  */
 export class Request {
+  _url: string;
   /** Target request URL string. */
-  readonly url: string;
+  get url(): string {
+    return this._url;
+  }
+  _method: string;
   /** Uppercase HTTP request method. */
-  readonly method: string;
+  get method(): string {
+    return this._method;
+  }
+  _headers: Headers;
   /** Request {@link Headers} collection. */
-  readonly headers: Headers;
+  get headers(): Headers {
+    return this._headers;
+  }
+  _signal: AbortSignal | undefined;
   /** Associated {@link AbortSignal}, if any. */
-  readonly signal: AbortSignal | undefined;
+  get signal(): AbortSignal | undefined {
+    return this._signal;
+  }
+  _redirect: RedirectMode;
   /** Redirect handling policy for this request. */
-  readonly redirect: RedirectMode;
+  get redirect(): RedirectMode {
+    return this._redirect;
+  }
+  _ca: string;
   /** Custom PEM-encoded CA certificate string, or `""` to use system roots. */
-  readonly ca: string;
+  get ca(): string {
+    return this._ca;
+  }
+  _rejectUnauthorized: boolean;
   /** Whether server TLS certificate verification is enabled. */
-  readonly rejectUnauthorized: boolean;
+  get rejectUnauthorized(): boolean {
+    return this._rejectUnauthorized;
+  }
   private _body: u8[];
   private _bodyUsed: boolean = false;
 
@@ -691,23 +729,23 @@ export class Request {
    * ```
    */
   constructor(input: string | URL | Request, init?: RequestInit) {
-    this.url =
+    this._url =
       input instanceof Request
         ? input.url
         : input instanceof URL
           ? input.toString()
           : input;
-    this.method = (
+    this._method = (
       init?.method ?? (input instanceof Request ? input.method : "GET")
     ).toUpperCase();
-    this.headers = new Headers(
+    this._headers = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    this.signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    this.redirect =
+    this._signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    this._redirect =
       init?.redirect ?? (input instanceof Request ? input.redirect : "follow");
-    this.ca = init?.ca ?? (input instanceof Request ? input.ca : "");
-    this.rejectUnauthorized =
+    this._ca = init?.ca ?? (input instanceof Request ? input.ca : "");
+    this._rejectUnauthorized =
       init?.rejectUnauthorized ??
       (input instanceof Request ? input.rejectUnauthorized : true);
     this._body =
@@ -815,24 +853,46 @@ export class Request {
   _bodyBytes(): u8[] {
     return this._body;
   }
+
+  get [Symbol.toStringTag](): string {
+    return "Request";
+  }
 }
 
 /**
  * Represents an HTTP response returned by {@link fetch} or constructed directly.
  */
 export class Response {
+  _status: number;
   /** HTTP status code (e.g. `200`, `404`). */
-  readonly status: number;
+  get status(): number {
+    return this._status;
+  }
+  _statusText: string;
   /** HTTP status reason phrase (e.g. `"OK"`). */
-  readonly statusText: string;
+  get statusText(): string {
+    return this._statusText;
+  }
+  _ok: boolean;
   /** `true` if {@link status} is in the `200`-`299` range. */
-  readonly ok: boolean;
+  get ok(): boolean {
+    return this._ok;
+  }
+  _url: string;
   /** Final URL of the response (after any redirects). */
-  readonly url: string;
+  get url(): string {
+    return this._url;
+  }
+  _redirected: boolean;
   /** Whether the response was obtained after following at least one redirect. */
-  readonly redirected: boolean;
+  get redirected(): boolean {
+    return this._redirected;
+  }
+  _headers: Headers;
   /** Response {@link Headers} collection. */
-  readonly headers: Headers;
+  get headers(): Headers {
+    return this._headers;
+  }
   private _body: u8[];
   private _bodyUsed: boolean = false;
 
@@ -866,12 +926,12 @@ export class Response {
     redirected: boolean = false,
   ) {
     const status = init?.status ?? 200;
-    this.status = status;
-    this.statusText = init?.statusText ?? "";
-    this.ok = status >= 200 && status < 300;
-    this.url = url;
-    this.redirected = redirected;
-    this.headers = new Headers(init?.headers);
+    this._status = status;
+    this._statusText = init?.statusText ?? "";
+    this._ok = status >= 200 && status < 300;
+    this._url = url;
+    this._redirected = redirected;
+    this._headers = new Headers(init?.headers);
     this._body = bodyToBytes(body);
   }
 
@@ -1017,9 +1077,9 @@ export class Response {
     }
     return new Response(
       this._body.slice(),
-      { status: this.status, statusText: this.statusText, headers: this.headers },
-      this.url,
-      this.redirected,
+      { status: this._status, statusText: this._statusText, headers: this._headers },
+      this._url,
+      this._redirected,
     );
   }
 
@@ -1076,6 +1136,10 @@ export class Response {
       status,
       headers,
     });
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "Response";
   }
 }
 

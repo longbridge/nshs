@@ -1,0 +1,5 @@
+6n number
+5bigint no
+-1 -2n 3n
+[ false, false, '1', 'number', false, -1, -2 ] [ false, false, '2', 'bigint', true, -2n, -3n ] [ true, false, '-7', 'bigint', false, 7n, 6n ]
+-4n -3

@@ -16,6 +16,7 @@
  */
 
 import { call as __intl } from "native:intl";
+import { hasField as __hasMember } from "reflect";
 
 /** Whether the embedding program provides languages. */
 function __hasIntl(): boolean {
@@ -50,7 +51,7 @@ function __numberToLocale(
 ): string {
   return __hasIntl()
     ? __intl("NumberFormat.format", __intlSpec(locales, options), __intlNumber(value))
-    : __enUsNumber(Number(value), options);
+    : __enUsNumber(value, options);
 }
 
 /** Time `t` as `locales` write it with `options`; `which` as `__localeFormat`'s. */
@@ -110,8 +111,54 @@ Number.prototype.toLocaleString = function (
   return __numberToLocale(this, locales, options);
 };
 
+/** The integer as people write it in `locales` (see {@link Intl}): `1,234`. */
+__bigint.prototype.toLocaleString = function (
+  this: bigint,
+  locales?: string | readonly string[],
+  options?: Intl.NumberFormatOptions,
+): string {
+  return __numberToLocale(this, locales, options);
+};
+
+/** What the elements' `toLocaleString` give, joined by commas. */
+Array.prototype.toLocaleString = function <T>(
+  this: readonly T[],
+  locales?: string | readonly string[],
+  options?: Intl.NumberFormatOptions & Intl.DateTimeFormatOptions,
+): string {
+  let out = "";
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (i > 0) {
+      out += ",";
+    }
+    // (Each is given the arguments, whatever its method takes.)
+    const x: any = this[i];
+    if (x !== null && x !== undefined) {
+      out += x.toLocaleString(locales, options);
+    }
+  }
+  return out;
+};
+
+/** Of a value whose type does not have the method: its own, else its text. */
+Object.prototype.toLocaleString = function (
+  this: unknown,
+  locales?: string | readonly string[],
+  options?: any,
+): string {
+  const value: any = this;
+  if (typeof value === "number" || typeof value === "bigint") {
+    return __numberToLocale(value, locales, options);
+  }
+  const own = Array.isArray(value) || (typeof value === "object" && __hasMember(value, "toLocaleString"));
+  return own ? value.toLocaleString(locales, options) : String(value);
+};
+Boolean.prototype.toLocaleString = function (this: boolean): string {
+  return String(this);
+};
+
 /** The digits of `value`, at least 0, as `String` gives them, without an exponent. */
-function __plainDecimal(value: number): string {
+function __plainDecimal(value: number | bigint): string {
   const text = `${value}`;
   const e = text.indexOf("e");
   if (e < 0) return text;
@@ -141,18 +188,20 @@ function __roundedDecimal(text: string, places: number): string {
  * digits after the point.
  */
 function __enUsNumber(
-  value: number,
+  value: number | bigint,
   options: Intl.NumberFormatOptions | undefined,
 ): string {
-  if (value !== value) {
-    return "NaN";
-  }
-  if (value === Infinity || value === -Infinity) {
-    return value < 0 ? "-∞" : "∞";
+  if (typeof value === "number") {
+    if (value !== value) {
+      return "NaN";
+    }
+    if (value === Infinity || value === -Infinity) {
+      return value < 0 ? "-∞" : "∞";
+    }
   }
   const min = options?.minimumFractionDigits ?? 0;
   const max = Math.max(options?.maximumFractionDigits ?? Math.max(3, min), min);
-  const text = __roundedDecimal(__plainDecimal(Math.abs(value)), max);
+  const text = __roundedDecimal(__plainDecimal(value < 0 ? -value : value), max);
   const dot = text.indexOf(".");
   let int = dot < 0 ? text : text.slice(0, dot);
   let frac = dot < 0 ? "" : text.slice(dot + 1);
@@ -256,7 +305,7 @@ namespace Intl {
     /** The number as text. */
     format(value: number | bigint | string): string {
       return this.spec === ""
-        ? __enUsNumber(Number(value), this.options)
+        ? __enUsNumber(typeof value === "string" ? Number(value) : value, this.options)
         : __intl("NumberFormat.format", this.spec, __intlNumber(value));
     }
     /** The number's text in its parts. */

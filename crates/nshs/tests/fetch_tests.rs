@@ -165,3 +165,45 @@ await main();
 "#;
     run_both_modes(src);
 }
+
+/// What the objects of the module keep is no property of theirs, and headers
+/// are iterated over by name, as in Node.
+#[test]
+fn fetch_classes_are_as_in_node() {
+    run_both_modes(
+        r#"
+import assert from "assert";
+import { AbortController, Headers, Request, Response } from "fetch";
+
+const shown = (x: any) => Object.prototype.toString.call(x) + Object.keys(x).length + JSON.stringify(x);
+const headers = new Headers({ a: "1" });
+const controller = new AbortController();
+assert.strictEqual(shown(headers), "[object Headers]0{}");
+assert.strictEqual(shown(new Request("http://a/", { method: "POST", body: "b" })), "[object Request]0{}");
+assert.strictEqual(shown(new Response("text", { status: 201 })), "[object Response]0{}");
+assert.strictEqual(shown(controller), "[object AbortController]0{}");
+assert.strictEqual(shown(controller.signal), "[object AbortSignal]0{}");
+
+headers.append("c", "3");
+headers.append("Set-Cookie", "x=1");
+headers.append("B", "2");
+headers.append("set-cookie", "y=2");
+headers.append("C", "4");
+const pairs = '[["a","1"],["b","2"],["c","3, 4"],["set-cookie","x=1"],["set-cookie","y=2"]]';
+assert.strictEqual(JSON.stringify([...headers]), pairs);
+assert.strictEqual(JSON.stringify([...headers.entries()]), pairs);
+assert.strictEqual([...headers.values()].join(), "1,2,3, 4,x=1,y=2");
+const names = headers.keys();
+assert.strictEqual(JSON.stringify(names.next()), '{"value":"a","done":false}');
+const seen: string[] = [];
+headers.forEach((value, name) => seen.push(name + value));
+assert.strictEqual(seen.join(), "a1,b2,c3, 4,set-cookiex=1,set-cookiey=2");
+
+let calls = 0;
+controller.signal.onabort = () => { calls++; };
+controller.signal.addEventListener("abort", () => { calls += 10; });
+controller.abort();
+assert.strictEqual(calls, 11);
+"#,
+    );
+}

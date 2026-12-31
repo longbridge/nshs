@@ -174,13 +174,13 @@ String.prototype.toLowerCase = function (this: string): string {
   return __string_toLowerCase(this);
 };
 
-/** The string in upper case (as `toUpperCase`; no locales). */
-String.prototype.toLocaleUpperCase = function (this: string): string {
+/** The string in upper case, as `toUpperCase`: in every language. */
+String.prototype.toLocaleUpperCase = function (this: string, _locales?: string | readonly string[]): string {
   return __string_toUpperCase(this);
 };
 
-/** The string in lower case (as `toLowerCase`; no locales). */
-String.prototype.toLocaleLowerCase = function (this: string): string {
+/** The string in lower case, as `toLowerCase`: in every language. */
+String.prototype.toLocaleLowerCase = function (this: string, _locales?: string | readonly string[]): string {
   return __string_toLowerCase(this);
 };
 

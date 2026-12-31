@@ -4,7 +4,7 @@ use native::Env;
 
 use super::{
     enter::{Outer, Stack, State, Unwind, FSTACK_CAP, SEGS_CAP, TRACE_CAP},
-    errors::error_of_object,
+    errors::{describer, error_of_object},
     host::{HostData, HostFn, SharedPins},
     limits::Limits,
     native,
@@ -21,7 +21,7 @@ use crate::{
     runtime::{
         aux_of,
         native::{NativeCode, VmCtx},
-        GcConfig, Heap, Raw, RuntimeError,
+        str_ref, GcConfig, Heap, Raw, RuntimeError,
     },
 };
 
@@ -429,12 +429,20 @@ impl Machine {
                 run(state, func, args)
             }
         };
-        result.map_err(|u| match u {
-            Unwind::Error(e) => e,
-            Unwind::Thrown(exc) => {
-                error_of_object(self.vm.prog.errors.as_ref().expect("error classes"), exc)
+        let exc = match result {
+            Ok(v) => return Ok(v),
+            Err(Unwind::Error(e)) => return Err(e),
+            Err(Unwind::Thrown(exc)) => exc,
+        };
+        let vm = &self.vm;
+        let mut err = error_of_object(vm.prog.errors.as_ref().expect("error classes"), exc);
+        if let Some(describe) = describer(&self.heap, &vm.prog, vm.first_class, exc) {
+            if let Ok(Some(text)) = self.call(describe, &[exc]) {
+                // SAFETY: the string it returned.
+                err.message = unsafe { str_ref(text) }.to_string();
             }
-        })
+        }
+        Err(err)
     }
 }
 

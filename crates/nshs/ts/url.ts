@@ -498,6 +498,10 @@ export class URLSearchParams {
     }
     return out.join("&");
   }
+
+  get [Symbol.toStringTag](): string {
+    return "URLSearchParams";
+  }
 }
 
 /**
@@ -523,8 +527,11 @@ export class URL {
   _search: string = "";
   _hash: string = "";
   _hasAuthority: boolean = false;
+  _searchParams: URLSearchParams;
   /** Live {@link URLSearchParams} view synchronized with this URL's query string. */
-  readonly searchParams: URLSearchParams;
+  get searchParams(): URLSearchParams {
+    return this._searchParams;
+  }
 
   /**
    * Parses `input` as a URL, optionally resolving it against `base`.
@@ -551,13 +558,13 @@ export class URL {
    * ```
    */
   constructor(input: string | URL, base?: string | URL) {
-    this.searchParams = new URLSearchParams();
-    this.searchParams._onChange = () => {
-      const q = this.searchParams.toString();
+    this._searchParams = new URLSearchParams();
+    this._searchParams._onChange = () => {
+      const q = this._searchParams.toString();
       this._search = q.length > 0 ? `?${q}` : "";
     };
     this._parseUrl(typeof input === "string" ? input : input.href, base);
-    this.searchParams._parse(this._search);
+    this._searchParams._parse(this._search);
   }
 
   /** The host's `createObjectURL` and `revokeObjectURL`, where it has blobs. */
@@ -747,7 +754,7 @@ export class URL {
   }
   set search(v: string) {
     this._set("search", v);
-    this.searchParams._parse(this._search);
+    this._searchParams._parse(this._search);
   }
 
   /**
@@ -789,7 +796,7 @@ export class URL {
   }
   set href(v: string) {
     this._parseUrl(v);
-    this.searchParams._parse(this._search);
+    this._searchParams._parse(this._search);
   }
 
   /**
@@ -808,6 +815,10 @@ export class URL {
    */
   toJSON(): string {
     return this.href;
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "URL";
   }
 }
 

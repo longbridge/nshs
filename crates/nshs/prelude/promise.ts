@@ -90,9 +90,7 @@ export function __throwUnhandled(): void {
   while (__unhandled.length > 0) {
     const p = __unhandled.shift()!;
     if (!p.isHandled()) {
-      const reason = p.settledReason()!;
-      if (reason instanceof __Thrown) reason.describe();
-      throw reason;
+      throw p.settledReason()!;
     }
   }
 }

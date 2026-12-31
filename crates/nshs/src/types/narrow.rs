@@ -99,6 +99,14 @@ impl FnCtx {
         self.narrow.get(key).or(self.inherited.get(key)).copied()
     }
 
+    /// Keeps of what is known what also holds in `other`: the state when an
+    /// expression that was checked last (an operand, a branch, the rest of
+    /// a chain) is not evaluated.
+    pub(crate) fn join(&mut self, other: HashMap<NKey, Ty>) {
+        let known = std::mem::take(&mut self.narrow);
+        self.narrow = Checker::merge_states(Some(known), Some(other));
+    }
+
     /// Keeps only what is known of the keys that `keep`.
     fn forget(&mut self, keep: impl Fn(&NKey) -> bool) {
         self.narrow.retain(|k, _| keep(k));
@@ -2001,6 +2009,10 @@ impl Checker<'_> {
                 "number" => Ty::F64,
                 "string" => Ty::Str,
                 "boolean" => Ty::Bool,
+                "bigint" => match self.bigint_ty() {
+                    Some(t) => t,
+                    None => return (Vec::new(), Vec::new()),
+                },
                 _ => return (Vec::new(), Vec::new()),
             };
             return (vec![(key, t)], Vec::new());
@@ -2225,7 +2237,9 @@ impl Checker<'_> {
         if !l.ty.is_nullable() && !l.ty.holds_missing() {
             // Never null: the right-hand side is not evaluated (checked as a
             // value of the left side's type: `(a[i] ??= []).push(x)`).
+            let saved = ctx.narrow.clone();
             self.check_expr(ctx, rhs, expected.or(Some(l.ty)));
+            ctx.narrow = saved;
             return l;
         }
         let inner = l.ty.non_null();
@@ -2251,11 +2265,13 @@ impl Checker<'_> {
             self.keep_literals = keep;
             d.has_errors()
         };
+        let saved = ctx.narrow.clone();
         let r = if own {
             self.check_expr(ctx, rhs, None)
         } else {
             self.check_expr(ctx, rhs, expected.or(Some(inner)))
         };
+        ctx.join(saved);
         let present = self.narrow_expr(tmp.clone(), inner);
         // Both converting to the expected type: of that type (literal
         // types kept, `s?.d ?? t.d` for `"a" | "b" | undefined`).
@@ -2341,6 +2357,21 @@ impl Checker<'_> {
         expected: Option<Ty>,
         maybe_missing: bool,
     ) -> hir::Expr {
+        self.chain_from(ctx, e, e, expected, maybe_missing)
+    }
+
+    /// [`Self::optional_chain`] of `e`, what is left of the chain `whole`:
+    /// the object of a link that was evaluated is a temporary in `e`, and as
+    /// written in `whole`, whose paths are what the arguments and conditions
+    /// after the link may name.
+    fn chain_from(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        whole: &ast::Expr,
+        expected: Option<Ty>,
+        maybe_missing: bool,
+    ) -> hir::Expr {
         let Some(depth) = innermost_optional(e) else {
             // (The end of the chain keeps a literal type as the whole.)
             self.keep_literals = self.literal_ctx;
@@ -2355,11 +2386,13 @@ impl Checker<'_> {
             link = chain_link(link).expect("chain link").0;
         }
         let subject = chain_link(link).expect("optional link").0;
+        let mut whole = whole.clone();
+        let written = optional_link(&mut whole, depth).clone();
         if let (ast::ExprKind::Call { .. }, ast::ExprKind::Member { object, .. }) =
             (&link.kind, &subject.kind)
         {
             if let Some(object) = self.receiver_of_field(ctx, subject, object) {
-                return self.optional_field_call(ctx, e, object, depth, expected);
+                return self.optional_field_call(ctx, (e, &whole), object, depth, expected);
             }
         }
         let obj = self.check_maybe_missing(ctx, subject, None);
@@ -2379,20 +2412,14 @@ impl Checker<'_> {
         }
         // (The rest of the chain has the link's object: `m?.forEach((v, k) =>
         // m.set(k, v))`.)
-        let (_, present) = self.null_facts(ctx, subject, Ty::Undefined, true);
+        let (_, present) = self.null_facts(ctx, &written, Ty::Undefined, true);
         let saved = ctx.narrow.clone();
         self.apply_facts(ctx, &present);
         let value = self.optional_access(ctx, obj, span, |this, ctx, present| {
             let mut stmts = Vec::new();
             let name = this.bind_temp(ctx, present, &mut stmts);
             let mut rest = e.clone();
-            let mut link = &mut rest;
-            for _ in 0..depth {
-                link = chain_link_mut(link).expect("chain link").0;
-            }
-            let (subject, optional) = chain_link_mut(link).expect("optional link");
-            *subject = name;
-            *optional.expect("optional link") = false;
+            *optional_link(&mut rest, depth) = name;
             // (After `?.`, `undefined` is a result: a missing dictionary
             // entry or element at the end gives it as in TypeScript.)
             // (The rest has the expected type without `undefined`: `nodes?.
@@ -2401,21 +2428,22 @@ impl Checker<'_> {
             let rest_expected = expected
                 .map(|t| t.flat().non_null())
                 .filter(|t| *t != Ty::Never && !t.is_dynamic());
-            let value = this.optional_chain(ctx, &rest, rest_expected, true);
+            let value = this.chain_from(ctx, &rest, &whole, rest_expected, true);
             let ty = value.ty;
             seq(stmts, value, ty, span)
         });
-        ctx.narrow = saved;
+        ctx.join(saved);
         value
     }
 
-    /// The optional chain `e` whose link at `depth` is `x.f?.(args)`, `f` a
-    /// property whose function may use `x`, `object`, as its `this`: calls
-    /// `x.f?.call(x, args)` (of `x` evaluated once).
+    /// The optional chain `e` (of `whole`, see [`Self::chain_from`]) whose
+    /// link at `depth` is `x.f?.(args)`, `f` a property whose function may
+    /// use `x`, `object`, as its `this`: calls `x.f?.call(x, args)` (of `x`
+    /// evaluated once).
     fn optional_field_call(
         &mut self,
         ctx: &mut FnCtx,
-        e: &ast::Expr,
+        (e, whole): (&ast::Expr, &ast::Expr),
         object: hir::Expr,
         depth: usize,
         expected: Option<Ty>,
@@ -2424,42 +2452,18 @@ impl Checker<'_> {
         ctx.scopes.push(Default::default());
         let object = self.bind_temp(ctx, object, &mut stmts);
         let mut chain = e.clone();
-        let mut link = &mut chain;
-        for _ in 0..depth {
-            link = chain_link_mut(link).expect("chain link").0;
-        }
-        let ast::ExprKind::Call {
-            callee,
-            args,
-            optional,
-            ..
-        } = &mut link.kind
-        else {
+        let call = chain_part(&mut chain, depth);
+        let ast::ExprKind::Call { callee, .. } = &mut call.kind else {
             unreachable!("a call");
         };
-        *optional = false;
-        args.insert(0, object.clone());
         let ast::ExprKind::Member { object: of, .. } = &mut callee.kind else {
             unreachable!("a property's function");
         };
-        **of = object;
-        let span = callee.span;
-        let function = std::mem::replace(
-            &mut **callee,
-            ast::Expr {
-                kind: ast::ExprKind::Null,
-                span,
-            },
-        );
-        callee.kind = ast::ExprKind::Member {
-            object: Box::new(function),
-            property: ast::Ident {
-                name: "call".into(),
-                span,
-            },
-            optional: true,
-        };
-        let value = self.optional_chain(ctx, &chain, expected, false);
+        **of = object.clone();
+        with_receiver(call, &object);
+        let mut whole = whole.clone();
+        with_receiver(chain_part(&mut whole, depth), &object);
+        let value = self.chain_from(ctx, &chain, &whole, expected, false);
         ctx.scopes.pop();
         let ty = value.ty;
         seq(stmts, value, ty, e.span)
@@ -2831,6 +2835,48 @@ fn chain_link_mut(e: &mut ast::Expr) -> Option<(&mut ast::Expr, Option<&mut bool
         ast::ExprKind::NonNull(x) => Some((x, None)),
         _ => None,
     }
+}
+
+/// The part of the chain `e` that is `depth` links below it.
+fn chain_part(e: &mut ast::Expr, depth: usize) -> &mut ast::Expr {
+    (0..depth).fold(e, |e, _| chain_link_mut(e).expect("chain link").0)
+}
+
+/// The object of the `?.` link `depth` links below `e`, which is made a
+/// plain one.
+fn optional_link(e: &mut ast::Expr, depth: usize) -> &mut ast::Expr {
+    let (object, optional) = chain_link_mut(chain_part(e, depth)).expect("optional link");
+    *optional.expect("optional link") = false;
+    object
+}
+
+/// Makes `call`, `f(args)`, the call `f?.call(object, args)`.
+fn with_receiver(call: &mut ast::Expr, object: &ast::Expr) {
+    let ast::ExprKind::Call {
+        callee,
+        args,
+        optional,
+        ..
+    } = &mut call.kind
+    else {
+        unreachable!("a call");
+    };
+    *optional = false;
+    args.insert(0, object.clone());
+    let span = callee.span;
+    let none = ast::Expr {
+        kind: ast::ExprKind::Null,
+        span,
+    };
+    let function = std::mem::replace(&mut **callee, none);
+    callee.kind = ast::ExprKind::Member {
+        object: Box::new(function),
+        property: ast::Ident {
+            name: "call".into(),
+            span,
+        },
+        optional: true,
+    };
 }
 
 /// How many links below `e` the innermost `?.` link of its spine is.

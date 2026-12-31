@@ -134,11 +134,11 @@ export const constants: FsConstants = {
  * {@link fstatSync}, and their async counterparts.
  */
 export class Stats {
-  /** File size in bytes. */
-  size: number;
   _kind: number;
   /** Numeric file type and permission mode bits. */
   mode: number;
+  /** File size in bytes. */
+  size: number;
   /** Last access time in milliseconds since the Unix epoch. */
   atimeMs: number;
   /** Last modification time in milliseconds since the Unix epoch. */
@@ -154,9 +154,9 @@ export class Stats {
    * @param raw - Seven-element array `[size, kind, mode, atimeMs, mtimeMs, ctimeMs, birthtimeMs]`.
    */
   constructor(raw: number[]) {
-    this.size = raw[0];
     this._kind = raw[1];
     this.mode = raw[2];
+    this.size = raw[0];
     this.atimeMs = raw[3];
     this.mtimeMs = raw[4];
     this.ctimeMs = raw[5];
@@ -283,8 +283,11 @@ export class Dirent {
  * ```
  */
 export class FileHandle {
+  _fd: number;
   /** Underlying numeric file descriptor. */
-  fd: number;
+  get fd(): number {
+    return this._fd;
+  }
   _closed: boolean = false;
 
   /**
@@ -293,7 +296,7 @@ export class FileHandle {
    * @param fd - Numeric file descriptor.
    */
   constructor(fd: number) {
-    this.fd = fd;
+    this._fd = fd;
   }
 
   /**
@@ -333,7 +336,7 @@ export class FileHandle {
     const len =
       length !== undefined ? Math.trunc(length) : Math.max(0, buffer.length - off);
     const pos = position !== undefined && position !== null ? position : -1;
-    const data = await _fs.readAsync(f64(Math.trunc(this.fd)), f64(len), pos);
+    const data = await _fs.readAsync(f64(Math.trunc(this._fd)), f64(len), pos);
     for (let i: number = 0; i < data.length && off + f64(i) < buffer.length; i++) {
       buffer[f64(off) + i] = f64(data[i]);
     }
@@ -375,7 +378,7 @@ export class FileHandle {
     if (typeof data === "string") {
       const buf = Buffer.from(data, "utf8");
       const pos = offset !== undefined ? offset : -1;
-      const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), buf._raw(), pos);
+      const n = await _fs.writeAsync(f64(Math.trunc(this._fd)), buf._raw(), pos);
       return { bytesWritten: f64(n), buffer: buf };
     }
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -383,7 +386,7 @@ export class FileHandle {
       length !== undefined ? Math.trunc(length) : Math.max(0, data.byteLength - off);
     const pos = position !== undefined && position !== null ? position : -1;
     const all = _bytesOf(data);
-    const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), all.slice(off, off + len), pos);
+    const n = await _fs.writeAsync(f64(Math.trunc(this._fd)), all.slice(off, off + len), pos);
     return { bytesWritten: f64(n), buffer: data instanceof Buffer ? data : new Buffer(all) };
   }
 
@@ -393,7 +396,7 @@ export class FileHandle {
    * @returns A promise resolving to a {@link Stats} instance.
    */
   async stat(): Promise<Stats> {
-    return new Stats(await _fs.fstatAsync(f64(Math.trunc(this.fd))));
+    return new Stats(await _fs.fstatAsync(f64(Math.trunc(this._fd))));
   }
 
   /**
@@ -430,7 +433,7 @@ export class FileHandle {
   async close(): Promise<void> {
     if (this._closed) return;
     this._closed = true;
-    await _fs.closeAsync(f64(Math.trunc(this.fd)));
+    await _fs.closeAsync(f64(Math.trunc(this._fd)));
   }
 }
 

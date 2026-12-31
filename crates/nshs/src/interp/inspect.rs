@@ -566,7 +566,10 @@ impl<'a> Inspector<'a> {
                         }
                     } else {
                         let info = function_info(self.heap, self.prog, self.first_class, raw);
-                        return info.map_or_else(String::new, |i| functions::shown(&i));
+                        let shown = info.map_or_else(String::new, |i| functions::shown(&i));
+                        let prefix = format!("{shown} ");
+                        function = Some(shown);
+                        (prefix, Shape::Props(self.added_props(raw)), "Object")
                     }
                 }
                 _ => unreachable!("an array or object"),

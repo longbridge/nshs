@@ -311,3 +311,30 @@ Promise.reject(undefined);
         ["a text", r#"{"code":5,"on":[1,"b"]}"#, "undefined"]
     );
 }
+
+/// An object nobody catches is described as an unhandled reason is; nothing
+/// of the program's is called for one that is caught.
+#[test]
+fn an_uncaught_value_that_is_no_error() {
+    let uncaught = |main: &str| {
+        let mut vm = Vm::with_config(nshs::VmConfig::default());
+        vm.load("main.ts", main).unwrap_err().to_string()
+    };
+    assert_eq!(uncaught("throw { a: 1, on: [1] };"), r#"{"a":1,"on":[1]}"#);
+    assert_eq!(uncaught("throw 12n;"), "12");
+    assert_eq!(uncaught("throw Symbol(\"s\");"), "Symbol(s)");
+    // (No JSON form: its tag.)
+    let cyclic = "const o: { self?: object } = {}; o.self = o; throw o;";
+    assert_eq!(uncaught(cyclic), "[object Object]");
+    let caught = r#"
+let calls = 0;
+class Reason {
+  toString() { calls++; return "r"; }
+  toJSON() { calls++; return "j"; }
+}
+try { throw new Reason(); } catch (e) { if (!(e instanceof Reason)) throw new Error("another"); }
+throw new Error("calls " + calls);
+"#;
+    let text = uncaught(caught);
+    assert!(text.contains("calls 0"), "{text}");
+}

@@ -404,6 +404,12 @@ function __storeBig64(bytes: u8[], offset: i32, value: bigint, littleEndian: boo
   __bytesSet32(bytes, littleEndian ? offset + 4 : offset, i32(hi | 0), littleEndian);
 }
 
+/** The elements of a typed array as `Array.prototype.toLocaleString` writes
+ * them. (By `any`: the languages are there only for programs using them.) */
+function __typedToLocale(elements: any, locales: any, options: any): string {
+  return elements.toLocaleString(locales, options);
+}
+
 /** The order of `sort` on bigints. */
 function __bigintOrder(a: bigint, b: bigint): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -885,6 +891,11 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
   /** The elements joined by `","`. */
   toString(): string {
     return this.join(",");
+  }
+
+  /** The elements as people write them, joined by `","`. */
+  toLocaleString(locales?: string | readonly string[], options?: any): string {
+    return __typedToLocale(Array.from(this), locales, options);
   }
 
   /** A copy with `value` at `index` (relative); a `RangeError` when out of

@@ -1873,10 +1873,16 @@ export interface BlobOptions {
  */
 export class Blob {
   _bytes: u8[];
+  _size: number;
   /** Total size of the blob in bytes. */
-  size: number;
+  get size(): number {
+    return this._size;
+  }
+  _type: string;
   /** Lowercased MIME content type string, or `""` if unspecified. */
-  type: string;
+  get type(): string {
+    return this._type;
+  }
 
   /**
    * Creates a new `Blob` by concatenating the provided `sources`.
@@ -1903,8 +1909,8 @@ export class Blob {
       }
     }
     this._bytes = parts;
-    this.size = f64(parts.length);
-    this.type = options !== undefined && options.type !== undefined ? options.type.toLowerCase() : "";
+    this._size = f64(parts.length);
+    this._type = options !== undefined && options.type !== undefined ? options.type.toLowerCase() : "";
   }
 
   /**
@@ -1966,7 +1972,7 @@ export class Blob {
    * ```
    */
   slice(start?: number, end?: number, contentType?: string): Blob {
-    const len = this.size;
+    const len = this._size;
     const s = clampIndex(start !== undefined ? start : 0, len);
     const e = clampIndex(end !== undefined ? end : len, len);
     const sub: u8[] = [];
@@ -1975,8 +1981,12 @@ export class Blob {
     }
     const b = new Blob([], { type: contentType !== undefined ? contentType : "" });
     b._bytes = sub;
-    b.size = f64(sub.length);
+    b._size = f64(sub.length);
     return b;
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "Blob";
   }
 }
 

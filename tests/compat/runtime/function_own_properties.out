@@ -1,0 +1,43 @@
+[ 'a', 'b', 'c' ] 3 true true undefined
+a
+b
+c
+[ 'y', 'z' ] function [ 1, 2 ]
+[]
+[ 'vis' ] true
+[ 'p', 'q' ] 5 1 { p: 1, q: 2 }
+[ 'a', 'b', 'c', 'd' ] 4
+[ 's' ]
+[] function function
+[ 'vis' ]
+[ 'x', 'y' ] 5 undefined 1
+[ 'z' ] 1 2 true true
+[] undefined
+4 4 [ 'set', 'peek' ] {"n":1} function
+a,b true [ 'version', 'sub' ] 2
+object [ 'version', 'sub', 'extra' ] 1 {"version":"1","extra":true}
+1 object [ 'sub' ]
+2 inc [ 'label' ] [null]
+[ 'label', 'more' ] undefined {} { label: 'd', more: [ 1 ] }
+label
+more
+true true false [ 'd', [ 1 ] ]
+[ 'label', 'more' ] 1
+[ 'label' ]
+[ 'a', 'e' ] undefined {"z":0} { a: 1, e: 5 }
+"J" {"withJson":"J"}
+{"f":"fn","g":1} undefined {
+ "h": {}
+}
+[ 'meta' ]
+{ label: 'inc', z: 1 } object
+[ 'x' ]
+[ 'y' ]
+2 1 [ 'count', 'extra' ]
+3 true 5 [ 'count', 'extra', 'bang' ]
+4 m 1 5 { count: 5, extra: 1, bang: true, more: 'm', y: 1 }
+{ base: 1, count: 5, extra: 1, bang: true, more: 'm', y: 1 } object
+"from" ["from",null]
+4 [ 'count', 'extra', 'more', 'y' ] {} m 1
+[ 2, 'x', 'label', undefined ] [ 1, undefined, 'opts', 3 ] [ 1, undefined, '', undefined ]
+1 [ 'count', 'more', 'y' ] object

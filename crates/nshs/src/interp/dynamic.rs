@@ -6,7 +6,7 @@
 
 use crate::{
     bytecode::Program,
-    diagnostics::names::{is_hidden_field, setter, MemberName},
+    diagnostics::names::{is_hidden_field, setter, MemberName, CALL_MEMBER},
     interp::{
         fields::field,
         functions::{class_value_name, function_info},
@@ -711,7 +711,9 @@ pub(crate) unsafe fn dyn_get(
     }
 }
 
-/// `name` and `length` of a function, `undefined` for other values.
+/// `name` and `length` of a function, and what is called where one with
+/// properties is expected ([`CALL_MEMBER`]): itself. `undefined` for other
+/// values.
 ///
 /// # Safety
 ///
@@ -723,6 +725,19 @@ unsafe fn function_property(
     f: Raw,
     name: &str,
 ) -> Raw {
+    if name == CALL_MEMBER {
+        // SAFETY: guaranteed by the caller.
+        let ValueKind::Object(t) = (unsafe { heap.kind_of(f) }) else {
+            return UNDEFINED;
+        };
+        // (A generic function is an object of a class of its own.)
+        let class = prog.class_of_type(t, first_class);
+        let generic = class.is_some_and(|c| c.kind == ClassKind::Function);
+        return match generic || heap.is_closure_type(t) {
+            true => f,
+            false => UNDEFINED,
+        };
+    }
     if !matches!(name, "name" | "length") {
         return UNDEFINED;
     }

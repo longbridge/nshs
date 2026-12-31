@@ -1,0 +1,13 @@
+[ 'a', 'vis', 'b' ] [ 'a', 'hid', 'vis', 'b' ] false true true {"a":1,"vis":2,"b":3}
+true false
+[ '0', '1', 'length' ] [ 'x', 'y' ]
+[ 'z' ] 2
+[ '0', '1', 'extra' ] [1,2]
+0
+1
+extra
+b 1
+[ 'x', 'y' ] [ 'x', 'y', 'h' ] 3 [ [ 'x', 1 ], [ 'y', 2 ] ]
+[ 'q', 'w' ]
+[ 'a', undefined, '', 'x:y' ] [ 'Symbol(a)', 'Symbol()', 'Symbol()', 'Symbol(x:y)' ] [ 1, 2, 3, 4 ]
+true 4 q [ 'Symbol(q)', 'Symbol(Symbol.iterator)' ]

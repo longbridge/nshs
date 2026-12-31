@@ -70,21 +70,6 @@ Array.prototype.copyWithin = function <T>(
   return this;
 };
 
-/** The elements' `toLocaleString()`s joined by commas. */
-Array.prototype.toLocaleString = function <T>(this: readonly T[]): string {
-  let out = "";
-  for (let i: i32 = 0; i < this.length; i++) {
-    if (i > 0) {
-      out += ",";
-    }
-    const x = this[i];
-    if (x !== null && x !== undefined) {
-      out += x.toLocaleString();
-    }
-  }
-  return out;
-};
-
 /** The elements of `T` flattened `D` levels deep, as TypeScript has it. */
 type __Flat<T, D extends number> = D extends 0 ? T
   : T extends readonly (infer U)[] ? (
@@ -235,21 +220,18 @@ namespace Object {
     return out as unknown as Partial<Record<K, T[]>>;
   }
 
-  /** The names of the own properties of `o` (those that are enumerable). */
+  /** The names of the own properties of `o`, also of those that are not
+   * enumerable (but for those every function or error has, as `name`). */
   export function getOwnPropertyNames<O>(o: O): string[] {
-    return Object.keys(o);
+    if (o === null || o === undefined) {
+      throw new TypeError("Cannot convert undefined or null to object");
+    }
+    return __ownNames(o, false);
   }
 
   /** The symbols that are the keys of own properties of `o`. */
   export function getOwnPropertySymbols<O>(o: O): symbol[] {
-    const out: symbol[] = [];
-    for (const name of __symbolNames(o)) {
-      const sym = __symNames.get(name)?.deref();
-      if (sym !== undefined) {
-        out.push(sym);
-      }
-    }
-    return out;
+    return __ownNames(o, true).map((name) => __symbol.ofName(name) as any);
   }
 
   /** What property `key` of `o` is. */
@@ -259,8 +241,9 @@ namespace Object {
     }
     const from: any = o;
     const functions: any = __objectAccessor(o, __propertyName(key));
+    const enumerable = __isEnumerable(o, key);
     if (functions === undefined) {
-      return { value: from[key], writable: true, enumerable: true, configurable: true };
+      return { value: from[key], writable: true, enumerable, configurable: true };
     }
     // (`null`: an accessor of an object literal, which is no value.)
     const get: any = functions[0];
@@ -272,7 +255,7 @@ namespace Object {
           from[key] = v;
         }
         : set,
-      enumerable: true,
+      enumerable,
       configurable: true,
     };
   }
@@ -280,7 +263,7 @@ namespace Object {
   /** What the own properties of `o` are, by name. */
   export function getOwnPropertyDescriptors<O>(o: O): PropertyDescriptorMap {
     const out: PropertyDescriptorMap = {};
-    for (const key of Object.keys(o)) {
+    for (const key of getOwnPropertyNames(o)) {
       const of = getOwnPropertyDescriptor(o, key);
       if (of !== undefined) {
         out[key] = of;
@@ -301,11 +284,14 @@ namespace Object {
 }
 
 Object.prototype.propertyIsEnumerable = function (this: unknown, key: string | number | symbol): boolean {
-  return __hasOwnProperty(this, key);
+  return __hasOwnProperty(this, key) && __isEnumerable(this, key);
 };
-Object.prototype.toLocaleString = function (this: unknown): string {
-  return String(this);
-};
+
+/** Whether the own property `key` of `o` is enumerable. */
+function __isEnumerable(o: unknown, key: string | number | symbol): boolean {
+  const name = __propertyName(key);
+  return __fieldNames(o).includes(name) || __symbolNames(o).includes(name);
+}
 
 /** What a `Set`'s methods take: a set or a map (of its keys). */
 interface ReadonlySetLike<T> {

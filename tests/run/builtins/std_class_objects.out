@@ -1,0 +1,17 @@
+console.log: url [object URL] [] "http://u:p@a.b:81/c?d=1#e"
+console.log: http://u:p@a.b:81/c?d=1&f=2#e true {}
+console.log: params [object URLSearchParams] [] {}
+console.log: { value: [ 'a', '1' ], done: false } [ 'value', 'done' ] {"value":"1","done":false}
+console.log: { value: undefined, done: true } {"done":true}
+console.log: encoder [object TextEncoder] [] {}
+console.log: decoder [object TextDecoder] [] {}
+console.log: utf-8 true
+console.log: [ '0', '1' ]
+console.log: blob [object Blob] [] {}
+console.log: 3 text/plain
+console.log: controller [object ReadableStreamDefaultController] [] {}
+console.log: readable [object ReadableStream] [] {}
+console.log: writable [object WritableStream] [] {}
+console.log: transform [object TransformStream] [] {}
+console.log: reader [object ReadableStreamDefaultReader] [] {}
+console.log: true { value: 'x', done: false } {"done":true}

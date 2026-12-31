@@ -24,7 +24,7 @@ use crate::{
 /// (`Object`'s: all values have them, see `object_proto_call`). Those of a
 /// class are found after its own ([`Checker::class_proto_call`]): only
 /// programs using them have them.
-pub(crate) const PROTO_CLASSES: [&str; 11] = [
+pub(crate) const PROTO_CLASSES: [&str; 12] = [
     "String",
     "Number",
     "Boolean",
@@ -36,6 +36,7 @@ pub(crate) const PROTO_CLASSES: [&str; 11] = [
     "WeakMap",
     "Uint8Array",
     "DataView",
+    "__bigint",
 ];
 
 /// The methods of arrays and strings that the compiler knows, the others being

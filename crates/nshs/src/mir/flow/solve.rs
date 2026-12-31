@@ -912,6 +912,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::OwnWritten => Keeps::Nothing,
         I::AnyKeys
         | I::AnySymbols
+        | I::AnyNames
         | I::ClassNames
         | I::StrSplit
         | I::RegexExec

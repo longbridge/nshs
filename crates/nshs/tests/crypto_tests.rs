@@ -515,3 +515,19 @@ fn prints(name: &str, text: &str, expected: &str) {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(*out.borrow(), expected);
 }
+
+#[test]
+fn a_key_object_lists_no_properties() {
+    run_both_modes(
+        r#"
+import assert from "assert";
+import { Buffer } from "buffer";
+import { createSecretKey } from "crypto";
+
+const key: any = createSecretKey(Buffer.from("k"));
+assert.strictEqual(Object.prototype.toString.call(key), "[object KeyObject]");
+assert.strictEqual(Object.keys(key).length, 0);
+assert.strictEqual(JSON.stringify(key), "{}");
+"#,
+    );
+}

@@ -152,7 +152,7 @@ impl Checker<'_> {
         let saved = ctx.narrow.clone();
         self.apply_facts(ctx, if and { &t } else { &f });
         let rhs = self.check_cond(ctx, r);
-        ctx.narrow = saved;
+        ctx.join(saved);
         logical_bool(and, lhs, rhs, span)
     }
 
@@ -192,7 +192,7 @@ impl Checker<'_> {
             (left.is_value() && !own).then_some(left)
         });
         let rhs = self.check_expr(ctx, r, hint);
-        ctx.narrow = saved;
+        ctx.join(saved);
         if rhs.ty == Ty::Error {
             return error_expr(span);
         }
@@ -372,7 +372,7 @@ impl Checker<'_> {
         self.keep_literals = keep;
         let (then_ast, else_ast) = (then, else_);
         let then = self.check_expr(ctx, then, then_expected);
-        ctx.narrow = saved.clone();
+        let then_state = std::mem::replace(&mut ctx.narrow, saved.clone());
         self.apply_facts(ctx, &f);
         let hint = if then.ty.is_numeric() && !(keep && wants_literal(expected)) {
             Some(then.ty.repr())
@@ -414,10 +414,10 @@ impl Checker<'_> {
             ctx.narrow = saved.clone();
             self.apply_facts(ctx, &t);
             let a = self.check_expr_coerce(ctx, then_ast, n);
-            ctx.narrow = saved.clone();
+            let then_state = std::mem::replace(&mut ctx.narrow, saved);
             self.apply_facts(ctx, &f);
             let b = self.check_expr_coerce(ctx, else_ast, n);
-            ctx.narrow = saved;
+            ctx.join(then_state);
             return mk(
                 ExprKind::Cond {
                     cond: Box::new(cond),
@@ -428,7 +428,7 @@ impl Checker<'_> {
                 span,
             );
         }
-        ctx.narrow = saved;
+        ctx.join(then_state);
         // (An object beside `{}`, `c ? options : {}`: likewise, its
         // properties optional.)
         let nothing =
@@ -474,7 +474,12 @@ impl Checker<'_> {
         // TableCell`, their props alike): of that type, as TypeScript's
         // subtype reduction of a conditional's union reads them.
         let fn_join = |c: &mut Self| -> Option<Ty> {
-            if at == bt || at.signature().is_none() || bt.signature().is_none() {
+            let (Some((_, ar)), Some((_, br))) = (at.signature(), bt.signature()) else {
+                return None;
+            };
+            // (One of type `() => void` has no result: `c ? () => 1 : () =>
+            // {}` stays either.)
+            if at == bt || (ar == Ty::Void) != (br == Ty::Void) {
                 return None;
             }
             if c.can_coerce_to(bt, at) {
@@ -785,6 +790,10 @@ impl Checker<'_> {
                 if x.ty == Ty::Error {
                     return x;
                 }
+                // (A number or a `bigint`: of what it is.)
+                if x.ty.members().iter().any(|m| self.is_bigint(*m)) && x.ty.is_union() {
+                    return self.unary_bigint_or_number(ctx, op, x, span);
+                }
                 // (Of another type: of the number it converts to, `+x`.)
                 if !ok && !self.is_bigint(x.ty) && !x.ty.is_numeric() {
                     let kind = ast::ExprKind::Unary {
@@ -818,6 +827,37 @@ impl Checker<'_> {
                 )
             }
         }
+    }
+
+    /// `-x` or `~x` of a union with `bigint`: `typeof x === "bigint" ? -x :
+    /// -x`, each branch of its type.
+    fn unary_bigint_or_number(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: ast::UnaryOp,
+        x: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        let e = |kind| ast::Expr { kind, span };
+        let mut stmts = Vec::new();
+        let x = self.bind_temp(ctx, x, &mut stmts);
+        let of = |op| {
+            let expr = Box::new(x.clone());
+            Box::new(e(ast::ExprKind::Unary { op, expr }))
+        };
+        let is_bigint = ast::ExprKind::Binary {
+            op: ast::BinaryOp::Eq,
+            lhs: of(ast::UnaryOp::TypeOf),
+            rhs: Box::new(e(ast::ExprKind::Str("bigint".into()))),
+        };
+        let value = e(ast::ExprKind::Cond {
+            cond: Box::new(e(is_bigint)),
+            then: of(op),
+            else_: of(op),
+        });
+        let value = self.check_expr(ctx, &value, None);
+        let ty = value.ty;
+        seq(stmts, value, ty, span)
     }
 
     /// `delete o?.x`: `true` when `o` is `null` or `undefined`.

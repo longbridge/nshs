@@ -73,7 +73,7 @@ impl HostCx<'_> {
                 ValueKind::Object(t) => env.vm.prog.class_of_type(t, env.vm.first_class),
                 _ => None,
             };
-            let mut keys = reflect::own_keys(env.heap, &env.vm.prog, class, obj);
+            let mut keys = reflect::own_keys(env.heap, &env.vm.prog, class, obj, false);
             keys.retain(|k| !crate::diagnostics::names::is_symbol(k));
             keys
         }

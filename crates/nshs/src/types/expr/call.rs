@@ -744,6 +744,19 @@ impl Checker<'_> {
             }
             return result;
         }
+        // What every object has, of an `object`: found by name.
+        if obj.ty == Ty::AnyObject {
+            let ret = match method.name.as_str() {
+                "toString" | "toLocaleString" => Some(Ty::Str),
+                "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" => Some(Ty::Bool),
+                _ => None,
+            };
+            if let Some(ret) = ret {
+                let obj = self.coerce(obj, Ty::Any);
+                let value = self.method_call_on(ctx, obj, method, type_args, args, span);
+                return self.coerce(value, ret);
+            }
+        }
         // A method of `never` (unreachable code): its arguments are checked,
         // the result is `never`.
         if obj.ty == Ty::Never {
@@ -1126,7 +1139,7 @@ impl Checker<'_> {
                 .ty
                 .members()
                 .iter()
-                .all(|m| self.class_index(*m).is_some() || m.elem().is_some() || m.is_structural())
+                .all(|m| self.class_index(*m).is_some() || !m.is_nullish())
         {
             let mut stmts = Vec::new();
             let shared = self.shared_args(ctx, args, &mut stmts);
@@ -1157,6 +1170,15 @@ impl Checker<'_> {
         }
         if let Some(call) = self.union_function_method(ctx, &obj, method, args, span) {
             return call;
+        }
+        // (What every value has, of the kinds not told apart above.)
+        if obj.ty.is_union()
+            && !obj.ty.is_nullable()
+            && matches!(method.name.as_str(), "toString" | "toLocaleString")
+        {
+            let obj = self.coerce(obj, Ty::Any);
+            let text = self.method_call_on(ctx, obj, method, &[], args, span);
+            return self.coerce(text, Ty::Str);
         }
         self.no_method(ctx, obj, method, args, span)
     }
@@ -1215,7 +1237,8 @@ impl Checker<'_> {
     }
 
     /// `obj.x` / `obj.m(...)` on a union of classes, at most one array type,
-    /// strings and interfaces or object types that all have the member: a test
+    /// strings, numbers, booleans and interfaces or object types that all have
+    /// the member: a test
     /// of the object for each (`instanceof`, `Array.isArray`, whether it is of
     /// the interface), each branch reading the member of that type (`access`);
     /// the result is the union of the branches' types. `Err(obj)` when `obj` is
@@ -1229,9 +1252,7 @@ impl Checker<'_> {
     ) -> Result<hir::Expr, hir::Expr> {
         enum Test {
             Class(usize),
-            Array,
-            Str,
-            Iface(hir::IfaceId),
+            Other(hir::TypeTest),
         }
         let mut members = obj.ty.members();
         if members.len() < 2 {
@@ -1241,27 +1262,36 @@ impl Checker<'_> {
         // one taken when the object is none of the others; an instance of
         // one of the classes is read as such, which gives the same
         // property.)
+        let primitive = |m: Ty| match m.repr() {
+            Ty::Str => Some(hir::TypeTest::Str),
+            Ty::Bool => Some(hir::TypeTest::Prim(Ty::Bool)),
+            t => t.is_numeric().then_some(hir::TypeTest::Number),
+        };
         let mut arrays = 0;
         for m in &members {
             if m.elem().is_some() {
                 arrays += 1;
-            } else if self.class_index(*m).is_none() && !m.is_structural() && *m != Ty::Str {
+            } else if self.class_index(*m).is_none()
+                && !m.is_structural()
+                && primitive(*m).is_none()
+            {
                 return Err(obj);
             }
         }
         if arrays > 1 {
             return Err(obj);
         }
-        let last =
-            |c: &Self, m: Ty| m.elem().is_none() && c.class_index(m).is_none() && m != Ty::Str;
+        let last = |c: &Self, m: Ty| {
+            m.elem().is_none() && c.class_index(m).is_none() && primitive(m).is_none()
+        };
         members.sort_by_key(|m| last(self, *m));
         // What tells each member.
         let tests: Vec<Test> = (members.iter())
-            .map(|m| match self.class_index(*m) {
-                Some(k) => Test::Class(k),
-                None if m.elem().is_some() => Test::Array,
-                None if *m == Ty::Str => Test::Str,
-                None => Test::Iface(self.iface_id(*m)),
+            .map(|m| match (self.class_index(*m), primitive(*m)) {
+                (Some(k), _) => Test::Class(k),
+                _ if m.elem().is_some() => Test::Other(hir::TypeTest::Array),
+                (None, Some(test)) => Test::Other(test),
+                _ => Test::Other(hir::TypeTest::Iface(self.iface_id(*m))),
             })
             .collect();
         let mut stmts = Vec::new();
@@ -1291,7 +1321,7 @@ impl Checker<'_> {
                 .reduce(crate::types::typeops::common_type)
                 .expect("two members")
         } else {
-            Ty::union(branches.iter().map(|b| b.ty))
+            crate::types::closure::result_of_one(branches.iter().map(|b| b.ty))
         };
         // (An object used as one of several instances of a generic class,
         // `Promise<A> | Promise<B>`, is of the one it was made as.)
@@ -1333,18 +1363,7 @@ impl Checker<'_> {
                     expr,
                     class: hir::ClassId(k as u32),
                 },
-                Test::Array => ExprKind::TypeTest {
-                    expr,
-                    test: hir::TypeTest::Array,
-                },
-                Test::Str => ExprKind::TypeTest {
-                    expr,
-                    test: hir::TypeTest::Str,
-                },
-                Test::Iface(i) => ExprKind::TypeTest {
-                    expr,
-                    test: hir::TypeTest::Iface(i),
-                },
+                Test::Other(test) => ExprKind::TypeTest { expr, test },
             };
             let of = mk(kind, Ty::Bool, span);
             let Some(other) = other else {
@@ -1383,9 +1402,9 @@ impl Checker<'_> {
                 span,
             ));
         }
-        let mut acc = self.coerce(last, ty);
+        let mut acc = self.as_result(last, ty);
         for (k, b) in items.into_iter().rev() {
-            let b = self.coerce(b, ty);
+            let b = self.as_result(b, ty);
             acc = mk(
                 ExprKind::Cond {
                     cond: Box::new(test(k)),

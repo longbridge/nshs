@@ -1074,7 +1074,8 @@ impl Checker<'_> {
                 self.is_internal(f) && !named
             };
             let fields = self.classes[c].fields.iter().filter(|f| !hidden(f));
-            return Some(fields.map(|f| f.name.clone()).collect());
+            let names = fields.map(|f| f.name.clone());
+            return Some(names.filter(|n| n != ast::CALL_MEMBER).collect());
         }
         if ty.signature().is_some() {
             return Some(Vec::new());
@@ -1083,7 +1084,9 @@ impl Checker<'_> {
         // when an object of the type may have a getter of its name, see
         // `crate::types::prescan`.)
         self.members_of(ty).map(|m| {
-            let mut names: Vec<String> = m.fields.iter().map(|f| f.0.clone()).collect();
+            // (The function of one with properties is none of them.)
+            let fields = m.fields.iter().filter(|f| f.0 != ast::CALL_MEMBER);
+            let mut names: Vec<String> = fields.map(|f| f.0.clone()).collect();
             for (n, _, _) in &m.methods {
                 if let Some(p) = n.getter_of() {
                     if !names.iter().any(|x| x == p) {
@@ -1927,8 +1930,10 @@ impl Checker<'_> {
             if key.name != "..." {
                 plain.retain(|(k, _)| k.name != key.name);
                 plain.push((key.clone(), value.clone()));
-                let name = key.name.accessor_of().unwrap_or(&key.name);
-                spreads.parts.push(SpreadPart::Name(name.to_string()));
+                if key.name != ast::CALL_MEMBER {
+                    let name = key.name.accessor_of().unwrap_or(&key.name);
+                    spreads.parts.push(SpreadPart::Name(name.to_string()));
+                }
                 continue;
             }
             // `...(c && o)` spreads `o` or a falsy value (no properties: a

@@ -1,0 +1,12 @@
+{"value":1,"done":false} [ 'value', 'done' ] {"done":true} { value: undefined, done: true } [ 'value', 'done' ]
+{ value: 1, done: false }
+{ value: 1, done: false } [ 'value', 'done' ] { value: undefined, done: true } [ 'value', 'done' ] {"done":true}
+{ value: [ 1, 2 ], done: false } { value: 1, done: false } { value: 'a', done: false }
+{ value: undefined, done: true } {"done":true}
+{ value: [ 0, 5 ], done: false } 1
+{ value: 9, done: true } { value: undefined, done: true }
+{ value: undefined, done: true }
+{ value: 1, done: false } [ 'value', 'done' ] { value: undefined, done: true }
+{ value: 1, done: false } [ 'value', 'done' ] { value: undefined, done: true }
+{ value: 1, done: false } {"value":5,"done":true} { value: undefined, done: true } [ 'value', 'done' ]
+{ value: 7, done: true } { value: undefined, done: true }

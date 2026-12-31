@@ -2,7 +2,10 @@
 
 use native::Env;
 
-use super::{errors::error_of_object, native};
+use super::{
+    errors::{describer, error_of_object},
+    native,
+};
 use crate::{
     interp::{enter::Unwind, read::ValueRef},
     mir::ElemKind,
@@ -197,8 +200,18 @@ impl HostCx<'_> {
                     })
                     | Unwind::Thrown(exc),
                 ) => {
-                    let info = self.env().vm.prog.errors.as_ref().expect("error classes");
-                    Err(error_of_object(info, exc))
+                    let env = self.env();
+                    let prog = &env.vm.prog;
+                    let info = prog.errors.as_ref().expect("error classes");
+                    let mut err = error_of_object(info, exc);
+                    let describe = describer(env.heap, prog, env.vm.first_class, exc);
+                    if let Some(describe) = describe {
+                        let text = native::calls::call_func(self.ctx, describe, &[exc]);
+                        if self.take_pending().is_none() {
+                            err.message = str_ref(text).to_string();
+                        }
+                    }
+                    Err(err)
                 }
                 Some(Unwind::Error(err)) => Err(err),
             }

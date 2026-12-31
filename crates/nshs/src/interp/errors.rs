@@ -183,6 +183,18 @@ pub(crate) fn error_of_object(info: &crate::bytecode::ErrorInfo, exc: Raw) -> Ru
     }
 }
 
+/// The function saying what value `exc` is, if that is a thrown value that is
+/// no error (`__Thrown` of `prelude/errors.ts`).
+pub(crate) fn describer(heap: &Heap, prog: &Program, first_class: u32, exc: Raw) -> Option<u32> {
+    // SAFETY: thrown values are live error objects.
+    let ValueKind::Object(t) = (unsafe { heap.kind_of(exc) }) else {
+        return None;
+    };
+    let class = prog.class_of_type(t, first_class)?;
+    (class.error.as_deref()).filter(|name| *name == "__Thrown")?;
+    prog.method_of_type(t, first_class, "describe")
+}
+
 pub(crate) fn no_itable() -> RuntimeError {
     RuntimeError::new(
         ErrorKind::InternalError,

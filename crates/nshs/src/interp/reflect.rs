@@ -69,9 +69,14 @@ pub(crate) unsafe fn program_intrinsic(
                 Ok(inspector.deep_equal(a[0], a[1], strict) as u64)
             }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
-                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0]);
+                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);
                 let symbols = op == Intrinsic::AnySymbols;
                 keys.retain(|k| is_symbol(k) == symbols);
+                Ok(string_array(heap, keys))
+            }
+            Intrinsic::AnyNames => {
+                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], true);
+                keys.retain(|k| is_symbol(k) == (a[1] & 1 != 0));
                 Ok(string_array(heap, keys))
             }
             Intrinsic::FnName => {
@@ -228,11 +233,11 @@ fn string_array(heap: &mut Heap, items: Vec<String>) -> Raw {
     arr
 }
 
-/// The enumerable properties of dynamic object `d`: accessors by their
-/// names, not those marked hidden.
-unsafe fn dyn_keys(heap: &Heap, d: Raw) -> impl Iterator<Item = String> {
+/// The properties of dynamic object `d`: accessors by their names, those
+/// that are not enumerable only with `hidden`.
+unsafe fn dyn_keys(heap: &Heap, d: Raw, hidden: bool) -> impl Iterator<Item = String> {
     // SAFETY: `d` is a live dynamic object.
-    let props = unsafe { heap.dyn_props(d, false) };
+    let props = unsafe { heap.dyn_props(d, hidden) };
     props.into_iter().map(|(name, _)| name)
 }
 
@@ -248,7 +253,8 @@ unsafe fn dict_keys(heap: &mut Heap, dict: Raw) -> Vec<String> {
 
 /// The names of the own enumerable properties of `raw`, an instance of
 /// `class` if any: what a spread copies. (`Object.keys(raw)` and `for...in`
-/// leave out those whose keys are symbols.)
+/// leave out those whose keys are symbols.) With `hidden`, also those that
+/// are not enumerable.
 ///
 /// # Safety
 ///
@@ -258,21 +264,40 @@ pub(crate) unsafe fn own_keys(
     prog: &Program,
     class: Option<&Class>,
     raw: Raw,
+    hidden: bool,
 ) -> Vec<String> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         match heap.kind_of(raw) {
             // The indices of an array and of a string.
-            ValueKind::Array => return (0..array_len(raw)).map(|i| i.to_string()).collect(),
+            // (Then the properties given to it besides.)
+            ValueKind::Array => {
+                let mut keys: Vec<String> = (0..array_len(raw)).map(|i| i.to_string()).collect();
+                keys.extend(hidden.then(|| "length".into()));
+                if let Some(d) = heap.ext_area(raw) {
+                    keys.extend(dyn_keys(heap, d, hidden));
+                }
+                return keys;
+            }
             ValueKind::Str => {
                 let len = heap.units(raw).len();
-                return (0..len).map(|i| i.to_string()).collect();
+                let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+                keys.extend(hidden.then(|| "length".into()));
+                return keys;
             }
-            ValueKind::Object(_) if heap.is_dyn(raw) => return dyn_keys(heap, raw).collect(),
+            ValueKind::Object(_) if heap.is_dyn(raw) => {
+                return dyn_keys(heap, raw, hidden).collect()
+            }
             ValueKind::Object(_) if heap.is_dict(raw) => return dict_keys(heap, raw),
             _ => {}
         }
         let mut keys: Vec<String> = Vec::new();
+        if let (None, ValueKind::Object(_)) = (class, heap.kind_of(raw)) {
+            // A function: the properties given to it.
+            if let Some(d) = heap.ext_area(raw) {
+                keys.extend(dyn_keys(heap, d, hidden));
+            }
+        }
         if let Some(class) = class.filter(|c| c.kind == ClassKind::ClassValue) {
             let fields = class.methods.iter().filter_map(|m| m.0.static_of());
             keys.extend(fields.map(str::to_owned));
@@ -290,7 +315,7 @@ pub(crate) unsafe fn own_keys(
             }
             // (Then the properties of its dynamic area, design doc 11.17.)
             if let Some(d) = heap.ext_area(raw) {
-                let added = dyn_keys(heap, d).filter(|name| !keys.contains(name));
+                let added = dyn_keys(heap, d, hidden).filter(|name| !keys.contains(name));
                 let added = added.collect();
                 keys = with_added(heap, class, raw, keys, added, |k| k);
             }
@@ -323,7 +348,7 @@ unsafe fn are_own(
                 own_are(heap, class, raw, names)
             }
             _ => {
-                let keys = own_keys(heap, prog, class, raw);
+                let keys = own_keys(heap, prog, class, raw, false);
                 let lacks = |n: &str| !n.starts_with(['!', '*']);
                 keys.is_empty() && str_ref(names).split_terminator('\0').all(lacks)
             }
@@ -377,7 +402,9 @@ unsafe fn has_own(
             _ => {}
         }
         let Some(class) = class else {
-            return false;
+            // (A function: the properties given to it.)
+            return matches!(heap.kind_of(raw), ValueKind::Object(_))
+                && (heap.ext_area(raw)).is_some_and(|d| heap.dyn_prop(d, name).is_some());
         };
         if let Some((view, i)) = crate::interp::dynamic::view_element(prog, class, raw, name) {
             return i < view.len;
@@ -580,7 +607,7 @@ unsafe fn delete(
                     return Err(err);
                 }
                 if let Some(d) = heap.ext_area(obj) {
-                    let at = dyn_keys(heap, d).position(|n| n == name);
+                    let at = dyn_keys(heap, d, false).position(|n| n == name);
                     if heap.dyn_delete(d, &name) {
                         if let Some(at) = at.filter(|_| class.is_some()) {
                             unlist_added(heap, obj, at);

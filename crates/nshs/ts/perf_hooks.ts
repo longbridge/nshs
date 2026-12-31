@@ -23,14 +23,26 @@ import * as _proc from "native:process";
  * Represents a single recorded performance metric such as a mark or measure.
  */
 export class PerformanceEntry {
+  _name: string;
   /** User-supplied name identifying this performance entry. */
-  name: string;
+  get name(): string {
+    return this._name;
+  }
+  _entryType: string;
   /** Category of entry, such as `"mark"` or `"measure"`. */
-  entryType: string;
+  get entryType(): string {
+    return this._entryType;
+  }
+  _startTime: number;
   /** High-resolution timestamp (in milliseconds) when the entry started. */
-  startTime: number;
+  get startTime(): number {
+    return this._startTime;
+  }
+  _duration: number;
   /** Elapsed duration of the entry in milliseconds (`0` for marks). */
-  duration: number;
+  get duration(): number {
+    return this._duration;
+  }
 
   /**
    * Creates a new performance entry.
@@ -46,10 +58,20 @@ export class PerformanceEntry {
     startTime: number,
     duration: number
   ) {
-    this.name = name;
-    this.entryType = entryType;
-    this.startTime = startTime;
-    this.duration = duration;
+    this._name = name;
+    this._entryType = entryType;
+    this._startTime = startTime;
+    this._duration = duration;
+  }
+
+  /** What `JSON.stringify` writes of the entry. */
+  toJSON(): { name: string; entryType: string; startTime: number; duration: number } {
+    return {
+      name: this._name,
+      entryType: this._entryType,
+      startTime: this._startTime,
+      duration: this._duration,
+    };
   }
 }
 
@@ -60,8 +82,11 @@ export class PerformanceEntry {
  * constructing a new `Performance` instance directly.
  */
 export class Performance {
+  _timeOrigin: number = _proc.timeOrigin();
   /** Unix epoch timestamp (in milliseconds) corresponding to the start of the process timeline. */
-  readonly timeOrigin: number = _proc.timeOrigin();
+  get timeOrigin(): number {
+    return this._timeOrigin;
+  }
   _entries: PerformanceEntry[] = [];
 
   /**
@@ -278,6 +303,10 @@ export class Performance {
       (e: PerformanceEntry) =>
         !(e.entryType === "measure" && (name === undefined || e.name === name))
     );
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "Performance";
   }
 }
 

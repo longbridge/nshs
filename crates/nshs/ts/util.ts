@@ -283,8 +283,11 @@ export function _isDeepEqual(val1: unknown, val2: unknown): boolean {
  * Encodes JavaScript strings into UTF-8 byte arrays.
  */
 export class TextEncoder {
+  _encoding: string = "utf-8";
   /** Encoding name supported by this encoder (always `"utf-8"`). */
-  readonly encoding: string = "utf-8";
+  get encoding(): string {
+    return this._encoding;
+  }
 
   /**
    * Encodes `input` into a UTF-8 byte array.
@@ -325,6 +328,10 @@ export class TextEncoder {
     }
     return { read, written };
   }
+
+  get [Symbol.toStringTag](): string {
+    return "TextEncoder";
+  }
 }
 
 /** Options for configuring a {@link TextDecoder} instance. */
@@ -341,12 +348,21 @@ export interface TextDecoderOptions {
  * Decodes byte sequences (buffers and views of them) into strings using the configured character encoding.
  */
 export class TextDecoder {
+  _encoding: string;
   /** Canonical name of the character encoding (e.g. `"utf-8"`). */
-  encoding: string;
+  get encoding(): string {
+    return this._encoding;
+  }
+  _fatal: boolean;
   /** Whether invalid byte sequences cause `decode` to throw. */
-  fatal: boolean;
+  get fatal(): boolean {
+    return this._fatal;
+  }
+  _ignoreBOM: boolean;
   /** Whether a leading byte-order mark is retained in decoded output. */
-  ignoreBOM: boolean;
+  get ignoreBOM(): boolean {
+    return this._ignoreBOM;
+  }
 
   /**
    * Creates a new `TextDecoder` for the given encoding label and options.
@@ -367,9 +383,9 @@ export class TextDecoder {
    * ```
    */
   constructor(label?: string, options?: TextDecoderOptions) {
-    this.encoding = _core.textDecoderCanonical(label !== undefined ? label : "utf-8");
-    this.fatal = options !== undefined && options.fatal === true;
-    this.ignoreBOM = options !== undefined && options.ignoreBOM === true;
+    this._encoding = _core.textDecoderCanonical(label !== undefined ? label : "utf-8");
+    this._fatal = options !== undefined && options.fatal === true;
+    this._ignoreBOM = options !== undefined && options.ignoreBOM === true;
   }
 
   /**
@@ -396,7 +412,11 @@ export class TextDecoder {
    */
   decode(input?: ArrayBuffer | ArrayBufferView): string {
     if (input === undefined) return "";
-    return _core.textDecode(_bytesOf(input), this.encoding, this.fatal, this.ignoreBOM);
+    return _core.textDecode(_bytesOf(input), this._encoding, this._fatal, this._ignoreBOM);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "TextDecoder";
   }
 }
 
