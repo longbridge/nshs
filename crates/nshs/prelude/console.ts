@@ -26,6 +26,15 @@ function __console_text(value: unknown): string {
   return typeof value === "string" ? value : __console_inspect(value);
 }
 
+/** The type of `console`. */
+interface Console {
+  log: (...data: any[]) => void;
+  info: (...data: any[]) => void;
+  debug: (...data: any[]) => void;
+  error: (...data: any[]) => void;
+  warn: (...data: any[]) => void;
+}
+
 namespace console {
   /** Prints `data` to standard output. */
   export function log(...data: unknown[]): void {

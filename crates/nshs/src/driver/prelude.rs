@@ -59,6 +59,7 @@ pub(crate) const PRELUDES: &[Prelude] = preludes! {
     "esnext" if |text| uses_esnext(text) || uses_disposable(text);
     "disposable" if uses_disposable;
     "domexception" if |text| text.contains("DOMException");
+    "globals" if |text| text.contains("globalThis");
 };
 
 /// All built-in prelude TypeScript sources (`(logical_name, source)`), for API
@@ -139,13 +140,10 @@ fn uses_intl(text: &str) -> bool {
 }
 
 fn uses_symbol(text: &str) -> bool {
-    text.contains("Symbol(")
-        || text.contains("Symbol.")
+    text.contains("Symbol")
         || text.contains("symbol")
         || text.contains("PropertyKey")
-        || text.contains("PropertySymbols")
         || text.contains("Disposable")
-        || text.contains("AsyncDisposable")
         || text.contains("using ")
 }
 
@@ -220,7 +218,7 @@ fn uses_esnext(text: &str) -> bool {
         "[Symbol.iterator]",
         "yield",
     ];
-    NAMES.iter().any(|w| text.contains(w))
+    NAMES.iter().any(|w| text.contains(w)) || text.contains("globalThis") && text.contains("escape")
 }
 
 /// Whether `text` mentions the base64 or hexadecimal text of a `Uint8Array`.

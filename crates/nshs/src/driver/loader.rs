@@ -1,21 +1,27 @@
 //! Finds and parses the modules of a program: the files it imports, the
 //! modules the embedder registered, global declaration files and the prelude.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::{
     diagnostics::{codes, Diagnostic, Diagnostics, FileId, SourceMap, Span},
     driver::{
+        globals,
         prelude::PRELUDES,
         project::{Input, Project},
     },
-    syntax::ast::{Ident, Item, Module, Stmt, StmtKind},
+    syntax::ast::{Ident, Item, Module, Stmt, StmtKind, GLOBAL_NS},
 };
 
-/// Parses `file` with the prelude's declarations in front.
+/// Parses `file` with the prelude's declarations in front. `hosts`: the
+/// functions the host gives every module.
 pub(crate) fn parse_with_prelude(
     sources: &mut SourceMap,
     file: FileId,
+    hosts: &[&str],
     project: &Project,
 ) -> (Module, Vec<Link>, Vec<(String, u32)>, Diagnostics) {
     let mut diags = Diagnostics::new();
@@ -61,7 +67,7 @@ pub(crate) fn parse_with_prelude(
     let globals_paths: Vec<&str> = (globals.iter())
         .map(|m| sources.file(m.file).name.as_str())
         .collect();
-    let order = loader.run_order(&root, &globals_paths);
+    let mut order = loader.run_order(&root, &globals_paths);
     let types_only = (loader.modules[run..].iter())
         .filter_map(|m| {
             let path = &sources.file(m.file).name;
@@ -79,7 +85,7 @@ pub(crate) fn parse_with_prelude(
             Some((m.file, order.modules.iter().position(|n| n == ns)?))
         })
         .collect();
-    let global_files = globals.iter().map(|m| m.file).collect();
+    let mut global_files: Vec<FileId> = globals.iter().map(|m| m.file).collect();
     let mut modules = Vec::new();
     let mut later = loader.modules;
     for (global, &after) in globals.into_iter().zip(&order.globals_after) {
@@ -93,16 +99,71 @@ pub(crate) fn parse_with_prelude(
 
     let mut prelude_files = Vec::new();
     let mut prelude_mods = Vec::new();
-    for part in PRELUDES {
-        let texts = loader.files.iter().map(|f| sources.file(*f).text.as_ref());
-        if !part.used_by(texts) {
-            continue;
-        }
-        let id = (sources.find(part.name)).unwrap_or_else(|| sources.add(part.name, part.text));
+    let mut unused = Vec::new();
+    let mut add = |sources: &mut SourceMap, name: &str, text: Cow<'static, str>| {
+        let id = sources.find(name);
+        let id = id.unwrap_or_else(|| sources.add(name, text));
         let (m, more) = crate::syntax::parse(id, &sources.file(id).text);
         diags.extend(more);
         prelude_files.push(id);
+        m
+    };
+    let used = |sources: &SourceMap, used: &dyn Fn(&str) -> bool| {
+        (loader.files.iter()).any(|f| used(&sources.file(*f).text))
+    };
+    let of_object = used(sources, &|text| text.contains("globalThis"));
+    let lists_all = used(sources, &|text| {
+        text.contains("getOwnPropertyNames(globalThis")
+    });
+    let mut declared: HashSet<&str> = HashSet::new();
+    for part in PRELUDES {
+        let texts = loader.files.iter().map(|f| sources.file(*f).text.as_ref());
+        // (By name: `globalThis["BigInt"]`.)
+        let named = || {
+            let mut new = globals::declared(part.text).filter(|name| !declared.contains(name));
+            of_object && new.any(|name| used(sources, &|text| text.contains(name)))
+        };
+        if !lists_all && !part.used_by(texts) && !named() {
+            unused.extend(globals::declared(part.text));
+            continue;
+        }
+        declared.extend(globals::declared(part.text));
+        let m = add(sources, part.name, part.text.into());
         prelude_mods.push(m);
+    }
+    let run = |file: &FileId| !sources.file(*file).name.ends_with(".d.ts");
+    let made = globals::expand(
+        &mut globals::Modules {
+            prelude: &mut prelude_mods,
+            own: modules.iter_mut().chain([&mut module]).collect(),
+            global_files: global_files.iter().copied().filter(run).collect(),
+            hosts: hosts.to_vec(),
+            unused,
+        },
+        &(loader.files.iter())
+            .map(|f| sources.file(*f).text.as_ref())
+            .collect::<Vec<_>>(),
+    );
+    for (after, text) in made {
+        let name = format!("<prelude:global object {:x}>", super::file_key(&text));
+        let mut m = add(sources, &name, text.into());
+        // (The globals by their names: a module's own are not among them.)
+        let calls = (m.items.iter().enumerate())
+            .filter(|(i, _)| !m.stmt_ns.iter().any(|(k, _)| k == i))
+            .map(|(i, _)| (i, GLOBAL_NS.to_owned()))
+            .collect::<Vec<_>>();
+        m.stmt_ns.extend(calls);
+        let Some(file) = after else {
+            prelude_mods.push(m);
+            continue;
+        };
+        // (With the global file it is of.)
+        if let Some(i) = global_files.iter().position(|f| *f == file) {
+            global_files.insert(i + 1, m.file);
+            order.globals_after.insert(i + 1, order.globals_after[i]);
+        }
+        let place = modules.iter().position(|m| m.file == file);
+        modules.insert(place.map_or(0, |i| i + 1), m);
     }
 
     let in_prelude: HashSet<String> = (prelude_mods.iter().flat_map(|m| &m.items))
@@ -156,6 +217,8 @@ pub(crate) fn parse_with_prelude(
         }
         merged.ns_exports.extend(m.ns_exports);
         merged.name_aliases.extend(m.name_aliases);
+        merged.replaced.extend(m.replaced);
+        merged.refused.extend(m.refused);
         merged.default_exports.extend(m.default_exports);
         merged.augmenting.extend(m.augmenting);
         merged.narrowing_fns.extend(m.narrowing_fns);

@@ -29,6 +29,11 @@ function Number<T>(value: T): number {
   return f64(value);
 }
 
+/** `Number(...values)`, where `Number` is a value. */
+function __builtin_Number(...values: any[]): number {
+  return values.length === 0 ? 0 : Number(values[0]);
+}
+
 namespace Number {
   /** The largest integer `n` such that `n` and `n + 1` are exact numbers. */
   export const MAX_SAFE_INTEGER = 9007199254740991;

@@ -52,6 +52,11 @@ function String<T>(value: T): string {
   return `${value}`;
 }
 
+/** `String(...values)`, where `String` is a value. */
+function __builtin_String(...values: any[]): string {
+  return values.length === 0 ? "" : String(values[0]);
+}
+
 namespace String {
   /**
    * The raw text of a template literal with `substitutions` in its gaps

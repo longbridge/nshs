@@ -1064,6 +1064,9 @@ struct Checker<'a> {
     /// The top-level names the root module declares or imports, when it is
     /// a module: other files do not see them.
     root_names: HashSet<String>,
+    /// The variables with the objects that namespaces of the prelude are as
+    /// values, and those telling whether these are made.
+    namespace_objects: HashMap<usize, (GlobalId, GlobalId)>,
     /// Interfaces declared by the prelude (see `namespace::PRELUDE_NS`).
     pub(crate) prelude_ifaces: HashSet<usize>,
     /// Interfaces declared in global declaration files (see
@@ -1494,6 +1497,7 @@ impl<'a> Checker<'a> {
             constants: HashSet::default(),
             module_scope: Tracked::default(),
             root_names: HashSet::default(),
+            namespace_objects: HashMap::default(),
             prelude_names: HashSet::default(),
             prelude_ifaces: HashSet::default(),
             global_file_ifaces: HashSet::default(),

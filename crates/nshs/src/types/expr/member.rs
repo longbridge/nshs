@@ -1325,6 +1325,16 @@ impl Checker<'_> {
             None if self.is_json(c) && matches!(&property.name[..], "stringify" | "parse") => {
                 self.json_function(ctx, property, span)
             }
+            None if let Some(m) = self.classes[c]
+                .generic_methods
+                .iter()
+                .find(|m| m.is_static && m.name == property.name)
+                .cloned() =>
+            {
+                self.check_access(ctx, m.access, m.owner, &property.name, property.span);
+                let function = self.generic_static(id, &m, span);
+                self.check_expr(ctx, &function, None)
+            }
             None => {
                 self.error(
                     codes::NO_PROPERTY,
@@ -1340,7 +1350,7 @@ impl Checker<'_> {
     }
 
     /// Whether class `c` is `JSON`.
-    fn is_json(&self, c: usize) -> bool {
+    pub(crate) fn is_json(&self, c: usize) -> bool {
         self.prelude_get("JSON") == Some(Binding::Class(c))
     }
 

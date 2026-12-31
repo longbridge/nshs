@@ -220,7 +220,8 @@
 
 | 场景 | TS / JS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
-| `globalThis`（C6a 起） | 全局对象 | `globalThis.x` 即模块中可见的同名全局名字（含 `let` / `const` 与 prelude 的函数、类，TS 中它们不是 `globalThis` 的属性），被局部变量遮蔽时报错；程序加的属性（`declare global { var x }`、`(globalThis as any).x = …`）存于一个对象；`typeof globalThis` 为 `"object"` |
+| `globalThis` | 全局对象 | 名字已知时 `globalThis.x`、`globalThis["x"]` 即全局名字 `x`（含标准库、全局文件与宿主的声明；TS 中 `let` / `const` 不是 `globalThis` 的属性；被局部变量或模块自己的声明遮蔽时仍是全局的那个），程序加的属性（`declare global { var x }`、`(globalThis as any).x = …`）存于一个对象。作为值使用时（`const g = globalThis as any; g[name]`）运行时按名字读到各全局名字；为了不让程序带上整个标准库，程序文本中没有出现过的内建名字读取时抛 `TypeError`（`in`、`Object.getOwnPropertyNames` 照常）。`typeof globalThis` 类型为 `any`；写入模块顶层的声明所没有的类（`globalThis.Date = Fake`）报错或抛 `TypeError` |
+| 替换标准库的函数（`Math.random = () => 0.5`、`Date.now = …`、`console.log = …`、`globalThis.setTimeout = …`，包括经 `any` 的 `obj[name] = f` 与 `Object.assign` / `defineProperty`） | 函数是可写的属性 | 相同：程序可能赋值的函数编译为变量，所有调用看到新值；标准库自己的代码仍用原来的函数（`new Date()` 不受 `Date.now` 影响，与 JS 相同）。泛型或有重载的函数（`Object.keys`、`JSON.stringify`、`Promise.resolve`）与类不能替换：静态写法编译出错，经 `any` 写入抛 `TypeError` |
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象；复制到别的对象后调用（`{ ...o }.m()`）、经 `o.m.call(other)` 调用时是接收者。不同：方法取出后单独调用（`const f = o.m; f()`）时 `this` 仍是原对象（JS 中为 `undefined`） |
 | `Error` 的 `name`、`message` | `new Error()` 自己没有 `message`，`name` 在原型上 | 总是自己的属性（`Object.hasOwn(err, "name")` 为 true）；不可枚举，`Object.keys(err)`、`{ ...err }`、`JSON.stringify(err)` 没有它们，与 JS 相同 |
 | 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（支持赋给接口 / 对象类型）；有 getter 的属性按源码顺序出现在 `Object.keys` 与 `for...in` 中（同 JS；`Object.defineProperty` 定义的访问器同样按名字列出，不可枚举的不列出），`console.log` 显示为 `[Getter]` / `[Setter]`（同 node），`JSON.stringify` 读出 getter 的值；展开（`{ ...o }`）时与 JS 相同地读取 getter 的值、复制方法。只有 getter 的属性（类或字面量）与 `readonly` 字段可以当作对象类型 / 接口的可写属性（TS 同样允许），经它写入只有 getter 的属性抛 `TypeError`（同 JS 严格模式），写 `readonly` 字段则照常修改 ；名字是运行时的值（`get [key]() { … }`）时对象为 `any`，访问器在运行时定义，这样命名的函数没有 `name` |

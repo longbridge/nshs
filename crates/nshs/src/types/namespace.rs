@@ -8,9 +8,13 @@
 
 use crate::{
     diagnostics::{codes, names, Span},
-    hir,
+    hir::{self, ExprKind, Place, Ty},
     syntax::ast,
-    types::{hir_build::error_expr, Binding, Checker, FnCtx, FuncId, FuncSource},
+    types::{
+        destructure::prelude_call,
+        hir_build::{error_expr, mk, seq},
+        Binding, Checker, FnCtx, FuncId, FuncSource, GlobalInfo,
+    },
 };
 
 /// The namespace of a qualified declaration name (`"A.B"` for `"A.B.f"`
@@ -31,13 +35,8 @@ pub(crate) fn ns_of(name: &str) -> String {
 /// prelude's declarations first (see `declare_module_name`).
 pub(crate) const PRELUDE_NS: &str = "#prelude";
 
-/// The lookup namespace of the global files' top-level code (declaration
-/// files, scripts the embedder registered). As the prelude's, its
-/// declarations keep their plain names; one that the root module declares
-/// or imports too is at `#global.<name>`, for the other files.
-pub(crate) const GLOBAL_NS: &str = "#global";
-
-use crate::syntax::ast::{PRELUDE_REF, ROOT_REF};
+pub(crate) use crate::syntax::ast::GLOBAL_NS;
+use crate::syntax::ast::{GLOBAL_REF, PRELUDE_REF, ROOT_REF};
 
 /// An identifier for the prelude's top-level declaration `name`, for code
 /// the compiler synthesizes (user code may shadow `name`).
@@ -83,6 +82,70 @@ fn split_head(name: &str) -> Option<(&str, &str)> {
     let end = tail.find('.')?;
     let at = head.len() + 1 + end;
     Some((&name[..at], &name[at + 1..]))
+}
+
+/// The accessors of an object literal's property `name` that is variable
+/// `variable` of type `ty`, or a function (`constant`), which it refuses to
+/// set.
+fn accessors(
+    name: &str,
+    variable: &str,
+    ty: Ty,
+    constant: bool,
+    span: Span,
+) -> [(ast::Ident, ast::Expr); 2] {
+    let ident = |name: String| ast::Ident { name, span };
+    let expr = |kind| ast::Expr { kind, span };
+    let named = |name: &str| Box::new(expr(ast::ExprKind::Ident(ident(name.to_owned()))));
+    let lambda = |params, ret, body| {
+        expr(ast::ExprKind::Lambda(Box::new(ast::Lambda {
+            name: None,
+            inferred_name: None,
+            params,
+            ret,
+            body,
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+            span,
+        })))
+    };
+    let ty = ast::TypeExpr::Internal(ty.to_raw(), span);
+    let value = ast::Param {
+        name: ident("value".into()),
+        ty: Some(ty.clone()),
+        optional: false,
+        default: None,
+        rest: false,
+        pattern: None,
+        span,
+    };
+    let set = match constant {
+        true => {
+            let name = expr(ast::ExprKind::Str(variable.to_owned()));
+            prelude_call("__refuseWrite", vec![name], span)
+        }
+        false => expr(ast::ExprKind::Assign {
+            op: None,
+            target: named(variable),
+            value: named("value"),
+        }),
+    };
+    let set = ast::Stmt {
+        kind: ast::StmtKind::Expr(set),
+        span,
+    };
+    let set = ast::LambdaBody::Block(ast::Block {
+        stmts: vec![set].into(),
+        span,
+    });
+    [
+        (
+            ident(names::getter(name)),
+            lambda(Vec::new(), Some(ty), ast::LambdaBody::Expr(named(variable))),
+        ),
+        (ident(names::setter(name)), lambda(vec![value], None, set)),
+    ]
 }
 
 impl Checker<'_> {
@@ -151,7 +214,13 @@ impl Checker<'_> {
         if let Some(rest) = name.strip_prefix(ROOT_REF) {
             return self.scope_get(rest).copied();
         }
+        if let Some(rest) = name.strip_prefix(GLOBAL_REF) {
+            return self.global_binding(rest);
+        }
         if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
+            if let Some(b) = self.own_builtin("", rest) {
+                return Some(b);
+            }
             // Only a prelude declaration (never a user one of that name).
             return self
                 .scope_get(&format!("{PRELUDE_NS}.{rest}"))
@@ -164,6 +233,11 @@ impl Checker<'_> {
                 .copied();
         }
         let (prelude, mut ns) = self.split_ns();
+        if prelude {
+            if let Some(b) = self.own_builtin(ns, name) {
+                return Some(b);
+            }
+        }
         while !ns.is_empty() {
             if let Some(b) = self.scope_get(&format!("{ns}.{name}")) {
                 return Some(*b);
@@ -255,6 +329,45 @@ impl Checker<'_> {
             return None;
         }
         b
+    }
+
+    /// The function `name` is for the prelude's code in namespace `ns`, one
+    /// that is a variable for the program ([`ast::Module::replaced`]).
+    fn own_builtin(&self, mut ns: &str, name: &str) -> Option<Binding> {
+        if self.module.replaced.is_empty() {
+            return None;
+        }
+        loop {
+            let full = match ns.is_empty() {
+                true => name.to_owned(),
+                false => format!("{ns}.{name}"),
+            };
+            if self.module.replaced.contains(&full) {
+                return self.scope_get(&names::builtin(&full)).copied();
+            }
+            if ns.is_empty() {
+                return None;
+            }
+            ns = ns.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        }
+    }
+
+    /// The value that property `name` of the global object is, one known
+    /// when the program is compiled.
+    fn global_binding(&self, name: &str) -> Option<Binding> {
+        let of = |ns: &str| self.scope_get(&format!("{ns}.{name}"));
+        // (What the root module declares or imports is its own.)
+        let own = self.root_names.contains(name) || self.imported_locals.contains(name);
+        let b = match own {
+            true => of(GLOBAL_NS).or_else(|| of(PRELUDE_NS))?,
+            false => self.scope_get(name)?,
+        };
+        let internal = name.starts_with("__") && self.prelude_names.contains(name);
+        let value = !matches!(
+            b,
+            Binding::Interface(_) | Binding::Alias(_) | Binding::HostClass(_)
+        );
+        (value && !internal).then_some(*b)
     }
 
     /// Whether `span` lies in a prelude source file.
@@ -413,7 +526,84 @@ impl Checker<'_> {
         &mut self,
         ctx: &mut FnCtx,
         i: usize,
-        expected: Option<crate::hir::Ty>,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let ns = &self.module.namespaces[i];
+        let whole = expected.is_none_or(|t| t.is_dynamic());
+        // (As a type with some of its functions: a new object, unless these
+        // are variables.)
+        let prefix = format!("{ns}.");
+        let mut variables = self.module.replaced.iter().chain(&self.module.refused);
+        if self.prelude_get(ns) == Some(Binding::Namespace(i))
+            && (whole || variables.any(|q| q.starts_with(&prefix)))
+        {
+            let mut value = self.prelude_object(ctx, i, span);
+            if !whole {
+                value = self.coerce(value, Ty::Any);
+            }
+            return match expected {
+                Some(t) => self.coerce(value, t),
+                None => value,
+            };
+        }
+        self.namespace_object(ctx, i, expected, span)
+    }
+
+    /// The namespace of the prelude that is a function too (`String`), if
+    /// `name` is one's.
+    pub(crate) fn function_namespace(&mut self, ctx: &FnCtx, name: &str) -> Option<usize> {
+        let own = matches!(self.lookup(ctx, name), Some(f @ Binding::Func(_)) if self.prelude_get(name) == Some(f));
+        let mut all = self.module.namespaces.iter();
+        own.then(|| all.position(|ns| ns == name))?
+    }
+
+    /// Namespace `i` of the prelude as a value: one object, made where it is
+    /// used first.
+    pub(crate) fn prelude_object(&mut self, ctx: &mut FnCtx, i: usize, span: Span) -> hir::Expr {
+        let object = self.namespace_object(ctx, i, None, span);
+        let ty = object.ty;
+        if ty == Ty::Error {
+            return object;
+        }
+        let (made, global) = match self.namespace_objects.get(&i) {
+            Some(&globals) => globals,
+            None => {
+                let ns = self.module.namespaces[i].clone();
+                let mut add = |what: &str, ty: Ty| {
+                    self.globals.push(GlobalInfo {
+                        name: format!("#{what}#{ns}"),
+                        ty: Some(ty),
+                        span: Span::default(),
+                        maybe_unset: false,
+                    });
+                    hir::GlobalId(self.globals.len() as u32 - 1)
+                };
+                let globals = (add("made", Ty::Bool), add("object", ty));
+                self.namespace_objects.insert(i, globals);
+                globals
+            }
+        };
+        let load = |g, ty| mk(ExprKind::Load(Place::Global(g)), ty, span);
+        let init = |global, init| hir::Stmt::InitGlobal { global, init };
+        let yes = mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span);
+        let object = self.coerce(object, self.globals[global.0 as usize].ty.unwrap_or(ty));
+        let ty = object.ty;
+        let first = vec![init(global, object), init(made, yes)];
+        let kind = ExprKind::Cond {
+            cond: Box::new(load(made, Ty::Bool)),
+            then: Box::new(load(global, ty)),
+            else_: Box::new(seq(first, load(global, ty), ty, span)),
+        };
+        mk(kind, ty, span)
+    }
+
+    /// An object of the values namespace `i` exports.
+    fn namespace_object(
+        &mut self,
+        ctx: &mut FnCtx,
+        i: usize,
+        expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
         let ns = self.module.namespaces[i].clone();
@@ -427,6 +617,35 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let prefix = format!("{ns}.");
+        // (`String`, `Array`: functions too, and what `new` calls.)
+        let mut props = Vec::new();
+        let whole = expected.is_none_or(|t| t.is_dynamic());
+        let builtin = self.prelude_get(&ns) == self.module_get(&ns);
+        if whole && builtin {
+            for (member, function) in [
+                (ast::CALL_MEMBER, names::builtin(&ns)),
+                (names::NEW_MEMBER, format!("__new{ns}")),
+                ("#hasInstance", format!("__instanceOf{ns}")),
+            ] {
+                if self.prelude_get(&function).is_some() {
+                    let name = member.to_owned();
+                    let function = ast::Ident::prelude(&function, span);
+                    props.push((
+                        ast::Ident { name, span },
+                        ast::Expr {
+                            kind: ast::ExprKind::Ident(function),
+                            span,
+                        },
+                    ));
+                }
+            }
+            let marked = ast::Ident {
+                name: names::NAMESPACE_MEMBER.into(),
+                span,
+            };
+            let yes = ast::ExprKind::Bool(true);
+            props.push((marked, ast::Expr { kind: yes, span }));
+        }
         let members: Vec<String> = self
             .module
             .ns_exports
@@ -447,23 +666,43 @@ impl Checker<'_> {
                         .chain(ms.methods.iter().map(|m| m.0.clone()))
                         .collect()
                 });
-        let mut props = Vec::new();
         for m in members {
             if wanted.as_ref().is_some_and(|w| !w.contains(&m)) {
                 continue;
             }
             let q = format!("{prefix}{m}");
-            if self.module_get(&q).is_none() {
+            let Some(found) = self.module_get(&q) else {
+                continue;
+            };
+            let ident = |name: String| ast::Ident { name, span };
+            // (A variable in the place of one of the prelude's functions, or
+            // one that cannot have a variable.)
+            let replaced = self.module.replaced.contains(&q);
+            if replaced || whole && self.module.refused.contains(&q) {
+                let ty = match found {
+                    Binding::Global { id, .. } => self.globals[id.0 as usize].ty,
+                    _ => None,
+                };
+                props.extend(accessors(&m, &q, ty.unwrap_or(Ty::Any), !replaced, span));
                 continue;
             }
-            let ident = |name: String| ast::Ident { name, span };
-            props.push((
-                ident(m),
-                ast::Expr {
-                    kind: ast::ExprKind::Ident(ident(q)),
-                    span,
-                },
-            ));
+            // (A generic function of the one object it is for all: of any
+            // type.)
+            let generic = match found {
+                Binding::Func(f) => !self.funcs[f.0 as usize].type_params.is_empty(),
+                _ => false,
+            };
+            let mut value = ast::Expr {
+                kind: ast::ExprKind::Ident(ident(q)),
+                span,
+            };
+            if whole && builtin && generic {
+                value.kind = ast::ExprKind::As {
+                    expr: Box::new(value.clone()),
+                    ty: ast::TypeExpr::Internal(Ty::Any.to_raw(), span),
+                };
+            }
+            props.push((ident(m), value));
         }
         let obj = ast::Expr {
             kind: ast::ExprKind::Object(props),

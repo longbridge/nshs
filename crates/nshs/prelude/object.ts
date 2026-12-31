@@ -334,7 +334,35 @@ function __putAccessor(target: any, key: any, f: any, setter: boolean): void {
   __objectDefine(target, __propertyName(key), undefined, setter ? undefined : f, setter ? f : undefined, i32(3));
 }
 
-/** The properties programs add to `globalThis`. */
+/** What an object of a class or a namespace does where `name`, a function the
+ * program calls as one, is assigned. */
+function __refuseWrite(name: string): never {
+  throw new TypeError(`cannot assign to \`${name}\`: it is not a variable`);
+}
+
+/** `Object(value)`, where `Object` is a value. */
+function __builtin_Object(value?: any): any {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (typeof value !== "object" && typeof value !== "function") {
+    throw new TypeError("objects of primitive values are not supported");
+  }
+  return value;
+}
+
+/** `new Object(value)`. */
+function __newObject(value?: any): any {
+  return __builtin_Object(value);
+}
+
+/** `value instanceof Object`. */
+function __instanceOfObject(value: any): boolean {
+  return value !== null && (typeof value === "object" || typeof value === "function");
+}
+
+/** The global object as a value: the properties programs add to it, and the
+ * globals a program may ask it for (`prelude/globals.ts`). */
 const __globalObject: any = {};
 
 /** Sets the own properties of `source` on `target`. */

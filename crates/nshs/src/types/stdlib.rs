@@ -28,6 +28,10 @@ fn plain(e: &ast::Expr) -> &ast::Expr {
     }
 }
 
+fn is_text(e: &ast::Expr) -> bool {
+    matches!(e.kind, ast::ExprKind::Str(_))
+}
+
 fn is_global_ident(e: &ast::Expr) -> bool {
     matches!(&e.kind, ast::ExprKind::Ident(id) if id.name == "globalThis")
 }
@@ -78,10 +82,10 @@ impl Checker<'_> {
 
     /// `globalThis.x...` (a member, call, index or optional chain whose
     /// innermost object is `globalThis.x`): the same expression with `x`
-    /// in its place, when `x` is not shadowed by a local variable; a
-    /// property programs add (`globalThis.mine = 1`) is one of an object of
-    /// the prelude's (as is `(globalThis as any).x` where there is no global
-    /// `x`). `written`: the expression is assigned to or deleted.
+    /// in its place; a property programs add (`globalThis.mine = 1`) is one
+    /// of an object of the prelude's (as is `(globalThis as any).x` where
+    /// there is no global `x`). `written`: the expression is assigned to or
+    /// deleted.
     pub(crate) fn strip_global_this(
         &mut self,
         ctx: &FnCtx,
@@ -90,8 +94,12 @@ impl Checker<'_> {
     ) -> Option<ast::Expr> {
         type IsGlobal<'a> = &'a dyn Fn(&str) -> bool;
         fn at_root(e: &ast::Expr, is_global: IsGlobal) -> bool {
-            matches!(&e.kind, ast::ExprKind::Member { object, .. }
-                if matches!(&plain(object).kind, ast::ExprKind::Ident(id) if is_global(&id.name)))
+            let object = match &e.kind {
+                ast::ExprKind::Member { object, .. } => object,
+                ast::ExprKind::Index { object, index, .. } if is_text(index) => object,
+                _ => return false,
+            };
+            matches!(&plain(object).kind, ast::ExprKind::Ident(id) if is_global(&id.name))
         }
         fn root<'e>(e: &'e mut ast::Expr, is_global: IsGlobal) -> Option<&'e mut ast::Expr> {
             if at_root(e, is_global) {
@@ -120,30 +128,43 @@ impl Checker<'_> {
         }
         let mut out = e.clone();
         let r = root(&mut out, &is_global)?;
-        let ast::ExprKind::Member {
-            object, property, ..
-        } = &r.kind
-        else {
-            return None;
+        let (object, property) = match &r.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } => (object, property.clone()),
+            ast::ExprKind::Index { object, index, .. } => match &index.kind {
+                ast::ExprKind::Str(name) => (
+                    object,
+                    ast::Ident {
+                        name: name.clone(),
+                        span: index.span,
+                    },
+                ),
+                _ => return None,
+            },
+            _ => return None,
         };
         if !self.is_global_this(ctx, plain(object)) {
             return None;
         }
-        let local = ctx.scopes.iter().any(|s| s.contains_key(&property.name));
-        if local {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!(
-                    "`globalThis.{0}` where `{0}` is shadowed by a local variable is not supported",
-                    property.name
-                ),
-                property.span,
+        let named = |name: String| {
+            ast::ExprKind::Ident(ast::Ident {
+                name,
+                span: property.span,
+            })
+        };
+        let global = format!("{}{}", ast::GLOBAL_REF, property.name);
+        let Some(found) = self.module_get(&global) else {
+            let constant = matches!(
+                property.name.as_str(),
+                "NaN" | "Infinity" | "undefined" | "globalThis"
             );
-            return None;
-        }
-        if self.module_get(&property.name).is_none() {
+            if constant && !written {
+                r.kind = named(property.name);
+                return Some(out);
+            }
             let added = ast::Ident::prelude("__globalObject", object.span);
-            let name = property.name.clone();
+            let name = property.name;
             r.kind = member(&name_expr(&added.name, object.span), &name, r.span).kind;
             // (Of its declared type but where it is written.)
             if let Some(ty) = self.global_var(&name).filter(|_| !(whole && written)) {
@@ -151,13 +172,20 @@ impl Checker<'_> {
                 r.kind = ast::ExprKind::As { expr, ty };
             }
             return Some(out);
-        }
-        r.kind = ast::ExprKind::Ident(property.clone());
+        };
+        // (By another name where a variable of the module or a function has
+        // this one: `const fetch = globalThis.fetch`.)
+        let hidden = self.lookup(ctx, &property.name) != Some(found)
+            || ctx.scopes.iter().any(|s| s.contains_key(&property.name));
+        r.kind = named(match hidden {
+            true => global,
+            false => property.name,
+        });
         Some(out)
     }
 
     /// The type of the variable `name` that `declare global` declares.
-    fn global_var(&mut self, name: &str) -> Option<ast::TypeExpr> {
+    pub(crate) fn global_var(&mut self, name: &str) -> Option<ast::TypeExpr> {
         let module = self.module;
         let (_, ty, ns) = module.global.vars.iter().find(|(n, ..)| n == name)?;
         let (ty, span) = (self.with_ns(ns.clone(), |c| c.resolve_type(ty)), ty.span());

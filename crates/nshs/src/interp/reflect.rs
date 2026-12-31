@@ -4,7 +4,7 @@
 
 use crate::{
     bytecode::{Class, Program},
-    diagnostics::names::{array_index, getter, is_symbol, setter, MemberName},
+    diagnostics::names::{array_index, getter, is_symbol, setter, MemberName, NAMESPACE_MEMBER},
     interp::{
         functions::{class_value_name, function_info},
         inspect::Inspector,
@@ -476,6 +476,20 @@ unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -
     }
 }
 
+/// Whether the setter `key` of an instance of `class` sets a variable: a
+/// static field of a class that is a value, or one of a namespace.
+fn sets_variable(class: &Class, key: &str) -> bool {
+    let setter = setter(key);
+    match class.kind {
+        ClassKind::ClassValue => class.methods.iter().any(|m| m.0 == setter),
+        _ => {
+            let is = |f: &str| f.method_of().unwrap_or(f) == setter;
+            (class.fields.iter()).any(|f| f.0 == NAMESPACE_MEMBER)
+                && class.fields.iter().any(|f| is(&f.0))
+        }
+    }
+}
+
 /// `Object.defineProperty(a[0], a[1], …)`: the value `a[2]`, or the getter
 /// `a[3]` and the setter `a[4]`; flags `a[5]`: 1 for an accessor, 2 for
 /// enumerable, 4 for as enumerable as it is. `false` when the value is still
@@ -500,6 +514,8 @@ unsafe fn define(heap: &mut Heap, class: Option<&Class>, a: &[Raw]) -> Result<Ra
         }
         let area = match heap.kind_of(obj) {
             ValueKind::Object(_) if heap.is_dyn(obj) => Some(obj),
+            // (A variable of a class or of a namespace that is a value.)
+            _ if !accessor && class.is_some_and(|c| sets_variable(c, &key)) => return Ok(0),
             _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == key)) => {
                 return Err(type_error(format!(
                     "cannot redefine property `{key}` declared by the class"

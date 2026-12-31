@@ -104,6 +104,25 @@ impl Checker<'_> {
         write: Write,
         span: Span,
     ) -> Option<hir::Expr> {
+        // (`o[KEY]` with a constant `KEY`.)
+        let named;
+        let mut target = target;
+        if let ast::ExprKind::Index { object, index, .. } = &target.kind {
+            let property = ast::Ident {
+                name: self.static_prop_key(ctx, index)?,
+                span: index.span,
+            };
+            let object = object.clone();
+            named = ast::Expr {
+                kind: ast::ExprKind::Member {
+                    object,
+                    property,
+                    optional: false,
+                },
+                span: target.span,
+            };
+            target = &named;
+        }
         let ast::ExprKind::Member {
             object,
             property,

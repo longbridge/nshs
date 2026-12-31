@@ -619,6 +619,14 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // (`String`, a function with properties, where these may be asked
+        // for.)
+        if let Some(expected) = expected.filter(|t| t.is_dynamic()) {
+            if let Some(i) = self.function_namespace(ctx, id.name.as_str()) {
+                let value = self.prelude_object(ctx, i, span);
+                return self.coerce(value, expected);
+            }
+        }
         // A generic function as a value: its type arguments come
         // from the expected function type.
         if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {

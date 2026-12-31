@@ -627,6 +627,11 @@ function __bigintCompare(a: __bigint, b: number): number {
   return order !== 0 ? order : whole - b;
 }
 
+/** `BigInt(value)`, where `BigInt` is a value. */
+function __builtin_BigInt(value: any): any {
+  return BigInt(value);
+}
+
 /** The static functions of {@link BigInt}. */
 namespace BigInt {
   /** Wraps `x` to an unsigned `bits`-bit integer. */

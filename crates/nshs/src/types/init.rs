@@ -501,12 +501,13 @@ impl<'a> Checker<'a> {
             if let Some(&func) = self.lazy_runs.get(ns) {
                 self.init_lazy_module(ctx, func, start..end);
             } else {
-                let place = match module.run_order.iter().position(|m| m == ns) {
-                    Some(place) => place + 1,
-                    None if file.is_some_and(|f| module.prelude_files.contains(&f)) => 0,
-                    None => (module.global_files.iter().zip(&module.globals_after))
-                        .find(|(f, _)| Some(**f) == file)
-                        .map_or(usize::MAX, |(_, &after)| after),
+                let global = (module.global_files.iter().zip(&module.globals_after))
+                    .find(|(f, _)| Some(**f) == file);
+                let place = match (module.run_order.iter().position(|m| m == ns), global) {
+                    (Some(place), _) => place + 1,
+                    (None, Some((_, &after))) => after,
+                    (None, None) if file.is_some_and(|f| module.prelude_files.contains(&f)) => 0,
+                    (None, None) => usize::MAX,
                 };
                 let mut code = Vec::new();
                 self.init_range(ctx, start, end, &mut code);

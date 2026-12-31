@@ -1,5 +1,6 @@
 //! The compilation pipeline: source → AST → typed HIR → MIR → bytecode.
 
+mod globals;
 mod hosts;
 mod loader;
 mod mixins;
@@ -76,7 +77,9 @@ fn front(
     project: &Project,
     t: &mut Timings,
 ) -> Result<Checked, Diagnostics> {
-    let (module, links, modules, mut diags) = parse_with_prelude(sources, file, project);
+    let of_all = hosts.iter().filter(|h| h.module.is_none());
+    let of_all: Vec<&str> = of_all.map(|h| h.name.as_str()).collect();
+    let (module, links, modules, mut diags) = parse_with_prelude(sources, file, &of_all, project);
     t.lap("parse");
     t.files(sources);
     if diags.has_errors() {

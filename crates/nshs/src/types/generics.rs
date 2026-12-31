@@ -1780,8 +1780,12 @@ impl Checker<'_> {
                 match bindings.get(&p.name.name) {
                     Some(&t) => tys.push(t),
                     None if p.default.is_some() => break,
-                    // (As an `any`: whatever its constraint allows.)
+                    // (As an `any`: `any`, or what its constraint is.)
                     None if matches!(expected, Some(Ty::Any | Ty::Unknown)) => {
+                        if p.constraint.is_none() {
+                            tys.push(Ty::Any);
+                            continue;
+                        }
                         let env: Vec<(String, Ty)> = (decl.type_params.iter())
                             .zip(&tys)
                             .map(|(p, &t)| (p.name.name.clone(), t))

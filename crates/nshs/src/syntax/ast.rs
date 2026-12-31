@@ -91,6 +91,13 @@ pub struct Module {
     pub calls_values: bool,
     /// `import B = A.B` of namespaces' members.
     pub name_aliases: Vec<NameAlias>,
+    /// The functions of the prelude's that are variables in this program,
+    /// qualified: its own code uses the functions, which have other names
+    /// (set by the driver, see its `globals`).
+    pub replaced: Vec<String>,
+    /// The functions of the prelude's namespaces that the program may assign
+    /// and that cannot be variables (generic ones): their objects refuse it.
+    pub refused: Vec<String>,
 }
 
 /// `import B = A.B`: another name for what a namespace has (or for the
@@ -300,6 +307,16 @@ pub const PRELUDE_REF: &str = "#prelude.";
 
 /// As [`PRELUDE_REF`], for a top-level declaration of the root module.
 pub const ROOT_REF: &str = "#root.";
+
+/// As [`PRELUDE_REF`], for a property of the global object (a global file's
+/// declaration, the prelude's or the host's).
+pub const GLOBAL_REF: &str = "#globalThis.";
+
+/// The namespace of the global files' top-level code (declaration files,
+/// scripts the embedder registered). As the prelude's, its declarations keep
+/// their plain names; one that the root module declares or imports too is at
+/// `#global.<name>`, for the other files.
+pub const GLOBAL_NS: &str = "#global";
 
 pub use crate::diagnostics::names::CALL_MEMBER;
 

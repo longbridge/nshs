@@ -207,6 +207,11 @@ function Symbol(description?: string): __symbol {
   return new __symbol(description);
 }
 
+/** `Symbol(description)`, where `Symbol` is a value. */
+function __builtin_Symbol(description?: any): any {
+  return Symbol(description === undefined ? undefined : String(description));
+}
+
 /** What the key of a property is. */
 type PropertyKey = string | number | symbol;
 

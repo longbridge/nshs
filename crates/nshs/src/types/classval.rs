@@ -19,9 +19,9 @@ use crate::{
         Span,
     },
     hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty},
-    syntax::ast::{self, Access},
+    syntax::ast::{self, Access, TypeExpr},
     types::{
-        class::{ClassInfo, FieldInfo, MethodInfo, ResolveState, StaticMember},
+        class::{ClassInfo, FieldInfo, GenericMethod, MethodInfo, ResolveState, StaticMember},
         hir_build::{error_expr, mk, seq},
         iface::{CtorSig, IfaceInfo, Members},
         synth::{return_call, Params},
@@ -470,6 +470,16 @@ impl Checker<'_> {
             return pair;
         }
         let typeof_ty = self.class_typeof(class, span);
+        // (The generic static methods of the prelude's classes: as functions
+        // of `any`; first, as they may make other classes.)
+        let of = ast::Ident::prelude(&self.class_decl(class).name.name, Span::default());
+        let mut generics = Vec::new();
+        for m in self.prelude_generics(class) {
+            let function = self.generic_static(&of, &m, Span::default());
+            let mut ctx = FnCtx::new(RetMode::Known(Ty::Any), false, self.globals.len());
+            let function = self.check_expr(&mut ctx, &function, Some(Ty::Any));
+            generics.push((m.name, function));
+        }
         let short = short_class_name(&self.classes[class].name).to_string();
         let comp_name = format!("#class:{short}");
         let comp_ty = Ty::new_class(&comp_name);
@@ -670,6 +680,18 @@ impl Checker<'_> {
                 }
             }
         }
+        for (name, function) in generics {
+            add_method(
+                self,
+                &mut methods,
+                &mut vtable,
+                getter(&name),
+                Vec::new(),
+                Ty::Any,
+                false,
+                vec![hir::Stmt::Return(Some(function))],
+            );
+        }
         fields.sort_by_key(|f| f.0);
         let mut fields: Vec<(String, u32)> = fields.into_iter().map(|f| f.1).collect();
         for (name, member) in self.statics_members(class) {
@@ -758,7 +780,11 @@ impl Checker<'_> {
             is_abstract: false,
             state: ResolveState::Done,
             anonymous: true,
-            kind: hir::ClassKind::ClassValue,
+            // (`JSON` is an object that is no function.)
+            kind: match self.is_json(class) {
+                true => hir::ClassKind::Plain,
+                false => hir::ClassKind::ClassValue,
+            },
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,
@@ -777,6 +803,94 @@ impl Checker<'_> {
         });
         self.class_values.insert(class, (comp, global));
         (comp, global)
+    }
+
+    /// The public generic static methods of `class`, one of the prelude's.
+    fn prelude_generics(&self, class: usize) -> Vec<GenericMethod> {
+        let c = &self.classes[class];
+        if c.item == usize::MAX || !self.in_prelude(self.class_decl(class).span) {
+            return Vec::new();
+        }
+        let public = |m: &&GenericMethod| m.is_static && m.access == Access::Public;
+        c.generic_methods.iter().filter(public).cloned().collect()
+    }
+
+    /// Generic static method `m` of the class `of` names as a value: a
+    /// function calling it, of parameters of any type.
+    pub(crate) fn generic_static(
+        &self,
+        of: &ast::Ident,
+        m: &GenericMethod,
+        span: Span,
+    ) -> ast::Expr {
+        let e = |kind| ast::Expr { kind, span };
+        let named = |name: String| e(ast::ExprKind::Ident(ast::Ident { name, span }));
+        let any = || TypeExpr::Internal(Ty::Any.to_raw(), span);
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        let decl = &self.class_decl(m.owner).methods[m.mi];
+        // (`values: T` with `T extends readonly unknown[]`.)
+        let of_array = |ty: &TypeExpr| match ty {
+            TypeExpr::Named(id) => {
+                let mut all = decl.type_params.iter();
+                let constraint = all.find(|t| t.name.name == id.name)?.constraint.as_ref()?;
+                let array =
+                    |t: &TypeExpr| matches!(t, TypeExpr::Array(..) | TypeExpr::ReadonlyArray(..));
+                Some(match constraint {
+                    TypeExpr::Union(members, _) => members.iter().any(array),
+                    one => array(one),
+                })
+            }
+            _ => None,
+        };
+        for (i, p) in decl.params.iter().enumerate() {
+            let name = format!("#p{i}");
+            let arg = named(name.clone());
+            let spread = |arg| e(ast::ExprKind::Spread(Box::new(arg)));
+            args.push(match p.rest {
+                true => spread(arg),
+                false if p.ty.as_ref().and_then(of_array) == Some(true) => {
+                    e(ast::ExprKind::Array(vec![spread(arg)]))
+                }
+                false => arg,
+            });
+            params.push(ast::Param {
+                name: ast::Ident { name, span },
+                ty: Some(match p.rest {
+                    true => TypeExpr::Internal(Ty::array(Ty::Any).to_raw(), span),
+                    false => any(),
+                }),
+                optional: p.optional || p.default.is_some(),
+                default: None,
+                rest: p.rest,
+                pattern: None,
+                span,
+            });
+        }
+        let call = e(ast::ExprKind::Call {
+            callee: Box::new(e(ast::ExprKind::Member {
+                object: Box::new(e(ast::ExprKind::Ident(of.clone()))),
+                property: ast::Ident {
+                    name: m.name.clone(),
+                    span,
+                },
+                optional: false,
+            })),
+            type_args: Vec::new(),
+            args,
+            optional: false,
+        });
+        e(ast::ExprKind::Lambda(Box::new(ast::Lambda {
+            name: None,
+            inferred_name: Some(m.name.clone()),
+            params,
+            ret: None,
+            body: ast::LambdaBody::Expr(Box::new(call)),
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+            span,
+        })))
     }
 
     /// The static members of `class` itself, without those its object has

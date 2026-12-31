@@ -1301,6 +1301,31 @@ impl Checker<'_> {
             expected.filter(|t| t.is_numeric())
         };
         if op.is_equality() {
+            // (`f === String`: as the object it is where `f` is of any type.)
+            for (function, other, left) in [(lhs, rhs, true), (rhs, lhs, false)] {
+                let ast::ExprKind::Ident(id) = &function.kind else {
+                    continue;
+                };
+                if self.function_namespace(ctx, &id.name).is_none()
+                    || !self
+                        .speculate(|c| c.check_expr(ctx, other, None).ty)
+                        .0
+                        .is_dynamic()
+                {
+                    continue;
+                }
+                let any = ast::Expr {
+                    kind: ast::ExprKind::As {
+                        expr: Box::new(function.clone()),
+                        ty: ast::TypeExpr::Internal(Ty::Any.to_raw(), span),
+                    },
+                    span: function.span,
+                };
+                return match left {
+                    true => self.binary(ctx, op, &any, rhs, expected, span),
+                    false => self.binary(ctx, op, lhs, &any, expected, span),
+                };
+            }
             // (A namespace is one object, but a value of it is made anew.)
             if let (Some(a), Some(b)) = (
                 self.namespace_named(ctx, lhs),
@@ -1356,10 +1381,12 @@ impl Checker<'_> {
             let dict = self.check_expr(ctx, rhs, None);
             let by_name = dict.ty == Ty::Any || self.index_type(dict.ty).is_some();
             let mut lhs = lhs;
-            // (A global of the standard library's, which its object does not
-            // have at run time.)
+            // (A global known now, which its object may not have at run
+            // time.)
             if let (ast::ExprKind::Str(name), true) = (&lhs.kind, self.is_global_this(ctx, rhs)) {
-                if self.prelude_get(name).is_some() || name == "Symbol" {
+                let global = format!("{}{name}", ast::GLOBAL_REF);
+                let constant = matches!(&name[..], "NaN" | "Infinity" | "undefined" | "globalThis");
+                if constant || self.module_get(&global).is_some() {
                     return mk(ExprKind::Const(Const::Bool(true)), Ty::Bool, span);
                 }
             }

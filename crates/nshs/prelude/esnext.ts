@@ -601,6 +601,11 @@ function unescape(string: string): string {
   return out;
 }
 
+/** `Iterator()`, where `Iterator` is a value. */
+function __builtin_Iterator(): never {
+  throw new TypeError("Constructor Iterator requires 'new'");
+}
+
 namespace Iterator {
   /** `source` as an iterator with the methods of generators. */
   export function* from<T>(source: Iterable<T>): Generator<T> {

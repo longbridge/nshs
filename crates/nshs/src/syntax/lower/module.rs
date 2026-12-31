@@ -226,6 +226,8 @@ impl Lowerer {
             globals_after: Vec::new(),
             lazy_modules: Vec::new(),
             global: std::mem::take(&mut self.global),
+            replaced: Vec::new(),
+            refused: Vec::new(),
             mixed_bases: std::mem::take(&mut self.mixed_bases),
             generic_ctors: self.generic_ctors,
             unknown_bases: Vec::new(),

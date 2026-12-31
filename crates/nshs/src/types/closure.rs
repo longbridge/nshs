@@ -2093,6 +2093,10 @@ impl Checker<'_> {
                 let name = name
                     .strip_suffix(crate::syntax::ast::THIS_VALUE)
                     .unwrap_or(name);
+                // (Of one with a variable in its place too.)
+                let name = name
+                    .strip_prefix(crate::diagnostics::names::BUILTIN)
+                    .unwrap_or(name);
                 let name = name.to_string();
                 self.note_function_value(w, f, &name);
             }

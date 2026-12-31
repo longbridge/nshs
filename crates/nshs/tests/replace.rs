@@ -373,3 +373,33 @@ fn modules_run_later() {
         assert_eq!(said(&mut vm), "bad,x,x later,static,tool");
     }
 }
+
+/// The global object of a program that others go on from has the globals of
+/// each, and what they add.
+#[test]
+fn the_global_object_lives_on() {
+    for config in configs() {
+        let files = [
+            (
+                "/app/a.ts",
+                "const g = globalThis as any;\n\
+                 g.shared = { n: 1 };\n\
+                 console.log(typeof g.parseInt, g.Math.max(1, 2), \"Map\" in g);\n",
+            ),
+            (
+                "/app/b.ts",
+                "const h = globalThis as any;\n\
+                 h.shared.n++;\n\
+                 console.log(h.shared.n, typeof h.Map, h.parseInt(\"4\"), h.nothing);\n\
+                 const old = Math.random; Math.random = () => 3; console.log(Math.random());\n\
+                 Math.random = old; console.log(Math.random() < 1);\n",
+            ),
+        ];
+        let mut app = App::new(config, &files);
+        let log = Log::of(&mut app);
+        app.start(&["a"]);
+        assert_eq!(log.take(), ["function 2 true"]);
+        app.go_on(&["a", "b"]).unwrap();
+        assert_eq!(log.take(), ["2 function 4 undefined", "3", "true"]);
+    }
+}

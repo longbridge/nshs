@@ -251,6 +251,28 @@ impl Checker<'_> {
         Some(fields)
     }
 
+    /// `typeof globalThis` (of any type: what it has only the run knows),
+    /// `typeof globalThis.x` and that of a property of the global object.
+    fn typeof_global(&mut self, name: &ast::Ident) -> Option<Ty> {
+        let property = match name.name.strip_prefix("globalThis.") {
+            Some(x) => {
+                let global = format!("{}{x}", ast::GLOBAL_REF);
+                if self.module_get(&global).is_some() {
+                    let name = ast::Ident {
+                        name: global,
+                        span: name.span,
+                    };
+                    return Some(self.resolve_type(&ast::TypeExpr::TypeOf(name)));
+                }
+                x
+            }
+            None if name.name == "globalThis" => return Some(Ty::Any),
+            None => &name.name,
+        };
+        let ty = self.global_var(property)?;
+        Some(self.resolve_type(&ty))
+    }
+
     /// The names of the properties of a structural type or class, as `keyof`
     /// gives them: its fields, accessors and methods.
     pub(crate) fn property_names(&mut self, ty: Ty) -> Option<Vec<String>> {
@@ -282,7 +304,7 @@ impl Checker<'_> {
         for m in methods {
             let name = m.accessor_of().unwrap_or(&m);
             // (Not those whose keys are symbols, nor the compiler's.)
-            let hidden = name.contains('#') || name.starts_with("@@");
+            let hidden = name.contains('#') || name.starts_with("fn typeof_property(&mut self");
             if !hidden && !names.iter().any(|n| n == name) {
                 names.push(name.to_string());
             }
@@ -817,6 +839,9 @@ impl Checker<'_> {
                 }
                 Some(b @ Binding::Namespace(_)) => self.namespace_type(b, name),
                 other => {
+                    if let Some(t) = other.is_none().then(|| self.typeof_global(name)).flatten() {
+                        return t;
+                    }
                     if let Some(t) = self.typeof_property(&name.name, other.is_none()) {
                         return t;
                     }

@@ -110,7 +110,7 @@ class Float16Array extends __TypedArray<Float16Array, number> {
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Float16Array {
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
-      return new Float16Array(__sameType<readonly number[]>(xs));
+      return new Float16Array(xs as any as readonly number[]);
     }
     return new Float16Array(xs.map((v, k) => mapfn(v, k)));
   }

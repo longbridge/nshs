@@ -168,7 +168,9 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         let func = match (name, class, kind) {
             _ if own_method.is_some() => own_method.expect("a method"),
             (Some(n), Some(class), _)
-                if n != NEW_MEMBER || class.methods.iter().any(|m| m.0 == n) =>
+                if n != NEW_MEMBER
+                    || class.methods.iter().any(|m| m.0 == n)
+                    || class.fields.iter().any(|f| f.0 == n) =>
             {
                 match prog.method_of_type(type_id_of(callee), e.vm.first_class, n) {
                     Some(method) => method,

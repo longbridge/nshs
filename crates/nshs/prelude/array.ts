@@ -745,6 +745,25 @@ type __FromElem<S> = unknown extends S
 /** The array part of `T` (`unknown` stays `unknown`). */
 type __ArrayPart<T> = unknown extends T ? any : object extends T ? any : Extract<T, readonly unknown[]>;
 
+/** `Array(...items)`, where `Array` is a value. */
+function __builtin_Array(...items: any[]): any {
+  if (items.length !== 1 || typeof items[0] !== "number") {
+    return items;
+  }
+  const out: any[] = new Array(items[0]);
+  return out;
+}
+
+/** `new Array(...items)`. */
+function __newArray(...items: any[]): any {
+  return __builtin_Array(...items);
+}
+
+/** `value instanceof Array`. */
+function __instanceOfArray(value: any): boolean {
+  return Array.isArray(value);
+}
+
 /** The static functions of `Array`. */
 namespace Array {
   /** An array of the arguments. */

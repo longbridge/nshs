@@ -31,6 +31,23 @@ pub const LOCAL_NS: &str = "#local";
 /// (see `crate::syntax::expando`), whose names are those of objects.
 pub const EXPANDO_NS: &str = "#local0";
 
+/// How the name starts that a built-in function has in a program with a
+/// variable in its place (see the driver's `globals`).
+pub const BUILTIN: &str = "__builtin_";
+
+/// The hidden member of the object of a namespace of the standard library,
+/// whose accessors are those of its variables.
+pub const NAMESPACE_MEMBER: &str = "#namespace";
+
+/// The name of the built-in function `name` (`Math.random`) where a variable
+/// has that.
+pub fn builtin(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((of, name)) => format!("{of}.{BUILTIN}{name}"),
+        None => format!("{BUILTIN}{name}"),
+    }
+}
+
 /// What follows the name of a variable that hides one captured by a local
 /// class (`n#shadow1`, see `syntax`'s `shadows`).
 pub const SHADOW: &str = "#shadow";

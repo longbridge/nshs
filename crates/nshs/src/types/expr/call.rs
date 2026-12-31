@@ -2,7 +2,7 @@
 
 use super::{deref, ops::str_literal_as_string};
 use crate::{
-    diagnostics::{codes, Diagnostic, Span},
+    diagnostics::{codes, names, Diagnostic, Span},
     hir,
     hir::{CmpOp, Const, ExprKind, Place, Ty},
     syntax::ast,
@@ -286,6 +286,22 @@ impl Checker<'_> {
         }
         if let ast::ExprKind::Ident(id) = &object.kind {
             if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
+                // (`static f = () => 1;`.)
+                let statics = &self.classes[c].statics;
+                let field = matches!(statics.get(&method.name), Some(StaticMember::Field { .. }))
+                    || statics.contains_key(&names::getter(&method.name));
+                if field {
+                    let function = ast::Expr {
+                        kind: ast::ExprKind::Member {
+                            object: Box::new(object.clone()),
+                            property: method.clone(),
+                            optional: false,
+                        },
+                        span: object.span.to(method.span),
+                    };
+                    let f = self.check_expr(ctx, &function, None);
+                    return self.call_value(ctx, f, args, span);
+                }
                 return self.static_call(ctx, c, method, type_args, args, span);
             }
         }
