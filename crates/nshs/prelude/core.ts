@@ -358,10 +358,11 @@ function __anyElems(x: any): any[] {
   return out;
 }
 
-/** The elements `for await...of` visits in an `any` value. */
-async function* __anyAsyncElems(x: any): AsyncGenerator<any> {
+/** The elements `for await...of` visits in an `any` value (generic, `T` being
+ * `any`: only the programs that use it have it, and with it promises). */
+async function* __anyAsyncElems<T>(x: any): AsyncGenerator<T> {
   if (typeof x === "object" && x !== null && Symbol.asyncIterator in x) {
-    for await (const v of x as AsyncIterable<any>) yield v;
+    for await (const v of x as AsyncIterable<T>) yield v;
   } else {
     for (const v of x) yield await v;
   }
