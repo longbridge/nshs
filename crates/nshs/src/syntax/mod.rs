@@ -109,12 +109,13 @@ pub fn parse_expr(file: FileId, text: &str) -> Result<ast::Expr, Diagnostics> {
 
 /// The syntax of the file at `path`, by its extension.
 pub fn source_type(path: &str) -> SourceType {
+    // (Every file is a module, also one without `import` and `export`.)
     if path.ends_with(".d.ts") {
         SourceType::d_ts()
     } else if path.ends_with(".tsx") {
-        SourceType::tsx()
+        SourceType::tsx().with_module(true)
     } else {
-        SourceType::ts()
+        SourceType::ts().with_module(true)
     }
 }
 

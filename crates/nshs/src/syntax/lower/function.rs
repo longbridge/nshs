@@ -218,67 +218,52 @@ impl Lowerer {
         is_async: bool,
         span: oxc_span::Span,
     ) -> Option<Option<TypeExpr>> {
-        let mut ret = ret;
-        if generator && is_async {
-            ret = match ret {
-                Some(TypeExpr::Generic { name, args, span })
-                    if matches!(
-                        name.name.as_str(),
-                        "AsyncGenerator"
-                            | "AsyncIterable"
-                            | "AsyncIterator"
-                            | "AsyncIterableIterator"
-                    ) && !args.is_empty()
-                        && args.len() <= 3 =>
-                {
-                    Some(TypeExpr::Generic {
-                        name: Ident::prelude("AsyncGenerator", name.span),
-                        args,
-                        span,
-                    })
-                }
-                None => None,
-                _ => {
-                    self.unsupported(
-                        codes::TYPE_MISMATCH,
-                        "the return type of an `async` generator function must be an `AsyncGenerator`",
-                        "write the type of the values it yields, e.g. `: AsyncGenerator<number>`",
-                        span,
-                    );
-                    return None;
-                }
-            };
-            return Some(ret);
-        }
         if generator {
             // `Generator<T>`, `Iterable<T>`, `Iterator<T>` or
             // `IterableIterator<T>`: all are `Generator<T, ...>`.
-            ret = match ret {
-                Some(TypeExpr::Generic { name, args, span })
-                    if matches!(
-                        name.name.as_str(),
-                        "Generator" | "Iterable" | "Iterator" | "IterableIterator"
-                    ) && !args.is_empty()
-                        && args.len() <= 3 =>
+            let (class, message, help) = match is_async {
+                true => (
+                    "AsyncGenerator",
+                    "the return type of an `async` generator function must be an `AsyncGenerator`",
+                    "write the type of the values it yields, e.g. `: AsyncGenerator<number>`",
+                ),
+                false => (
+                    "Generator",
+                    "the return type of a generator function must be a `Generator`",
+                    "write the type of the values it yields, e.g. `: Generator<number>`",
+                ),
+            };
+            let is_one = |name: &str| {
+                let name = match is_async {
+                    true => name.strip_prefix("Async"),
+                    false => Some(name),
+                };
+                let names = ["Generator", "Iterable", "Iterator", "IterableIterator"];
+                name.is_some_and(|n| names.contains(&n))
+            };
+            let args = match &ret {
+                None => return Some(None),
+                Some(TypeExpr::Generic { name, args, .. })
+                    if is_one(&name.name) && (1..=3).contains(&args.len()) =>
                 {
-                    Some(TypeExpr::Generic {
-                        name: Ident::prelude("Generator", name.span),
-                        args,
-                        span,
-                    })
+                    args.clone()
                 }
-                None => None,
+                // (A generator of any values.)
+                Some(TypeExpr::Named(id)) if matches!(&id.name[..], "any" | "unknown") => {
+                    let any = super::class::named("any", id.span);
+                    vec![any.clone(), any.clone(), any]
+                }
                 _ => {
-                    self.unsupported(
-                        codes::TYPE_MISMATCH,
-                        "the return type of a generator function must be a `Generator`",
-                        "write the type of the values it yields, e.g. `: Generator<number>`",
-                        span,
-                    );
+                    self.unsupported(codes::TYPE_MISMATCH, message, help, span);
                     return None;
                 }
             };
-            return Some(ret);
+            let span = ret.expect("a type").span();
+            return Some(Some(TypeExpr::Generic {
+                name: Ident::prelude(class, span),
+                args,
+                span,
+            }));
         }
         // Without a return type, an async function's result type is
         // inferred (`Promise<T>`, see the checker).
@@ -892,6 +877,13 @@ impl Lowerer {
             Some(this) => Some(this),
             None => self.this_param(f)?.and_then(|p| p.ty),
         };
+        // (Else that of the function type expected, if any: see
+        // `Checker::check_lambda`.)
+        let contextual = this.is_none() && f.this_param.is_none() && !of_object && !self.describes;
+        let this = match contextual {
+            true => Some(super::class::named("any", span)),
+            false => this,
+        };
         let params = self.params(&f.params)?;
         let mut ret = match &f.return_type {
             Some(t) => Some(self.ret_type(&params, &t.type_annotation)?),
@@ -905,6 +897,17 @@ impl Lowerer {
             ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
         }
         let mut body = self.body_with_receiver(body, this, of_object);
+        if let (true, Some(StmtKind::Let { name, ty, .. })) =
+            (contextual, body.stmts.first().map(|s| s.kind.clone()))
+        {
+            if name.name == "#this" && ty.is_none() {
+                let mut stmts = body.stmts.to_vec();
+                if let StmtKind::Let { ty, .. } = &mut stmts[0].kind {
+                    *ty = Some(super::class::named("any", name.span));
+                }
+                body.stmts = stmts.into();
+            }
+        }
         // (The body of a generator runs later than its call, which is when
         // `this` is given: `function (…) { const #this = …; return (function*
         // () { … })(); }`.)

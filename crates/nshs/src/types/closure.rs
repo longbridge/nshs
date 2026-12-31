@@ -1183,6 +1183,24 @@ impl Checker<'_> {
         lam: &ast::Lambda,
         expected: Option<Ty>,
     ) -> hir::Expr {
+        // (`function () { return this.x; }`: its `this` is that of the type
+        // expected.)
+        if let (None, ast::LambdaBody::Block(b)) = (expected, &lam.body) {
+            if let Some(ast::StmtKind::Let {
+                name, ty: Some(_), ..
+            }) = b.stmts.first().map(|s| &s.kind)
+            {
+                if name.name == "#this" {
+                    self.error(
+                        codes::NO_THIS,
+                        "`this` can only be used inside methods, constructors and arrow functions \
+                         within them",
+                        name.span,
+                    );
+                    return error_expr(lam.span);
+                }
+            }
+        }
         // `F | null` (an optional parameter) types the lambda as `F`; so does
         // any union with exactly one function member (as in tsc, the
         // contextual signature comes from the function members), or with
@@ -2496,7 +2514,7 @@ impl Checker<'_> {
             let mut callee = callee;
             let (params, ret) = callee.ty.signature().expect("a function type");
             callee.ty = Ty::func_rest(params, ret, callee.ty.has_rest());
-            return self.overload_call_value(ctx, callee, sigs, "the function", args, span);
+            return self.overload_call_value(ctx, callee, sigs, "the function", &[], args, span);
         }
         if callee.ty == Ty::Any {
             // A call of an `any` value: the function's parameters checked
