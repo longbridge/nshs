@@ -77,12 +77,10 @@ pub(crate) fn trees(f: &Function) -> Vec<(usize, Option<usize>)> {
     // (By block, the last of those that come after it, and by those, the one
     // before it.)
     let mut last = vec![None; n];
-    let mut before = vec![None; n];
+    let mut before = Vec::with_capacity(n);
     let mut stack = Vec::new();
     for b in 0..n {
-        if let Some(p) = parent(b) {
-            before[b] = last[p].replace(b);
-        }
+        before.push(parent(b).and_then(|p| last[p].replace(b)));
     }
     stack.extend(
         (0..n)
@@ -131,7 +129,7 @@ pub(crate) fn dominators(n: usize, preds: &Preds) -> Dominators {
     if n == 0 {
         return Dominators { words, sets };
     }
-    if n % 64 != 0 {
+    if !n.is_multiple_of(64) {
         for of in sets.chunks_exact_mut(words) {
             of[words - 1] = (1 << (n % 64)) - 1;
         }
