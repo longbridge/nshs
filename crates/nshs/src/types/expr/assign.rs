@@ -455,6 +455,9 @@ impl Checker<'_> {
         if self.reads_narrowed(ctx, target, ty) {
             return self.update_by_assign(ctx, target, target, increment, prefix, span);
         }
+        if self.is_number_or_bigint(ty) {
+            return self.update_by_assign(ctx, target, target, increment, prefix, span);
+        }
         self.forget_target(ctx, target);
         if !ty.is_numeric() && ty != Ty::Error {
             return self.operator_update(ctx, place, ty, increment, prefix, target.span, span);
@@ -507,7 +510,9 @@ impl Checker<'_> {
             cur = self.call_prelude_fn_hir(number, &[], vec![cur], span);
         }
         let ty = cur.ty;
-        if !ty.is_numeric() && ty != Ty::Any {
+        let mixed = self.is_number_or_bigint(ty);
+        let bigint = self.is_bigint(ty);
+        if !ty.is_numeric() && ty != Ty::Any && !mixed && !bigint {
             if ty != Ty::Error {
                 self.error(
                     codes::BAD_OPERANDS,
@@ -518,30 +523,52 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let old = self.bind_temp(ctx, cur, &mut stmts);
-        let next = e(
-            ast::ExprKind::Binary {
-                op: if increment {
-                    ast::BinaryOp::Add
-                } else {
-                    ast::BinaryOp::Sub
-                },
-                lhs: Box::new(old.clone()),
-                rhs: Box::new(e(
-                    ast::ExprKind::Number {
-                        value: 1.0,
-                        is_int: true,
-                    },
-                    span,
-                )),
-            },
-            span,
-        );
+        let step = |one: ast::ExprKind| {
+            let op = match increment {
+                true => ast::BinaryOp::Add,
+                false => ast::BinaryOp::Sub,
+            };
+            let (lhs, rhs) = (Box::new(old.clone()), Box::new(e(one, span)));
+            e(ast::ExprKind::Binary { op, lhs, rhs }, span)
+        };
+        let number = step(ast::ExprKind::Number {
+            value: 1.0,
+            is_int: true,
+        });
+        let next = match (mixed, bigint) {
+            (false, false) => number,
+            (false, true) => step(ast::ExprKind::BigInt("1".into())),
+            // (Which it is, that says when it runs.)
+            (true, _) => {
+                let kind = ast::ExprKind::Unary {
+                    op: ast::UnaryOp::TypeOf,
+                    expr: Box::new(old.clone()),
+                };
+                let is_bigint = ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(e(kind, span)),
+                    rhs: Box::new(e(ast::ExprKind::Str("bigint".into()), span)),
+                };
+                let kind = ast::ExprKind::Cond {
+                    cond: Box::new(e(is_bigint, span)),
+                    then: Box::new(step(ast::ExprKind::BigInt("1".into()))),
+                    else_: Box::new(number),
+                };
+                e(kind, span)
+            }
+        };
         let next = self.check_expr_coerce(ctx, &next, ty);
         let next = self.bind_temp(ctx, next, &mut stmts);
         let set = self.assign(ctx, None, target, &next, span);
         stmts.push(hir::Stmt::Expr(set));
         let res = self.check_expr(ctx, if prefix { &next } else { &old }, None);
         seq(stmts, res, ty, span)
+    }
+
+    /// Whether `t` is a union of `bigint` and number types.
+    fn is_number_or_bigint(&self, t: Ty) -> bool {
+        let one = |m: &Ty| m.is_numeric() || self.is_bigint(*m);
+        t.is_union() && t.members().iter().all(one)
     }
 
     /// Whether `target` is a property known not to be `null` / `undefined`
