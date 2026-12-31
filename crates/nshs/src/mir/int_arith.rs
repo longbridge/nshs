@@ -357,7 +357,35 @@ impl Defs {
     }
 }
 
+/// Whether `f` may have whole numbers and uses of them as integers.
+fn has_integers(f: &Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
+    let (mut made, mut used) = (false, false);
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            Inst::Const {
+                value: Const::F64(x),
+                ..
+            } => made |= x.fract() == 0.0,
+            Inst::Convert { op, .. } => match op {
+                ConvOp::I32ToF64 => made = true,
+                ConvOp::F64ToI32 | ConvOp::F64ToI64 => used = true,
+                _ => {}
+            },
+            Inst::ToIndex { .. } | Inst::Compare { ty: MTy::F64, .. } => used = true,
+            Inst::Call { func, .. } => used |= versions.contains_key(func),
+            _ => {}
+        }
+        if made && used {
+            return true;
+        }
+    }
+    false
+}
+
 fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
+    if !has_integers(f, versions) {
+        return false;
+    }
     let Some((defs, entry)) = Defs::new(f) else {
         return false;
     };
