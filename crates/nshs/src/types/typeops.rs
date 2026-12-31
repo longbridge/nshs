@@ -371,17 +371,27 @@ impl Checker<'_> {
             let Some(t) = self.property_of(ty, &n, span) else {
                 continue;
             };
-            // (Its objects have a method for it.)
-            let method = match self.class_index(ty) {
-                Some(c) => self.classes[c].method(&n).is_some(),
-                None => (self.members_of(ty)).is_some_and(|m| m.methods.iter().any(|m| m.0 == n)),
-            };
-            if method {
-                self.note_accessor(&n);
-            }
+            self.note_method_property(ty, &n);
             out.push((n, t));
         }
         Some(out)
+    }
+
+    /// Notes that property `name` of an object type made of `ty`'s may be a
+    /// method of its objects.
+    fn note_method_property(&mut self, ty: Ty, name: &str) {
+        let method = match self.class_index(ty) {
+            // (A class whose members are not resolved yet too.)
+            Some(c) if self.is_unresolved(c) => {
+                let methods = &self.class_decl(c).methods;
+                methods.iter().any(|m| !m.is_static && m.name.name == name)
+            }
+            Some(c) => self.classes[c].method(name).is_some(),
+            None => (self.members_of(ty)).is_some_and(|m| m.methods.iter().any(|m| m.0 == name)),
+        };
+        if method {
+            self.note_accessor(name);
+        }
     }
 
     /// The literal keys named by a key type expression: `"a" | "b"`,
@@ -1240,6 +1250,12 @@ impl Checker<'_> {
             (!out.is_empty()).then_some(out)
         });
         if let Some(names) = names {
+            // (In a mapped type: of a property of that type.)
+            if !self.mapped_keys.is_empty() {
+                for n in &names {
+                    self.note_method_property(obj, n);
+                }
+            }
             if let Some(c) = self.class_index(obj) {
                 if self.is_unresolved(c) {
                     return self.early_index_type(c, &names, span);

@@ -26,6 +26,9 @@ fn name(value: &mut Expr, to: &str) {
         ExprKind::Lambda(l) if l.name.is_none() && l.inferred_name.is_none() => {
             l.inferred_name = Some(to.to_string());
         }
+        // (Of the types only JavaScript does not see: `(() => 1) as F`.)
+        ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => name(expr, to),
+        ExprKind::NonNull(expr) => name(expr, to),
         // (An expando: its function is that of the variable.)
         ExprKind::Object(props) => match props.first_mut() {
             Some((key, call)) if key.name == CALL_MEMBER => name(call, to),
