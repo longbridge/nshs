@@ -176,6 +176,25 @@ impl Checker<'_> {
         Some(env)
     }
 
+    /// `args`, with the constraints of `params` for those no value has: in a
+    /// call that does not run (of what is an array, where it is none).
+    pub(crate) fn possible_args(&mut self, params: &[ast::TypeParam], args: Vec<Ty>) -> Vec<Ty> {
+        if !args.contains(&Ty::Never) {
+            return args;
+        }
+        let mut env: Vec<(String, Ty)> = Vec::new();
+        for (p, mut t) in params.iter().zip(args) {
+            if let (Ty::Never, Some(c)) = (t, &p.constraint) {
+                let bound = self.with_type_env(&env, |this| this.resolve_type(c));
+                if bound != Ty::Error && !self.satisfies(t, bound) {
+                    t = bound;
+                }
+            }
+            env.push((p.name.name.clone(), t));
+        }
+        env.into_iter().map(|(_, t)| t).collect()
+    }
+
     /// Whether a type argument satisfies a constraint.
     fn satisfies(&mut self, t: Ty, bound: Ty) -> bool {
         // (A class named in a type alias: its base and members.)
@@ -183,6 +202,10 @@ impl Checker<'_> {
             if self.classes[class].state == crate::types::class::ResolveState::Pending {
                 self.resolve_class(class);
             }
+        }
+        // (As in TypeScript, whatever the constraint.)
+        if t == Ty::Any {
+            return true;
         }
         // `T extends object`: objects, arrays and functions.
         if bound == Ty::AnyObject {
@@ -236,7 +259,6 @@ impl Checker<'_> {
             }
         }
         t == bound
-            || t == Ty::Any
             || t.within(bound)
             || bound == Ty::Error
             || t.widens_to(bound)
@@ -316,7 +338,8 @@ impl Checker<'_> {
         };
         let decl_ns = self.item_ns(item);
         let args = self.with_ns(decl_ns.clone(), |this| {
-            this.with_defaults(&decl.type_params, args, &[])
+            let args = this.with_defaults(&decl.type_params, args, &[]);
+            this.possible_args(&decl.type_params, args)
         });
         if let Some(&f) = self.fn_instances.get(&(template, args.clone())) {
             return Some(f);

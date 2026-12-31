@@ -344,6 +344,14 @@ impl Checker<'_> {
         Some(Self::value_type(params, ret, rest).0)
     }
 
+    fn has_generic_method(&self, ty: Ty, name: &str) -> bool {
+        let class = self.class_index(ty).map(|c| &self.classes[c]);
+        class.is_some_and(|c| {
+            let mut methods = c.generic_methods.iter();
+            methods.any(|m| !m.is_static && m.name == name)
+        })
+    }
+
     /// The properties of a structural type or class, with its accessors and
     /// methods.
     fn properties_of(&mut self, ty: Ty, span: Span) -> Option<Vec<(String, Ty)>> {
@@ -980,7 +988,8 @@ impl Checker<'_> {
                 if let (ast::TypeExpr::KeyOf(inner, _), None) = (&**keys, as_name) {
                     let t = self.resolve_type(inner);
                     source = Some(t);
-                    if t == Ty::array(Ty::Never) || t == Ty::Error {
+                    // (An `any` has any key.)
+                    if t == Ty::array(Ty::Never) || t == Ty::Error || t == Ty::Any {
                         return t;
                     }
                     if t.elem().is_some() {
@@ -1241,6 +1250,8 @@ impl Checker<'_> {
                 let field = field.or(index).or_else(|| self.value_member_type(obj, &n));
                 match field.or(index) {
                     Some(t) => tys.push(t),
+                    // (No type says what a generic one is.)
+                    None if self.has_generic_method(obj, &n) => tys.push(Ty::Any),
                     None => {
                         self.error(
                             codes::NO_PROPERTY,

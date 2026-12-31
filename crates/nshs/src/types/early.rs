@@ -181,8 +181,12 @@ impl Checker<'_> {
         if let Some(set) = methods().find(|m| m.name.name.setter_of() == Some(name)) {
             return self.param_types(&set.params).first().copied();
         }
-        let method = methods().find(|m| m.name.name == name && m.type_params.is_empty())?;
-        self.early_function(idx, method)
+        let method = methods().find(|m| m.name.name == name)?;
+        // (No type says what a generic one is.)
+        match method.type_params.is_empty() {
+            true => self.early_function(idx, method),
+            false => Some(Ty::Any),
+        }
     }
 
     /// The type of method `m` as a function.

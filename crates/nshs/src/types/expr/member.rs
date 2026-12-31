@@ -700,6 +700,18 @@ impl Checker<'_> {
         self.property_names(ty).unwrap_or_default()
     }
 
+    /// Whether `name` is a method of class type `ty` whose result is being
+    /// inferred.
+    fn is_being_inferred(&self, ty: Ty, name: &Lit) -> bool {
+        let Lit::Str(name) = name else { return false };
+        let class = self.class_index(ty).map(|c| &self.classes[c]);
+        let method = class.and_then(|c| c.method(name).or_else(|| c.method(&getter(name))));
+        method.is_some_and(|m| {
+            let info = &self.funcs[m.func.0 as usize];
+            info.ret.is_none() && matches!(info.state, crate::types::CheckState::InProgress)
+        })
+    }
+
     /// The property of `obj` that `index`, one of `keys` (of type
     /// `key_ty`), names.
     fn read_one_of(
@@ -713,6 +725,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let idx = self.check_expr_coerce(ctx, index, key_ty);
         let mut stmts = Vec::new();
+        let own_ty = obj.ty;
         let o = self.bind_temp(ctx, obj, &mut stmts);
         let i = self.bind_temp(ctx, idx, &mut stmts);
         let ex = |kind| ast::Expr { kind, span };
@@ -743,6 +756,13 @@ impl Checker<'_> {
                 rhs: Box::new(ex(key)),
             }))
         };
+        // (`pick(k: keyof P) { return this[k]; }` may give `pick` itself, whose
+        // result is not known yet: any value, as in TypeScript.)
+        if keys.iter().any(|k| self.is_being_inferred(own_ty, k)) {
+            let read = run_time_property(&o, &i, Ty::Any, span);
+            let value = self.check_expr(ctx, &read, None);
+            return seq(stmts, value, Ty::Any, span);
+        }
         // (The last also when it is no other: a string only said to be one of
         // them reads the property it names.)
         let checked = match &index.kind {
