@@ -1,0 +1,6 @@
+console.log: 4 s { a: 1 } [ 1, 0 ] [ 'x', 2 ] undefined 5 9 4
+console.log: true [ 'q', 'r' ] function id
+console.log: 3 [ 1, 2 ] true [ 'n' ]
+console.log: C C
+console.log: D D
+console.log: 8

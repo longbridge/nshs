@@ -208,8 +208,8 @@ impl Checker<'_> {
             return true;
         }
         // `T extends object`: objects, arrays and functions.
-        if bound == Ty::AnyObject {
-            return t == Ty::AnyObject || self.is_non_primitive(t);
+        if matches!(bound, Ty::AnyObject | Ty::AnyFunction) {
+            return self.is_any_of(t, bound);
         }
         if bound.is_dynamic() {
             return true;

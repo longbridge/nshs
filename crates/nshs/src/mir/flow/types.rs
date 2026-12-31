@@ -199,6 +199,9 @@ impl<'p> Types<'p> {
                 o,
                 Origin::Str | Origin::Num | Origin::Int | Origin::Bool
             )),
+            CastTarget::Function => {
+                when(self.passes(o, TypeTest::TypeOf(TypeOfTag::Function)) != Some(false))
+            }
             CastTarget::Class(c) => match class {
                 Some(_) => when(self.passes(o, TypeTest::Class(*c)) != Some(false)),
                 None => FAILS,
@@ -279,6 +282,7 @@ pub(super) fn inner_cast(to: &CastTarget) -> (&CastTarget, bool) {
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
             | CastTarget::Object
+            | CastTarget::Function
     );
     (to, nullish || any)
 }

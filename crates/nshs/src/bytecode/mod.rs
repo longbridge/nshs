@@ -1196,6 +1196,8 @@ pub struct Class {
     pub methods: Items<(Name, u32)>,
     /// See [`crate::hir::Class::own_methods`].
     pub own_methods: Box<[Name]>,
+    /// See [`crate::hir::Class::shown`].
+    pub shown: Option<Name>,
     /// What listing the own properties of its objects needs, made when it
     /// first is.
     #[serde(skip)]

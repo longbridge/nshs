@@ -1324,6 +1324,9 @@ impl Checker<'_> {
         if b == Ty::AnyObject {
             return self.is_non_primitive(a);
         }
+        if b == Ty::AnyFunction {
+            return self.is_function(a);
+        }
         if let TyKind::Union(members) = a.kind() {
             return members.into_iter().all(|m| self.extends_ty(m, b));
         }

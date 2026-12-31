@@ -583,7 +583,7 @@ impl Checker<'_> {
                 Some(t) if t.within(*ty) => {}
                 // (An object type, array or function for `object`: the same
                 // reference.)
-                Some(t) if *ty == Ty::AnyObject && self.is_non_primitive(t) => {}
+                Some(t) if self.is_any_of(t, *ty) => {}
                 Some(t) if self.field_retypes(t, *ty) => {}
                 Some(t) => {
                     return Some(format!(

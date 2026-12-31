@@ -12,7 +12,7 @@ use crate::{
     syntax::ast,
     types::{
         destructure::name_expr,
-        hir_build::{error_expr, mk, seq},
+        hir_build::{error_expr, is_callable, mk, seq},
         Binding, Checker, FnCtx,
     },
 };
@@ -486,7 +486,7 @@ impl Checker<'_> {
                     true => field,
                     false => self.class_getter_type(c, name),
                 };
-                read.is_some_and(|t| t.members().iter().any(|t| t.signature().is_some()))
+                read.is_some_and(|t| t.members().into_iter().any(is_callable))
             }
             // (What an interface calls a method may be a property's.)
             None => ty == Ty::Any || ty.is_structural(),

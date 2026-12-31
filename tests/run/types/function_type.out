@@ -1,0 +1,49 @@
+console.log: l k
+console.log: L true false true
+console.log: function [class L extends K]
+console.log: true L 0
+console.log: K1 La ?
+console.log: K0,0,named2
+console.log: 8 10 12 14
+console.log: a
+console.log: 1 3
+console.log: 1 9
+console.log: function
+console.log: 3
+console.log: true undefined
+console.log: true true
+console.log: 2 1b,n,1b,n
+console.log: 1 6 0
+console.log: 16 16 25 2 0 function
+console.log: a! 2 1
+console.log: 37
+console.log: true 49
+console.log: 9
+console.log: [ 'A', 'B', 'f', 'Map', 'parseInt' ] 0
+console.log: undefined true none
+console.log: cb
+console.log: 2 false true
+console.log: A/true B/true
+console.log: B {} true true
+console.log: m 2
+console.log: 3
+console.log: add 11 2
+console.log: neg -5 1
+console.log: 3 -9 undefined
+console.log: function true
+console.log: true true 1 1
+console.log: B
+console.log: 1
+console.log: hi 1
+console.log: d
+console.log: { fn: [Function: fn], args: [ 2 ] }
+console.log: [ 2 ] [ 1, 'a' ] [ 'number', 'string', 'f' ]
+console.log: 12 undefined
+console.log: 2 fire Btn {
+  onClick: [Function: fire],
+  handlers: [ [class Btn], [Function: fire] ]
+}
+console.log: [ 2, 3 ]
+console.log: [ 2, 1, 1, 'x' ]
+console.log: 1 {} 1 { f: [Function: f] }
+console.log: [ 1, 2, '3' ] 3

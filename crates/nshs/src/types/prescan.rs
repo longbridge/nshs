@@ -616,8 +616,8 @@ impl Scan {
         };
         // (Read through a class, its static fields are accessors.)
         let mut class = Declared {
-            names: HashSet::from_iter(["name".to_string()]),
-            accessors: HashSet::from_iter(["name".to_string()]),
+            names: HashSet::from_iter(["name".to_string(), "length".to_string()]),
+            accessors: HashSet::from_iter(["name".to_string(), "length".to_string()]),
             methods: HashSet::default(),
             extends,
         };

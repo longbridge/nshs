@@ -350,6 +350,8 @@ pub enum CastTarget {
     StrIn(Vec<String>),
     /// Anything but a primitive value or a string (`object`).
     Object,
+    /// What `typeof` calls a function: a closure or a class (`Function`).
+    Function,
     /// A value of one of the targets (none of them `OrNullish`); the
     /// result is a union value (primitives boxed).
     Union(Vec<CastTarget>),
@@ -409,6 +411,7 @@ impl CastTarget {
             | Self::Iface(..)
             | Self::StrIn(_)
             | Self::Object
+            | Self::Function
             | Self::Rec(_) => {}
         }
     }

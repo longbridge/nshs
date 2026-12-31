@@ -203,6 +203,9 @@
 | 对象字面量的属性顺序（`JSON.stringify`、`Object.keys`、`for...in`、`console.log`） | 每个对象按自己创建时的属性顺序 | 相同；在编译期按字段展开的 `for...in`、`Object.values` / `entries` 按类型的属性顺序；展开（`{ ...a, x }`）中被后写的同名可选属性排在最后，运行时才知道的属性排在已知属性之后 |
 | 省略的可选属性（`const o: { a?: number } = {}`） | 对象没有这个属性 | 相同：`Object.keys`、`in`、`console.log`、展开都没有它；可用 `delete` 去掉。之后赋值（也包括 `o.a = undefined`）时才成为它的属性，排在已有属性之后 |
 | 类的静态字段（`Object.keys(C)`、`values`、`entries`、`{ ...C }`、`Object.assign({}, C)`） | 类自己的可枚举属性，按声明顺序 | 相同（含 `private` 的，不含 `#x`）；`for...in` 不列出继承的静态字段，`console.log(C)` 不显示它们 |
+| `console.log` of a class | Its static fields too: `[class N] { x: 1 }`; for `Error`, Node.js's `stackTraceLimit` | The class only: `[class N]`, `[class P extends N]`, `[Function: Error]` |
+| `length` of a built-in class (`Map.length`) | How many arguments it takes | A compile error, and `undefined` of an `any`. That of the program's classes is the same |
+| The type `Function` | Any function or class. Calling one gives `any` | The same. An `any` that is neither is a `TypeError` where it becomes a `Function` |
 | The order of a field that sets a method of the base class (`class B extends A { k = 4; a = () => 1 }`, `a` a method of `A`) | In the order the fields are declared: `k`, `a` | Before the other fields of the class: `a`, `k` (`console.log`, `Object.keys`); compiled to JavaScript as in JavaScript |
 | `Object.entries(o)` / `values(o)` where `o` has a value of another type than its properties (`Record<string, string>` from `JSON.parse` with a number in it) | Gives the value as it is | `TypeError`, as the result would not be of its type; `Object.entries(o as any)` gives all. An object of an interface type has values of type `any` there, as in TypeScript |
 | 函数或块内声明的类 | 每次执行到声明时创建新的类（静态成员各自独立） | 相同：静态成员每次执行到声明时初始化，可以读函数的变量。不同：在函数内用局部的 `const k = Symbol()` 命名成员时，该符号每个声明只有一个，不是每次执行各一个 |

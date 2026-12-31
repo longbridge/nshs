@@ -600,6 +600,7 @@ impl Checker<'_> {
         }
         ty.members().into_iter().all(|m| match m.kind() {
             hir::TyKind::AnyObject
+            | hir::TyKind::AnyFunction
             | hir::TyKind::Array(_)
             | hir::TyKind::MatchArray(_)
             | hir::TyKind::MatchGroups
@@ -615,6 +616,23 @@ impl Checker<'_> {
             }),
             _ => false,
         })
+    }
+
+    /// Whether every value of `ty` is a function or a class: a value of type
+    /// `Function`.
+    pub(crate) fn is_function(&mut self, ty: Ty) -> bool {
+        let members = ty.members();
+        ty != Ty::Never && (members.iter()).all(|&m| self.typeof_tag_of(m) == "function")
+    }
+
+    /// Whether `any_of` is `object` or `Function` and takes the values of
+    /// `ty` as they are.
+    pub(crate) fn is_any_of(&mut self, ty: Ty, any_of: Ty) -> bool {
+        match any_of {
+            Ty::AnyObject => self.is_non_primitive(ty),
+            Ty::AnyFunction => self.is_function(ty),
+            _ => false,
+        }
     }
 
     /// The index of class type `ty` with its members resolved: types are
@@ -2254,6 +2272,7 @@ impl Checker<'_> {
         let named = [
             ("__bigint", K::BigInt),
             ("__symbol", K::Symbol),
+            ("__ClassObject", K::Function),
             ("RegExp", K::RegExp),
             ("Map", K::Map),
             ("Set", K::Set),
@@ -2377,6 +2396,7 @@ impl Checker<'_> {
                 vtable: c.vtable.clone(),
                 any_methods: (self.any_methods.get(&i)).map_or_else(Vec::new, |m| m.clone()),
                 own_methods: self.own_methods(i),
+                shown: self.shown_classes.get(&i).cloned(),
                 is_abstract: c.is_abstract,
                 error: self.known_error(i),
                 viewed: self.viewed_as(i),

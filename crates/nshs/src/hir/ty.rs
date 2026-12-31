@@ -129,6 +129,9 @@ pub enum TyKind {
     /// representation of `unknown`, and like it must be narrowed before
     /// use.
     AnyObject,
+    /// `Function`: any function or class. The representation of `unknown`;
+    /// it is used as `any` is.
+    AnyFunction,
     /// Literal types of one base (`string`, `number` or `boolean`): `"a"`,
     /// `"a" | "b"`, `1 | 2`, `true`. The values are sorted and distinct;
     /// values are represented as the base (a set of string literals is a
@@ -186,7 +189,7 @@ impl fmt::Display for Lit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-static PRIMITIVES: [TyKind; 15] = [
+static PRIMITIVES: [TyKind; 16] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -202,6 +205,7 @@ static PRIMITIVES: [TyKind; 15] = [
     TyKind::Undefined,
     TyKind::AnyObject,
     TyKind::Any,
+    TyKind::AnyFunction,
 ];
 
 /// The structures of the types by handle, read without a lock (the checker
@@ -304,6 +308,7 @@ impl Ty {
     pub const Undefined: Ty = Ty(12);
     pub const AnyObject: Ty = Ty(13);
     pub const Any: Ty = Ty(14);
+    pub const AnyFunction: Ty = Ty(15);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -794,7 +799,10 @@ impl Ty {
     /// `unknown` or `object`: a boxed value of any (non-primitive) type
     /// (read through narrowing or reflection).
     pub fn is_dynamic(self) -> bool {
-        self == Ty::Unknown || self == Ty::AnyObject || self == Ty::Any
+        matches!(
+            self,
+            Ty::Unknown | Ty::AnyObject | Ty::AnyFunction | Ty::Any
+        )
     }
 
     /// The type without `remove`'s members.
@@ -1014,6 +1022,7 @@ impl fmt::Display for Ty {
             TyKind::Unknown => f.write_str("unknown"),
             TyKind::Any => f.write_str("any"),
             TyKind::AnyObject => f.write_str("object"),
+            TyKind::AnyFunction => f.write_str("Function"),
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
             TyKind::MatchGroups => f.write_str("string[]"),

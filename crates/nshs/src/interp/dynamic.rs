@@ -14,7 +14,7 @@ use crate::{
         value::{instance_of, BOOL_TAG, F64_TAG},
         views::View,
     },
-    mir::{CastTarget, ClassKind, PrimKind},
+    mir::{CastTarget, ClassKind, PrimKind, TypeOfTag},
     runtime::{
         array_get, array_len, array_prim, is_nullish, num, str_len, ErrorKind, Heap, Raw,
         RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
@@ -57,6 +57,15 @@ pub(crate) fn describe(kind: ValueKind) -> &'static str {
     }
 }
 
+/// Whether `typeof` calls a value of `kind` a function.
+fn is_function(heap: &Heap, prog: &Program, first_class: u32, kind: ValueKind) -> bool {
+    let ValueKind::Object(t) = kind else {
+        return false;
+    };
+    let class = || prog.class_of_type(t, first_class);
+    heap.is_closure_type(t) || class().is_some_and(|c| c.type_of == TypeOfTag::Function)
+}
+
 fn target_name(prog: &Program, t: &CastTarget) -> String {
     match t {
         CastTarget::Prim(p) => match p.tag() {
@@ -69,6 +78,7 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         },
         CastTarget::Str => "string".into(),
         CastTarget::Object => "object".into(),
+        CastTarget::Function => "Function".into(),
         CastTarget::Null => "null".into(),
         CastTarget::Undefined => "undefined".into(),
         CastTarget::Class(c) | CastTarget::Tuple { class: c, .. } => {
@@ -264,7 +274,8 @@ pub(super) unsafe fn cast<'p>(
             | CastTarget::ArrayTuple { .. }
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
-            | CastTarget::Object => {
+            | CastTarget::Object
+            | CastTarget::Function => {
                 return Ok(v);
             }
             _ => {}
@@ -284,6 +295,7 @@ pub(super) unsafe fn cast<'p>(
             )
         },
         CastTarget::Object if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
+        CastTarget::Function if is_function(heap, prog, first_class, kind) => Ok(v),
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),
         CastTarget::Str if kind == ValueKind::Str => Ok(v),

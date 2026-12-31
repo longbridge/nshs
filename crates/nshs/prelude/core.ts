@@ -35,9 +35,6 @@ import { templateStrings as __templateStrings } from "native:array";
 import { boundTo as __boundTo } from "native:object";
 import { operator as __operator } from "native:operator";
 
-/** Any function. */
-type Function = (...args: any[]) => any;
-
 /** `Number(x)` of a value whose kind is known only at run time. */
 function __toNumber(x: unknown): number {
   if (typeof x === "number") {

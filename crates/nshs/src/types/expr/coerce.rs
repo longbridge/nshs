@@ -862,14 +862,17 @@ impl Checker<'_> {
             };
         }
         // (`any` too, checked to be one at run time.)
-        if target == Ty::AnyObject && e.ty == Ty::Any {
+        let to_any_of = matches!(target, Ty::AnyObject | Ty::AnyFunction);
+        if to_any_of && e.ty == Ty::Any {
             let span = e.span;
             return mk(ExprKind::CheckedCast(Box::new(e)), target, span);
         }
-        if target == Ty::AnyObject && e.ty != Ty::AnyObject && !self.is_non_primitive(e.ty) {
+        if to_any_of && !self.is_any_of(e.ty, target) {
             // `object` takes objects, arrays and functions only.
             if e.ty != Ty::Error {
-                let help = if e.ty.is_dynamic() {
+                let help = if target == Ty::AnyFunction {
+                    "only functions and classes are of type `Function`"
+                } else if e.ty.is_dynamic() {
                     "narrow the value first, e.g. with `instanceof` or `Array.isArray`"
                 } else {
                     "primitives, `null` and `undefined` are not objects"
@@ -877,7 +880,7 @@ impl Checker<'_> {
                 self.diags.push(
                     Diagnostic::error(
                         codes::TYPE_MISMATCH,
-                        format!("expected `object`, found `{}`", e.ty),
+                        format!("expected `{target}`, found `{}`", e.ty),
                     )
                     .with_span(e.span)
                     .with_help(help),
@@ -1615,7 +1618,9 @@ impl Checker<'_> {
                                     | hir::TyKind::Dict(_)
                                     | hir::TyKind::Interface(_)
                                     | hir::TyKind::Func(..)
+                                    | hir::TyKind::AnyFunction
                             ))
+                        || (t == Ty::AnyFunction && m.signature().is_some())
                         || (m == Ty::AnyObject
                             && matches!(t.kind_ref(), hir::TyKind::Object(fs, _) if fs.is_empty()))
                 })

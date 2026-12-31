@@ -143,6 +143,7 @@ fn cast_target_in(
         Ty::Null => CastTarget::Null,
         Ty::Undefined => CastTarget::Undefined,
         Ty::AnyObject => CastTarget::Object,
+        Ty::AnyFunction => CastTarget::Function,
         t if t.is_dynamic() => return None,
         t if t.is_numeric() || t == Ty::Bool => CastTarget::Prim(prim_kind(t)),
         t if !t.is_reference() => return None,

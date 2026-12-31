@@ -8,7 +8,7 @@ use crate::{
     syntax::ast,
     types::{
         class::StaticMember,
-        hir_build::{error_expr, mk, seq},
+        hir_build::{error_expr, is_callable, mk, seq},
         narrow::{Base, NKey},
         overriding::MethodRef,
         Binding, Checker, FnCtx,
@@ -745,7 +745,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let mut obj = str_literal_as_string(crate::types::hir_build::possible(obj));
+        let mut obj = str_literal_as_string(crate::types::hir_build::used(obj));
         // (Of the groups of a match: an array of them, some of which are
         // groups too.)
         if obj.ty.is_match() {
@@ -1834,7 +1834,7 @@ impl Checker<'_> {
                 let is_static = matches!((base, &path[..]), (Base::Class(c), [name])
                     if !matches!(self.classes[*c].statics.get(name), Some(StaticMember::Method { .. })));
                 let ty = self.narrowed(ctx, key).or(is_static.then_some(*ty));
-                if ty.is_some_and(|t| t.signature().is_some()) {
+                if ty.is_some_and(is_callable) {
                     if let Some(object) = self.receiver_of_field(ctx, callee, object) {
                         return self.narrowed_field_call(ctx, object, callee, args, span);
                     }
@@ -2295,7 +2295,9 @@ impl Checker<'_> {
                     return self.failed_call(ctx, args, span);
                 }
             }
-        } else if let Some(t) = type_args.first() {
+        // (`new this<T>(x)` in a static method called on a subclass, or on
+        // `Box<number>`: of the types that one has.)
+        } else if let Some(t) = type_args.first().filter(|_| this.is_none()) {
             self.error(
                 codes::TYPE_MISMATCH,
                 format!("class `{}` is not generic", class.name),

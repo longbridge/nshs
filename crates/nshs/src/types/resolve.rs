@@ -214,6 +214,7 @@ impl<'a> Checker<'a> {
             // (`{}` as it was written before that: any value but `null` and
             // `undefined`.)
             "Object" => Ty::object(Vec::new()),
+            "Function" => Ty::AnyFunction,
             // Regular expression matches (C6b): arrays of
             // `string | undefined` with `index` / `input` / `groups`.
             "RegExpMatchArray" => Ty::match_array(false),

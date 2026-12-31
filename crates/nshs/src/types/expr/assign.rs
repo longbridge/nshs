@@ -235,7 +235,8 @@ impl Checker<'_> {
         }
         let mut stmts = Vec::new();
         let is_any = |c: &mut Self, ctx: &mut FnCtx, x: &ast::Expr| {
-            c.path_of(ctx, x).is_some_and(|(_, t)| t == Ty::Any)
+            c.path_of(ctx, x)
+                .is_some_and(|(_, t)| matches!(t, Ty::Any | Ty::AnyFunction))
         };
         let target = match &target.kind {
             ast::ExprKind::Member {

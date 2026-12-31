@@ -1,0 +1,15 @@
+console.log: {
+  f: [Function: f],
+  g: [Function: g],
+  h: [Function: h],
+  i: [Function: i],
+  j: [Function: j]
+}
+console.log: k
+console.log: A { p: [Function: p] }
+console.log: 2 0 1 2 0 1
+console.log: [class K] [class L extends K] [class M extends L] [ [class K], [class L extends K] ] { M: [class M extends L] } [class (anonymous)] [class (anonymous) extends K]
+console.log: 7 7
+console.log: [Function: Map] [Function: Map] [ [Function: Date] ] [Function: Promise]
+console.log: [class E2 extends TypeError] [class M2 extends Map] [class A3 extends M2]
+console.log: function Object [Function: Object] function

@@ -141,7 +141,8 @@ impl Checker<'_> {
             // A union is accepted when each of its members is a member of
             // the target, or a reference to a subtype of one (the
             // representation is the same).
-            let to_object = members.contains(&Ty::AnyObject);
+            let to_any = [Ty::AnyObject, Ty::AnyFunction];
+            let to_any = to_any.map(|t| members.contains(&t).then_some(t));
             if e.ty.members().iter().all(|m| {
                 members.contains(m)
                     || members.iter().any(|t| m.lit_within(*t))
@@ -152,7 +153,7 @@ impl Checker<'_> {
                                 || (t.is_structural()
                                     && self.structural_mismatch(*m, *t) == Some(None))
                         }))
-                    || (to_object && self.is_non_primitive(*m))
+                    || to_any.into_iter().flatten().any(|t| self.is_any_of(*m, t))
             }) {
                 for m in e.ty.members() {
                     if crate::types::proto::is_builtin_impl(m) {
@@ -185,7 +186,7 @@ impl Checker<'_> {
                 !m.is_nullish()
                     && (e.ty.widens_to(*m)
                         || self.upcasts_to(e.ty, *m)
-                        || (*m == Ty::AnyObject && self.is_non_primitive(e.ty))
+                        || self.is_any_of(e.ty, *m)
                         || (m.is_structural() && self.structural_mismatch(e.ty, *m) == Some(None)))
             }),
         };
@@ -2146,6 +2147,8 @@ impl Checker<'_> {
                     Some(t) => t,
                     None => return (Vec::new(), Vec::new()),
                 },
+                // (An `any` stays one, as in TypeScript.)
+                "function" if ty != Ty::Any => Ty::AnyFunction,
                 _ => return (Vec::new(), Vec::new()),
             };
             return (vec![(key, t)], Vec::new());
@@ -2930,7 +2933,7 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         TyKind::Void | TyKind::Undefined => "undefined",
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
-        TyKind::Func(..) => "function",
+        TyKind::Func(..) | TyKind::AnyFunction => "function",
         TyKind::Object(fields, _) if fields.iter().any(|f| f.0 == ast::CALL_MEMBER) => "function",
         _ => "object",
     }

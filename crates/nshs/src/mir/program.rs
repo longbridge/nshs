@@ -326,6 +326,8 @@ pub struct ClassLayout {
     pub vtable: Vec<FuncId>,
     /// See `hir::Class::own_methods`.
     pub own_methods: Vec<String>,
+    /// See `hir::Class::shown`.
+    pub shown: Option<String>,
     /// What it is, in a program that others can go on from (`hir::Class::
     /// key`); else 0.
     pub key: u64,

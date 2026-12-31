@@ -196,6 +196,7 @@ pub(super) fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             ptr_offsets,
             vtable: class.vtable.iter().map(|f| FuncId(f.0)).collect(),
             own_methods: class.own_methods.clone(),
+            shown: class.shown.clone(),
             key: class.key,
         };
         memo[id] = Some(l.clone());

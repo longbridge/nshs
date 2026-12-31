@@ -38,7 +38,11 @@ pub(crate) fn listed_property(name: &str) -> Option<&str> {
 
 /// The classes (`prelude/object.ts`) of the prototypes of classes, and of
 /// what `x.constructor` is.
-const OF_CLASSES: [&str; 2] = ["__Prototype", "__ClassObject"];
+const OF_CLASSES: [&str; 2] = ["__Prototype", CLASS_OBJECT];
+
+/// The class of what `x.constructor` is for a built-in class that is no value
+/// in the program.
+pub(crate) const CLASS_OBJECT: &str = "__ClassObject";
 
 /// The error for giving an instance of `class` another property `name`, or
 /// taking it away, when that is a method or an accessor of its own: calls

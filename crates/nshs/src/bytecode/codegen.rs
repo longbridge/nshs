@@ -68,6 +68,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 .map(|(n, slot)| (n.as_str().into(), *slot))
                 .collect(),
             own_methods: c.own_methods.iter().map(|n| n.as_str().into()).collect(),
+            shown: c.shown.as_deref().map(Into::into),
             own: Default::default(),
             key: c.key,
         })

@@ -14,6 +14,27 @@ pub(crate) fn possible(e: hir::Expr) -> hir::Expr {
     }
 }
 
+/// Whether `t` is a function type, or `Function`.
+pub(crate) fn is_callable(t: Ty) -> bool {
+    t == Ty::AnyFunction || t.signature().is_some()
+}
+
+/// `e`, whose members, calls and operators are looked for: a value of type
+/// `Function` as the `any` value it is.
+pub(crate) fn used(e: hir::Expr) -> hir::Expr {
+    function_as_any(possible(e))
+}
+
+/// `e`, but a value of type `Function` as `any`.
+pub(crate) fn function_as_any(e: hir::Expr) -> hir::Expr {
+    // (`Function | (() => T)` too.)
+    if e.ty.has_member(Ty::AnyFunction) && e.ty.members().into_iter().all(is_callable) {
+        let span = e.span;
+        return seq(Vec::new(), e, Ty::Any, span);
+    }
+    e
+}
+
 pub(crate) fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
 }

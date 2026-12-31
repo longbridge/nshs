@@ -22,7 +22,7 @@ use crate::{
     syntax::ast::{self, Access, TypeExpr},
     types::{
         class::{ClassInfo, FieldInfo, GenericMethod, MethodInfo, ResolveState, StaticMember},
-        hir_build::{error_expr, mk, seq},
+        hir_build::{error_expr, mk, seq, used},
         iface::{CtorSig, IfaceInfo, Members},
         synth::{return_call, Params},
         Checker, FnCtx, GlobalInfo, RetMode,
@@ -164,6 +164,33 @@ impl Held {
 }
 
 impl Checker<'_> {
+    /// The `length` of class `c`, one of the program's: how many parameters
+    /// its constructor has before the first with a default value.
+    pub(super) fn class_length(&self, c: usize) -> Option<f64> {
+        if self.classes[c].item == usize::MAX || self.is_prelude_class(c) {
+            return None;
+        }
+        let ctor = self.class_decl(c).ctor.as_ref();
+        let params = ctor.into_iter().flat_map(|c| &c.params).map(|p| &p.param);
+        let counted = params.take_while(|p| p.default.is_none() && !p.rest);
+        Some(counted.count() as f64)
+    }
+
+    /// What `console.log` shows for class `c`.
+    fn shown_class(&self, c: usize) -> String {
+        let name = |c: usize| match name_of_class(&self.classes[c].name) {
+            "" => "(anonymous)".to_string(),
+            name => name.split('<').next().unwrap_or(name).to_string(),
+        };
+        if self.is_prelude_class(c) {
+            return format!("[Function: {}]", name(c));
+        }
+        match self.classes[c].parent {
+            Some(base) => format!("[class {} extends {}]", name(c), name(base)),
+            None => format!("[class {}]", name(c)),
+        }
+    }
+
     /// Whether `ty` is a constructor / class-value type (`typeof C`,
     /// `new (...) => T`, or an interface with a construct signature).
     pub(crate) fn is_ctor_type(&self, ty: Ty) -> bool {
@@ -389,6 +416,11 @@ impl Checker<'_> {
             self.note_accessor("name");
             methods.push((getter("name"), Vec::new(), Ty::Str));
         }
+        let has_length = |m: &(String, Vec<Ty>, Ty)| m.0.getter_of().unwrap_or(&m.0) == "length";
+        if self.class_length(class).is_some() && !methods.iter().any(has_length) {
+            self.note_accessor("length");
+            methods.push((getter("length"), Vec::new(), Ty::F64));
+        }
 
         self.ifaces[iface_idx].members = std::rc::Rc::new(Members {
             methods,
@@ -470,11 +502,15 @@ impl Checker<'_> {
             return pair;
         }
         let typeof_ty = self.class_typeof(class, span);
-        // (The generic static methods of the prelude's classes: as functions
-        // of `any`; first, as they may make other classes.)
-        let of = ast::Ident::prelude(&self.class_decl(class).name.name, Span::default());
+        // (The generic static methods: as functions of `any`; first, as they
+        // may make other classes.)
+        let of = &self.class_decl(class).name;
+        let of = match self.in_prelude(of.span) {
+            true => ast::Ident::prelude(&of.name, Span::default()),
+            false => of.clone(),
+        };
         let mut generics = Vec::new();
-        for m in self.prelude_generics(class) {
+        for m in self.static_generics(class) {
             let function = self.generic_static(&of, &m, Span::default());
             let mut ctx = FnCtx::new(RetMode::Known(Ty::Any), false, self.globals.len());
             let function = self.check_expr(&mut ctx, &function, Some(Ty::Any));
@@ -765,6 +801,28 @@ impl Checker<'_> {
                 vec![hir::Stmt::Return(Some(name_lit))],
             );
         }
+        let has_length = |m: &MethodInfo| m.name.getter_of().unwrap_or(&m.name) == "length";
+        if let Some(n) = self.class_length(class) {
+            if !methods.iter().any(has_length) {
+                let n = mk(
+                    ExprKind::Const(hir::Const::F64(n)),
+                    Ty::F64,
+                    Span::default(),
+                );
+                add_method(
+                    self,
+                    &mut methods,
+                    &mut vtable,
+                    getter("length"),
+                    Vec::new(),
+                    Ty::F64,
+                    false,
+                    vec![hir::Stmt::Return(Some(n))],
+                );
+            }
+        }
+        let shown = self.shown_class(class);
+        self.shown_classes.insert(self.classes.len(), shown);
 
         self.classes.push(ClassInfo {
             name: comp_name.clone(),
@@ -805,10 +863,11 @@ impl Checker<'_> {
         (comp, global)
     }
 
-    /// The public generic static methods of `class`, one of the prelude's.
-    fn prelude_generics(&self, class: usize) -> Vec<GenericMethod> {
+    /// The public generic static methods of `class`. (Not of one that uses
+    /// variables of the function around it: they are called with those.)
+    fn static_generics(&self, class: usize) -> Vec<GenericMethod> {
         let c = &self.classes[class];
-        if c.item == usize::MAX || !self.in_prelude(self.class_decl(class).span) {
+        if c.item == usize::MAX || self.captures(class) {
             return Vec::new();
         }
         let public = |m: &&GenericMethod| m.is_static && m.access == Access::Public;
@@ -1105,7 +1164,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let callee = self.check_expr(ctx, callee_expr, None);
+        let callee = used(self.check_expr(ctx, callee_expr, None));
         if callee.ty == Ty::Error {
             return self.failed_call(ctx, args, span);
         }
@@ -1291,7 +1350,7 @@ impl Checker<'_> {
         rhs_expr: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
-        let rhs = self.check_expr(ctx, rhs_expr, None);
+        let rhs = used(self.check_expr(ctx, rhs_expr, None));
         if lhs.ty == Ty::Error || rhs.ty == Ty::Error {
             return error_expr(span);
         }

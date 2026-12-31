@@ -11,7 +11,7 @@ use crate::{
     hir::{BinOp, CmpOp, Const, ExprKind, Ty, UnOp},
     syntax::ast,
     types::{
-        hir_build::{error_expr, mk, possible, seq},
+        hir_build::{error_expr, mk, seq, used},
         narrow::nullish_literal,
         prelude::PreludeFn,
         Checker, FnCtx,
@@ -303,7 +303,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
-        self.as_it_is(possible(e), &mut |c, e| c.truth_of(e))
+        self.as_it_is(used(e), &mut |c, e| c.truth_of(e))
     }
 
     fn truth_of(&mut self, e: hir::Expr) -> hir::Expr {
@@ -1581,7 +1581,7 @@ impl Checker<'_> {
                 }
             }
         }
-        let (l, r) = (possible(l), possible(r));
+        let (l, r) = (used(l), used(r));
         if keep {
             // (Compared as they are.)
             return self.as_it_is(l, &mut |c, l| {
@@ -2059,7 +2059,7 @@ impl Checker<'_> {
 
     /// `String(e)` in concatenation and template strings.
     pub(crate) fn stringify(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
-        self.as_it_is(possible(e), &mut |c, e| c.text_of(ctx, e))
+        self.as_it_is(used(e), &mut |c, e| c.text_of(ctx, e))
     }
 
     fn text_of(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {

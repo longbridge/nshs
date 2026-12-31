@@ -2491,6 +2491,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let callee = crate::types::hir_build::used(callee);
         if let Some(sigs) = self.overloads_of_type(callee.ty) {
             let mut callee = callee;
             let (params, ret) = callee.ty.signature().expect("a function type");

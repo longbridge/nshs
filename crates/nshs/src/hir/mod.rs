@@ -161,6 +161,9 @@ pub struct Class {
     /// The names of the methods and accessors it declares itself, in order,
     /// in a program that asks for them ([`Intrinsic::ClassMethods`]).
     pub own_methods: Vec<String>,
+    /// For the object of a class used as a value: what `console.log` shows,
+    /// `[class B extends A]` or `[Function: Map]`.
+    pub shown: Option<String>,
     pub is_abstract: bool,
     /// The class of the standard library its objects are errors by (`Error`
     /// itself or the nearest one it extends).

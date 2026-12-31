@@ -428,7 +428,7 @@ impl Checker<'_> {
                 return y;
             }
         }
-        if from.is_dynamic() && target == Ty::AnyObject {
+        if from.is_reference() && matches!(target, Ty::AnyObject | Ty::AnyFunction) {
             return mk(ExprKind::CheckedCast(Box::new(x)), target, span);
         }
         if let Some(w) = self.fn_downcast(&x, target, span) {
@@ -1342,6 +1342,7 @@ impl Checker<'_> {
                 || t == Ty::Bool
                 || t == Ty::Str
                 || t == Ty::AnyObject
+                || t == Ty::AnyFunction
                 || self.class_index(t).is_some()
                 || t.is_structural()
         };

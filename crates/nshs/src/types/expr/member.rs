@@ -181,7 +181,7 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
-        let obj = str_literal_as_string(crate::types::hir_build::possible(obj));
+        let obj = str_literal_as_string(crate::types::hir_build::used(obj));
         if let Some(e) = self.constructor_of(&obj, property, span) {
             return e;
         }
@@ -829,7 +829,7 @@ impl Checker<'_> {
         object_span: Span,
         span: Span,
     ) -> hir::Expr {
-        let obj = str_literal_as_string(obj);
+        let obj = str_literal_as_string(crate::types::hir_build::function_as_any(obj));
         // `o[KEY]`, `o[E.A]`, `o[SYM]` on a static object / class / interface.
         if obj.ty.is_structural() || self.class_index(obj.ty).is_some() {
             if let Some(name) = self.static_prop_key(ctx, index) {
@@ -1377,6 +1377,10 @@ impl Checker<'_> {
                 let short =
                     crate::types::classval::name_of_class(&self.classes[c].name).to_string();
                 mk(ExprKind::Const(Const::Str(short)), Ty::Str, span)
+            }
+            None if property.name == "length" && self.class_length(c).is_some() => {
+                let n = self.class_length(c).expect("tested");
+                mk(ExprKind::Const(Const::F64(n)), Ty::F64, span)
             }
             None if self.is_json(c) && matches!(&property.name[..], "stringify" | "parse") => {
                 self.json_function(ctx, property, span)

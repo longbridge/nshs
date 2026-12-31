@@ -10,8 +10,8 @@ use crate::{
     diagnostics::names::{is_hidden_field, is_symbol, symbol_of, MemberName, BUILTIN_MEMBER},
     interp::{
         fields::field,
-        functions::{self, class_value_name, function_info},
-        own::{each_own_field, listed_property, property_of, with_added},
+        functions::{self, function_info},
+        own::{each_own_field, listed_property, property_of, with_added, CLASS_OBJECT},
     },
     mir::{ClassKind, ElemKind, TypedArrayKind},
     runtime::{
@@ -570,12 +570,15 @@ impl<'a> Inspector<'a> {
                                 .map(|(_, v)| v)
                                 .collect();
                             (String::new(), Shape::Array(items), "Array")
-                        } else if let Some(short) = class_value_name(class) {
-                            let short = match short.is_empty() {
-                                true => "(anonymous)",
-                                false => short,
+                        } else if let Some(shown) = &class.shown {
+                            return shown.to_string();
+                        } else if &*class.name == CLASS_OBJECT {
+                            // SAFETY: a field that holds a string.
+                            let name = match self.field_named(raw, class, "name") {
+                                Some(Val::Ref(name)) => str_ref(name).into_owned(),
+                                _ => String::new(),
                             };
-                            return format!("[class {short}]");
+                            return format!("[Function: {name}]");
                         } else if class.kind == ClassKind::ObjectLiteral {
                             // An object literal's layout.
                             let props = Shape::Props(self.instance_props(raw, class));

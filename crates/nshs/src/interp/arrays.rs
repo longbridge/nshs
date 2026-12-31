@@ -281,7 +281,8 @@ fn takes_nullish(t: &CastTarget) -> (bool, bool) {
         | CastTarget::ArrayTuple { .. }
         | CastTarget::Dict(_)
         | CastTarget::Iface(..)
-        | CastTarget::Object => (true, true),
+        | CastTarget::Object
+        | CastTarget::Function => (true, true),
         CastTarget::Union(members) => members.iter().fold((false, false), |(n, u), m| {
             let (m, v) = takes_nullish(m);
             (n || m, u || v)
