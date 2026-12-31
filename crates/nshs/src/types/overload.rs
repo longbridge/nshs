@@ -294,8 +294,10 @@ impl Checker<'_> {
 
     /// Notes that `e`, an expression of type `from`, is used as a `to`.
     pub(crate) fn note_any_use(&mut self, e: Span, from: Ty, to: Ty) {
-        if self.any_uses.is_some() && self.any_fits(from, to, 4) == Some(false) {
-            let uses = self.any_uses.as_mut().expect("noted");
+        if self.any_uses.is_none() || self.any_fits(from, to, 4) != Some(false) {
+            return;
+        }
+        if let Some(uses) = &mut self.any_uses {
             uses.used.push(e);
         }
     }
