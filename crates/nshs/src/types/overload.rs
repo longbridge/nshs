@@ -889,6 +889,7 @@ impl Checker<'_> {
     /// Calls a nested overloaded function value (`local_overloads`), selecting
     /// the matching overload signature and narrowing the implementation's
     /// return type to that signature's return type.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn overload_call_value(
         &mut self,
         ctx: &mut FnCtx,

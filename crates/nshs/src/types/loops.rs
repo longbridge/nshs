@@ -641,22 +641,20 @@ impl<'a> Checker<'a> {
             self.check_for_of_generator(ctx, stmt, it, kind, name, body, labels, out);
             return;
         }
-        let it = match it.ty {
-            // (One of several kinds of arrays, strings, sets...)
-            t => match self.union_elem(t, it.span) {
-                Some(elem) => {
-                    let span = it.span;
-                    let any = self.coerce(it, Ty::Any);
-                    let elems = self.call_prelude_fn_hir(
-                        crate::types::prelude::PreludeFn::AnyElems,
-                        &[],
-                        vec![any],
-                        span,
-                    );
-                    seq(Vec::new(), elems, Ty::array(elem), span)
-                }
-                None => it,
-            },
+        // (One of several kinds of arrays, strings, sets...)
+        let it = match self.union_elem(it.ty, it.span) {
+            Some(elem) => {
+                let span = it.span;
+                let any = self.coerce(it, Ty::Any);
+                let elems = self.call_prelude_fn_hir(
+                    crate::types::prelude::PreludeFn::AnyElems,
+                    &[],
+                    vec![any],
+                    span,
+                );
+                seq(Vec::new(), elems, Ty::array(elem), span)
+            }
+            None => it,
         };
         // `never` (unreachable code): no elements.
         let it = if it.ty == Ty::Never {
