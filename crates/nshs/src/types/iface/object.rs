@@ -1,6 +1,6 @@
 //! Object literals.
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use super::{IfaceInfo, Members};
 use crate::{
@@ -57,8 +57,9 @@ fn expando_self(props: &[(ast::Ident, ast::Expr)]) -> Option<String> {
 }
 
 /// The object type of the properties `values`.
-fn shape_of(values: &[(String, hir::Expr)]) -> Ty {
-    Ty::object(values.iter().map(|(n, e)| (n.clone(), e.ty)).collect())
+fn shape_of<N: AsRef<str>>(values: &[(N, hir::Expr)]) -> Ty {
+    let field = |(n, e): &(N, hir::Expr)| (n.as_ref().to_string(), e.ty);
+    Ty::object(values.iter().map(field).collect())
 }
 
 impl Checker<'_> {
@@ -116,7 +117,7 @@ impl Checker<'_> {
     /// that type, as written), so that `JSON.stringify`, `Object.keys`,
     /// `for...in` and `console.log` list them in source order as in
     /// JavaScript; the type itself keeps its properties sorted.
-    pub(crate) fn shape_class(&mut self, shape: Ty, order: &[String]) -> usize {
+    pub(crate) fn shape_class(&mut self, shape: Ty, order: &[impl AsRef<str>]) -> usize {
         if let Some(&c) = self.shape_classes.get(&shape) {
             return c;
         }
@@ -124,7 +125,8 @@ impl Checker<'_> {
             unreachable!("object type")
         };
         let mut fields = fields.clone();
-        fields.sort_by_key(|(n, _)| order.iter().position(|o| o == n).unwrap_or(usize::MAX));
+        let place = |n: &str| order.iter().position(|o| o.as_ref() == n);
+        fields.sort_by_key(|(n, _)| place(n).unwrap_or(usize::MAX));
         sort_index_names(&mut fields, |(n, _)| array_index(n));
         // (Those of a program this one goes on from are laid out as there.)
         if let Some(link) = self.link.filter(|l| !l.shapes.is_empty()) {
@@ -254,21 +256,19 @@ impl Checker<'_> {
                 continue;
             };
             // (`get x() {}` gives a property `x`, as `x: 1` does.)
-            let property = |k: &str| k.accessor_of().map(str::to_string);
+            fn property(k: &str) -> Option<&str> {
+                k.accessor_of()
+            }
             let given = |name: &str| {
                 let mut names = props.iter().map(|(k, _)| &k.name);
-                may_lack || names.any(|k| k == name || property(k).as_deref() == Some(name))
+                may_lack || names.any(|k| k == name || property(k) == Some(name))
             };
             let fits = props.iter().all(|(k, _)| {
                 let of = property(&k.name).unwrap_or_default();
-                let g = getter(&k.name);
-                let s = setter(&k.name);
                 (members.fields.iter()).any(|f| f.0 == k.name || f.0 == of)
                     || members.generic.iter().any(|g| g.0 == k.name)
-                    || members
-                        .methods
-                        .iter()
-                        .any(|m| m.0 == k.name || m.0 == g || m.0 == s)
+                    || (members.methods.iter())
+                        .any(|m| m.0 == k.name || property(&m.0) == Some(&k.name))
             }) && members.generic.iter().all(|g| given(&g.0))
                 && members
                     .fields
@@ -649,14 +649,14 @@ impl Checker<'_> {
 
     /// An object of the class of `shape` with the properties `values`, in
     /// their order; those named in `if_defined` are none when `undefined`.
-    pub(crate) fn shape_object(
+    pub(crate) fn shape_object<N: AsRef<str>>(
         &mut self,
         shape: Ty,
-        values: Vec<(String, hir::Expr)>,
-        if_defined: &[String],
+        values: Vec<(N, hir::Expr)>,
+        if_defined: &[impl AsRef<str>],
         span: Span,
     ) -> hir::Expr {
-        let mut order: Vec<String> = values.iter().map(|(n, _)| n.clone()).collect();
+        let mut order: Vec<&str> = values.iter().map(|(n, _)| n.as_ref()).collect();
         // (Methods and accessors of numbers too: `{ 1() {} }`.)
         sort_index_names(&mut order, |n| {
             let n = n.method_of().unwrap_or(n);
@@ -667,14 +667,14 @@ impl Checker<'_> {
             let (i, _) = self.classes[class].field(name).expect("shape field");
             i as u32
         };
-        let if_defined: HashSet<&str> = if_defined.iter().map(String::as_str).collect();
+        let if_defined: HashSet<&str> = if_defined.iter().map(AsRef::as_ref).collect();
         let own = order.iter().map(|n| {
-            let optional = if_defined.contains(n.as_str());
+            let optional = if_defined.contains(n);
             field(n) | if optional { hir::OWN_IF_DEFINED } else { 0 }
         });
         let own = own.collect();
         let fields = (values.into_iter())
-            .map(|(name, e)| (field(&name), e))
+            .map(|(name, e)| (field(name.as_ref()), e))
             .collect();
         let class = hir::ClassId(class as u32);
         let literal = ExprKind::ObjectLit { class, fields, own };
@@ -936,19 +936,19 @@ impl Checker<'_> {
         };
         // Accessors (`get#x` / `set#x`, see the lowering) conflict with a
         // property `x` only.
-        let accessor = |n: &str| n.accessor_of().map(str::to_string);
-        let mut seen: Vec<String> = Vec::new();
+        fn accessor(n: &str) -> Option<&str> {
+            n.accessor_of()
+        }
+        let mut seen: Vec<&str> = Vec::new();
         for (name, _) in props {
-            let key = name.name.clone();
+            let key = name.name.as_str();
             let clash = seen.contains(&key)
                 || match accessor(&name.name) {
                     Some(p) => seen.contains(&p),
-                    None => seen
-                        .iter()
-                        .any(|s| accessor(s).as_deref() == Some(name.name.as_str())),
+                    None => seen.iter().any(|s| accessor(s) == Some(name.name.as_str())),
                 };
             if clash {
-                let shown = accessor(&name.name).unwrap_or_else(|| name.name.clone());
+                let shown = accessor(&name.name).unwrap_or(&name.name);
                 self.error(
                     codes::DUPLICATE,
                     format!("property `{shown}` is specified more than once"),
@@ -961,14 +961,14 @@ impl Checker<'_> {
         let has_accessors = props.iter().any(|(n, _)| accessor(&n.name).is_some());
         // The properties the object has only when they are not `undefined`:
         // spread ones here, omitted ones below.
-        let mut if_defined: Vec<String> = props
+        let mut if_defined: Vec<Cow<str>> = props
             .iter()
             .filter(|(_, v)| matches!(v.kind, ast::ExprKind::IfDefined(_)))
-            .map(|(n, _)| n.name.clone())
+            .map(|(n, _)| Cow::from(&n.name))
             .collect();
         for (n, _) in props {
             if let Some(p) = accessor(&n.name) {
-                self.note_accessor(&p);
+                self.note_accessor(p);
             }
         }
         if let Some(t) = target.filter(|_| has_accessors) {
@@ -1067,7 +1067,7 @@ impl Checker<'_> {
                 .collect();
             for (n, t) in optional {
                 if !given(&values, &n) {
-                    if_defined.push(n.clone());
+                    if_defined.push(n.clone().into());
                     values.push((n, mk(ExprKind::Const(hir::Const::Undefined), t, span)));
                 }
             }
@@ -1079,9 +1079,10 @@ impl Checker<'_> {
             obj.ty = self.classes[self.shape_classes[&shape]].ty;
             return self.coerce(obj, t);
         }
-        let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
-            Some(t) => {
-                let of = self.literal_shape(t);
+        let of = target.map(|t| (t, self.literal_shape(t)));
+        let (shape, values): (Ty, Vec<(Cow<str>, hir::Expr)>) = match &of {
+            Some((t, of)) => {
+                let t = *t;
                 let members = &of.members;
                 let mut values = Vec::new();
                 let partial = self.casting_literal && self.partial_views.contains(&t);
@@ -1096,7 +1097,7 @@ impl Checker<'_> {
                                 true => self.partial_value(ctx, v, ty),
                                 false => self.check_expr_coerce(ctx, v, ty),
                             };
-                            values.push((name.name.clone(), e));
+                            values.push((Cow::from(&name.name), e));
                         }
                         Some(LiteralPart::Method(hidden, ty)) => {
                             let ty = *ty;
@@ -1107,26 +1108,26 @@ impl Checker<'_> {
                                 _ => self.method_value(ctx, &name.name, v, ty),
                             };
                             if matches!(v.kind, ast::ExprKind::IfDefined(_)) {
-                                if_defined.push(hidden.clone());
+                                if_defined.push(hidden.into());
                             }
-                            values.push((hidden.clone(), e));
+                            values.push((hidden.into(), e));
                         }
                         None if generic_member(members, &name.name).is_some() => {
                             let sig = generic_member(members, &name.name).expect("checked");
                             let e = self.generic_member_value(ctx, v, sig);
                             extra.push((name.name.clone(), e.ty));
-                            values.push((name.name.clone(), e));
+                            values.push((Cow::from(&name.name), e));
                         }
                         None if index.is_some() => {
                             let e = self.check_expr_coerce(ctx, v, index.expect("checked"));
                             extra.push((name.name.clone(), e.ty));
-                            values.push((name.name.clone(), e));
+                            values.push((Cow::from(&name.name), e));
                         }
                         None if partial => {
                             let e = self.check_expr(ctx, v, None);
                             let e = self.storable(e);
                             extra.push((name.name.clone(), e.ty));
-                            values.push((name.name.clone(), e));
+                            values.push((Cow::from(&name.name), e));
                         }
                         None => {
                             self.error(
@@ -1145,9 +1146,9 @@ impl Checker<'_> {
                         if fty.is_nullable() {
                             // An omitted optional property reads as
                             // `undefined`.
-                            if_defined.push(name.clone());
+                            if_defined.push(name.into());
                             values.push((
-                                name.clone(),
+                                name.into(),
                                 hir::Expr {
                                     kind: ExprKind::Const(hir::Const::Undefined),
                                     ty: *fty,
@@ -1159,8 +1160,8 @@ impl Checker<'_> {
                         // (Said to be of the type, with others in it, see
                         // `Checker::literals_in_cast`: it reads the same.)
                         if self.casting_literal && fty.holds_missing() {
-                            if_defined.push(name.clone());
-                            values.push((name.clone(), self.missing_value(*fty, span)));
+                            if_defined.push(name.into());
+                            values.push((name.into(), self.missing_value(*fty, span)));
                             continue;
                         }
                         self.error(
@@ -1181,8 +1182,8 @@ impl Checker<'_> {
                 }
                 for (name, hidden, ty) in of.methods.iter().filter(|m| lacks(&m.0)) {
                     if self.casting_literal {
-                        if_defined.push(hidden.clone());
-                        values.push((hidden.clone(), self.missing_value(*ty, span)));
+                        if_defined.push(hidden.into());
+                        values.push((hidden.into(), self.missing_value(*ty, span)));
                     } else {
                         self.error(
                             codes::NO_PROPERTY,
@@ -1198,7 +1199,7 @@ impl Checker<'_> {
                 (shape, values)
             }
             None => {
-                let mut values: Vec<(String, hir::Expr)> = Vec::new();
+                let mut values: Vec<(Cow<str>, hir::Expr)> = Vec::new();
                 for (name, v) in props {
                     if accessor(&name.name).is_some() {
                         // An accessor: a function in hidden field
@@ -1216,11 +1217,11 @@ impl Checker<'_> {
                             Some(Ty::func(vec![ret], Ty::Void))
                         });
                         let e = self.check_expr(ctx, v, expected);
-                        values.push((method_field(&name.name), e));
+                        values.push((method_field(&name.name).into(), e));
                         continue;
                     }
                     let e = self.untyped_property(ctx, v, expected);
-                    values.push((name.name.clone(), e));
+                    values.push((Cow::from(&name.name), e));
                 }
                 (shape_of(&values), values)
             }

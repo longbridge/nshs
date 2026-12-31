@@ -232,6 +232,20 @@ fn item_decl_ns(item: &ast::Item) -> String {
     }
 }
 
+/// `f` of `ns.name`, a name looked up for almost every one in the program:
+/// it is mostly made without allocating.
+fn with_joined<R>(ns: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut buffer = [0; 128];
+    let len = ns.len() + 1 + name.len();
+    let Some(full) = buffer.get_mut(..len) else {
+        return f(&format!("{ns}.{name}"));
+    };
+    full[..ns.len()].copy_from_slice(ns.as_bytes());
+    full[ns.len()] = b'.';
+    full[ns.len() + 1..].copy_from_slice(name.as_bytes());
+    f(std::str::from_utf8(full).expect("made of two strings"))
+}
+
 impl Checker<'_> {
     /// What module `target` re-exports as `name` (`export { name } from`,
     /// `export * from`), followed through further re-exports: for names
@@ -275,6 +289,11 @@ impl Checker<'_> {
         self.module_scope.get(key)
     }
 
+    /// [`Self::scope_get`] of `name` in namespace `ns`.
+    fn scope_get_in(&self, ns: &str, name: &str) -> Option<&Binding> {
+        with_joined(ns, name, |full| self.scope_get(full))
+    }
+
     /// `name` as a type: as [`Self::module_get`], but a type that shares its
     /// name with a value (`interface Buffer` and `var Buffer`) is found.
     pub(crate) fn type_get(&self, name: &str) -> Option<Binding> {
@@ -307,7 +326,7 @@ impl Checker<'_> {
             }
             // Only a prelude declaration (never a user one of that name).
             return self
-                .scope_get(&format!("{PRELUDE_NS}.{rest}"))
+                .scope_get_in(PRELUDE_NS, rest)
                 .or_else(|| {
                     self.prelude_names
                         .contains(rest)
@@ -323,13 +342,13 @@ impl Checker<'_> {
             }
         }
         while !ns.is_empty() {
-            if let Some(b) = self.scope_get(&format!("{ns}.{name}")) {
+            if let Some(b) = self.scope_get_in(ns, name) {
                 return Some(*b);
             }
             ns = ns.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
         }
         if prelude {
-            if let Some(b) = self.scope_get(&format!("{PRELUDE_NS}.{name}")) {
+            if let Some(b) = self.scope_get_in(PRELUDE_NS, name) {
                 return Some(*b);
             }
         }
@@ -402,8 +421,8 @@ impl Checker<'_> {
         let elsewhere = self.ns.starts_with('#') && !self.ns.starts_with(names::LOCAL_NS);
         if !prelude && elsewhere && self.root_names.contains(name) {
             return self
-                .scope_get(&format!("{GLOBAL_NS}.{name}"))
-                .or_else(|| self.scope_get(&format!("{PRELUDE_NS}.{name}")))
+                .scope_get_in(GLOBAL_NS, name)
+                .or_else(|| self.scope_get_in(PRELUDE_NS, name))
                 .copied();
         }
         let b = self.scope_get(name).copied();
@@ -439,7 +458,7 @@ impl Checker<'_> {
     /// The value that property `name` of the global object is, one known
     /// when the program is compiled.
     fn global_binding(&self, name: &str) -> Option<Binding> {
-        let of = |ns: &str| self.scope_get(&format!("{ns}.{name}"));
+        let of = |ns: &str| self.scope_get_in(ns, name);
         // (What the root module declares or imports is its own.)
         let own = self.root_names.contains(name) || self.imported_locals.contains(name);
         let b = match own {
@@ -504,8 +523,7 @@ impl Checker<'_> {
     /// Looks a top-level prelude declaration up by name, even when user code
     /// shadows it (for the compiler's own references to the prelude).
     pub(crate) fn prelude_get(&self, name: &str) -> Option<Binding> {
-        self.module_scope
-            .get(&format!("{PRELUDE_NS}.{name}"))
+        with_joined(PRELUDE_NS, name, |full| self.module_scope.get(full))
             .or_else(|| self.module_scope.get(name))
             .copied()
     }
@@ -515,8 +533,7 @@ impl Checker<'_> {
         if self.in_prelude(name.span) {
             self.prelude_get(&name.name)
         } else if self.module.global_files.contains(&name.span.file) {
-            self.module_scope
-                .get(&format!("{GLOBAL_NS}.{}", name.name))
+            with_joined(GLOBAL_NS, &name.name, |full| self.module_scope.get(full))
                 .or_else(|| self.module_scope.get(&name.name))
                 .copied()
         } else {

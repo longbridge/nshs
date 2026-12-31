@@ -12,6 +12,7 @@
 use crate::{
     diagnostics::{
         codes,
+        map::HashMap,
         names::{array_index, getter, setter, sort_index_names, MemberName},
         Span,
     },
@@ -326,6 +327,11 @@ impl Checker<'_> {
         if let Some((_, t)) = fields.into_iter().find(|f| f.0 == name) {
             return Some(t);
         }
+        self.property_by_method(ty, name, span)
+    }
+
+    /// [`Self::property_of`], for one that is no field.
+    fn property_by_method(&mut self, ty: Ty, name: &str, span: Span) -> Option<Ty> {
         let Some(c) = self.class_index(ty) else {
             let m = self.members_of(ty)?;
             let i = m.methods.iter().position(|m| m.0 == name)?;
@@ -367,8 +373,21 @@ impl Checker<'_> {
     /// methods.
     fn properties_of(&mut self, ty: Ty, span: Span) -> Option<Vec<(String, Ty)>> {
         let mut out = Vec::new();
-        for n in self.property_names(ty)? {
-            let Some(t) = self.property_of(ty, &n, span) else {
+        let names = self.property_names(ty)?;
+        // (Those of a class may get their types from what is checked here.)
+        let fields: Option<HashMap<String, Ty>> = match self.class_index(ty) {
+            Some(_) => None,
+            // (Of two of a name the first.)
+            None => Some(self.fields_of(ty)?.into_iter().rev().collect()),
+        };
+        for n in names {
+            let known = fields.as_ref().map(|f| f.get(&n).copied());
+            let found = match known {
+                Some(Some(t)) => Some(t),
+                Some(None) => self.property_by_method(ty, &n, span),
+                None => self.property_of(ty, &n, span),
+            };
+            let Some(t) = found else {
                 continue;
             };
             self.note_method_property(ty, &n);
@@ -1409,8 +1428,7 @@ impl Checker<'_> {
                 self.resolve_type(else_)
             };
         }
-        let mut bindings: crate::diagnostics::map::HashMap<String, Ty> =
-            crate::diagnostics::map::HashMap::default();
+        let mut bindings: HashMap<String, Ty> = HashMap::default();
         let matched = self.match_infer(extends, checked, &mut bindings);
         if matched && infer_decls.iter().all(|(n, _)| bindings.contains_key(n)) {
             let env: Vec<(String, Ty)> = infer_decls

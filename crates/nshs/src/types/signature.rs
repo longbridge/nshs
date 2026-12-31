@@ -154,7 +154,7 @@ impl Checker<'_> {
             let last = args.split_off(args.len() - elems.len());
             let values = last.into_iter().enumerate();
             let values = values.map(|(i, a)| (i.to_string(), a)).collect();
-            let mut made = self.shape_object(tuple, values, &[], span);
+            let mut made = self.shape_object(tuple, values, &[""; 0], span);
             if let Some(n) = tuple.tuple_required().filter(|n| *n < elems.len()) {
                 made = self.without_missing(made, n);
             }
