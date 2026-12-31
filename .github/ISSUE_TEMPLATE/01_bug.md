@@ -14,8 +14,8 @@ Use English with a clear and concise description of the bug. Please check first 
 
 - nshs: [the commit]
 - Platform: [e.g., macOS 26 on Apple M4, Windows 11 x64, iOS simulator]
-- How it runs: [e.g., `tsl run`, `nsh run --vm tsl`, embedded in an app]
-- Does it also happen with `tsl run --no-jit`? [yes / no / not tried]
+- How it runs: [e.g., `nsh run --nshs`, embedded in an app]
+- Does it also happen without the JIT (`VmConfig::jit`)? [yes / no / not tried]
 
 ## Steps to Reproduce
 
