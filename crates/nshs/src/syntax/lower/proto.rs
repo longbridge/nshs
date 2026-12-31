@@ -1,4 +1,5 @@
-//! Methods assigned to a prototype (`X.prototype.m = f`).
+//! Methods assigned to a prototype (`X.prototype.m = f`) of a built-in type.
+//! (Those of classes: `crate::driver::prototypes`.)
 
 use oxc_ast::ast as o;
 use oxc_span::GetSpan;
@@ -6,9 +7,8 @@ use oxc_span::GetSpan;
 use super::{function::rest_unrollable, names::well_known_symbol, Lowerer};
 use crate::{diagnostics::codes, syntax::ast::*};
 
-/// `X.prototype.m = function (this: T, ...) { ... }` with identifiers `X`
-/// and `m` (the checker accepts it only in the prelude; other prototype
-/// assignments are rejected as modifying a prototype).
+/// `X.prototype.m = function (this: T, ...) { ... }` with identifier `m`, `X`
+/// one of [`PROTO_CLASSES`] (the checker accepts it only in the prelude).
 pub(super) fn proto_assignment<'e, 'a>(
     e: &'e o::Expression<'a>,
 ) -> Option<(&'e str, &'e str, &'e o::Function<'a>)> {
@@ -18,7 +18,7 @@ pub(super) fn proto_assignment<'e, 'a>(
     if a.operator != o::AssignmentOperator::Assign {
         return None;
     }
-    let (class, method) = proto_target(&a.left)?;
+    let (class, method) = builtin_target(&a.left)?;
     let o::Expression::FunctionExpression(f) = a.right.without_parentheses() else {
         return None;
     };
@@ -53,7 +53,13 @@ fn proto_target<'e>(target: &'e o::AssignmentTarget<'_>) -> Option<(&'e str, &'e
     Some((class.name.as_str(), method))
 }
 
-/// `X.prototype.m = f` with identifiers `X`, `m` and `f`.
+/// [`proto_target`] of one of [`PROTO_CLASSES`].
+fn builtin_target<'e>(target: &'e o::AssignmentTarget<'_>) -> Option<(&'e str, &'e str)> {
+    proto_target(target).filter(|(class, _)| PROTO_CLASSES.contains(class))
+}
+
+/// `X.prototype.m = f` with identifiers `m` and `f`, `X` one of
+/// [`PROTO_CLASSES`].
 pub(super) fn proto_alias<'e>(e: &'e o::Expression<'_>) -> Option<(&'e str, &'e str, &'e str)> {
     let o::Expression::AssignmentExpression(a) = e.without_parentheses() else {
         return None;
@@ -61,7 +67,7 @@ pub(super) fn proto_alias<'e>(e: &'e o::Expression<'_>) -> Option<(&'e str, &'e 
     if a.operator != o::AssignmentOperator::Assign {
         return None;
     }
-    let (class, method) = proto_target(&a.left)?;
+    let (class, method) = builtin_target(&a.left)?;
     let o::Expression::Identifier(f) = a.right.without_parentheses() else {
         return None;
     };

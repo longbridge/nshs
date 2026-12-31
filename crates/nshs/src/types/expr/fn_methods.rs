@@ -216,7 +216,7 @@ fn receiver_function(
 pub(super) fn method_function(
     prototype: &ast::Expr,
     method: &ast::Ident,
-    (this, params, rest): (Ty, Vec<Ty>, bool),
+    (this, params, rest): (Ty, Vec<(Ty, bool)>, bool),
     span: Span,
 ) -> ast::Expr {
     let given = ast::Expr {
@@ -229,7 +229,7 @@ pub(super) fn method_function(
     let mut args = vec![given];
     let last = params.len();
     let mut names = Vec::new();
-    for (i, ty) in params.into_iter().enumerate() {
+    for (i, (ty, optional)) in params.into_iter().enumerate() {
         let name = format!("#a{i}");
         let value = name_expr(&name, span);
         let rest = rest && i + 1 == last;
@@ -240,7 +240,10 @@ pub(super) fn method_function(
             },
             false => value,
         });
-        names.push(typed_param(&name, ty, rest, span));
+        names.push(ast::Param {
+            optional,
+            ..typed_param(&name, ty, rest, span)
+        });
     }
     let how = ast::Ident {
         name: "call".into(),

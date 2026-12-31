@@ -162,10 +162,15 @@ impl Checker<'_> {
             if let Some(func) = self.classes[c].method(&method.name).map(|m| m.func) {
                 let of = self.func_signature(func);
                 let this = self.classes[c].ty;
+                // (One with a default value may be left out.)
+                let decls = self.param_decls(func);
+                let given = |i: usize| decls.get(i).is_some_and(|p| p.default.is_some());
+                let params = of.params.into_iter().enumerate();
+                let params = params.map(|(i, ty)| (ty, given(i))).collect();
                 let function = super::fn_methods::method_function(
                     prototype,
                     method,
-                    (this, of.params, of.rest),
+                    (this, params, of.rest),
                     span,
                 );
                 return Some(self.check_expr(ctx, &function, None));

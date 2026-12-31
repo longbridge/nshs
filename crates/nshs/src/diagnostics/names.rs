@@ -6,6 +6,9 @@
 //! - `get#x`, `set#x`: the accessors of property `x`, methods of a class;
 //! - `m#fn`: the field with the function of method `m` of an object literal
 //!   (`get#x#fn` for an accessor);
+//! - `m#code0`, `#proto#m`: method `m` as written, and the static field with
+//!   the function the program gave the class in its place (see
+//!   `crate::driver::prototypes`);
 //! - `static#x`: that the class value has the static field `x` (its getter
 //!   under another name), in the order the fields were declared;
 //! - `x#cap`: the field with variable `x` captured by a local class;
@@ -91,6 +94,8 @@ const GETTER: &str = "get#";
 const SETTER: &str = "set#";
 const STATIC: &str = "static#";
 const METHOD: &str = "#fn";
+const REPLACED: &str = "#code";
+const REPLACEMENT: &str = "#proto#";
 const CAPTURED: &str = "#cap";
 const CAPTURED_SETTER: &str = "#capset";
 
@@ -124,6 +129,27 @@ pub fn own_version(name: &str) -> String {
 /// literal.
 pub fn method_field(name: &str) -> String {
     format!("{name}{METHOD}")
+}
+
+/// Method `name` as written, of a class with `bases` base classes that the
+/// program gives another one. (Not that of one of these, whose method may be
+/// replaced, too.)
+pub fn replaced_method(name: &str, bases: usize) -> String {
+    format!("{name}{REPLACED}{bases}")
+}
+
+/// The static field with the function given in place of method `name`.
+pub fn replacement_field(name: &str) -> String {
+    format!("{REPLACEMENT}{name}")
+}
+
+/// The name of function `name` as it is shown: of a method as written, that
+/// of the method.
+pub fn shown_function(name: &str) -> &str {
+    match name.rsplit_once(REPLACED) {
+        Some((shown, bases)) if bases.bytes().all(|b| b.is_ascii_digit()) => shown,
+        _ => name,
+    }
 }
 
 /// The field with captured variable `name`.

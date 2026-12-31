@@ -9,6 +9,7 @@ mod optimize;
 mod perf;
 mod prelude;
 mod project;
+mod prototypes;
 mod statics;
 mod timings;
 

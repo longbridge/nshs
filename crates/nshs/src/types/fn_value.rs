@@ -38,7 +38,7 @@ impl Checker<'_> {
         kind: FnKind,
     ) {
         let info = ClosureInfo {
-            name: name.to_string(),
+            name: crate::diagnostics::names::shown_function(name).to_string(),
             length: length(params),
             kind,
             identity: FnIdentity::Object,

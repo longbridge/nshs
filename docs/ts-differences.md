@@ -20,7 +20,7 @@
 | 装饰器 | NSHS1006 | 显式调用包装函数 |
 | `Proxy`、`Reflect` | NSHS1007 | getter/setter 或显式包装类（`Object.defineProperty` / `defineProperties` 已支持，见 3.6a 的 `x as T` 一行） |
 | 隐式 `any`（参数、属性未标注类型） | NSHS1008 | 写出类型 |
-| 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`（构造函数中的 `Object.setPrototypeOf(this, new.target.prototype)` 与 `(this, C.prototype)` 除外，它们不改变什么）、`__proto__`；包括给 `String` / `Array` 等内建类型加方法——只有前导库能这样定义内建方法） | NSHS1010 | 继承、组合，或函数类型的字段；扩展内建类型写成以该值为参数的普通函数 |
+| Changing a prototype at run time: `Object.setPrototypeOf` (except `Object.setPrototypeOf(this, new.target.prototype)` and `(this, C.prototype)` in a constructor, which change nothing), `__proto__`, and `X.prototype.y = ...` other than replacing a method that class `X` itself declares (`Store.prototype.save = function (name) { ... }`, of a class of the program or of a library): not a new method, nor one of a generic class, a generic or overloaded one, or one of a built-in type such as `String` or `Array` | NSHS1010 | Inheritance, composition or a field of function type; for a built-in type, a function that takes the value |
 | 交叉类型中带方法的类型与类、带构造签名的接口（`C & Greets`） | NSHS1012 | 与联合的交叉按成员分配（同 tsc：`A & (B \| C)` 即 `(A & B) \| (A & C)`，对象类型与 `null` / `undefined` 的交叉为 `never`），各部分的判别属性（字面量类型的属性）保留，可按它收窄；类与只含属性的对象类型 / 接口的交叉（`Error & { code?: string }`）已支持：即该类加上类未声明的属性，这些属性在运行时按名字读取并按类型检查（`NSHS-P2003`，design.md 11.17），值可当作该类使用，类的值在额外属性都可选时可直接赋给它；对象类型与接口的交叉已支持（合并成员，只有属性时为对象类型，有方法时为接口）；原始类型与对象类型的交叉（品牌类型 `string & { __brand: "Id" }`）即该原始类型（读品牌属性不支持）；不同原始类型的交叉为 `never` |
 | `with` | （语法错误） | — |
 

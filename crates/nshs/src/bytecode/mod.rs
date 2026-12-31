@@ -1404,7 +1404,7 @@ impl Program {
     pub fn write_frame(&self, func: u32, loc: SourceLoc, out: &mut String) {
         let f = &self.infos[func as usize];
         let loc = if loc.is_valid() { loc } else { f.source };
-        out.push_str(&f.name);
+        out.push_str(crate::diagnostics::names::shown_function(&f.name));
         if let Some((file, line, column)) = self.places.find(loc) {
             out.push_str(" (");
             out.push_str(file);
