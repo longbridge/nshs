@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use crate::{
     bytecode::{Class, Program},
-    diagnostics::names::{shown_function, CALL_MEMBER},
+    diagnostics::names::{function_name, CALL_MEMBER},
     interp::dynamic::dyn_get_field,
     mir::{ClassKind, ClosureInfo, FnKind},
     runtime::{aux_of, Heap, MethodOf, Raw, ValueKind},
@@ -34,18 +34,23 @@ pub(crate) unsafe fn function_info<'p>(
                 Some((_, Ok(own))) => return function_info(heap, prog, first_class, own),
                 Some((name, Err(MethodOf::Class { func, .. }))) if info.name.is_empty() => {
                     let mut info = info.clone();
-                    info.name = shown_function(&name).to_string();
+                    info.name = function_name(&name).into_owned();
                     // (Without its receiver.)
                     let params = prog.dyn_sigs[func as usize].params.len() as u32;
                     info.length = params.saturating_sub(1);
                     Cow::Owned(info)
                 }
-                _ if shown_function(&info.name).len() < info.name.len() => {
-                    let mut info = info.clone();
-                    info.name = shown_function(&info.name).to_string();
-                    Cow::Owned(info)
+                _ => {
+                    let name = function_name(&info.name);
+                    if name == info.name {
+                        return Some(Cow::Borrowed(info));
+                    }
+                    let name = name.into_owned();
+                    Cow::Owned(ClosureInfo {
+                        name,
+                        ..info.clone()
+                    })
                 }
-                _ => Cow::Borrowed(info),
             });
         }
         prog.class_of_type(t, first_class)?;

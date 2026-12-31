@@ -1,0 +1,3 @@
+console.log: [Symbol.iterator] [Symbol.iterator] [Symbol.iterator]
+console.log: [ '[mine]', '', '[app.x]', '[mine]' ]
+console.log: [mine] 0 [Function: [mine]]

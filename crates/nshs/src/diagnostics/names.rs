@@ -16,6 +16,8 @@
 //! - `x#cap`: the field with variable `x` captured by a local class;
 //! - `#x`: a private field, or one the compiler adds ([`CALL_MEMBER`]).
 
+use std::borrow::Cow;
+
 /// The call signature of an interface, and the field with the function of
 /// an object that can be called.
 pub const CALL_MEMBER: &str = "#call";
@@ -289,6 +291,22 @@ pub fn shown_function(name: &str) -> &str {
     match name.rsplit_once(REPLACED) {
         Some((shown, bases)) if bases.bytes().all(|b| b.is_ascii_digit()) => shown,
         _ => name,
+    }
+}
+
+/// The `name` of function `name`: of a method whose key is a symbol,
+/// `[description]`.
+pub fn function_name(name: &str) -> Cow<'_, str> {
+    let name = shown_function(name);
+    match symbol_of(name) {
+        Some(symbol) => {
+            let description = &symbol["Symbol(".len()..symbol.len() - 1];
+            match description {
+                "" => Cow::Borrowed(""),
+                _ => Cow::Owned(format!("[{description}]")),
+            }
+        }
+        None => Cow::Borrowed(name),
     }
 }
 
