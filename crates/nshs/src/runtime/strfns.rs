@@ -446,6 +446,31 @@ pub unsafe fn parse_int_raw(raw: Raw, radix: f64) -> f64 {
     }
 }
 
+/// The number that `digits` of base `radix` are, rounded once where JS says
+/// so: for 10 and the powers of two.
+fn digits_value(digits: &str, radix: u32) -> f64 {
+    if radix == 10 {
+        return digits.parse().unwrap_or(f64::NAN);
+    }
+    let of = |c: char| u64::from(c.to_digit(radix).unwrap_or(0));
+    if !radix.is_power_of_two() {
+        return (digits.chars()).fold(0.0, |v, c| v * f64::from(radix) + of(c) as f64);
+    }
+    // The highest bits, enough of them to round, and whether any other is
+    // set.
+    let bits = radix.trailing_zeros();
+    let (mut high, mut more, mut dropped) = (0u64, false, 0);
+    for c in digits.chars() {
+        if high < 1 << 57 {
+            high = high << bits | of(c);
+        } else {
+            more |= of(c) != 0;
+            dropped += bits;
+        }
+    }
+    (high | u64::from(more)) as f64 * 2f64.powi(dropped.min(2000) as i32)
+}
+
 fn parse_int(s: &str, radix: f64) -> f64 {
     let (neg, mut s) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -467,18 +492,12 @@ fn parse_int(s: &str, radix: f64) -> f64 {
     if radix == 16 && hex_prefix {
         s = &s[2..];
     }
-    let mut value = 0.0f64;
-    let mut any = false;
-    for c in s.chars() {
-        let Some(d) = c.to_digit(radix as u32) else {
-            break;
-        };
-        value = value * radix as f64 + d as f64;
-        any = true;
-    }
-    if !any {
+    let radix = radix as u32;
+    let len = s.find(|c: char| !c.is_digit(radix)).unwrap_or(s.len());
+    if len == 0 {
         return f64::NAN;
     }
+    let value = digits_value(&s[..len], radix);
     if neg {
         -value
     } else {

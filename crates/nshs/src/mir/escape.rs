@@ -748,7 +748,10 @@ fn classify_inst(
         Inst::Convert { op, src, .. } => {
             if let Some(cid) = owner[src.0 as usize] {
                 match (&cands[cid].kind, op) {
-                    (AllocKind::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool) => {}
+                    (AllocKind::Object { .. }, ConvOp::RefToBool) => {}
+                    // (`0n` is false.)
+                    (AllocKind::Object { class }, ConvOp::UnionToBool)
+                        if classes[*class as usize].kind != crate::mir::ClassKind::BigInt => {}
                     (AllocKind::BoxPrim { kind, .. }, ConvOp::RefToBool) => {
                         if kind.holds_missing() {
                             cands[cid].prim_read = true;

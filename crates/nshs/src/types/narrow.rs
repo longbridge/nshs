@@ -1570,6 +1570,7 @@ impl Checker<'_> {
                 let truthy = Ty::union(inner.iter().copied().filter(|m| !falsy_lits.contains(m)));
                 let maybe_falsy = inner.iter().any(|m| {
                     is_falsy_able(*m)
+                        || self.is_bigint(*m)
                         || m.literals().is_some_and(|(_, vs)| {
                             vs.iter().any(lit_falsy) && !falsy_lits.contains(m)
                         })

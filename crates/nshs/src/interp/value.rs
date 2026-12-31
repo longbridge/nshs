@@ -234,6 +234,7 @@ pub(crate) unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
                     _ => x != 0,
                 }
             }
+            ValueKind::Object(t) => heap.bigint_sign(t, v) != Some(0),
             _ => true,
         }
     }

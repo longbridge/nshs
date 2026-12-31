@@ -319,6 +319,7 @@ impl Checker<'_> {
                     span,
                 )
             }
+            t if self.is_bigint(t) => self.bigint_truth(e),
             t if t.is_numeric() || t == Ty::Str || t.is_reference() => {
                 let span = e.span;
                 mk(ExprKind::Convert(Box::new(e)), Ty::Bool, span)

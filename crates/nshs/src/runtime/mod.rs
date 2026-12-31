@@ -854,6 +854,17 @@ impl Heap {
         }
     }
 
+    /// The sign of `v`, an object of type `t`, when it is a `bigint`.
+    ///
+    /// # Safety
+    ///
+    /// It must be a live object of the type.
+    pub unsafe fn bigint_sign(&self, t: u32, v: Raw) -> Option<i32> {
+        let of = self.classes.as_ref()?.bigint(t)?;
+        // SAFETY: guaranteed by the caller; the offset is of the type.
+        Some(unsafe { *((v as *const u8).add(of.sign as usize) as *const i32) })
+    }
+
     /// Whether `a` and `b`, objects of type `t`, are equal `bigint`s.
     ///
     /// # Safety

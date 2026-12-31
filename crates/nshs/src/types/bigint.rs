@@ -47,6 +47,20 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether `value` is not `0n`.
+    pub(crate) fn bigint_truth(&mut self, value: hir::Expr) -> hir::Expr {
+        let span = value.span;
+        let class = self.resolved_class_index(value.ty).expect("a class");
+        let (field, sign) = self.classes[class].field("sign").expect("its sign");
+        let place = hir::Place::Field {
+            object: Box::new(value),
+            class: hir::ClassId(class as u32),
+            field: field as u32,
+        };
+        let sign = mk(ExprKind::Load(place), sign.ty, span);
+        mk(ExprKind::Convert(Box::new(sign)), Ty::Bool, span)
+    }
+
     /// A bigint literal `123n` (digits in decimal).
     pub(crate) fn bigint_literal(&mut self, digits: &str, span: Span) -> hir::Expr {
         let Some(Binding::Func(parse)) = self.prelude_get("__bigintLit") else {

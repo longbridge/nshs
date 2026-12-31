@@ -305,6 +305,10 @@ class __bigint {
     return this.sub(new __bigint(1, [1]));
   }
   toNumber(): number {
+    // (Two digits are exact; with more, each step may round.)
+    if (this.digits.length > 2) {
+      return parseFloat(this.toString());
+    }
     let x = 0;
     for (let i = this.digits.length - 1; i >= 0; i--) {
       x = x * __BI_BASE + this.digits[i];
@@ -608,13 +612,21 @@ function BigInt(x: number | string | boolean | __bigint): __bigint {
   if (n < 0) {
     n = -n;
   }
+  // (Above, a number is a multiple of a power of two, and quotients by the
+  // base are not exact.)
+  let doubled = 0;
+  while (n > Number.MAX_SAFE_INTEGER) {
+    n /= 2;
+    doubled++;
+  }
   const digits: number[] = [];
   while (n > 0) {
     const d = n % __BI_BASE;
     digits.push(d);
     n = (n - d) / __BI_BASE;
   }
-  return new __bigint(sign, digits);
+  const value = new __bigint(sign, digits);
+  return doubled === 0 ? value : value.mul(new __bigint(1, [2]).pow(new __bigint(1, [doubled])));
 }
 
 /** The order of `a` and `b` as numbers: below, above or `0` (`NaN`: none). */
