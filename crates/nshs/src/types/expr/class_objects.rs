@@ -115,7 +115,7 @@ impl Checker<'_> {
             return None;
         }
         let object = self.class_object(ctx, class)?;
-        Some(self.member_access(ctx, object, property, span))
+        Some(self.call_prelude_fn_hir(PreludeFn::PrototypeOf, &[], vec![object], span))
     }
 
     /// The names of the class `C` (see [`Self::named_class`]) of `prototype`,
@@ -444,6 +444,13 @@ impl Checker<'_> {
         self.call_prelude_fn_hir(which, &[], args, obj.span)
     }
 
+    /// Whether `ty` is that of the prelude's objects of classes.
+    pub(super) fn is_class_object(&self, ty: Ty) -> bool {
+        self.class_index(ty).is_some_and(|c| {
+            crate::types::classval::short_class_name(&self.classes[c].name) == "__ClassObject"
+        })
+    }
+
     /// `prototype` of `obj`, an `any` value that may be a class.
     pub(super) fn any_prototype(&mut self, obj: hir::Expr, span: Span) -> hir::Expr {
         let args = vec![obj, self.classes_used(span)];
@@ -548,9 +555,7 @@ impl Checker<'_> {
             let value = c.check_expr(ctx, value, None);
             c.as_class_object(value).ty
         });
-        let is_object = self.class_index(ty).is_some_and(|c| {
-            crate::types::classval::short_class_name(&self.classes[c].name) == "__ClassObject"
-        });
+        let is_object = self.is_class_object(ty);
         if ty != Ty::Any && !is_object {
             return None;
         }

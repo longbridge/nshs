@@ -189,8 +189,13 @@ impl Checker<'_> {
             "name" | "prototype" => self.as_class_object(obj),
             _ => obj,
         };
-        if property.name == "prototype" && obj.ty == Ty::Any && !self.in_prelude(span) {
-            return self.any_prototype(obj, span);
+        if property.name == "prototype" && !self.in_prelude(span) {
+            if obj.ty == Ty::Any {
+                return self.any_prototype(obj, span);
+            }
+            if self.is_class_object(obj.ty) {
+                return self.call_prelude_fn_hir(PreludeFn::PrototypeOf, &[], vec![obj], span);
+            }
         }
         let obj = if property.name == "length" {
             let obj = self.as_one_array(obj);

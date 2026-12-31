@@ -127,6 +127,8 @@ pub(crate) enum PreludeFn {
     AnyConstructorValue,
     /// Notes the object that a built-in class such as `Array` is as a value.
     UseBuiltin,
+    /// `prototype` of the object of a class.
+    PrototypeOf,
     /// `prototype` of an `any` value, perhaps a class.
     AnyPrototype,
     IsClass,
@@ -196,6 +198,7 @@ impl PreludeFn {
             Self::ConstructorValue => "__constructorValue",
             Self::AnyConstructorValue => "__anyConstructorValue",
             Self::UseBuiltin => "__useBuiltin",
+            Self::PrototypeOf => "__prototypeOf",
             Self::AnyPrototype => "__anyPrototype",
             Self::IsClass => "__isClass",
             Self::RestItem => "__restItem",

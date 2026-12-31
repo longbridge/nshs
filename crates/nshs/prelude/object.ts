@@ -212,9 +212,14 @@ class __Prototype {
   /** An object of the class, whose methods the prototype has. */
   like: any = undefined;
 
-  constructor(readonly of: __ClassObject) {
-    __ofPrototype = __prototypeMember;
-  }
+  constructor(readonly of: __ClassObject) {}
+}
+
+/** The prototype of the class `of`, for the program: only one that has some
+ * looks for methods in them. */
+function __prototypeOf(of: __ClassObject): object {
+  __ofPrototype = __prototypeMember;
+  return of.prototype;
 }
 
 /** The names of the properties that the prototype `o` has itself. */
@@ -245,6 +250,20 @@ function __prototypeProperty(o: __Prototype, name: string): PropertyDescriptor {
     enumerable: false,
     configurable: true,
   };
+}
+
+/** `Object.getPrototypeOf(o)`, for comparing only: what is read from it is not looked for in its class. */
+function __above(o: any): any {
+  if (o === null || o === undefined) {
+    throw new TypeError("Cannot convert undefined or null to object");
+  }
+  if (o instanceof __Prototype) {
+    const base = o.of.base;
+    return base === null ? null : base.prototype;
+  }
+  if (o === Object.prototype) return null;
+  __asked = o;
+  return __constructorOf(o).prototype;
 }
 
 /** What prototype `o` of a class has as its property `name`. */
@@ -369,7 +388,7 @@ function __anyPrototype(o: any, classes: unknown[]): any {
     __useClasses(classes);
     for (let i = 0; i < classes.length; i += 3) {
       const of = __classNamed(classes[i] as string[]);
-      if (of.value === o) return of.prototype;
+      if (of.value === o) return __prototypeOf(of);
     }
   }
   const key: string = "prototype";
@@ -514,9 +533,9 @@ namespace Object {
         if (o === null || (typeof o !== "object" && typeof o !== "function")) {
           return false;
         }
-        let of: any = Object.getPrototypeOf(o);
+        let of: any = __above(o);
         while (of !== null && of !== prototype) {
-          of = Object.getPrototypeOf(of);
+          of = __above(of);
         }
         return of !== null;
       },
@@ -538,16 +557,8 @@ namespace Object {
    * `Object.prototype` for an object literal, of which it is `null`.
    */
   export function getPrototypeOf(o: any): any {
-    if (o === null || o === undefined) {
-      throw new TypeError("Cannot convert undefined or null to object");
-    }
-    if (o instanceof __Prototype) {
-      const base = o.of.base;
-      return base === null ? null : base.prototype;
-    }
-    if (o === Object.prototype) return null;
-    __asked = o;
-    return __constructorOf(o).prototype;
+    __ofPrototype = __prototypeMember;
+    return __above(o);
   }
 
   /**
