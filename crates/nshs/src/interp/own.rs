@@ -64,6 +64,57 @@ pub(crate) fn fixed_member(class: &Class, name: &str) -> Option<RuntimeError> {
     })
 }
 
+/// The methods of arrays: calls of them use the built-in ones, which is what
+/// they were compiled for.
+const OF_ARRAYS: [&str; 37] = [
+    "at",
+    "concat",
+    "copyWithin",
+    "entries",
+    "every",
+    "fill",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "forEach",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "map",
+    "pop",
+    "push",
+    "reduce",
+    "reduceRight",
+    "reverse",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "toReversed",
+    "toSorted",
+    "toSpliced",
+    "toString",
+    "unshift",
+    "values",
+    "with",
+];
+
+/// The error for giving an array the function `name` of its own when it has
+/// a method of that name.
+pub(crate) fn fixed_array_method(name: &str) -> Option<RuntimeError> {
+    OF_ARRAYS.contains(&name).then(|| {
+        let text = format!("cannot replace `{name}`, a method of arrays");
+        RuntimeError::new(ErrorKind::TypeError, text)
+    })
+}
+
 /// A field of a class: its name, offset, representation and conversion.
 pub(crate) type Field = (Name, u32, ElemKind, DynParam);
 

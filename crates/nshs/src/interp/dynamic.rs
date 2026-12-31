@@ -889,6 +889,12 @@ pub(crate) unsafe fn dyn_set(
         let area = if heap.is_dyn(obj) {
             obj
         } else {
+            let is_function = |k| matches!(k, ValueKind::Object(t) if heap.is_closure_type(t));
+            if kind == ValueKind::Array && is_function(heap.kind_of(value)) {
+                if let Some(err) = crate::interp::own::fixed_array_method(name) {
+                    return Err(err);
+                }
+            }
             if let ValueKind::Object(t) = kind {
                 if let Some(class) = prog.class_of_type(t, first_class) {
                     // (Not a method's function: what the object was made
