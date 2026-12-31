@@ -81,16 +81,16 @@ Earlier results on Windows (Go 1.23) are in section 5.3 of [design.md](design.md
 NSH on nshs against NSH on QuickJS.
 
 > [!NOTE]
-> These are the results of `ebb3d3e`. `cad3c1b` then added native code to packages and improved starting, dynamic reads
-> and memory. Its results are in [nsh-integration.md](nsh-integration.md#performance-against-quickjs-macos), and the
-> README uses those.
+> These are the results of `ebb3d3e`, but for the scripts, which are those of `fa0ab86`. `cad3c1b` added native code to
+> packages and improved starting, dynamic reads and memory. Its results are in
+> [nsh-integration.md](nsh-integration.md#performance-against-quickjs-macos), and the README uses those.
 
 Scripts are clearly faster, and memory is smaller with much data. Launch and app memory are about equal. Scrolling,
 animations and swapping two rows are slower, by less than 0.3 ms each time.
 
 | | Average | Of |
 |---|---:|---|
-| Scripts | 4.3× | 19 scripts |
+| Scripts | 4.5× | 19 scripts |
 | Launch to first frame | 1.03× | 4 apps |
 | UI updates | 1.3× | 6 operations |
 | Frames | 0.88× | 8 scenes, p50 and p95 together |
@@ -99,29 +99,29 @@ animations and swapping two rows are slower, by less than 0.3 ms each time.
 
 ### Scripts
 
-The median of 9 runs of the same program on both, then the median of 3 rounds. Both printed the same output.
+The median of 9 runs of the same program on both, then the median of 5 rounds. Both printed the same output.
 
 | | QuickJS | nshs | Ratio |
 |---|---:|---:|---:|
-| Methods and fields of objects | 29.0 ms | 0.61 ms | 47.5× |
-| `await` | 5.19 ms | 0.28 ms | 18.5× |
-| Allocating trees | 14.1 ms | 0.86 ms | 16.3× |
-| `fib(30)` | 55.4 ms | 4.10 ms | 13.5× |
-| Loops over a matrix | 67.1 ms | 5.46 ms | 12.3× |
-| Closures | 16.4 ms | 2.28 ms | 7.18× |
-| Generators | 3.16 ms | 0.52 ms | 6.08× |
-| String concatenation | 11.0 ms | 2.66 ms | 4.14× |
-| Array `map` / `filter` / `sort` | 25.5 ms | 6.18 ms | 4.12× |
-| `Map` with string keys | 11.3 ms | 3.11 ms | 3.63× |
-| Immutable updates (spread) | 4.93 ms | 1.57 ms | 3.14× |
-| Sorting objects | 8.55 ms | 3.05 ms | 2.80× |
-| `JSON.stringify` and `parse` | 4.02 ms | 1.54 ms | 2.61× |
-| Grouping | 8.87 ms | 3.67 ms | 2.42× |
-| Regular expressions | 4.17 ms | 1.93 ms | 2.16× |
-| Splitting and joining text | 10.6 ms | 6.03 ms | 1.76× |
-| 1,000 computeds of one signal | 16.6 ms | 9.71 ms | 1.71× |
-| A chain of 200 computeds | 10.6 ms | 10.4 ms | 1.02× |
-| Errors thrown and caught | 1.18 ms | 2.34 ms | 0.50× |
+| Methods and fields of objects | 27.4 ms | 0.57 ms | 48.1× |
+| `await` | 5.22 ms | 0.34 ms | 15.4× |
+| Allocating trees | 13.7 ms | 0.96 ms | 14.3× |
+| Loops over a matrix | 63.8 ms | 6.17 ms | 10.3× |
+| `fib(30)` | 53.3 ms | 6.38 ms | 8.35× |
+| Generators | 3.33 ms | 0.60 ms | 5.55× |
+| Array `map` / `filter` / `sort` | 25.1 ms | 5.18 ms | 4.84× |
+| Closures | 16.1 ms | 3.75 ms | 4.30× |
+| String concatenation | 10.7 ms | 2.69 ms | 3.96× |
+| `Map` with string keys | 10.9 ms | 3.19 ms | 3.43× |
+| `JSON.stringify` and `parse` | 3.81 ms | 1.13 ms | 3.37× |
+| Immutable updates (spread) | 6.83 ms | 2.13 ms | 3.21× |
+| Splitting and joining text | 10.4 ms | 3.38 ms | 3.09× |
+| Grouping | 8.34 ms | 2.97 ms | 2.81× |
+| Errors thrown and caught | 1.21 ms | 0.51 ms | 2.37× |
+| Sorting objects | 8.35 ms | 3.62 ms | 2.31× |
+| 1,000 computeds of one signal | 16.3 ms | 8.11 ms | 2.01× |
+| Regular expressions | 4.06 ms | 3.00 ms | 1.35× |
+| A chain of 200 computeds | 10.3 ms | 8.36 ms | 1.24× |
 
 ### Launch to first frame
 
@@ -209,5 +209,6 @@ Where nshs takes more:
 
 - 2026-12-28, Apple M4, macOS 15. Release builds (LTO) of both, without a window, measured in turns.
 - nsh `72f0e2d04`, nshs `ebb3d3e`. QuickJS loads precompiled bytecode, nshs a precompiled package.
+- The scripts: 2027-01-01, nsh `1b56cf5f0`, nshs `fa0ab86`, one program with both engines, nshs from sources.
 - App memory is measured with released packages, the rest with the development host.
 - For UI updates and frames, a small process kept one core busy so that the CPU's frequency stayed steady.

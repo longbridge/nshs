@@ -57,10 +57,9 @@ under [What it does not do](#what-it-does-not-do).
 | Web | Type-checked by nshs, then JavaScript in the browser's engine |
 
 > [!NOTE]
-> The integration is under development on NSH's `nshs-integration` branch and is not in an NSH release yet. There,
-> an NSH built with the Cargo feature `nshs` uses nshs when `nsh run`, `nsh dev`, `nsh test` or `nsh package` gets
-> `--nshs`, and QuickJS otherwise. It has been tested on macOS, Linux, an iOS simulator and an Android emulator; apps
-> on Windows have not been tested yet.
+> The integration is under development on NSH's `nshs-integration` branch and is not in an NSH release yet. There, NSH
+> uses nshs when `nsh run`, `nsh dev`, `nsh test` or `nsh package` gets `--nshs`, and QuickJS otherwise. It has been
+> tested on macOS, Linux, an iOS simulator and an Android emulator; apps on Windows have not been tested yet.
 
 ## Performance
 
@@ -72,17 +71,17 @@ The same NSH scripts and apps on both engines:
 
 | | QuickJS | nshs | |
 |---|---:|---:|---:|
-| Methods and fields of objects | 27.3 ms | 0.55 ms | 50× |
-| `await` | 5.08 ms | 0.37 ms | 14× |
-| `fib(30)` | 50.2 ms | 5.95 ms | 8.4× |
-| Array `map` / `filter` / `reduce` / `sort` | 24.6 ms | 5.05 ms | 4.9× |
-| `Map` with string keys | 10.7 ms | 3.29 ms | 3.3× |
-| `JSON.stringify` and `parse` | 3.75 ms | 1.94 ms | 1.9× |
-| **Average of 19 scripts** | | | **4.2×** |
+| Methods and fields of objects | 27.4 ms | 0.57 ms | 48× |
+| `await` | 5.22 ms | 0.34 ms | 15× |
+| `fib(30)` | 53.3 ms | 6.38 ms | 8.3× |
+| Array `map` / `filter` / `reduce` / `sort` | 25.1 ms | 5.18 ms | 4.8× |
+| `Map` with string keys | 10.9 ms | 3.19 ms | 3.4× |
+| `JSON.stringify` and `parse` | 3.81 ms | 1.13 ms | 3.4× |
+| **Average of 19 scripts** | | | **4.5×** |
 | Memory with 200,000 objects held | 86 MB | 43 MB | 2.0× |
 | Size of the host program | 63 MB | 81 MB | 0.8× |
 
-Launch times and most list updates are about equal. Apple M4, 2026-12-30;
+Launch times and most list updates are about equal. Apple M4, 2027-01-01 (memory and size: 2026-12-30);
 [all results](docs/nsh-integration.md#performance-against-quickjs-macos).
 
 ### Compared with Go

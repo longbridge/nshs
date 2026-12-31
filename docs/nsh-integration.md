@@ -81,10 +81,14 @@ The gallery (`examples/gallery`, ~240 files with the runtime) once took
 | Top level | 0.09 s | 0.09 s |
 
 **This is no longer so** (2026-12-31): the gallery with the runtime has 9,907
-items (5,723 then), and a debug build of nsh takes 21 s for the first
-compile. It took 37 s before tuples were all
-arrays (which ended the second check) and instances of generic classes no code
-uses as one another were used by the names of their members (`types/views.rs`).
+items (5,723 then), and the first compile takes 9.2 s with a debug build of
+nsh, 8.2 s with a release (2027-01-01). It took 37 s with a debug build before
+tuples were all arrays (which ended the second check) and instances of generic
+classes no code uses as one another were used by the names of their members
+(`types/views.rs`), 21 s before the analyses kept their sets in one piece and
+passes ran on several threads. More than a third of the time is `malloc` and
+`free`: with macOS's nano zone (`MallocNanoZone=1`) it is a fifth less, so a
+faster global allocator in nsh would help.
 What is left is spread over all phases.
 
 (nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
@@ -329,29 +333,32 @@ starts):
 | `<List>` of 100,000, jumping | 0.00 ms | 0.00 ms | 2.33 / 4.39 ms | 2.39 / 4.33 ms |
 | Starting 200 animations | 0.11 ms | 0.09 ms | 0.15 / 0.18 ms | 0.12 / 0.16 ms |
 
-Script alone, the first call and the median of the calls:
+Script alone, the first call and the median of the calls (measured 2027-01-01,
+with nshs `fa0ab86` from sources: there the first calls run before their native
+code is made, which a package has; from one, `RegExp.exec`, for example, took
+4.14 ms and errors 0.90 ms at first on 2026-12-30):
 
 | | QuickJS first | nshs | QuickJS median | nshs |
 | --- | --- | --- | --- | --- |
-| `fib(30)` | 81.8 ms | 11.6 ms | 50.2 ms | 5.95 ms |
-| Methods and fields of objects | 28.1 ms | 0.59 ms | 27.3 ms | 0.55 ms |
-| Loops over a matrix | 65.6 ms | 5.56 ms | 61 ms | 4.72 ms |
-| Array `map` / `filter` / `reduce` / `sort` | 24.6 ms | 7.4 ms | 24.6 ms | 5.05 ms |
-| Allocating trees | 14 ms | 0.98 ms | 13.5 ms | 0.91 ms |
-| Closures | 16.5 ms | 4.01 ms | 15.3 ms | 3.66 ms |
-| `Map` with string keys | 11.2 ms | 4.21 ms | 10.7 ms | 3.29 ms |
-| String concatenation | 10.6 ms | 3.4 ms | 10.8 ms | 2.98 ms |
-| Splitting and joining text | 11.1 ms | 8.86 ms | 9.93 ms | 6.05 ms |
-| Sorting objects | 11.2 ms | 5.77 ms | 8 ms | 4.33 ms |
-| Grouping | 10.4 ms | 3.17 ms | 8.3 ms | 2.97 ms |
-| Immutable updates (spread) | 14 ms | 3.8 ms | 6.07 ms | 1.23 ms |
-| `JSON.stringify` and `parse` | 4.21 ms | 2.05 ms | 3.75 ms | 1.94 ms |
-| `RegExp.exec` | 4.29 ms | 4.14 ms | 4.08 ms | 2.88 ms |
-| Generators | 3.7 ms | 0.62 ms | 3.3 ms | 0.57 ms |
-| `await` | 5.79 ms | 0.45 ms | 5.08 ms | 0.37 ms |
-| Errors thrown and caught | 1.29 ms | 0.90 ms | 1.21 ms | 0.90 ms |
-| 1,000 computeds of one signal, 200 writes | 27.3 ms | 15.5 ms | 15.6 ms | 8.5 ms |
-| A chain of 200 computeds, 1,000 writes | 10.2 ms | 8.97 ms | 10.2 ms | 7.97 ms |
+| `fib(30)` | 87.0 ms | 12.9 ms | 53.3 ms | 6.38 ms |
+| Methods and fields of objects | 28.1 ms | 1.38 ms | 27.4 ms | 0.57 ms |
+| Loops over a matrix | 64.3 ms | 7.53 ms | 63.8 ms | 6.17 ms |
+| Array `map` / `filter` / `reduce` / `sort` | 25.5 ms | 11.6 ms | 25.1 ms | 5.18 ms |
+| Allocating trees | 14.6 ms | 1.40 ms | 13.7 ms | 0.96 ms |
+| Closures | 16.9 ms | 4.16 ms | 16.1 ms | 3.75 ms |
+| `Map` with string keys | 11.7 ms | 7.21 ms | 10.9 ms | 3.19 ms |
+| String concatenation | 11.4 ms | 3.13 ms | 10.7 ms | 2.69 ms |
+| Splitting and joining text | 11.1 ms | 4.42 ms | 10.4 ms | 3.38 ms |
+| Sorting objects | 11.9 ms | 10.2 ms | 8.35 ms | 3.62 ms |
+| Grouping | 10.3 ms | 5.44 ms | 8.34 ms | 2.97 ms |
+| Immutable updates (spread) | 18.2 ms | 7.79 ms | 6.83 ms | 2.13 ms |
+| `JSON.stringify` and `parse` | 4.49 ms | 1.40 ms | 3.81 ms | 1.13 ms |
+| `RegExp.exec` | 4.50 ms | 4.73 ms | 4.06 ms | 3.00 ms |
+| Generators | 3.69 ms | 1.95 ms | 3.33 ms | 0.60 ms |
+| `await` | 6.06 ms | 2.44 ms | 5.22 ms | 0.34 ms |
+| Errors thrown and caught | 1.28 ms | 2.40 ms | 1.21 ms | 0.51 ms |
+| 1,000 computeds of one signal, 200 writes | 25.5 ms | 23.9 ms | 16.3 ms | 8.11 ms |
+| A chain of 200 computeds, 1,000 writes | 10.7 ms | 9.38 ms | 10.3 ms | 8.36 ms |
 
 What changed besides the compile time:
 
