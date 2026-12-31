@@ -99,8 +99,8 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
     for &p in &f.params {
         banned[p.0 as usize] = true;
     }
-    if !liv.live_in.is_empty() {
-        for v in liv.live_in[0].iter() {
+    if !f.blocks.is_empty() {
+        for v in liv.live_in.of(0).iter() {
             banned[v.0 as usize] = true;
         }
     }

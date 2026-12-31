@@ -24,7 +24,7 @@
 use crate::{
     diagnostics::map::HashSet,
     mir::{
-        cfg::{def_counts, dominates, dominators, preds},
+        cfg::{def_counts, dominators, goes_back, preds},
         par, BinOp, ConvOp, Function, Inst, MTy, Program, Terminator, Var, NULL_SAFE_BYTES,
     },
 };
@@ -48,7 +48,7 @@ pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
 
 fn hoist_in_func(f: &mut Function) -> bool {
     let n = f.blocks.len();
-    if n == 0 {
+    if n == 0 || !goes_back(f) {
         return false;
     }
     // Exception edges count (see `cfg::preds`).
@@ -61,7 +61,7 @@ fn hoist_in_func(f: &mut Function) -> bool {
         let latches: Vec<usize> = preds[header]
             .iter()
             .copied()
-            .filter(|&p| dominates(&dom, header, p))
+            .filter(|&p| dom.dominates(header, p))
             .collect();
         if latches.is_empty() {
             continue;

@@ -893,7 +893,10 @@ impl Ctx<'_, '_> {
         let (Some((_, offsets)), Some(live)) = (&self.roots, &self.live_across) else {
             return Vec::new();
         };
-        live.iter().filter_map(|v| offsets[v.0 as usize]).collect()
+        live.view()
+            .iter()
+            .filter_map(|v| offsets[v.0 as usize])
+            .collect()
     }
 
     /// Records the stack map of `call`: the places listed by

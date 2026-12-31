@@ -159,7 +159,7 @@ pub(crate) fn function(
             None => bail,
         };
         let after = live.as_ref().map(|l| {
-            crate::mir::live::live_after(block, &l.live_out[bi], l.handler_live[bi].as_ref())
+            crate::mir::live::live_after(block, l.live_out.of(bi), l.handler_live[bi].as_ref())
         });
         for (i, inst) in block.insts.iter().enumerate() {
             let loc = block.loc_at(i).bits();
@@ -168,7 +168,7 @@ pub(crate) fn function(
                 c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
             }
             c.live_across = after.as_ref().map(|after| {
-                let mut s = after[i].clone();
+                let mut s = after.of(i).to_set();
                 if let Some(d) = inst.def() {
                     s.remove(d);
                 }
@@ -181,7 +181,7 @@ pub(crate) fn function(
         if c.cur_loc != 0 {
             c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
         }
-        c.live_across = live.as_ref().map(|l| l.live_out[bi].clone());
+        c.live_across = live.as_ref().map(|l| l.live_out.of(bi).to_set());
         match &block.term {
             Terminator::Jump(t) => {
                 if (t.0 as usize) <= bi {
@@ -236,7 +236,7 @@ pub(crate) fn function(
             .brif(stop, bail, &[ir::BlockArg::Value(loc)], catch, NO_ARGS);
         c.b.switch_to_block(catch);
         c.live_across = live.as_ref().map(|l| {
-            let mut s = l.live_in[handler as usize].clone();
+            let mut s = l.live_in.of(handler as usize).to_set();
             s.remove(mir::Var(var));
             s
         });

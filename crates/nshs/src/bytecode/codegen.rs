@@ -251,15 +251,20 @@ fn gen_function(
 
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = em.code.len() as u32;
-        let (test, end_inst) =
-            fuse_branch_test(f, &known, block, &alloc.live.live_out[bi], allow_rel_jumps);
+        let (test, end_inst) = fuse_branch_test(
+            f,
+            &known,
+            block,
+            alloc.live.live_out.of(bi),
+            allow_rel_jumps,
+        );
         let mut ii = 0usize;
         while ii < end_inst {
             // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` ->
             // `AddI32Imm`.
             if ii + 1 < end_inst {
                 if let Some((dst, a_var, imm)) =
-                    add_imm_peephole(block, &alloc.live.live_out[bi], ii)
+                    add_imm_peephole(block, alloc.live.live_out.of(bi), ii)
                 {
                     let pc = em.code.len() as u32;
                     em.code.push(Op::AddI32Imm {
@@ -379,7 +384,7 @@ fn fuse_branch_test(
     f: &mir::Function,
     known: &HashMap<mir::Var, Const>,
     block: &mir::Block,
-    live_out: &mir::live::VarSet,
+    live_out: mir::live::VarsRef,
     allow_rel_jumps: bool,
 ) -> (Test, usize) {
     let n = block.insts.len();
@@ -446,7 +451,7 @@ fn fuse_branch_test(
 /// (with `c` dead after it) as `AddI32Imm` operands `(d, a, imm)`.
 fn add_imm_peephole(
     block: &mir::Block,
-    live_out: &mir::live::VarSet,
+    live_out: mir::live::VarsRef,
     ii: usize,
 ) -> Option<(mir::Var, mir::Var, i16)> {
     if let (
@@ -1517,7 +1522,7 @@ impl Emitter<'_> {
 /// `block.insts[inst_idx]`.
 fn is_dead_after_inst(
     block: &mir::Block,
-    live_out: &mir::live::VarSet,
+    live_out: mir::live::VarsRef,
     inst_idx: usize,
     var: mir::Var,
 ) -> bool {
@@ -1666,7 +1671,10 @@ fn loop_entries(
         (block_start.get(block) == Some(&pc)).then(|| LoopEntry {
             pc,
             block: block as u32,
-            live: alloc.live.live_in[block]
+            live: alloc
+                .live
+                .live_in
+                .of(block)
                 .iter()
                 .map(|v| (v.0, alloc.map[v.0 as usize]))
                 .collect(),

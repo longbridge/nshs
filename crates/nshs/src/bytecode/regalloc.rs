@@ -74,8 +74,8 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
         for j in (i + 1)..n_params {
             add_edge(i, j);
         }
-        if !lv.live_in.is_empty() {
-            for v in lv.live_in[0].iter() {
+        if !f.blocks.is_empty() {
+            for v in lv.live_in.of(0).iter() {
                 add_edge(i, v.0 as usize);
             }
         }
@@ -88,7 +88,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
         // of their last definitions on a path to it is: the other is live
         // after it, an edge added below, or in the handler's live set.)
         if bi == 0 {
-            let entry_vars: Vec<usize> = lv.live_in[0].iter().map(|v| v.0 as usize).collect();
+            let entry_vars: Vec<usize> = lv.live_in.of(0).iter().map(|v| v.0 as usize).collect();
             for (k, &u) in entry_vars.iter().enumerate() {
                 for &v in &entry_vars[k + 1..] {
                     add_edge(u, v);
@@ -96,7 +96,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
             }
         }
 
-        let handler = lv.handler_live[bi].as_ref();
+        let handler = lv.handler_live[bi].as_ref().map(|h| h.view());
         if let Some((_, catch_var)) = block.handler {
             if let Some(h) = handler {
                 for v in h.iter() {
@@ -105,7 +105,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
             }
         }
 
-        let mut live = lv.live_out[bi].clone();
+        let mut live = lv.live_out.of(bi).to_set();
         block.term.uses(|v| live.insert(v));
         for inst in block.insts.iter().rev() {
             if let Inst::Copy { dst, src } = *inst {
@@ -114,7 +114,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
                 }
                 let d = dst.0 as usize;
                 let s = src.0 as usize;
-                for v in live.iter() {
+                for v in live.view().iter() {
                     if v.0 as usize != s {
                         add_edge(d, v.0 as usize);
                     }
@@ -128,7 +128,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
                 }
             } else if let Some(d_var) = inst.def() {
                 let d = d_var.0 as usize;
-                for v in live.iter() {
+                for v in live.view().iter() {
                     add_edge(d, v.0 as usize);
                 }
                 if let Some(h) = handler {

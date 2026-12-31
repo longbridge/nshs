@@ -113,12 +113,15 @@ pub(super) fn rooted_vars(
 ) -> Vec<bool> {
     let mut rooted = vec![false; f.vars.len()];
     for (bi, block) in f.blocks.iter().enumerate() {
-        let after =
-            crate::mir::live::live_after(block, &live.live_out[bi], live.handler_live[bi].as_ref());
+        let after = crate::mir::live::live_after(
+            block,
+            live.live_out.of(bi),
+            live.handler_live[bi].as_ref(),
+        );
         for (i, inst) in block.insts.iter().enumerate() {
             if may_collect_inst(f, inst, ids) {
                 let def = inst.def();
-                for v in after[i].iter() {
+                for v in after.of(i).iter() {
                     if Some(v) != def {
                         rooted[v.0 as usize] = true;
                     }
@@ -126,12 +129,12 @@ pub(super) fn rooted_vars(
             }
         }
         if let Some(h) = &live.handler_live[bi] {
-            for v in h.iter() {
+            for v in h.view().iter() {
                 rooted[v.0 as usize] = true;
             }
         }
         if matches!(block.term, Terminator::Throw(_)) {
-            for v in live.live_out[bi].iter() {
+            for v in live.live_out.of(bi).iter() {
                 rooted[v.0 as usize] = true;
             }
         }

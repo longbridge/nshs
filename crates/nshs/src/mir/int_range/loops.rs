@@ -48,7 +48,7 @@ fn exact_f64_const(
 /// What the passes ask about a function and its variables.
 pub(super) struct Facts {
     pub(super) preds: crate::mir::cfg::Preds,
-    dom: Vec<Vec<u64>>,
+    dom: cfg::Dominators,
     pub(super) live: live::Liveness,
     /// By variable: how many times it is assigned and read.
     defs: Vec<u32>,
@@ -140,7 +140,7 @@ impl CountedLoop {
         let &[p0, p1] = &facts.preds[head][..] else {
             return None;
         };
-        let back = |b| cfg::dominates(&facts.dom, head, b);
+        let back = |b| facts.dom.dominates(head, b);
         let (pre, latch) = match (back(p0), back(p1)) {
             (false, true) => (p0, p1),
             (true, false) => (p1, p0),
@@ -194,7 +194,7 @@ impl CountedLoop {
             && !self.blocks.iter().any(|&b| {
                 f.blocks[b]
                     .handler
-                    .is_some_and(|(h, _)| facts.live.live_in[h.0 as usize].contains(r.counter))
+                    .is_some_and(|(h, _)| facts.live.live_in.of(h.0 as usize).contains(r.counter))
             })
     }
 }
@@ -569,7 +569,7 @@ pub(super) fn loop_live_exits(
             _ => vec![],
         };
         for s in succs {
-            if !loop_blocks.contains(&s) && liv.live_in[s].contains(idx) {
+            if !loop_blocks.contains(&s) && liv.live_in.of(s).contains(idx) {
                 if preds[s].iter().all(|p| loop_blocks.contains(p)) {
                     live_exits.insert(s);
                 } else {

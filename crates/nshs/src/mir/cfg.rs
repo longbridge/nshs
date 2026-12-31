@@ -74,19 +74,28 @@ pub(crate) fn trees(f: &Function) -> Vec<(usize, Option<usize>)> {
         [p] if b != 0 && !handles[b] => Some(p),
         _ => None,
     };
-    let mut after: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // (By block, the last of those that come after it, and by those, the one
+    // before it.)
+    let mut last = vec![None; n];
+    let mut before = vec![None; n];
     let mut stack = Vec::new();
-    for b in (0..n).rev() {
-        match parent(b) {
-            Some(p) => after[p].push(b),
-            None => stack.push((b, None)),
+    for b in 0..n {
+        if let Some(p) = parent(b) {
+            before[b] = last[p].replace(b);
         }
     }
+    stack.extend(
+        (0..n)
+            .rev()
+            .filter(|&b| parent(b).is_none())
+            .map(|b| (b, None)),
+    );
     let mut out = Vec::with_capacity(n);
     // (Blocks that only lead to each other are never entered.)
     while let Some((b, p)) = stack.pop() {
         out.push((b, p));
-        stack.extend(after[b].iter().map(|&c| (c, Some(b))));
+        let after = std::iter::successors(last[b], |&c| before[c]);
+        stack.extend(after.map(|c| (c, Some(b))));
     }
     out
 }
@@ -100,22 +109,37 @@ pub(crate) fn goes_back(f: &Function) -> bool {
     })
 }
 
-/// Block dominator sets (dense bitsets over `0..n`) of reachable blocks.
-pub(crate) fn dominators(n: usize, preds: &Preds) -> Vec<Vec<u64>> {
-    let words = n.div_ceil(64).max(1);
-    let mut all_ones = vec![u64::MAX; words];
-    let rem = n % 64;
-    if rem != 0 {
-        all_ones[words - 1] = (1u64 << rem) - 1;
-    }
-    let mut dom = vec![all_ones; n];
-    if n == 0 {
-        return dom;
-    }
-    dom[0] = vec![0; words];
-    dom[0][0] = 1;
+/// Which blocks dominate each block that can be reached: bits, some words a
+/// block.
+#[derive(Default)]
+pub(crate) struct Dominators {
+    words: usize,
+    sets: Vec<u64>,
+}
 
-    let mut next = vec![u64::MAX; words];
+impl Dominators {
+    /// Whether block `a` dominates block `b`.
+    pub(crate) fn dominates(&self, a: usize, b: usize) -> bool {
+        self.sets[b * self.words + a / 64] >> (a % 64) & 1 != 0
+    }
+}
+
+/// The dominators of `n` blocks.
+pub(crate) fn dominators(n: usize, preds: &Preds) -> Dominators {
+    let words = n.div_ceil(64);
+    let mut sets = vec![u64::MAX; n * words];
+    if n == 0 {
+        return Dominators { words, sets };
+    }
+    if n % 64 != 0 {
+        for of in sets.chunks_exact_mut(words) {
+            of[words - 1] = (1 << (n % 64)) - 1;
+        }
+    }
+    sets[..words].fill(0);
+    sets[0] = 1;
+
+    let mut next = vec![0; words];
     loop {
         let mut changed = false;
         for b in 1..n {
@@ -124,13 +148,14 @@ pub(crate) fn dominators(n: usize, preds: &Preds) -> Vec<Vec<u64>> {
             }
             next.fill(u64::MAX);
             for &p in &preds[b] {
-                for w in 0..words {
-                    next[w] &= dom[p][w];
+                for (x, of) in next.iter_mut().zip(&sets[p * words..]) {
+                    *x &= of;
                 }
             }
-            next[b / 64] |= 1u64 << (b % 64);
-            if next != dom[b] {
-                dom[b].copy_from_slice(&next);
+            next[b / 64] |= 1 << (b % 64);
+            let of = &mut sets[b * words..][..words];
+            if next != of {
+                of.copy_from_slice(&next);
                 changed = true;
             }
         }
@@ -138,7 +163,7 @@ pub(crate) fn dominators(n: usize, preds: &Preds) -> Vec<Vec<u64>> {
             break;
         }
     }
-    dom
+    Dominators { words, sets }
 }
 
 /// The immediate dominator of every block that can be reached but the first,
@@ -204,11 +229,6 @@ pub(crate) fn idoms(f: &Function) -> Vec<Option<usize>> {
     }
     up[0] = None;
     up
-}
-
-/// Whether block `a` dominates block `b` (`dom` from [`dominators`]).
-pub(crate) fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
-    (dom[b][a / 64] >> (a % 64)) & 1 != 0
 }
 
 /// The number of assignments of every variable: parameters count once,

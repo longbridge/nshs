@@ -312,7 +312,7 @@ fn reject_live_before_alloc(
     }
     for bi in blocks_with_cands {
         let block = &f.blocks[bi];
-        let mut live_set: VarSet = liv.live_out[bi].clone();
+        let mut live_set: VarSet = liv.live_out.of(bi).to_set();
         block.term.uses(|v| live_set.insert(v));
         let handler = liv.handler_live[bi].as_ref();
         for (ii, inst) in block.insts.iter().enumerate().rev() {
@@ -321,7 +321,7 @@ fn reject_live_before_alloc(
             }
             inst.uses(|v| live_set.insert(v));
             if let Some(h) = handler {
-                live_set.union(h);
+                live_set.union(h.view());
             }
             if let Some(&cid) = alloc_at.get(&(bi, ii)) {
                 if !cands[cid].escaped {

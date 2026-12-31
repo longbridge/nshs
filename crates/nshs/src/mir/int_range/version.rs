@@ -208,7 +208,7 @@ fn apply_versioning(
             _ => vec![],
         };
         for s in succs {
-            if !l.blocks.contains(&s) && liv.live_in[s].contains(v.r.counter) {
+            if !l.blocks.contains(&s) && liv.live_in.of(s).contains(v.r.counter) {
                 live_edges.push((bi, s));
             }
         }

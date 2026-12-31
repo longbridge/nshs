@@ -24,6 +24,26 @@ pub fn fold_constants(prog: &mut Program) {
     par::map_mut(&mut prog.funcs, |_, f| fold_function(f));
 }
 
+/// The constants variables hold at a place of a block.
+struct Known<'a> {
+    /// Those assigned in the block.
+    here: HashMap<Var, Const>,
+    /// The variables assigned once in the function, to a constant, and the
+    /// block each is assigned in.
+    single: &'a HashMap<Var, (Const, usize)>,
+    dom: &'a cfg::Dominators,
+    block: usize,
+}
+
+impl Known<'_> {
+    fn get(&self, v: &Var) -> Option<&Const> {
+        self.here.get(v).or_else(|| {
+            let (c, of) = self.single.get(v)?;
+            (*of != self.block && self.dom.dominates(*of, self.block)).then_some(c)
+        })
+    }
+}
+
 /// [`fold_constants`] for one function.
 pub(crate) fn fold_function(f: &mut Function) {
     // Variables assigned once, to a constant: (value, block, index).
@@ -45,17 +65,18 @@ pub(crate) fn fold_function(f: &mut Function) {
         }
     }
     let dom = if single.is_empty() {
-        Vec::new()
+        cfg::Dominators::default()
     } else {
         let preds = cfg::preds(f, false);
         cfg::dominators(f.blocks.len(), &preds)
     };
     for (bi, block) in f.blocks.iter_mut().enumerate() {
-        let mut known: HashMap<Var, Const> = single
-            .iter()
-            .filter(|(_, &(_, db))| db != bi && cfg::dominates(&dom, db, bi))
-            .map(|(&v, &(c, _))| (v, c))
-            .collect();
+        let mut known = Known {
+            here: HashMap::default(),
+            single: &single,
+            dom: &dom,
+            block: bi,
+        };
         // `dst = f64(src)` of an `i32` `src` still holding that value.
         let mut from_i32: HashMap<Var, Var> = HashMap::default();
         // As it, of `i64(src)`.
@@ -108,7 +129,7 @@ pub(crate) fn fold_function(f: &mut Function) {
                             f.vars.push(MTy::I32);
                             let value = Const::I32(c);
                             block.insert(i, Inst::Const { dst: k, value }, block.loc_at(i));
-                            known.insert(k, value);
+                            known.here.insert(k, value);
                             i += 1;
                             k
                         })
@@ -211,11 +232,11 @@ pub(crate) fn fold_function(f: &mut Function) {
             }
             match &*inst {
                 Inst::Const { dst, value } if !matches!(value, Const::Str(_)) => {
-                    known.insert(*dst, *value);
+                    known.here.insert(*dst, *value);
                 }
                 other => {
                     if let Some(d) = other.def() {
-                        known.remove(&d);
+                        known.here.remove(&d);
                     }
                 }
             }
