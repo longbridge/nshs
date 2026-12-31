@@ -229,11 +229,6 @@ namespace Object {
     return __ownNames(o, false);
   }
 
-  /** The symbols that are the keys of own properties of `o`. */
-  export function getOwnPropertySymbols<O>(o: O): symbol[] {
-    return __ownNames(o, true).map((name) => __symbol.ofName(name) as any);
-  }
-
   /** What property `key` of `o` is. */
   export function getOwnPropertyDescriptor<O>(o: O, key: string | number | symbol): PropertyDescriptor | undefined {
     if (!__hasOwnProperty(o, key)) {

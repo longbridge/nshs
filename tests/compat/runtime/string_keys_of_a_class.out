@@ -1,1 +1,1 @@
-{ size: 'the size', label: 'the label' } { size: 1, label: 2 } [ 2 ] [object Bag]
+{ size: 'the size', label: 'the label' } { size: 1, label: 2 } [ 2 ]

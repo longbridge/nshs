@@ -234,6 +234,13 @@ function __propertyKey(key: any): any {
   return key instanceof __symbol ? __symbol.nameOf(key) : key;
 }
 
+namespace Object {
+  /** The symbols that are the keys of own properties of `o`. */
+  export function getOwnPropertySymbols<O>(o: O): symbol[] {
+    return __ownNames(o, true).map((name) => __symbol.ofName(name) as any);
+  }
+}
+
 /**
  * The well-known symbols and the registry functions of {@link Symbol}
  * (`Symbol.for` is `__symbol.for`: `for` cannot name a namespace member).
