@@ -1,0 +1,13 @@
+console.log: 1 1 true d 1 1 true
+console.log: e 6 true true
+console.log: 7
+console.log: 1
+console.log: 2 true [ 'c', 'k', 'inc', 'In', 'K', 'E' ]
+console.log: 2 3 [ 1 ]
+console.log: {"c":3,"k":[1],"In":{"d":"e"},"E":{"0":"A","1":"B","A":0,"B":1}}
+console.log: c number
+console.log: k object
+console.log: inc function
+console.log: In object
+console.log: K function
+console.log: E object

@@ -14,6 +14,7 @@ use crate::{
     diagnostics::{
         map::{HashMap, HashSet},
         names::MemberName,
+        Span,
     },
     syntax::ast,
 };
@@ -255,6 +256,35 @@ impl Scan {
             todo.extend(d.extends.iter().map(String::as_str));
         }
         (accessors, names)
+    }
+
+    /// The objects that the program's namespaces and modules are as values,
+    /// which have accessors for their variables.
+    fn scan_namespaces(&mut self, module: &ast::Module, in_prelude: impl Fn(Span) -> bool) {
+        let mut variables: HashMap<&str, Vec<String>> = HashMap::default();
+        let exported: HashSet<&str> = module.ns_exports.iter().map(String::as_str).collect();
+        for item in &module.items {
+            let ast::Item::Stmt(ast::Stmt { kind, .. }) = item else {
+                continue;
+            };
+            let name = match kind {
+                ast::StmtKind::Let { kind, name, .. } if *kind != ast::LetKind::Const => name,
+                _ => continue,
+            };
+            if in_prelude(name.span) || !exported.contains(name.name.as_str()) {
+                continue;
+            }
+            if let Some((ns, variable)) = name.name.rsplit_once('.') {
+                variables.entry(ns).or_default().push(variable.to_string());
+            }
+        }
+        for (ns, variables) in variables {
+            let prefix = format!("{ns}.");
+            let names = module.ns_exports.iter();
+            let names = names.filter_map(|q| q.strip_prefix(&prefix));
+            let names = names.map(str::to_string).chain(["default".into()]);
+            self.accessors.add(variables, Some(names.collect()));
+        }
     }
 
     /// What was found.
@@ -765,6 +795,7 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        scan.scan_namespaces(module, |span| self.in_prelude(span));
         // (The strings and arrays, whose methods the prelude declares.)
         scan.accessors.add(["length".to_string()], None);
         for (class, known) in crate::types::proto::COMPILER_METHODS {

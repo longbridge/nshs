@@ -82,6 +82,7 @@
 | `toUpperCase` / `toLowerCase` | 默认区域的完整大小写映射 | 相同（Unicode 默认映射，含 `ß` → `SS`、词尾 `ς`） |
 | `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
 | `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），函数显示名字；类值总是 `[class Name]`（不含 `extends` 与静态属性），无原型对象（`Object.groupBy` 的结果等）不带 `[Object: null prototype]` 前缀，错误对象显示 nshs 的 `stack`（抛出前为 `Name: message`） |
+| `console.log(N)` of a namespace or a module (`import * as N`) with variables (`export let`) | Shows their values | Shows them as `[Getter/Setter]`: they are read from the variables each time |
 
 ### 3.3 数组
 
@@ -334,7 +335,7 @@
 - 继承类的接口（`interface Buffer extends Uint8Array`）的值可当作该类或其父类使用（含联合中的该类），转换时在运行时检查值是该类的实例（TS 按结构不检查）。
 - 实参展开（`f(...x)`）可展开数组以外的可迭代对象（`...bytes`、`...set`），按其元素传给剩余参数（同 JS）。
 - 与其他成员混合的索引签名（`{ input?: R; [key: string]: R | undefined }`、接口、`Record<string, V> & { size: number }`）：声明的属性照常按布局读写，其余属性按名字在运行时读写（`NSHS-P2003`），值按索引签名的类型检查；映射类型、展开、剩余解构、`JSON.parse<T>` 都保留它们。转换为 `Record<string, V>` 时复制（同其他对象）。
-- `x.constructor` is the class itself, as in JavaScript: it can be compared, be a key of a `Map`, and be called with `new`. It is an object with only `name` and `prototype` instead for an instance of a generic class, and for one of a class that nothing uses as a value (which nothing can tell from the class, unless it reads static members or calls it: the program's classes are values once it does that with the constructor of an `any`). A class declared in a function is the same class in each run of that when it uses none of its variables, where JavaScript makes another one each time.
+- `x.constructor` is the class itself, as in JavaScript: it can be compared, be a key of a `Map`, and be called with `new`. It is an object with only `name` and `prototype` instead for a class that nothing uses as a value (which nothing can tell from the class, unless it reads static members or calls it: the program's classes are values once it does that with the constructor of an `any`). A class declared in a function is the same class in each run of that when it uses none of its variables, where JavaScript makes another one each time.
 - `C.prototype`、`Object.getPrototypeOf(x)`：每个类一个对象，可以互相比较（`Object.getPrototypeOf(x) === C.prototype`）。`C.prototype.m` 可以当作值，经 `call` / `apply` / `bind` 使用；用在类上时在编译期绑定到 `C` 的 `m`（不查子类的覆盖），`x` 须是 `C` 的实例。
 - `Object.assign` 修改并返回目标本身，至多四个来源；目标类型未声明的属性放入对象的动态区。
 - `Error(...)`、`TypeError(...)` 等、`Array(n)`、`RegExp(...)` 不带 `new` 与带 `new` 相同，`Date()` 得到字符串。`catch (e: any)` / `catch (e: unknown)` 的注解照用。

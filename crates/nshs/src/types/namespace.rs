@@ -86,6 +86,13 @@ fn split_head(name: &str) -> Option<(&str, &str)> {
     Some((&name[..at], &name[at + 1..]))
 }
 
+/// Whether an object type with the members `wanted` has property `name`, as a
+/// field or through accessors.
+fn is_wanted(wanted: &[String], name: &str) -> bool {
+    let accessor = names::getter(name);
+    wanted.iter().any(|w| w == name || *w == accessor)
+}
+
 /// The accessors of an object literal's property `name` that is variable
 /// `variable` of type `ty`, or a function (`constant`), which it refuses to
 /// set.
@@ -536,10 +543,13 @@ impl Checker<'_> {
         // (As a type with some of its functions: a new object, unless these
         // are variables.)
         let prefix = format!("{ns}.");
+        let of_prelude = self.prelude_get(ns) == Some(Binding::Namespace(i));
         let mut variables = self.module.replaced.iter().chain(&self.module.refused);
-        if self.prelude_get(ns) == Some(Binding::Namespace(i))
-            && (whole || variables.any(|q| q.starts_with(&prefix)))
-        {
+        let one = match of_prelude {
+            true => whole || variables.any(|q| q.starts_with(&prefix)),
+            false => whole && self.ns_instantiated(ns),
+        };
+        if one {
             let mut value = self.prelude_object(ctx, i, span);
             if !whole {
                 value = self.coerce(value, Ty::Any);
@@ -564,6 +574,11 @@ impl Checker<'_> {
     /// used first.
     pub(crate) fn prelude_object(&mut self, ctx: &mut FnCtx, i: usize, span: Span) -> hir::Expr {
         let object = self.namespace_object(ctx, i, None, span);
+        self.one_object(i, object, span)
+    }
+
+    /// `object`, that of namespace `i`: made where it is used first.
+    fn one_object(&mut self, i: usize, object: hir::Expr, span: Span) -> hir::Expr {
         let ty = object.ty;
         if ty == Ty::Error {
             return object;
@@ -675,7 +690,7 @@ impl Checker<'_> {
                         .collect()
                 });
         for m in members {
-            if wanted.as_ref().is_some_and(|w| !w.contains(&m)) {
+            if wanted.as_ref().is_some_and(|w| !is_wanted(w, &m)) {
                 continue;
             }
             let q = format!("{prefix}{m}");
@@ -686,6 +701,12 @@ impl Checker<'_> {
             // (A variable in the place of one of the prelude's functions, or
             // one that cannot have a variable.)
             let replaced = self.module.replaced.contains(&q);
+            if let Binding::Global { id, mutable: true } = found {
+                if !self.in_prelude(self.globals[id.0 as usize].span) {
+                    props.extend(self.variable_accessors(ctx, &m, &q, span));
+                    continue;
+                }
+            }
             if replaced || whole && self.module.refused.contains(&q) {
                 let ty = match found {
                     Binding::Global { id, .. } => self.globals[id.0 as usize].ty,
@@ -719,11 +740,55 @@ impl Checker<'_> {
         self.check_expr(ctx, &obj, expected)
     }
 
+    /// The accessors of property `name` of the object of a namespace, whose
+    /// variable `variable` it is.
+    fn variable_accessors(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        variable: &str,
+        span: Span,
+    ) -> [(ast::Ident, ast::Expr); 2] {
+        let read = ast::Expr {
+            kind: ast::ExprKind::Ident(ast::Ident {
+                name: variable.to_owned(),
+                span,
+            }),
+            span,
+        };
+        let (value, _) = self.speculate(|c| c.check_expr(ctx, &read, None));
+        accessors(name, variable, value.ty, false, span)
+    }
+
     /// Module namespace `ns` (`import * as m`, `import("./m")`) used as a
     /// value: an object of the values the module gives (its top-level
     /// variables, functions and classes, its export aliases and default),
     /// only those an expected object type has.
     pub(crate) fn module_namespace_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        ns: &str,
+        expected: Option<crate::hir::Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        // (One object of all its values.)
+        let index = (self.module.namespaces.iter()).position(|n| n == ns);
+        let whole = expected.is_none_or(|t| t.is_dynamic());
+        if let Some(i) = index.filter(|_| whole) {
+            let object = self.module_object(ctx, ns, None, span);
+            if object.ty == Ty::Error {
+                return object;
+            }
+            let object = self.one_object(i, object, span);
+            return match expected {
+                Some(t) => self.coerce(object, t),
+                None => object,
+            };
+        }
+        self.module_object(ctx, ns, expected, span)
+    }
+
+    fn module_object(
         &mut self,
         ctx: &mut FnCtx,
         ns: &str,
@@ -768,7 +833,7 @@ impl Checker<'_> {
                 });
         let mut props = Vec::new();
         for m in members {
-            if wanted.as_ref().is_some_and(|w| !w.contains(&m)) {
+            if wanted.as_ref().is_some_and(|w| !is_wanted(w, &m)) {
                 continue;
             }
             let q = format!("{prefix}{m}");
@@ -798,6 +863,10 @@ impl Checker<'_> {
                 .iter()
                 .any(|e| e.severity == crate::diagnostics::Severity::Error && e.span == Some(span));
             if here || x.ty == crate::hir::Ty::Error {
+                continue;
+            }
+            if let Some(Binding::Global { mutable: true, .. }) = self.module_get(&q) {
+                props.extend(self.variable_accessors(ctx, &m, &q, span));
                 continue;
             }
             props.push((

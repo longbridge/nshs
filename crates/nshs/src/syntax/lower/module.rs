@@ -407,7 +407,12 @@ impl Lowerer {
                 }
                 Item::Interface(i) => q(&mut i.name),
                 Item::TypeAlias { name, .. } => q(name),
-                Item::Enum(d) => q(&mut d.name),
+                Item::Enum(d) => {
+                    q(&mut d.name);
+                    if exported {
+                        self.ns_exports.push(d.name.name.clone());
+                    }
+                }
                 Item::Stmt(s) => {
                     match &mut s.kind {
                         StmtKind::Let { name, .. } => {

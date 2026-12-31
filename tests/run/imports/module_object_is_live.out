@@ -1,0 +1,4 @@
+console.log: 1 1 true true 7
+console.log: 2 [ 'count', 'default', 'inc', 'k' ]
+console.log: 3 true
+console.log: true true
