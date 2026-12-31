@@ -4,11 +4,12 @@ use super::coerce::{literal_narrowing, same_value};
 use crate::{
     diagnostics::{
         codes,
+        map::{HashMap, HashSet},
         names::{getter, method_field, MemberName},
         Diagnostic, Span,
     },
     hir,
-    hir::{ExprKind, Place, Ty},
+    hir::{Const, ExprKind, Place, Ty},
     types::{
         hir_build::{error_expr, mk},
         iface::conform::fn_like,
@@ -102,9 +103,9 @@ impl Checker<'_> {
     /// Opens (see `implicit_open`) the object types in `t`, the target of
     /// a conversion of an `any` value: in it, as array elements,
     /// dictionary values and union members, and in their properties.
-    pub(super) fn open_dynamic_target(&mut self, t: Ty, seen: &mut Vec<Ty>) {
+    pub(super) fn open_dynamic_target(&mut self, t: Ty, seen: &mut HashSet<Ty>) {
         for m in t.flat().members() {
-            if m.is_nullish() || seen.contains(&m) {
+            if m.is_nullish() || !seen.insert(m) {
                 continue;
             }
             if m.signature().is_some() {
@@ -114,7 +115,6 @@ impl Checker<'_> {
                 }
                 continue;
             }
-            seen.push(m);
             if let Some(e) = m.elem() {
                 self.open_dynamic_target(e, seen);
             } else if let Some(es) = m.tuple_fields() {
@@ -152,7 +152,7 @@ impl Checker<'_> {
     /// An `any` for iterable type `t` may be an array, whose elements are
     /// then checked (see `hir::Iface::array`), or a string. (The prelude
     /// has looked for both before, see `__anyElems`.)
-    fn arrays_as(&mut self, t: Ty, seen: &mut Vec<Ty>) {
+    fn arrays_as(&mut self, t: Ty, seen: &mut HashSet<Ty>) {
         let prelude = self.ns.split('.').next() == Some(PRELUDE_NS);
         let unknown = self.probing == 0 && !prelude;
         let Some(elem) = self.iterable_elem(t).filter(|_| unknown) else {
@@ -179,18 +179,30 @@ impl Checker<'_> {
     /// the parameters of the functions it holds: itself, a member of a union
     /// (an optional callback), and those in its properties and elements
     /// (`props.onOpen`, `props` being `any`); and its properties and the
-    /// elements of the arrays it holds (`props.items.push(x)`).
+    /// elements of the arrays it holds (`props.items.push(x)`). Properties
+    /// are given values, and those of instances of classes looked into, when
+    /// code reads or writes ones of the name of an `any` value (see
+    /// [`AnyProperties`]).
     pub(super) fn open_called_dynamically(&mut self, t: Ty) {
-        if self.probing > 0 || self.called_dynamically.contains(&t) {
-            return;
+        if self.probing == 0 && !self.called_dynamically.contains(&t) {
+            self.open_given(vec![t], Vec::new());
         }
+    }
+
+    /// Opens what code that has values of the types `todo` as `any` may give
+    /// them (see `open_called_dynamically`), and what it gives as `given`.
+    fn open_given(&mut self, mut todo: Vec<Ty>, mut given: Vec<Ty>) {
         let before = self.opened_ifaces.len();
-        let mut todo = vec![t];
+        // (`arrays_as` differs in the prelude.)
+        let prelude = self.ns.split('.').next() == Some(PRELUDE_NS);
+        let mut seen = match prelude {
+            true => HashSet::default(),
+            false => std::mem::take(&mut self.given_dynamically),
+        };
         while let Some(t) = todo.pop() {
             if !self.called_dynamically.insert(t) {
                 continue;
             }
-            let mut given = Vec::new();
             for m in t.flat().members() {
                 if m.is_nullish() || m.is_dynamic() {
                     continue;
@@ -209,26 +221,50 @@ impl Checker<'_> {
                     todo.extend(es);
                 } else if m.is_structural() {
                     let members = self.members_of(m).unwrap_or_default();
-                    given.extend(members.fields.iter().map(|f| f.1));
-                    todo.extend(members.fields.iter().map(|f| f.1));
+                    for f in &members.fields {
+                        given.extend(self.any_properties.written(&f.0, f.1));
+                        todo.push(f.1);
+                    }
                     for (_, params, r) in &members.methods {
                         todo.push(*r);
                         given.extend(params);
                     }
                 } else if let Some(c) = self.class_index(m) {
                     // (Its methods convert what they take themselves.)
-                    let fields = self.classes[c].fields.iter().map(|f| f.ty);
-                    given.extend(fields.clone());
-                    todo.extend(fields);
+                    for f in &self.classes[c].fields {
+                        given.extend(self.any_properties.written(&f.name, f.ty));
+                        todo.extend(self.any_properties.read(&f.name, f.ty));
+                    }
                 }
             }
-            for t in given {
-                self.open_dynamic_target(t, &mut Vec::new());
-            }
+        }
+        for t in given {
+            self.open_dynamic_target(t, &mut seen);
+        }
+        if !prelude {
+            self.given_dynamically = seen;
         }
         // (Not looked at again: a speculation's undo keeps them.)
         let opened = self.opened_ifaces[before..].to_vec();
         self.sticky_opened.extend(opened);
+    }
+
+    /// Notes that code reads (or calls), or writes, property `key` of a
+    /// value that is `any`. (A read by a name it computes is none of a
+    /// known name: most programs have one, and all types would be opened.)
+    pub(super) fn note_any_property(&mut self, key: &hir::Expr, write: bool, span: Span) {
+        if self.probing > 0 {
+            return;
+        }
+        let (todo, given) = match &key.kind {
+            ExprKind::Const(Const::Str(name)) => self.any_properties.note(name, write),
+            _ if !write || key.ty.is_numeric() || self.is_symbol(key.ty) => return,
+            _ if self.in_prelude(span) => return,
+            _ => (Vec::new(), self.any_properties.written.note_all()),
+        };
+        if !(todo.is_empty() && given.is_empty()) {
+            self.open_given(todo, given);
+        }
     }
 
     /// Opens what the arguments of function type `target` (or of one of its
@@ -387,7 +423,7 @@ impl Checker<'_> {
                 // (A JSON object in an `unknown` reads by name, as in an
                 // `any`.)
                 if from.is_dynamic() {
-                    self.open_dynamic_target(target, &mut Vec::new());
+                    self.open_dynamic_target(target, &mut HashSet::default());
                 }
                 return y;
             }
@@ -1346,5 +1382,72 @@ impl Checker<'_> {
             && t.members()
                 .into_iter()
                 .all(|m| !m.is_union() && self.castable_in(m, seen))
+    }
+}
+
+/// The names of the properties that code reads and writes of `any` values,
+/// with the types of those it may reach once it does: a program has many
+/// objects as `any` somewhere, and looks into few of their properties.
+#[derive(Default)]
+pub(crate) struct AnyProperties {
+    /// Those of instances of classes.
+    read: Names,
+    written: Names,
+}
+
+#[derive(Default)]
+struct Names {
+    all: bool,
+    known: HashSet<String>,
+    /// By a name that is not known, the types of the properties of it.
+    waiting: HashMap<String, Vec<Ty>>,
+}
+
+impl Names {
+    /// `ty`, that of a property `name`, if code uses ones of the name; kept
+    /// until it does otherwise.
+    fn used(&mut self, name: &str, ty: Ty) -> Option<Ty> {
+        if self.all || self.known.contains(name) {
+            return Some(ty);
+        }
+        match self.waiting.get_mut(name) {
+            Some(types) => types.push(ty),
+            None => _ = self.waiting.insert(name.to_string(), vec![ty]),
+        }
+        None
+    }
+
+    /// Code uses properties `name`: the types that waited for it.
+    fn note(&mut self, name: &str) -> Vec<Ty> {
+        if self.all || self.known.contains(name) {
+            return Vec::new();
+        }
+        self.known.insert(name.to_string());
+        self.waiting.remove(name).unwrap_or_default()
+    }
+
+    /// Code uses properties whose names it computes.
+    fn note_all(&mut self) -> Vec<Ty> {
+        self.all = true;
+        (std::mem::take(&mut self.waiting).into_values().flatten()).collect()
+    }
+}
+
+impl AnyProperties {
+    fn read(&mut self, name: &str, ty: Ty) -> Option<Ty> {
+        self.read.used(name, ty)
+    }
+
+    fn written(&mut self, name: &str, ty: Ty) -> Option<Ty> {
+        self.written.used(name, ty)
+    }
+
+    /// The types of the properties `name` that are looked into, and those
+    /// that are given values, now that code reads or writes them.
+    fn note(&mut self, name: &str, write: bool) -> (Vec<Ty>, Vec<Ty>) {
+        match write {
+            true => (Vec::new(), self.written.note(name)),
+            false => (self.read.note(name), Vec::new()),
+        }
     }
 }

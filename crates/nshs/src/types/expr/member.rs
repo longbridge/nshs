@@ -94,6 +94,14 @@ impl Checker<'_> {
         args: Vec<hir::Expr>,
         span: Span,
     ) -> hir::Expr {
+        use hir::InstPrim::{ReflectCall, ReflectProp, ReflectSet, ReflectSpread};
+        if let [obj, key, ..] = &args[..] {
+            if obj.ty.is_dynamic()
+                && matches!(op, ReflectProp | ReflectCall | ReflectSpread | ReflectSet)
+            {
+                self.note_any_property(key, op == ReflectSet, span);
+            }
+        }
         let args = args.into_iter().map(|a| self.coerce(a, Ty::Any)).collect();
         mk(ExprKind::InstPrim { op, args }, Ty::Any, span)
     }

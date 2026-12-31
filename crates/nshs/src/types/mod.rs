@@ -653,6 +653,9 @@ struct Checker<'a> {
     /// The types whose functions' parameters were opened
     /// (`open_called_dynamically`).
     called_dynamically: HashSet<Ty>,
+    /// What that opened (`open_dynamic_target`), not looked at again.
+    given_dynamically: HashSet<Ty>,
+    any_properties: expr::open::AnyProperties,
     /// Set when the program's parts get keys (see `linkkeys`).
     link: Option<&'a LinkInput>,
     /// The functions being checked, innermost last.
@@ -1330,6 +1333,8 @@ impl<'a> Checker<'a> {
             partial_uses: HashSet::default(),
             sticky_opened: HashSet::default(),
             called_dynamically: HashSet::default(),
+            given_dynamically: HashSet::default(),
+            any_properties: Default::default(),
             link: None,
             checking: Vec::new(),
             lambda_parents: HashMap::default(),

@@ -2,7 +2,7 @@
 
 use super::is_internal_numeric;
 use crate::{
-    diagnostics::{codes, names::MemberName, Diagnostic, Span},
+    diagnostics::{codes, map::HashSet, names::MemberName, Diagnostic, Span},
     hir,
     hir::{Const, ExprKind, Ty, TyKind},
     syntax::ast,
@@ -586,7 +586,7 @@ impl Checker<'_> {
         if let Some(elem) = e.ty.elem() {
             let written = self.probing == 0 && !self.in_prelude(e.span);
             if target == Ty::array(Ty::Any) && !elem.is_dynamic() && written {
-                self.open_dynamic_target(elem, &mut Vec::new());
+                self.open_dynamic_target(elem, &mut HashSet::default());
             }
         }
         // (Arrays of such unions, `readonly (MenuItem | null)[]` for the
@@ -1186,7 +1186,7 @@ impl Checker<'_> {
             );
             // (Its objects, of no class with an itable for them, as a JSON
             // object: their properties read by name, checked when read.)
-            self.open_dynamic_target(target, &mut Vec::new());
+            self.open_dynamic_target(target, &mut HashSet::default());
             return self.narrow_expr(e, target);
         }
         // A function type, or a union with one: through an adapter calling
