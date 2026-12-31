@@ -1494,6 +1494,29 @@ impl Checker<'_> {
                     }
                     return self.has_property(dict, key, span);
                 }
+                // (A method it may be without, an accessor.)
+                let class = self.class_index(dict.ty);
+                if class.is_some_and(|c| self.is_optional_method(c, k)) {
+                    let e = |kind| ast::Expr { kind, span };
+                    let read = e(ast::ExprKind::Member {
+                        object: Box::new(rhs.clone()),
+                        property: ast::Ident {
+                            name: k.to_string(),
+                            span,
+                        },
+                        optional: false,
+                    });
+                    let none = ast::Ident {
+                        name: "undefined".into(),
+                        span,
+                    };
+                    let given = e(ast::ExprKind::Binary {
+                        op: ast::BinaryOp::Ne,
+                        lhs: Box::new(read),
+                        rhs: Box::new(e(ast::ExprKind::Ident(none))),
+                    });
+                    return self.check_expr(ctx, &given, None);
+                }
                 // A property a class does not declare: a subclass or the
                 // object's dynamic area may have it (design doc 11.17).
                 if self.class_index(dict.ty).is_some()

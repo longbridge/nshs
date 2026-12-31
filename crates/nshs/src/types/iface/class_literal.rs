@@ -13,7 +13,7 @@
 use super::Members;
 use crate::{
     diagnostics::{
-        names::{method_field, MemberName},
+        names::{method_field, own_method, MemberName},
         Span,
     },
     hir::{self as hir, ExprKind, Place, Ty},
@@ -402,6 +402,14 @@ impl Checker<'_> {
     /// without its property `name`.
     pub(crate) fn may_be_literal(&self, class: usize, name: &str) -> bool {
         !self.is_prelude_class(class) && !name.starts_with('#')
+    }
+
+    /// Whether objects of `class` may be without its method `name`, which a
+    /// subclass has (see `crate::driver::methods`).
+    pub(crate) fn is_optional_method(&self, class: usize, name: &str) -> bool {
+        let c = &self.classes[class];
+        let own = c.field(&own_method(name)).map(|(_, f)| f);
+        own.is_some_and(|f| self.is_declared(f)) && c.method(name).is_none()
     }
 
     /// Method or accessor `name` of `class`, that of the literals of another,

@@ -4,7 +4,7 @@ use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::{getter, is_symbol, own_version, setter, shown_function, MemberName},
+        names::{getter, is_symbol, own_method, own_version, setter, shown_function, MemberName},
         Diagnostic, Span,
     },
     hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty},
@@ -1185,8 +1185,11 @@ impl Checker<'_> {
         }
         let mut clashes = Vec::new();
         for (name, kind, by) in members(fields, methods, generic_methods) {
-            // (A method objects may have their own of is an accessor too.)
-            let of = of_base.get(&*name).filter(|_| by == idx);
+            // (A method objects may have their own of is an accessor too, in
+            // the base only that when they may be without one.)
+            let own = own_method(&name);
+            let own = parent.fields.iter().any(|f| f.name == own);
+            let of = of_base.get(&*name).filter(|_| by == idx && !own);
             let of = of.filter(|of| of.iter().all(|k| k.0 != kind));
             if let Some(&(of, owner)) = of.and_then(|of| of.first()) {
                 clashes.push((name, kind, of, owner));
@@ -2275,11 +2278,11 @@ impl Checker<'_> {
             ("__symbol", K::Symbol),
             ("__ClassObject", K::Function),
             ("RegExp", K::RegExp),
+            ("Generator", K::Generator),
             ("Map", K::Map),
             ("Set", K::Set),
             ("ArrayBuffer", K::ArrayBuffer),
             ("DataView", K::DataView),
-            ("Generator", K::Generator),
         ];
         let typed = hir::TypedArrayKind::ALL
             .iter()

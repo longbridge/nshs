@@ -29,6 +29,16 @@
 //! `add = () => { … }`, sets the method of its objects too: it becomes the
 //! field `add#own`, declared again.
 //!
+//! A method that a class only says its objects may have, `m?(x: X): R;`, is a
+//! field of it. Where a subclass has the method, it becomes the base's `m#own`
+//! and an accessor `m` for that, and the subclass's is one as above:
+//!
+//! ```ts
+//! m#own?: (x: X) => R;
+//! get m() { return this.m#own; }
+//! set m(f) { this.m#own = f; }
+//! ```
+//!
 //! Generic and overloaded methods, and those a class of the library declares,
 //! stay as they are: they cannot be set.
 
@@ -55,6 +65,8 @@ struct Methods {
     base: HashMap<String, String>,
     /// The methods of the classes; `None` for one that stays as it is.
     declared: HashMap<String, HashMap<Key, Option<MethodDecl>>>,
+    /// Those of them that objects may be without (`m?(): T;`), by the class.
+    optional: HashSet<(String, String)>,
     /// The instance methods set on objects of any class.
     set: HashSet<String>,
     /// The methods set on the class (or `this` in it).
@@ -115,6 +127,41 @@ pub(crate) fn expand(module: &mut Module) {
     module.items = items;
 }
 
+/// The method that field `f` stands for, `m?(x: X): R;`, if it does.
+fn optional_method(f: &FieldDecl) -> Option<MethodDecl> {
+    let Some(TypeExpr::Func { params, ret, .. }) = &f.ty else {
+        return None;
+    };
+    if !f.optional || !f.declared || f.is_static {
+        return None;
+    }
+    let span = f.name.span;
+    let param = |(i, ty): (usize, &TypeExpr)| Param {
+        name: ident(&format!("#p{i}"), span),
+        ty: Some(ty.clone()),
+        optional: false,
+        default: None,
+        rest: false,
+        pattern: None,
+        span,
+    };
+    Some(MethodDecl {
+        name: f.name.clone(),
+        type_params: Vec::new(),
+        params: params.iter().enumerate().map(param).collect(),
+        ret: Some((**ret).clone()),
+        overloads: Vec::new(),
+        body: None,
+        is_static: false,
+        access: f.access,
+        generator: false,
+        is_async: false,
+        static_this: false,
+        decorators: Vec::new(),
+        span: f.span,
+    })
+}
+
 /// Whether method `m` can be split.
 fn plain(m: &MethodDecl) -> bool {
     let this = |p: &Param| p.name.name == "this" || p.name.name == "#this";
@@ -130,6 +177,7 @@ impl Methods {
         let names = Names::of(module);
         let mut base = HashMap::new();
         let mut declared: HashMap<String, HashMap<Key, Option<MethodDecl>>> = HashMap::new();
+        let mut optional = HashSet::new();
         for item in &module.items {
             let Item::Class(c) = item else { continue };
             let name = &c.name.name;
@@ -142,7 +190,7 @@ impl Methods {
                 .methods
                 .iter()
                 .filter(|m| !m.name.name.starts_with('#') && !m.name.name.is_accessor());
-            let methods: HashMap<Key, Option<MethodDecl>> = methods
+            let mut methods: HashMap<Key, Option<MethodDecl>> = methods
                 .map(|m| {
                     let signature = MethodDecl {
                         body: None,
@@ -152,6 +200,12 @@ impl Methods {
                     (key, (!library && plain(m)).then_some(signature))
                 })
                 .collect();
+            for f in c.fields.iter().filter(|_| !library) {
+                if let Some(like) = optional_method(f) {
+                    optional.insert((name.clone(), f.name.name.clone()));
+                    methods.insert((false, f.name.name.clone()), Some(like));
+                }
+            }
             if !methods.is_empty() {
                 declared.insert(name.clone(), methods);
             }
@@ -160,6 +214,7 @@ impl Methods {
             names,
             base,
             declared,
+            optional,
             set: HashSet::new(),
             set_of: HashSet::new(),
             ns: String::new(),
@@ -201,6 +256,24 @@ impl Methods {
             for c in self.declared.keys() {
                 add(c, key.clone());
             }
+        }
+        // (An optional one is a field unless a subclass has it as a method.)
+        let implemented = |root: &str, name: &str| {
+            self.declared.iter().any(|(c, methods)| {
+                methods.contains_key(&(false, name.to_owned()))
+                    && !self.optional.contains(&(c.clone(), name.to_owned()))
+                    && self.line(c).any(|b| b == root)
+            })
+        };
+        for (root, name) in &self.optional {
+            let of = (root.clone(), (false, name.clone()));
+            if self.root(root, &of.1) != Some(root) {
+                continue;
+            }
+            match implemented(root, name) {
+                true => out.insert(of),
+                false => out.remove(&of),
+            };
         }
         // (Not with one that cannot be among those overriding it.)
         for (c, methods) in &self.declared {
@@ -486,6 +559,25 @@ impl Split {
         }
     }
 
+    /// Makes the methods that objects of `c` may be without, and that a
+    /// subclass has, accessors (see the module's documentation).
+    fn optional_methods(&self, c: &mut ClassDecl) -> Vec<MethodDecl> {
+        let mut made = Vec::new();
+        let class = c.name.name.clone();
+        for f in &mut c.fields {
+            let key = (false, f.name.name.clone());
+            let Some(like) = optional_method(f).filter(|_| self.is_split(&class, &key)) else {
+                continue;
+            };
+            let own = member(&class, &like, &own_method(&key.1));
+            let body = vec![made::returned(own)];
+            made.push(made::method(&like, getter(&key.1), Vec::new(), body));
+            made.push(write(&class, &like));
+            f.name.name = own_method(&key.1);
+        }
+        made
+    }
+
     /// Has the fields of `c` that set methods of its base do so. The methods
     /// `c` then has for them.
     fn set_by_fields(&self, c: &mut ClassDecl) -> Vec<MethodDecl> {
@@ -558,7 +650,8 @@ impl VisitMut for Split {
         in_members(self, c, |v, this| {
             std::mem::replace(&mut v.methods.this, this)
         });
-        let mut made = self.set_by_fields(c);
+        let mut made = self.optional_methods(c);
+        made.extend(self.set_by_fields(c));
         let name = c.name.name.clone();
         // (That of a method replaced in its prototype, which reads the method
         // as it is then, see `crate::driver::prototypes`.)
@@ -573,7 +666,9 @@ impl VisitMut for Split {
             let first = first.as_ref().expect("it is split");
             let is_root = root == name;
             // (Called as its base's is by those that do not know more.)
-            if is_root || !same_signature(first, m) {
+            let optional = (root.to_owned(), key.1.clone());
+            let optional = !key.0 && self.methods.optional.contains(&optional);
+            if is_root || optional || !same_signature(first, m) {
                 made.push(entry(&name, m, !is_root));
                 made.push(read(&name, m, !is_root));
             }

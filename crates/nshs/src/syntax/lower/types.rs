@@ -788,7 +788,7 @@ impl Lowerer {
 
     /// The type of generic functions `<T>(params) => ret`: an object type with
     /// the generic method [`CALL_METHOD`].
-    fn generic_function(
+    pub(super) fn generic_function(
         &self,
         type_params: Vec<TypeParam>,
         params: Vec<Param>,
@@ -824,7 +824,7 @@ impl Lowerer {
     }
 
     /// The type `(params) => ret`, written as a `what`.
-    fn function_type_of(
+    pub(super) fn function_type_of(
         &mut self,
         params: Vec<Param>,
         ret: TypeExpr,

@@ -101,16 +101,16 @@ impl Lowerer {
     /// (but one whose `T` uses `D`, which an alias cannot).
     pub(super) fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<Item> {
         let type_params = self.type_params(d.type_parameters.as_deref())?;
-        if let ([o::TSSignature::TSIndexSignature(sig)], true) =
         let recursive = |sig: &o::TSIndexSignature<'_>| {
             type_mentions(&sig.type_annotation.type_annotation, &d.id.name)
         };
+        if let ([o::TSSignature::TSIndexSignature(sig)], true) =
             (d.body.body.as_slice(), d.extends.is_empty())
         {
-            let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
             if recursive(sig) {
                 return self.object_interface(d, type_params);
             }
+            let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
             let value = self.type_expr(&sig.type_annotation.type_annotation)?;
             let span = self.span(d.span);
             return Some(Item::TypeAlias {
@@ -165,7 +165,6 @@ impl Lowerer {
                 span,
             });
         }
-        let mut extends = Vec::new();
         self.object_interface(d, type_params)
     }
 
@@ -175,6 +174,7 @@ impl Lowerer {
         d: &o::TSInterfaceDeclaration<'_>,
         type_params: Vec<TypeParam>,
     ) -> Option<Item> {
+        let mut extends = Vec::new();
         for h in &d.extends {
             match &h.type_name {
                 o::TSTypeName::IdentifierReference(r) => {
@@ -1017,6 +1017,30 @@ impl Lowerer {
                             m.span,
                         );
                         return false;
+                    }
+                    // (`m?(): T`, with no body: a property that may be set.)
+                    if m.optional && !ambient {
+                        let ret = ret.unwrap_or_else(|| named("any", name.span));
+                        let ty = match type_params.is_empty() {
+                            false => Some(self.generic_function(type_params, params, ret, m.span)),
+                            true => self.function_type_of(params, ret, m.span, "method"),
+                        };
+                        let Some(ty) = ty else {
+                            return false;
+                        };
+                        cb.fields.push(FieldDecl {
+                            declared: true,
+                            name,
+                            ty: Some(ty),
+                            init: None,
+                            is_static: m.r#static,
+                            readonly: false,
+                            optional: true,
+                            definite: false,
+                            access: access(m.accessibility),
+                            span: self.span(m.span),
+                        });
+                        return ok;
                     }
                     if let Some(p) = params.iter().find(|p| p.default.is_some()) {
                         self.not_implemented(

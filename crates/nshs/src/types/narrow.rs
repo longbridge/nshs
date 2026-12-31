@@ -1639,7 +1639,7 @@ impl Checker<'_> {
         }
         if let Some(c) = self.class_index(ty) {
             let field = self.classes[c].field(prop).map(|(_, f)| f);
-            if field.is_some_and(|f| self.is_declared(f)) {
+            if field.is_some_and(|f| self.is_declared(f)) || self.is_optional_method(c, prop) {
                 return PropPresence::Maybe;
             }
             if field.is_some()

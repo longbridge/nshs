@@ -1,0 +1,7 @@
+console.log: -1 A { v: 1 } false
+console.log: 5 true
+console.log: 3
+console.log: 8 B { v: 1 } true
+console.log: [ 'init' ] function undefined
+console.log: [ 'init', 'list', 'done 3' ] function function
+console.log: [ 'arrow 3' ] undefined function
