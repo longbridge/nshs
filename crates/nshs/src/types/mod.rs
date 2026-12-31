@@ -74,9 +74,9 @@ use crate::{
     syntax::ast,
 };
 
-/// Modules with more items are checked again for literal layouts only when
-/// constants do not convert without them, not to make reads faster: the
-/// second check takes as long as the first.
+/// Modules with more items are not checked again when that can be helped: the
+/// second check takes as long as the first. For literal layouts they are only
+/// when constants do not convert without them, not to make reads faster.
 const LARGE_MODULE: usize = 2_000;
 
 /// Type checks a module. The program is only meaningful when the returned
@@ -116,63 +116,8 @@ fn check_named(
     hosts: &[HostSig],
     link: Option<&LinkInput>,
 ) -> (hir::Program, Diagnostics) {
-    // (`NSHS_ARRAY_TUPLES`: to test the second way with any program.)
-    let (checker, diags) = match std::env::var_os("NSHS_ARRAY_TUPLES") {
-        Some(_) => return check_array_tuples(module, hosts, link),
-        None => check_layouts(module, hosts, link),
-    };
-    // Tuples used as other types than theirs, which only arrays can be:
-    // checked again with all of them stored so.
-    let errors = |d: &Diagnostics| {
-        let errors = d.iter();
-        let errors = errors.filter(|x| x.severity == crate::diagnostics::Severity::Error);
-        errors.count()
-    };
-    let again = |used: ArrayTuples, diags: &Diagnostics| {
-        let again = match used {
-            ArrayTuples::Unused => false,
-            ArrayTuples::Mismatched => diags.has_errors(),
-            ArrayTuples::Viewed => true,
-        };
-        let checked = again.then(|| check_array_tuples(module, hosts, link));
-        checked.filter(|(_, diags2)| errors(diags2) < errors(diags) || !diags2.has_errors())
-    };
-    let used = checker.array_tuples;
-    if let Some(checked) = again(used, &diags) {
-        return checked;
-    }
-    let (program, diags, used_after) = finish(checker, diags);
-    // (Found in the functions made and checked only then.)
-    if used_after > used {
-        if let Some(checked) = again(used_after, &diags) {
-            return checked;
-        }
-    }
-    (program, diags)
-}
-
-/// [`check_layouts`] with the tuples stored as arrays.
-fn check_array_tuples(
-    module: &ast::Module,
-    hosts: &[HostSig],
-    link: Option<&LinkInput>,
-) -> (hir::Program, Diagnostics) {
-    hir::with_tuples_as_arrays(|| {
-        let (checker, diags) = check_layouts(module, hosts, link);
-        let (program, diags, _) = finish(checker, diags);
-        (program, diags)
-    })
-}
-
-/// Whether a program uses its tuples as what only arrays are.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ArrayTuples {
-    Unused,
-    /// Types with tuples in them did not convert.
-    Mismatched,
-    /// A value of a generic class with tuples is used as one of another
-    /// instance: what of it does not convert is found when it runs.
-    Viewed,
+    let (checker, diags) = check_layouts(module, hosts, link);
+    finish(checker, diags)
 }
 
 /// Checks `module` with the constants in the layouts that suit their uses.
@@ -415,14 +360,13 @@ fn without_local_names(d: &mut Diagnostic) {
 /// The program of a check (only that of the check `check` keeps: the
 /// interfaces' itables cost as much as checking the bodies), with the
 /// diagnostics `diags` it gave and those of the functions made and checked
-/// only now, and how its tuples are used by all of them.
-fn finish(mut c: Checker, mut diags: Diagnostics) -> (hir::Program, Diagnostics, ArrayTuples) {
+/// only now.
+fn finish(mut c: Checker, mut diags: Diagnostics) -> (hir::Program, Diagnostics) {
     let started = std::time::Instant::now();
     let (ifaces, itables) = prof("finish: interfaces", || c.finish_ifaces());
     diags.extend(c.take_diags());
     diags.sort();
     diags.dedup();
-    let array_tuples = c.array_tuples;
     let program = c.finish(ifaces, itables);
     if timing_on() {
         eprintln!(
@@ -431,7 +375,7 @@ fn finish(mut c: Checker, mut diags: Diagnostics) -> (hir::Program, Diagnostics,
         );
         prof_report();
     }
-    (program, diags, array_tuples)
+    (program, diags)
 }
 
 /// Prints and clears the times of `prof`.
@@ -639,8 +583,6 @@ struct Checker<'a> {
     layout_hints: HashMap<Span, String>,
     /// Which object literal constants note the layout they would need.
     note_layouts: NoteLayouts,
-    /// Whether tuples have to be stored as arrays (see `check_named`).
-    pub(crate) array_tuples: ArrayTuples,
     /// The pairs of types `open_fit` is checking (assumed to fit inside).
     open_fit_assumed: Vec<(Ty, Ty)>,
     /// The constants an object literal constant (by its declaration's
@@ -1345,7 +1287,6 @@ impl<'a> Checker<'a> {
             type_lookup: std::cell::Cell::new(false),
             layout_hints: HashMap::default(),
             note_layouts: NoteLayouts::ByName,
-            array_tuples: ArrayTuples::Unused,
             open_fit_assumed: Vec::new(),
             literal_spreads: HashMap::default(),
             found_layouts: Vec::new(),

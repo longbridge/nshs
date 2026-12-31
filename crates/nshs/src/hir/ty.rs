@@ -6,7 +6,6 @@
 //! handles and are used like enum variants: `Ty::F64`, `Ty::Str`, ...
 
 use std::{
-    cell::Cell,
     fmt,
     sync::{
         atomic::{AtomicPtr, Ordering},
@@ -54,26 +53,6 @@ impl ObjectKind {
     pub fn is_array_tuple(self) -> bool {
         matches!(self, ObjectKind::ArrayTuple | ObjectKind::OptionalTuple(_))
     }
-}
-
-thread_local! {
-    static TUPLES_AS_ARRAYS: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Runs `f`, in which every tuple type made is one of tuples stored as arrays:
-/// for a program that uses tuples of a number and a string as arrays of
-/// both, or as tuples of wider types (`[string, number]` as `[string,
-/// unknown]`), which objects with a number in them are not.
-pub fn with_tuples_as_arrays<R>(f: impl FnOnce() -> R) -> R {
-    let outer = TUPLES_AS_ARRAYS.replace(true);
-    let result = f();
-    TUPLES_AS_ARRAYS.set(outer);
-    result
-}
-
-/// Whether tuple types are made as [`with_tuples_as_arrays`] says.
-pub fn tuples_as_arrays() -> bool {
-    TUPLES_AS_ARRAYS.get()
 }
 
 /// The structure of a type.
@@ -459,18 +438,10 @@ impl Ty {
         Ty::intern(TyKind::Object(fields, ObjectKind::Object))
     }
 
-    /// The tuple type `[A, B]` of the element types `elems` (at least one).
-    /// (While [`with_tuples_as_arrays`], one stored as an array.)
+    /// The tuple type `[A, B]` of the element types `elems` (at least one),
+    /// whose tuples are arrays of values of any of these types, however those
+    /// are represented (see [`Ty::tuple_array`]).
     pub fn tuple(elems: Vec<Ty>) -> Ty {
-        match TUPLES_AS_ARRAYS.get() {
-            true => Ty::array_tuple(elems),
-            false => Ty::tuple_of(elems, ObjectKind::Tuple),
-        }
-    }
-
-    /// The tuple type `[A, B]` whose tuples are arrays of values of either
-    /// type, however those are represented (see [`Ty::tuple_array`]).
-    pub fn array_tuple(elems: Vec<Ty>) -> Ty {
         let plain = Ty::tuple_of(elems.clone(), ObjectKind::Tuple);
         let none = |e: &Ty| matches!(*e, Ty::Error | Ty::Never | Ty::Void);
         if plain.tuple_array().is_some() || elems.iter().any(none) {
@@ -518,7 +489,6 @@ impl Ty {
                 };
                 match (0..elems.len()).map(of).collect() {
                     Some(elems) => match self.kind_ref() {
-                        TyKind::Object(_, ObjectKind::ArrayTuple) => Ty::array_tuple(elems),
                         TyKind::Object(_, ObjectKind::OptionalTuple(n)) => {
                             Ty::optional_tuple(elems, *n as usize)
                         }
@@ -922,9 +892,11 @@ impl Ty {
     /// elements share one representation (all references, or all of one
     /// numeric type or `boolean`) is an array of the union of its element
     /// types, so that it is also used as an array without a copy (as in
-    /// JavaScript, where a tuple is an array). Other tuples are objects
-    /// with fields `0`, `1`, ..., or arrays too where a program uses them as
-    /// ones (see [`with_tuples_as_arrays`]).
+    /// JavaScript, where a tuple is an array). Others are arrays of the
+    /// union too, with their numbers and booleans boxed
+    /// ([`ObjectKind::ArrayTuple`]); only those of numeric types without a
+    /// common representation (`[f64, i32]`) are objects with fields `0`,
+    /// `1`, ...
     pub fn tuple_array(self) -> Option<Ty> {
         let elems = self.tuple_fields()?;
         if matches!(self.kind_ref(), TyKind::Object(_, kind) if kind.is_array_tuple()) {

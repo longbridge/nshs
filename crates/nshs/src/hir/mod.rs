@@ -6,9 +6,7 @@
 
 mod ty;
 
-pub use ty::{
-    tuples_as_arrays, with_tuples_as_arrays, ClassUid, Lit, ObjectKind, Ty, TyKind, TypeTable,
-};
+pub use ty::{ClassUid, Lit, ObjectKind, Ty, TyKind, TypeTable};
 
 use crate::diagnostics::Span;
 

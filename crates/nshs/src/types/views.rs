@@ -10,12 +10,18 @@
 //! converted (those that may not fit, a `Cat` for `C<Dog>`, checked when the
 //! program runs). `this` in a method is always of the method's own class,
 //! and programs without views have none of this.
+//!
+//! An instance a value of an unknown type is checked to be of
+//! (`x as Map<string, Animal>`) is *open*: objects of any instance that fits
+//! may turn up as its own. No use of these is written, so there are not
+//! functions for each of the pairs: they are used by the names of their
+//! members, as `any` values are.
 
 use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::MemberName,
+        names::{is_hidden_field, MemberName},
         Diagnostic, Span,
     },
     hir::{self as hir, ClassId, ExprKind, FuncId, LocalId, Place, Ty},
@@ -24,7 +30,7 @@ use crate::{
         hirwalk::{children, seq_stmts, stmt_parts, visit_stmt, visit_stmt_mut},
         prelude::PreludeClass,
         synth::{Params, SynthFunc},
-        ArrayTuples, Checker, RetMode,
+        Checker, RetMode,
     },
 };
 
@@ -59,8 +65,9 @@ const MANY: usize = 4;
 /// What dispatches a use of the objects of a class.
 struct Dispatcher {
     func: FuncId,
-    /// How many classes' objects it knew when built.
-    classes: usize,
+    /// How many classes' objects it knew when built: those used so, and
+    /// those that may turn up.
+    classes: (usize, usize),
 }
 
 #[derive(Default)]
@@ -69,7 +76,13 @@ pub(crate) struct Views {
     /// may be used as the other's.
     fits: HashMap<(usize, usize), bool>,
     /// Those that are, and where first.
-    used: Vec<(usize, usize, Span)>,
+    used: HashMap<(usize, usize), Span>,
+    /// By class, the others whose objects are used as its own, in the order
+    /// found.
+    used_as: HashMap<usize, Vec<usize>>,
+    /// By open class, the others whose objects may turn up as its own.
+    maybe_as: HashMap<usize, Vec<usize>>,
+    maybe: HashSet<(usize, usize)>,
     /// The instances values of unknown types are checked to be of
     /// (`x as Promise<unknown>`): any other instance that fits, or whose
     /// objects may, may turn up.
@@ -104,7 +117,7 @@ impl Views {
 
     /// How many are used, and as interfaces.
     pub(crate) fn known(&self) -> (usize, usize) {
-        (self.used.len(), self.iface_entries.len())
+        (self.used.len() + self.maybe.len(), self.iface_entries.len())
     }
 }
 
@@ -237,31 +250,49 @@ impl Views {
     }
 
     /// The classes whose objects are used as those of `class`, directly or
-    /// through others.
-    fn seen_as(&self, class: usize) -> Vec<usize> {
-        let mut out = vec![class];
-        let mut at = 0;
-        while let Some(&to) = out.get(at) {
-            for &(from, _, _) in self.used.iter().filter(|v| v.1 == to) {
-                if !out.contains(&from) {
-                    out.push(from);
-                }
+    /// through others, and then those that may turn up as such.
+    fn seen_as(&self, class: usize) -> (Vec<usize>, Vec<usize>) {
+        fn reach(maps: &[&HashMap<usize, Vec<usize>>], class: usize) -> Vec<usize> {
+            let mut out = vec![class];
+            let mut seen: HashSet<usize> = out.iter().copied().collect();
+            let mut at = 0;
+            while let Some(to) = out.get(at) {
+                let from = maps.iter().filter_map(|m| m.get(to)).flatten();
+                let new: Vec<usize> = from.copied().filter(|&c| seen.insert(c)).collect();
+                out.extend(new);
+                at += 1;
             }
-            at += 1;
+            out.remove(0);
+            out
         }
-        out.remove(0);
-        out
+        let used = reach(&[&self.used_as], class);
+        if self.maybe.is_empty() {
+            return (used, Vec::new());
+        }
+        let mut maybe = reach(&[&self.used_as, &self.maybe_as], class);
+        maybe.retain(|c| !used.contains(c));
+        (used, maybe)
+    }
+
+    fn all_seen_as(&self, class: usize) -> Vec<usize> {
+        let (mut used, maybe) = self.seen_as(class);
+        used.extend(maybe);
+        used
     }
 
     fn has(&self, class: usize) -> bool {
-        self.used.iter().any(|v| v.1 == class)
+        self.used_as.contains_key(&class) || self.maybe_as.contains_key(&class)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.used.is_empty() && self.maybe.is_empty()
     }
 
     /// Whether objects of `from` may only turn up as those of `to` when the
     /// program runs: no use of one as the other is written.
     fn unwritten(&self, from: usize, to: usize) -> bool {
-        let view = self.used.iter().find(|v| (v.0, v.1) == (from, to));
-        self.open.contains(&to) || view.is_some_and(|v| v.2 == Span::default())
+        let view = self.used.get(&(from, to));
+        view.is_none_or(|&at| at == Span::default()) || self.open.contains(&to)
     }
 }
 
@@ -327,16 +358,32 @@ impl Checker<'_> {
     }
 
     fn use_view(&mut self, from: usize, to: usize, span: Span) {
-        if self.views.used.iter().any(|v| (v.0, v.1) == (from, to)) {
+        if self.views.used.contains_key(&(from, to)) {
             return;
         }
-        self.views.used.push((from, to, span));
+        self.views.used.insert((from, to), span);
+        self.views.used_as.entry(to).or_default().push(from);
         // (Its bases too.)
         let (Some(from), Some(to)) = (self.classes[from].parent, self.classes[to].parent) else {
             return;
         };
         if from != to && self.classes[from].template == self.classes[to].template {
             self.use_view(from, to, span);
+        }
+    }
+
+    /// Records that objects of `from` may turn up as those of `to`, and as
+    /// those of its bases.
+    fn may_turn_up(&mut self, from: usize, to: usize) {
+        if !self.views.maybe.insert((from, to)) {
+            return;
+        }
+        self.views.maybe_as.entry(to).or_default().push(from);
+        let bases = self.classes[from].parent.zip(self.classes[to].parent);
+        if let Some((from, to)) = bases {
+            if from != to && self.classes[from].template == self.classes[to].template {
+                self.may_turn_up(from, to);
+            }
         }
     }
 
@@ -510,10 +557,10 @@ impl Checker<'_> {
 
     /// The other instances whose objects are used as those of `class`.
     pub(crate) fn viewed_as(&self, class: usize) -> Vec<ClassId> {
-        if self.views.used.is_empty() {
+        if self.views.is_empty() {
             return Vec::new();
         }
-        let seen = self.views.seen_as(class);
+        let seen = self.views.all_seen_as(class);
         seen.into_iter().map(|c| ClassId(c as u32)).collect()
     }
 
@@ -528,7 +575,7 @@ impl Checker<'_> {
                 // (A `List<Animal>` as a `List<Dog>` too: whether what it
                 // holds are dogs is checked where that is read.)
                 if instance && (self.view_fits(from, to) || self.view_fits(to, from)) {
-                    self.use_view(from, to, Span::default());
+                    self.may_turn_up(from, to);
                 }
             }
         }
@@ -539,7 +586,7 @@ impl Checker<'_> {
             for to in 0..self.classes.len() {
                 let instance = from != to && self.classes[to].template == template;
                 if instance && self.view_fits(from, to) {
-                    self.use_view(from, to, Span::default());
+                    self.may_turn_up(from, to);
                 }
             }
         }
@@ -554,8 +601,11 @@ impl Checker<'_> {
         if !self.views.open.is_empty() || !self.views.open_from.is_empty() {
             self.use_open_views();
         }
-        let now = |c: &Self| (c.funcs.len(), c.classes.len(), c.views.used.len());
-        if self.views.used.is_empty() || now(self) == self.views.seen {
+        let now = |c: &Self| {
+            let views = c.views.used.len() + c.views.maybe.len();
+            (c.funcs.len(), c.classes.len(), views)
+        };
+        if self.views.is_empty() || now(self) == self.views.seen {
             return false;
         }
         self.build_iface_entries();
@@ -638,7 +688,7 @@ impl Checker<'_> {
             let Some(entries) = self.views.iface_entries.get(&(to, iface)) else {
                 continue;
             };
-            let viewed = self.views.seen_as(to);
+            let viewed = self.views.all_seen_as(to);
             // (And those that extend them.)
             let from =
                 (0..self.classes.len()).filter(|&c| viewed.iter().any(|&v| self.is_subclass(c, v)));
@@ -791,8 +841,10 @@ impl Checker<'_> {
     }
 
     fn build_dispatcher(&mut self, class: usize, access: Access) {
-        let from = self.views.seen_as(class);
-        if (self.views.dispatchers.get(&(class, access))).is_some_and(|d| d.classes == from.len()) {
+        let (from, maybe) = self.views.seen_as(class);
+        let classes = (from.len(), maybe.len());
+        let built = self.views.dispatchers.get(&(class, access));
+        if built.is_some_and(|d| d.classes == classes) {
             return;
         }
         let Some((args, ret)) = self.access_signature(class, access) else {
@@ -815,26 +867,24 @@ impl Checker<'_> {
             }),
         };
         self.views.dispatching.insert(func);
-        let known = Dispatcher {
-            func,
-            classes: from.len(),
-        };
+        let known = Dispatcher { func, classes };
         self.views.dispatchers.insert((class, access), known);
         let types: Vec<Ty> = std::iter::once(object).chain(args).collect();
         let params = Params::function(&types, Span::default());
-        let body = self.dispatch(class, access, &from, &params, ret);
+        let body = self.dispatch(class, access, (from, maybe), &params, ret);
         let info = &mut self.funcs[func.0 as usize];
         info.params = types;
         info.hir = Some(params.into_function(name, ret, body, &[]));
     }
 
     /// The body of a dispatcher: by the classes `from` of objects used as
-    /// those of `class`, what does `access` to one.
+    /// those of `class`, and those that may turn up as such, what does
+    /// `access` to one.
     fn dispatch(
         &mut self,
         class: usize,
         access: Access,
-        from: &[usize],
+        (mut from, maybe): (Vec<usize>, Vec<usize>),
         params: &Params,
         ret: Ty,
     ) -> Vec<hir::Stmt> {
@@ -847,6 +897,15 @@ impl Checker<'_> {
             mk(kind, Ty::Bool, span)
         };
         let of_any = self.promise_of_any(class);
+        let checks = matches!(access, Access::Is(_) | Access::Cast(..));
+        let by_name = if checks || maybe.is_empty() {
+            None
+        } else {
+            self.access_by_name(class, access, params, ret)
+        };
+        if by_name.is_none() {
+            from.extend(&maybe);
+        }
         if let Access::Is(_) = access {
             if let Some(base) = of_any {
                 return vec![hir::Stmt::Return(Some(is(base)))];
@@ -865,7 +924,7 @@ impl Checker<'_> {
         if let Access::Cast(..) = access {
             let checked = |to: Ty| mk(ExprKind::CheckedCast(Box::new(params.arg(0))), to, span);
             let of_any = of_any.map(|base| vec![base]);
-            for &c in of_any.as_deref().unwrap_or(from) {
+            for &c in of_any.as_deref().unwrap_or(&from) {
                 body.push(hir::Stmt::If {
                     cond: is(c),
                     then: vec![hir::Stmt::Return(Some(params.arg_as(0, ret)))],
@@ -889,7 +948,7 @@ impl Checker<'_> {
             body.extend(any);
             return body;
         }
-        for &c in from {
+        for &c in &from {
             let done = self.for_unknown(c, |this| this.access_body(class, access, c, params, ret));
             let then = match done.flatten() {
                 Some(then) => then,
@@ -909,8 +968,70 @@ impl Checker<'_> {
             });
         }
         let own = self.access_body(class, access, class, params, ret);
-        body.extend(own.expect("the class's own member"));
+        let own = own.expect("the class's own member");
+        match by_name {
+            Some(by_name) => {
+                body.push(hir::Stmt::If {
+                    cond: is(class),
+                    then: own,
+                    else_: Vec::new(),
+                });
+                body.extend(by_name);
+            }
+            None => body.extend(own),
+        }
         body
+    }
+
+    /// What does `access` of `class` to an object of whichever other
+    /// instance, by the name of the member. (`None` for what cannot
+    /// be used so.)
+    fn access_by_name(
+        &mut self,
+        class: usize,
+        access: Access,
+        params: &Params,
+        ret: Ty,
+    ) -> Option<Vec<hir::Stmt>> {
+        let span = Span::default();
+        let in_prelude = self.is_prelude_class(class);
+        // (Private ones and the prelude's own have no names for others.)
+        let field = |c: &Self, f: u32| {
+            let name = &c.classes[class].fields[f as usize].name;
+            (!in_prelude && !is_hidden_field(name)).then(|| name.clone())
+        };
+        let mut called = false;
+        let (op, name) = match access {
+            Access::Get(f) => (hir::InstPrim::ReflectProp, field(self, f)?),
+            Access::Set(f) => (hir::InstPrim::ReflectSet, field(self, f)?),
+            Access::Call(slot) => {
+                let m = self.slot_method(class, slot)?;
+                let func = self.classes[class].vtable[slot as usize];
+                let name = m.name().to_string();
+                let rest = self.rest_methods.contains(&func);
+                // (Generic ones make instances, which `grown` ends.)
+                let generic = !m.type_args().is_empty();
+                let own = name.is_accessor() || name.starts_with(['#', '@', '_']);
+                if generic || own || rest {
+                    return None;
+                }
+                called = true;
+                (hir::InstPrim::ReflectCall, name)
+            }
+            _ => return None,
+        };
+        if called {
+            self.any_called.insert(name.clone());
+        }
+        let mut args = vec![params.arg(0), Self::str_const(&name, span)];
+        args.extend((1..params.count()).map(|i| params.arg(i)));
+        let done = self.any_prim(op, args, span);
+        if let Access::Set(_) = access {
+            let value = self.return_converted(params.arg(1), ret)?;
+            let set = hir::Stmt::Expr(done);
+            return Some(std::iter::once(set).chain(value).collect());
+        }
+        self.return_converted(done, ret)
     }
 
     /// Throws a `TypeError`: an object of `from` has no such use as one of
@@ -982,10 +1103,10 @@ impl Checker<'_> {
     }
 
     fn view_error(&mut self, from: usize, to: usize, access: Access) {
-        let views = &self.views.used;
-        let used = (views.iter().find(|v| (v.0, v.1) == (from, to)))
-            .or_else(|| views.iter().find(|v| v.1 == to));
-        let span = used.map_or(Span::default(), |v| v.2);
+        let views = &self.views;
+        let first = views.used_as.get(&to).and_then(|v| v.first().copied());
+        let used = |from| views.used.get(&(from, to)).copied();
+        let span = used(from).or_else(|| used(first?)).unwrap_or_default();
         let member = match access {
             Access::Call(slot) => self.slot_method(to, slot).map(|m| m.name().to_string()),
             Access::Get(f)
@@ -1100,9 +1221,6 @@ impl Checker<'_> {
                 Ok(viewed) => return Some(vec![hir::Stmt::Return(Some(viewed))]),
                 Err(done) => done,
             };
-            if self.object_tuples_may_fit(done.ty, ret) {
-                self.array_tuples = ArrayTuples::Viewed;
-            }
             let any = self.coerce(done, Ty::Any);
             self.return_converted(any, ret)
         })?;

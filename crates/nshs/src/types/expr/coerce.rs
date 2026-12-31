@@ -8,7 +8,7 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, possible, seq},
-        ArrayTuples, Checker, FnCtx,
+        Checker, FnCtx,
     },
 };
 
@@ -1115,9 +1115,6 @@ impl Checker<'_> {
         if e.ty.signature().is_some_and(|(_, r)| r == Ty::Error) {
             return error_expr(e.span);
         }
-        if self.has_object_tuples(e.ty, 3) || self.has_object_tuples(target, 3) {
-            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
-        }
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("expected `{target}`, found `{}`", e.ty),
@@ -1331,79 +1328,6 @@ impl Checker<'_> {
                     && Self::ext_within(from, to)
             }
             _ => false,
-        }
-    }
-
-    /// Whether there are tuples stored as objects in values of `ty` (as its
-    /// type, looked into `depth` deep, says).
-    pub(crate) fn has_object_tuples(&self, ty: Ty, depth: u32) -> bool {
-        let mut lists = Vec::new();
-        self.lists_in(ty, depth, &mut lists);
-        lists.into_iter().any(is_object_tuple)
-    }
-
-    /// Whether values of type `from` have tuples that may be the arrays or
-    /// tuples `to` has, once all of these are stored as arrays. (Not a
-    /// `[string, boolean]` as a `number[]`.)
-    pub(crate) fn object_tuples_may_fit(&self, from: Ty, to: Ty) -> bool {
-        /// Whether some value may be of both types.
-        fn overlap(a: Ty, b: Ty) -> bool {
-            let primitive = |t: Ty| !t.is_reference() || t == Ty::Str || t.is_nullish();
-            a.is_dynamic()
-                || b.is_dynamic()
-                || a.members().into_iter().map(Ty::widened).any(|a| {
-                    let same = |b: Ty| a == b || !primitive(a) && !primitive(b);
-                    b.members().into_iter().map(Ty::widened).any(same)
-                })
-        }
-        let (mut have, mut want) = (Vec::new(), Vec::new());
-        self.lists_in(from, 2, &mut have);
-        self.lists_in(to, 2, &mut want);
-        have.iter().any(|&f| {
-            want.iter().any(|&t| {
-                let elements = self.elements(f).zip(self.elements(t));
-                (is_object_tuple(f) || is_object_tuple(t))
-                    && elements.is_some_and(|(f, t)| {
-                        (f.iter().cycle().zip(&t))
-                            .chain(f.iter().zip(t.iter().cycle()))
-                            .all(|(&f, &t)| overlap(f, t))
-                    })
-            })
-        })
-    }
-
-    /// Adds to `out` the array and tuple types in `ty`, looked into `depth`
-    /// deep.
-    fn lists_in(&self, ty: Ty, depth: u32, out: &mut Vec<Ty>) {
-        for m in ty.members() {
-            let tuple = m.tuple_fields().is_some();
-            if tuple || m.elem().is_some() {
-                out.push(m);
-            }
-            let Some(depth) = depth.checked_sub(1) else {
-                continue;
-            };
-            let mut within = |t: Ty| self.lists_in(t, depth, out);
-            if let Some((params, ret)) = m.signature() {
-                params.into_iter().chain([ret]).for_each(within);
-            } else if let Some(t) = m.elem().or(m.dict_value()) {
-                within(t);
-            } else {
-                match m.kind_ref() {
-                    TyKind::Object(fields, _) => fields.iter().for_each(|f| within(f.1)),
-                    TyKind::Class(_) => {
-                        if let Some(c) = self.class_index(m) {
-                            self.classes[c].type_args.iter().for_each(|a| within(a.1));
-                        }
-                    }
-                    TyKind::Interface(_) => {
-                        if let Some(i) = self.iface_index(m) {
-                            self.ifaces[i].type_args.iter().for_each(|a| within(a.1));
-                        }
-                    }
-                    _ => {}
-                }
-            }
         }
     }
 
@@ -1710,9 +1634,4 @@ impl Checker<'_> {
                 })
         })
     }
-}
-
-/// Whether `ty` is a tuple type whose values are stored as objects.
-fn is_object_tuple(ty: Ty) -> bool {
-    ty.tuple_fields().is_some() && ty.tuple_array().is_none()
 }
