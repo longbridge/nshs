@@ -247,8 +247,12 @@ impl Checker<'_> {
             let same_scope = namespaced
                 || self.global_file_ifaces.contains(&i)
                     == self.module.global_files.contains(&d.name.span.file);
+            // (The interfaces of a module of the host are the library's, and
+            // the program's augmentation of the module adds to them.)
+            let same_owner = d.name.name.starts_with('#')
+                || self.in_prelude(d.name.span) == self.prelude_ifaces.contains(&i);
             if same_scope
-                && self.in_prelude(d.name.span) == self.prelude_ifaces.contains(&i)
+                && same_owner
                 && matches!(self.ifaces[i].state, ResolveState::Pending)
                 && self.ifaces[i].type_params.len() == d.type_params.len()
                 && self.ifaces[i].template.is_none()
@@ -957,7 +961,7 @@ impl Checker<'_> {
                     if has_ctor || is_opt_method {
                         // Accessor-backed property (constructor static or
                         // optional method): dispatched via `get#`/`set#`.
-                        members.add_accessors(&name.name, t, readonly || is_opt_method);
+                        members.add_accessors(&name.name, t, readonly);
                     } else {
                         self.add_member_field(&mut members, &name, t, readonly);
                     }

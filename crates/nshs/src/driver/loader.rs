@@ -157,6 +157,7 @@ pub(crate) fn parse_with_prelude(
         merged.ns_exports.extend(m.ns_exports);
         merged.name_aliases.extend(m.name_aliases);
         merged.default_exports.extend(m.default_exports);
+        merged.augmenting.extend(m.augmenting);
         merged.narrowing_fns.extend(m.narrowing_fns);
     }
     merged.file = file;
@@ -291,6 +292,10 @@ impl Loader<'_> {
         self.resolve_import_items(sources, module, path, diags);
         // Module augmentations: their interfaces become the augmented
         // module's (merged with its declarations of those names).
+        if !module.augmentations.is_empty() {
+            let own = module.module_ns().unwrap_or_default().to_owned();
+            module.augmenting.push((module.file, own));
+        }
         for (spec, aug_ns) in module.augmentations.clone() {
             let target = module.items.iter().find_map(|i| match i {
                 Item::Import(d) if d.source == spec => d.module_ns.clone(),

@@ -578,3 +578,37 @@ line(JSON.stringify([
         [r#"[[],{},{},true,1,"x","[object Event]",{"more":3},{"shown":2}]"#]
     );
 }
+
+/// A module of the program adds to the interfaces of a module of the host
+/// (`declare module "…"`), with types of its own too.
+#[test]
+fn a_module_adds_to_the_interfaces_of_a_host_module() {
+    let (mut vm, lines) = logging();
+    let i18n = r#"
+export interface Translations {}
+export interface Options { locale?: string }
+export function t(key: keyof Translations extends never ? string : keyof Translations, options?: Options): string {
+  return `${key} ${JSON.stringify(options)}`;
+}
+"#;
+    vm.register_ts_module("app/i18n", i18n).unwrap();
+    let main = r#"
+import { line } from "native:log";
+import { t, type Options } from "app/i18n";
+interface Extra { n: number }
+declare module "app/i18n" {
+  interface Translations {
+    "bar.save": Record<never, never>;
+    "bar.at": { time: string | number };
+  }
+  interface Options { extra?: Extra }
+}
+const given: Options = { locale: "en", extra: { n: 2 } };
+line(t("bar.save") + "; " + t("bar.at", given) + "; " + given.extra!.n);
+"#;
+    vm.load("main.ts", main).unwrap();
+    assert_eq!(
+        *lines.borrow(),
+        [r#"bar.save undefined; bar.at {"locale":"en","extra":{"n":2}}; 2"#]
+    );
+}

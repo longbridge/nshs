@@ -350,6 +350,15 @@ impl Checker<'_> {
         }
     }
 
+    /// The namespace what is at `span` is looked up in, if it is not the
+    /// current one's module: that of a module adding to an interface of
+    /// another (`declare module "x" { interface I { ... } }`).
+    pub(crate) fn augmenting_ns(&self, span: crate::diagnostics::Span) -> Option<String> {
+        let (_, ns) = (self.module.augmenting.iter()).find(|(file, _)| *file == span.file)?;
+        let current = self.ns.split('.').next().unwrap_or_default();
+        (current.starts_with("#m") && current != ns).then(|| ns.clone())
+    }
+
     /// Runs `f` with `ns` as the current namespace.
     pub(crate) fn with_ns<R>(&mut self, ns: String, f: impl FnOnce(&mut Self) -> R) -> R {
         let saved = std::mem::replace(&mut self.ns, ns);

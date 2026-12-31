@@ -10,6 +10,9 @@ use crate::{
 impl<'a> Checker<'a> {
     /// Resolves a type annotation.
     pub(super) fn resolve_type(&mut self, t: &ast::TypeExpr) -> Ty {
+        if let Some(ns) = self.augmenting_ns(t.span()) {
+            return self.with_ns(ns, |c| c.resolve_type(t));
+        }
         let id = match t {
             ast::TypeExpr::Named(id) => {
                 if let Some(t) = self.type_param(&id.name) {

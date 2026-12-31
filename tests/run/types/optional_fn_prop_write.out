@@ -1,0 +1,9 @@
+console.log: 4,5,6,7,8,9 [{"v":1},{"v":2},{"v":3},{"v":4},{"v":5},{"v":6}] v|f v|f v|f v|f v|f v|m|f
+console.log: ,32,7,400,,6
+console.log: undefined true false undefined
+console.log: true 9
+console.log: true
+console.log: hi!yo!.
+console.log: hi!yo!..
+console.log: 1
+console.log: function send,onmessage,onclose,extra

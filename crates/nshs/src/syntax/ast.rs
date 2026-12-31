@@ -47,6 +47,10 @@ pub struct Module {
     /// The driver gives their interfaces to the module (see
     /// `Item::Interface`; they merge with its declarations).
     pub augmentations: Vec<(String, String)>,
+    /// The files with augmentations and the namespaces of their modules:
+    /// what an interface they add to another module names is looked up there
+    /// (set by the driver).
+    pub augmenting: Vec<(FileId, String)>,
     /// Functions a syntax transform made that stand for an expression of
     /// the source (nsh's JSX props as getters), by span: they keep the
     /// narrowing of the code around them (`c.icon ? <Icon name={c.icon} />
@@ -143,7 +147,8 @@ impl Module {
         self.namespaces
             .first()
             .map(String::as_str)
-            .filter(|n| n.starts_with("#m") && !n.contains('.'))
+            // (`#ma…`: of a `declare module` in the file.)
+            .filter(|n| n.starts_with("#m") && !n.starts_with("#ma") && !n.contains('.'))
     }
 
     /// Puts the items of `other` (parsed in the same namespace, as with

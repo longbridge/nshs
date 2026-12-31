@@ -219,6 +219,7 @@ impl Lowerer {
             virtual_modules: Vec::new(),
             ambient_modules: std::mem::take(&mut self.ambient_modules),
             augmentations: std::mem::take(&mut self.augmentations),
+            augmenting: Vec::new(),
             narrowing_fns: Vec::new(),
             types_only: Vec::new(),
             run_order: Vec::new(),

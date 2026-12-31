@@ -3005,6 +3005,7 @@ impl Checker<'_> {
                 ))
             }
             None if self.is_builtin_type(name, "Record") => match tys.as_slice() {
+                [Ty::Never, _] => Some(Ty::object(Vec::new())),
                 // Literal keys: an object type with those properties.
                 [k, v] if k.members().iter().all(|m| m.is_literal()) => {
                     let mut fields: Vec<(String, Ty)> = Vec::new();
