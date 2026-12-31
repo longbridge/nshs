@@ -1,0 +1,17 @@
+error[NSHS2001]: expected `(number) => object`, found `() => void`
+ --> void_function_as_object_maker.ts:4:39
+  |
+4 | const first: (id: number) => object = act;
+  |                                       ^^^
+
+error[NSHS2001]: expected `(number) => object`, found `() => void`
+ --> void_function_as_object_maker.ts:5:40
+  |
+5 | const second: (id: number) => object = act;
+  |                                        ^^^
+
+error[NSHS2001]: expected `(number) => object`, found `() => void`
+  --> void_function_as_object_maker.ts:10:10
+   |
+10 | register(act);
+   |          ^^^
