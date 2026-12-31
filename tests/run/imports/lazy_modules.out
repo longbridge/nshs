@@ -12,4 +12,5 @@ console.log: both 30 5
 console.log: bad runs
 console.log: failed no module
 console.log: failed no module
+console.log: functions 8 last
 console.log: end
