@@ -74,6 +74,8 @@ pub(crate) fn optimize(
     t.lap("eliminate_bounds_checks");
     crate::mir::reuse_reads(mir);
     t.lap("reuse_reads");
+    crate::mir::drop_store_checks(mir);
+    t.lap("drop_store_checks");
     crate::mir::propagate_copies(mir);
     t.lap("propagate_copies 2");
     crate::mir::insert_null_checks(mir);

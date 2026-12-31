@@ -38,6 +38,7 @@ mod param_version;
 mod program;
 mod reach;
 mod reuse;
+mod store_checks;
 pub mod table;
 mod types;
 
@@ -66,6 +67,7 @@ pub use param_version::{version_int_params, IntVersion};
 pub use program::*;
 pub use reach::drop_unreachable_functions;
 pub use reuse::reuse_reads;
+pub use store_checks::drop_store_checks;
 pub use types::*;
 
 pub use crate::hir::{
