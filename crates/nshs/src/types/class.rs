@@ -853,6 +853,7 @@ impl Checker<'_> {
             &mut methods,
             &mut vtable,
         );
+        self.check_kinds_of_members(idx, &fields, &methods, &generic_methods);
         self.inherit_into_statics(idx, &fields, &mut methods, &mut vtable);
 
         // Static fields become module globals.
@@ -1113,6 +1114,79 @@ impl Checker<'_> {
     pub(crate) fn same_receiver(&mut self, func: FuncId, of: FuncId) {
         if let Some(&c) = self.static_receivers.get(&of) {
             self.static_receivers.insert(func, c);
+        }
+    }
+
+    /// Reports the members of class `idx` that are of another kind than those
+    /// of the same name in its base: a field and a method (other than one a
+    /// field sets, see `crate::driver::methods`), an accessor and either.
+    /// Code that knows an object as one of the base would not see them.
+    fn check_kinds_of_members(
+        &mut self,
+        idx: usize,
+        fields: &[FieldInfo],
+        methods: &[MethodInfo],
+        generic_methods: &[GenericMethod],
+    ) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Field,
+            Method,
+            Accessor,
+        }
+        type Member = (String, Kind, usize);
+        let members = |fields: &[FieldInfo], methods: &[MethodInfo], generic: &[GenericMethod]| {
+            let fields = fields
+                .iter()
+                .map(|f| (f.name.clone(), Kind::Field, f.set_by));
+            let generic = generic.iter().filter(|m| !m.is_static);
+            let generic = generic.map(|m| (m.name.clone(), Kind::Method, m.owner));
+            let methods = methods.iter().filter(|m| !m.is_abstract);
+            let methods = methods.map(|m| match m.name.accessor_of() {
+                Some(name) => (name.to_owned(), Kind::Accessor, m.owner),
+                None => (m.name.clone(), Kind::Method, m.owner),
+            });
+            fields
+                .chain(generic)
+                .chain(methods)
+                .collect::<Vec<Member>>()
+        };
+        let Some(parent) = self.classes[idx].parent.map(|p| &self.classes[p]) else {
+            return;
+        };
+        let inherited = members(&parent.fields, &parent.methods, &parent.generic_methods);
+        // (Those of the library's are declared by interfaces in TypeScript.)
+        let library = |c: usize| {
+            let file = self.class_decl(c).span.file;
+            self.module.prelude_files.contains(&file)
+        };
+        let mut of_base: HashMap<&str, Vec<(Kind, usize)>> = HashMap::default();
+        for (name, kind, owner) in inherited.iter().filter(|m| !library(m.2)) {
+            of_base.entry(name).or_default().push((*kind, *owner));
+        }
+        let mut clashes = Vec::new();
+        for (name, kind, by) in members(fields, methods, generic_methods) {
+            // (A method objects may have their own of is an accessor too.)
+            let of = of_base.get(&*name).filter(|_| by == idx);
+            let of = of.filter(|of| of.iter().all(|k| k.0 != kind));
+            if let Some(&(of, owner)) = of.and_then(|of| of.first()) {
+                clashes.push((name, kind, of, owner));
+            }
+        }
+        for (name, kind, of, owner) in clashes {
+            let what = |k| match k {
+                Kind::Field => "a property",
+                Kind::Method => "a method",
+                Kind::Accessor => "an accessor",
+            };
+            let base = crate::types::classval::short_class_name(&self.classes[owner].name);
+            let message = format!(
+                "`{name}` is {} here, but {} in the base class `{base}`",
+                what(kind),
+                what(of)
+            );
+            let span = self.class_decl(idx).name.span;
+            self.error(codes::TYPE_MISMATCH, message, span);
         }
     }
 
@@ -1386,8 +1460,22 @@ impl Checker<'_> {
         fields: &mut [FieldInfo],
         vtable: &mut [FuncId],
     ) {
+        let read: Vec<String> = (methods.iter().filter(|m| !m.is_abstract))
+            .filter_map(|m| Some(m.name.getter_of()?.to_owned()))
+            .collect();
         for m in methods.iter_mut() {
             if !m.is_abstract {
+                continue;
+            }
+            // (`abstract p: T` that is only read: nothing sets it, or what
+            // does fails.)
+            let unset = m.name.setter_of().filter(|p| read.iter().any(|r| r == p));
+            if let Some(prop) = unset {
+                let params = self.funcs[m.func.0 as usize].params.clone();
+                m.func = self.no_setter_thunk(idx, prop, &params);
+                m.is_abstract = false;
+                m.owner = idx;
+                vtable[m.slot as usize] = m.func;
                 continue;
             }
             if let Some(prop) = m.name.getter_of() {
@@ -1460,6 +1548,9 @@ impl Checker<'_> {
         let m = &decl.methods[mi];
         let class_env = self.classes[owner].type_args.clone();
         let args = self.with_defaults(&m.type_params, args, &class_env);
+        let args = self.with_ns(self.class_ns(owner), |this| {
+            this.with_type_env(&class_env, |this| this.possible_args(&m.type_params, args))
+        });
         if let Some(&f) = self.method_instances.get(&(owner, mi, args.clone())) {
             return Some(f);
         }

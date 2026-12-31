@@ -1,0 +1,14 @@
+console.log: 1 1 1 2 B { a: [Function: a] } [ 'a' ] [ 1 ]
+console.log: 7 C { a: [Function (anonymous)] }
+console.log: 12
+console.log: [ 5, 100 ] F { a: [Function: a], k: 4 }
+console.log: 9 H { a: [Function (anonymous)], n: 1, m: 2 }
+console.log: [ 'base', 'btn1' ] [ 'base', 'b1' ]
+console.log: [ 'base' ] [ 'base', 'none' ]
+console.log: [ 'base', 'four' ]
+console.log: nb3.0 boxs
+console.log: [ { a: 1 } ] 1
+console.log: b!
+console.log: function true true false
+console.log: [ 'base', 'yes', 'no' ] [ 'base', 'yes', 'no' ]
+console.log: [ '4r', '5s', '1z' ]

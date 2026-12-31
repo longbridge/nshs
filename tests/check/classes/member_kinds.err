@@ -1,0 +1,29 @@
+error[NSHS2001]: `a` is a method here, but a property in the base class `A`
+  --> member_kinds.ts:10:7
+   |
+10 | class B extends A {
+   |       ^
+
+error[NSHS2001]: `g` is a method here, but an accessor in the base class `A`
+  --> member_kinds.ts:15:7
+   |
+15 | class C extends A {
+   |       ^
+
+error[NSHS2001]: `m` is an accessor here, but a method in the base class `A`
+  --> member_kinds.ts:20:7
+   |
+20 | class D extends A {
+   |       ^
+
+error[NSHS2001]: `g` is a property here, but an accessor in the base class `A`
+  --> member_kinds.ts:25:7
+   |
+25 | class E extends A {
+   |       ^
+
+error[NSHS2001]: `a` is an accessor here, but a property in the base class `A`
+  --> member_kinds.ts:28:7
+   |
+28 | class F extends A {
+   |       ^

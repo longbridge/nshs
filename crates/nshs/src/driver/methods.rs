@@ -25,6 +25,10 @@
 //! set m(f) { this.m#own = f; }
 //! ```
 //!
+//! A field of a class that has the name of a method of its base,
+//! `add = () => { … }`, sets the method of its objects too: it becomes the
+//! field `add#own`, declared again.
+//!
 //! Generic and overloaded methods, and those a class of the library declares,
 //! stay as they are: they cannot be set.
 
@@ -59,6 +63,9 @@ struct Methods {
     /// The class of `this` and `super`, and whether they are in a static
     /// member.
     this: Option<(String, bool)>,
+    /// The methods without a body that a field of a subclass implements, by
+    /// the classes declaring them.
+    implemented: HashSet<(String, String)>,
 }
 
 /// Splits the methods of the classes in `module` that the program sets.
@@ -152,6 +159,7 @@ impl Methods {
             set_of: HashSet::new(),
             ns: String::new(),
             this: None,
+            implemented: HashSet::new(),
         }
     }
 
@@ -253,6 +261,26 @@ impl Methods {
         }
     }
 
+    /// Notes the fields of `c` that have the names of methods of its base:
+    /// they set these.
+    fn note_fields(&mut self, c: &ClassDecl) {
+        let Some(base) = self.base.get(&c.name.name).cloned() else {
+            return;
+        };
+        let fields = c.fields.iter().filter(|f| !f.is_static && !f.declared);
+        let properties = c.ctor.iter().flat_map(|c| &c.params);
+        let properties = properties.filter(|p| p.property.is_some());
+        let names = (fields.map(|f| &f.name.name)).chain(properties.map(|p| &p.param.name.name));
+        for name in names {
+            let key = (false, name.clone());
+            let Some(root) = self.root(&base, &key) else {
+                continue;
+            };
+            self.implemented.insert((root.to_owned(), name.clone()));
+            self.set_of.insert((base.clone(), key));
+        }
+    }
+
     /// Notes that `target` is set.
     fn note(&mut self, target: &Expr) {
         let (object, name) = match &target.kind {
@@ -289,6 +317,7 @@ impl Methods {
 impl VisitMut for Methods {
     fn visit_class(&mut self, c: &mut ClassDecl) {
         in_members(self, c, |v, this| std::mem::replace(&mut v.this, this));
+        self.note_fields(c);
     }
 
     fn visit_lambda(&mut self, l: &mut Lambda) {
@@ -344,6 +373,23 @@ fn in_members<V: VisitMut>(
     }
 }
 
+/// The body of method `m`, declared without one, for objects that have no
+/// function of their own yet: as in JavaScript, a call of it throws.
+fn missing(m: &MethodDecl) -> Block {
+    let span = m.name.span;
+    let text = format!("this.{} is not a function", m.name.name);
+    let error = ExprKind::New {
+        class: Ident::prelude("TypeError", span),
+        type_args: Vec::new(),
+        args: vec![expr(ExprKind::Str(text), span)],
+    };
+    let kind = StmtKind::Throw(expr(error, span));
+    Block {
+        stmts: vec![Stmt { kind, span }].into(),
+        span,
+    }
+}
+
 /// Splits the methods found.
 struct Split {
     methods: Methods,
@@ -390,6 +436,62 @@ impl Split {
         }
     }
 
+    /// Has the fields of `c` that set methods of its base do so. The methods
+    /// `c` then has for them.
+    fn set_by_fields(&self, c: &mut ClassDecl) -> Vec<MethodDecl> {
+        let mut entries = Vec::new();
+        let Some(base) = self.methods.base.get(&c.name.name) else {
+            return entries;
+        };
+        let sets = |name: &str| self.is_split(base, &(false, name.to_owned()));
+        // (One without a value is set in the constructor.)
+        c.fields
+            .retain(|f| f.is_static || f.declared || f.init.is_some() || !sets(&f.name.name));
+        for f in &mut c.fields {
+            if !f.is_static && !f.declared && sets(&f.name.name) {
+                let key = (false, f.name.name.clone());
+                let root = self.methods.root(base, &key).expect("it is split");
+                let first = &self.methods.declared[root][&key];
+                entries.extend(entry_of_field(first.as_ref().expect("it is split"), f));
+                f.name.name = own_method(&f.name.name);
+            }
+        }
+        let Some(ctor) = &mut c.ctor else {
+            return entries;
+        };
+        let is_super = |s: &Stmt| {
+            matches!(&s.kind, StmtKind::Expr(Expr { kind: ExprKind::Call { callee, .. }, .. })
+                if matches!(callee.kind, ExprKind::Super))
+        };
+        let Some(at) = ctor.body.stmts.iter().position(is_super) else {
+            return entries;
+        };
+        let mut stmts = ctor.body.stmts.to_vec();
+        for p in &mut ctor.params {
+            let name = &p.param.name;
+            if p.property.is_none() || !sets(&name.name) {
+                continue;
+            }
+            p.property = None;
+            let this = expr(ExprKind::This, name.span);
+            let set = ExprKind::Assign {
+                op: None,
+                target: Box::new(made::member(this, &name.name, name.span)),
+                value: Box::new(expr(ExprKind::Ident(name.clone()), name.span)),
+            };
+            let kind = StmtKind::Expr(expr(set, name.span));
+            stmts.insert(
+                at + 1,
+                Stmt {
+                    kind,
+                    span: name.span,
+                },
+            );
+        }
+        ctor.body.stmts = stmts.into();
+        entries
+    }
+
     /// See [`made::taken_apart`].
     fn take_apart(&self, pattern: &Pattern, value: &mut Expr) {
         if let Some((class, is_static)) = self.methods_in(value) {
@@ -406,8 +508,8 @@ impl VisitMut for Split {
         in_members(self, c, |v, this| {
             std::mem::replace(&mut v.methods.this, this)
         });
+        let mut made = self.set_by_fields(c);
         let name = c.name.name.clone();
-        let mut made = Vec::new();
         // (That of a method replaced in its prototype, which reads the method
         // as it is then, see `crate::driver::prototypes`.)
         let mut read_by: Vec<String> = Vec::new();
@@ -439,6 +541,10 @@ impl VisitMut for Split {
             }
             if !m.is_static {
                 read_by.push(m.name.name.clone());
+                let implemented = (name.clone(), m.name.name.clone());
+                if m.body.is_none() && self.methods.implemented.contains(&implemented) {
+                    m.body = Some(missing(m));
+                }
             }
             m.name.name = written_method(&m.name.name);
         }
@@ -478,6 +584,50 @@ impl VisitMut for Split {
         }
         visit::walk_expr(self, e);
     }
+}
+
+/// What calls of `field` call when it is a function that takes more than the
+/// method `of` it sets: one with its parameters.
+fn entry_of_field(of: &MethodDecl, field: &FieldDecl) -> Option<MethodDecl> {
+    let Some(ExprKind::Lambda(l)) = field.init.as_ref().map(|e| &e.kind) else {
+        return None;
+    };
+    if l.params.len() <= of.params.len() {
+        return None;
+    }
+    let span = field.name.span;
+    let like = MethodDecl {
+        name: field.name.clone(),
+        params: l.params.clone(),
+        ret: l.ret.clone(),
+        access: field.access,
+        generator: false,
+        is_async: false,
+        span: field.span,
+        ..of.clone()
+    };
+    let (params, args) = made::passed_on(&like);
+    let own = made::member(
+        expr(ExprKind::This, span),
+        &own_method(&field.name.name),
+        span,
+    );
+    let written = made::member(
+        expr(ExprKind::Super, span),
+        &written_method(&field.name.name),
+        span,
+    );
+    // (One of an object under construction may not be there yet.)
+    let first = args.iter().take(of.params.len()).cloned().collect();
+    let stmts = vec![
+        made::return_if_given(own.clone(), made::call(own, args)),
+        made::returned(made::call(written, first)),
+    ];
+    let name = field.name.name.clone();
+    Some(MethodDecl {
+        ret: l.ret.clone(),
+        ..made::method(&like, name, params, stmts)
+    })
 }
 
 /// Whether a call of one is a call of the other.

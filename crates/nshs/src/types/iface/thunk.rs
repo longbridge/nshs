@@ -181,7 +181,7 @@ impl Checker<'_> {
     /// The itable entry of interface setter `set#prop` for a class with
     /// only a getter of `prop` (or a function field a write cannot convert
     /// to): it throws a `TypeError`.
-    pub(super) fn no_setter_thunk(
+    pub(crate) fn no_setter_thunk(
         &mut self,
         class: usize,
         prop: &str,
