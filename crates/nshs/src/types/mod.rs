@@ -840,6 +840,9 @@ struct Checker<'a> {
     /// Whether the call whose type arguments are inferred is tried with one
     /// of several overloads.
     pub(crate) of_overloads: bool,
+    /// The `any` values used as of other types in the arguments of the call
+    /// tried with an overload.
+    any_uses: Option<overload::AnyUses>,
     /// Where instances of the prelude's generics were first needed in user
     /// code: their diagnostics are reported there.
     inst_sites: HashMap<FuncId, Span>,
@@ -1389,6 +1392,7 @@ impl<'a> Checker<'a> {
             type_env: Vec::new(),
             call_expected: None,
             of_overloads: false,
+            any_uses: None,
             inst_sites: HashMap::default(),
             site: None,
             inst_depth: 0,

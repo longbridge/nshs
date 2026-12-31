@@ -462,7 +462,7 @@ class Promise<T> extends __AnyPromise {
   /** Settles this promise with `v`, which may be an object with a `then` of
    * its own: once that calls back. */
   private followThenable(v: any): void {
-    if (v === null || (typeof v !== "object" && typeof v !== "function") || typeof v.then !== "function") {
+    if (!Promise.isThenable(v)) {
       this.fulfill(Promise.ofUnknown<T>(v));
       return;
     }
@@ -695,14 +695,15 @@ class Promise<T> extends __AnyPromise {
     values: T,
   ): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
     const out = new Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>();
-    let left = values.length;
+    const given = { [P in keyof values]: Promise.settling(values[P]) };
+    let left = given.length;
     const done = (): void => {
-      out.fulfill({ [P in keyof values]: Promise.awaitedValue(values[P]) });
+      out.fulfill({ [P in keyof given]: Promise.awaitedValue(given[P]) });
     };
     if (left === 0) {
       done();
     }
-    for (const v of values) {
+    for (const v of given) {
       Promise.whenSettled(v, (reason: Error | undefined): void => {
         if (reason !== undefined) {
           out.fail(reason);
@@ -739,7 +740,8 @@ class Promise<T> extends __AnyPromise {
    */
   static race<T extends readonly unknown[] | []>(values: T): Promise<Awaited<T[number]>> {
     const out = new Promise<Awaited<T[number]>>();
-    for (const v of values) {
+    for (const value of values) {
+      const v = Promise.settling(value);
       Promise.whenSettled(v, (reason: Error | undefined): void => {
         if (reason !== undefined) {
           out.fail(reason);
@@ -791,7 +793,7 @@ class Promise<T> extends __AnyPromise {
     }
     for (let i: i32 = 0; i < values.length; i++) {
       errors.push(undefined);
-      const v = values[i];
+      const v = Promise.settling(values[i]);
       const idx = i;
       Promise.whenSettled(v, (reason: Error | undefined): void => {
         if (reason === undefined) {
@@ -806,6 +808,21 @@ class Promise<T> extends __AnyPromise {
       });
     }
     return out;
+  }
+  /** `v`, or the promise that follows it: an `unknown` or `any` value may be
+   * an object with a `then` of its own. */
+  private static settling<V>(v: V): V {
+    const u: unknown = v;
+    const a: any = v;
+    if (__isType<V>(u) || __isType<V>(a)) {
+      if (a instanceof Promise || !Promise.isThenable(a)) return v;
+      return Promise.resolve<any>(a) as unknown as V;
+    }
+    return v;
+  }
+  /** Whether `v` is an object with a `then`. */
+  private static isThenable(v: any): boolean {
+    return v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
   }
   /**
    * Calls `f` once `v` settles, with its rejection reason (or `undefined`).
@@ -861,7 +878,14 @@ class Promise<T> extends __AnyPromise {
     if (__isType<Promise<never>>(p)) {
       return p;
     }
-    Promise.anyPromise(value).followSettled(
+    // (An object with a `then` of its own is as good as a promise.)
+    const given: any = value;
+    let from: unknown = value;
+    if (!(given instanceof Promise)) {
+      if (!Promise.isThenable(given)) throw new TypeError("a value that is no promise is used as one");
+      from = Promise.resolve<any>(given);
+    }
+    Promise.anyPromise(from).followSettled(
       (failed: boolean, x: unknown, reason: Error | undefined): void => {
         if (failed) {
           p.fail(reason!);
@@ -1017,15 +1041,16 @@ class Promise<T> extends __AnyPromise {
     values: T,
   ): Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }> {
     const out = new Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }>();
-    let left = values.length;
+    const given = { [P in keyof values]: Promise.settling(values[P]) };
+    let left = given.length;
     const done = (): void => {
-      out.fulfill({ [P in keyof values]: Promise.settledResult(values[P]) });
+      out.fulfill({ [P in keyof given]: Promise.settledResult(given[P]) });
     };
     if (left === 0) {
       done();
       return out;
     }
-    for (const v of values) {
+    for (const v of given) {
       Promise.whenSettled(v, (_reason: Error | undefined): void => {
         left--;
         if (left === 0) {

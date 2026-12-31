@@ -420,7 +420,7 @@ impl Checker<'_> {
         let mut overload_ret = None;
         let (func, checked) = if !decl.overloads.is_empty() {
             let ns = self.item_ns(item);
-            let Some((env, ret, checked)) = self.match_generic_overload(
+            let Some(mut m) = self.match_generic_overload(
                 ctx,
                 &name,
                 &decl.overloads,
@@ -433,6 +433,8 @@ impl Checker<'_> {
             ) else {
                 return Ok(error_expr(span));
             };
+            let checked = m.given();
+            let (env, ret) = (m.env, m.ret);
             overload_ret = Some(ret);
             let func = if generic {
                 let mut all = vec![Some(obj.clone())];

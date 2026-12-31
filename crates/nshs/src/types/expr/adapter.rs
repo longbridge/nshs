@@ -392,7 +392,12 @@ impl Checker<'_> {
             let (then, else_) = (Box::new(then), Box::new(else_));
             mk(ExprKind::Cond { cond, then, else_ }, target, span)
         };
-        let result = choose(test(class), same, choose(test(base), settled, other));
+        // (Only a promise: also an object with a `then` of its own, see
+        // `Promise.retype`.)
+        let result = match rest {
+            Ty::Never => choose(test(class), same, settled),
+            _ => choose(test(class), same, choose(test(base), settled, other)),
+        };
         let body = vec![hir::Stmt::Return(Some(result))];
         let id = self.build_func(format!("<any as {target}>"), params, target, body, &[]);
         self.views.tests_exactly(id);

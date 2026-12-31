@@ -316,6 +316,15 @@ function __anyElems(x: any): any[] {
   return out;
 }
 
+/** The elements `for await...of` visits in an `any` value. */
+async function* __anyAsyncElems(x: any): AsyncGenerator<any> {
+  if (typeof x === "object" && x !== null && Symbol.asyncIterator in x) {
+    for await (const v of x as AsyncIterable<any>) yield v;
+  } else {
+    for (const v of x) yield await v;
+  }
+}
+
 /** `String(v)` of a value of no class with a `toString()`: an object may have
  * one all the same, a function that is a property of it. */
 function __anyText(v: unknown): string {

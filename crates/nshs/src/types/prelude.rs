@@ -94,6 +94,7 @@ pub(crate) enum PreludeFn {
     BigintCompare,
     LooseEquals,
     AnyElems,
+    AnyAsyncElems,
     TypeofMember,
     MethodOr,
     ElementIndex,
@@ -151,6 +152,7 @@ impl PreludeFn {
             Self::BigintCompare => "__bigintCompare",
             Self::LooseEquals => "__looseEquals",
             Self::AnyElems => "__anyElems",
+            Self::AnyAsyncElems => "__anyAsyncElems",
             Self::TypeofMember => "__typeofMember",
             Self::MethodOr => "__methodOr",
             Self::ElementIndex => "__elementIndex",
@@ -670,6 +672,9 @@ impl Checker<'_> {
             let mut x = x;
             x.ty = target;
             return x;
+        }
+        if target.is_dynamic() {
+            return self.coerce(x, target);
         }
         self.fail_as(ctx, x, target, "unreachable: types differ", span)
     }

@@ -103,6 +103,7 @@ impl Checker<'_> {
         target: Ty,
     ) -> hir::Expr {
         let x = self.check_expr_for(ctx, e, target);
+        self.note_any_use(e.span, x.ty, target);
         self.note_evolving_use(ctx, &x, target);
         let x = self.assumed_for(ctx, x, target);
         let x = match self.convert_fresh_array(ctx, e, x, target) {

@@ -1425,6 +1425,7 @@ impl<'a> Checker<'a> {
     /// it is true, as what calls it asks: `(x) => x.count`.)
     pub(crate) fn check_condition_result(&mut self, ctx: &mut FnCtx, v: &ast::Expr) -> hir::Expr {
         let e = self.check_expr_for(ctx, v, Ty::Bool);
+        self.note_any_use(v.span, e.ty, Ty::Bool);
         if !e.ty.is_dynamic() {
             return self.coerce(e, Ty::Bool);
         }

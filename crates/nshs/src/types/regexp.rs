@@ -264,6 +264,12 @@ impl Checker<'_> {
         if self.is_some_pattern(first.ty) {
             return self.string_pattern_test(ctx, recv_hir, first, name, args, stmts, span);
         }
+        // (`any` in a program without regular expressions: its text.)
+        if first.ty == Ty::Any {
+            first = match self.converted_any(first, Ty::Str) {
+                Ok(text) | Err(text) => text,
+            };
+        }
         if !is_re && first.ty != Ty::Str {
             self.error(
                 codes::TYPE_MISMATCH,

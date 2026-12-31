@@ -859,6 +859,34 @@ impl Checker<'_> {
                     }
                 }
             }
+            // (`Promise.all(ids)` of a `Set`, or an `any` value: TypeScript's
+            // library has a signature for any iterable, here its elements in
+            // an array.)
+            if let Some(ast::TypeExpr::Named(id)) = param_te {
+                let listed = sig.type_params.iter().any(|p| {
+                    p.name.name == id.name
+                        && !bindings.contains_key(&id.name)
+                        && p.constraint.as_ref().is_some_and(has_tuple)
+                        && self.in_prelude(p.name.span)
+                });
+                if listed {
+                    let ty = self.speculate(|c| c.check_expr(ctx, a, None).ty).0;
+                    let array =
+                        ty.elem().is_some() || crate::types::typeops::tuple_elems(ty).is_some();
+                    let iterable = !array && !ty.is_union() && {
+                        ty == Ty::Any || self.iter_elem(ty, a.span).is_some()
+                    };
+                    if iterable {
+                        let spread = |kind| ast::Expr { kind, span: a.span };
+                        let elements = spread(ast::ExprKind::Spread(Box::new(a.clone())));
+                        let list = spread(ast::ExprKind::Array(vec![elements]));
+                        let e = self.check_expr(ctx, &list, None);
+                        bindings.insert(id.name.clone(), e.ty);
+                        checked[i] = Some(e);
+                        continue;
+                    }
+                }
+            }
             // An array literal passed to a generic tuple parameter (`swap(["x",
             // 1])`): probe each element against the tuple's element type
             // expressions and leave `checked[i] = None` so `finish_call` builds
@@ -1271,6 +1299,7 @@ impl Checker<'_> {
             // used, as without them).
             if let (ast::ExprKind::Lambda(lam), Some(context)) = (&a.kind, in_context.clone()) {
                 if in_context != plain {
+                    let uses = self.any_uses.clone();
                     let (e, diags) = self.speculate(|c| c.check_lambda_in(ctx, lam, Some(context)));
                     count_outcome("lambda in context", &diags);
                     // (Warnings do not make it unfit: they are the kept
@@ -1285,6 +1314,7 @@ impl Checker<'_> {
                         checked[i] = Some(e);
                         continue;
                     }
+                    self.any_uses = uses;
                 }
             }
             let unbound = param_te.is_some_and(|t| mentions_unbound(t, &vars, &bindings));
@@ -1298,6 +1328,7 @@ impl Checker<'_> {
                     if !d.has_errors() {
                         tried.insert(i, (e.clone(), d));
                     }
+                    self.note_own_type(a.span, e.ty);
                     e
                 }
                 (ast::ExprKind::Lambda(lam), Some(context)) => {
@@ -1312,6 +1343,7 @@ impl Checker<'_> {
                     if !d.has_errors() {
                         tried.insert(i, (e.clone(), d));
                     }
+                    self.note_own_type(a.span, e.ty);
                     e
                 }
                 // A generic function: instantiated for the known parameter
@@ -1372,6 +1404,14 @@ impl Checker<'_> {
                     })
                 });
                 for (k, v) in from_ret {
+                    // (`JSON.parse(text)` gives `any`: of the type expected
+                    // only here.)
+                    let own = (sig.type_params.iter())
+                        .find(|p| p.name.name == k && self.in_prelude(p.name.span))
+                        .and_then(|p| p.default.as_ref());
+                    if matches!(own, Some(ast::TypeExpr::Named(id)) if id.name == "any") {
+                        self.note_any_use(span, Ty::Any, v);
+                    }
                     bindings.entry(k).or_insert(v);
                 }
             }

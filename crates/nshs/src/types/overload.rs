@@ -7,10 +7,11 @@ use crate::{
         map::{HashMap, HashSet},
         Diagnostic, Severity, Span,
     },
-    hir::{self as hir, ExprKind, FuncId, Ty},
+    hir::{self as hir, ExprKind, FuncId, Ty, TyKind},
     syntax::ast,
     types::{
         class::{GenericMethod, MethodInfo},
+        closure::Context,
         generics::GenericSig,
         hir_build::{error_expr, mk},
         overriding::MethodRef,
@@ -27,6 +28,17 @@ pub(crate) struct Overload {
     /// which select the signature for literal arguments.
     pub literals: Vec<Option<Vec<hir::Const>>>,
     pub ret: Ty,
+}
+
+impl Overload {
+    pub(crate) fn of(sig: &MethodSig) -> Self {
+        Overload {
+            params: sig.params.clone(),
+            has_rest: sig.has_rest,
+            literals: Vec::new(),
+            ret: sig.ret,
+        }
+    }
 }
 
 /// One of the signatures of an interface's overloaded method, or of a
@@ -63,6 +75,44 @@ pub(crate) enum OverloadTarget<'a> {
     Super { this: hir::Expr },
     /// `new Class(...)` constructor call.
     New { class: hir::ClassId, ty: Ty },
+}
+
+/// The `any` values that the arguments of a call use as of other types, when
+/// checked as an overload's parameters. (TypeScript takes the first overload
+/// that needs none of them, `computed(() => state.a)` for `fn: () => T` and
+/// not `fn: () => Promise<T>`, and only without one the first that `any` fits.)
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AnyUses {
+    /// The expressions of type `any` (or holding one, `any[]`).
+    used: Vec<Span>,
+    /// Functions checked without a result type, with the type they have.
+    own: Vec<(Span, Ty)>,
+}
+
+/// The overload a call matches.
+pub(crate) struct Matched {
+    /// Its type arguments.
+    pub env: Vec<(String, Ty)>,
+    pub ret: Ty,
+    /// The arguments, as its parameters.
+    pub checked: Vec<Option<hir::Expr>>,
+    /// Those with `any` values it uses as of other types, by their index: of
+    /// their own types. (The implementation is given these: it decides by the
+    /// value, which may be of a type another overload takes.)
+    pub own: Vec<(usize, hir::Expr)>,
+    /// What it reported.
+    warnings: Vec<Diagnostic>,
+}
+
+impl Matched {
+    /// The arguments, as the implementation is given them.
+    pub(crate) fn given(&mut self) -> Vec<Option<hir::Expr>> {
+        let mut given = std::mem::take(&mut self.checked);
+        for (i, e) in self.own.drain(..) {
+            given[i] = Some(e);
+        }
+        given
+    }
 }
 
 /// A function's predicate and overloads, resolved before its `FuncId` is
@@ -239,13 +289,227 @@ impl Checker<'_> {
     /// The signatures of `ty`, a function type of several.
     pub(crate) fn overloads_of_type(&self, ty: Ty) -> Option<Vec<Overload>> {
         let sigs = self.overloaded_types.get(&ty)?;
-        let overload = |s: &MethodSig| Overload {
-            params: s.params.clone(),
-            has_rest: s.has_rest,
-            literals: Vec::new(),
-            ret: s.ret,
+        Some(sigs.iter().map(Overload::of).collect())
+    }
+
+    /// Notes that `e`, an expression of type `from`, is used as a `to`.
+    pub(crate) fn note_any_use(&mut self, e: Span, from: Ty, to: Ty) {
+        if self.any_uses.is_some() && self.any_fits(from, to, 4) == Some(false) {
+            let uses = self.any_uses.as_mut().expect("noted");
+            uses.used.push(e);
+        }
+    }
+
+    /// Notes that the function `e` is of type `ty` of its own.
+    pub(crate) fn note_own_type(&mut self, e: Span, ty: Ty) {
+        if let Some(uses) = &mut self.any_uses {
+            uses.own.push((e, ty));
+        }
+    }
+
+    /// Whether the `any` values of a `from` are such ones in a `to` too;
+    /// `None` for types of different kinds. (Of the types in them, `depth`
+    /// levels.)
+    fn any_fits(&self, from: Ty, to: Ty, depth: u32) -> Option<bool> {
+        if from == to || matches!(to, Ty::Any | Ty::Unknown) || depth == 0 {
+            return Some(true);
+        }
+        if from == Ty::Any {
+            return Some(false);
+        }
+        let fits = |a: Ty, b: Ty| self.any_fits(a, b, depth - 1);
+        if from.is_union() {
+            let mut of = from.members().into_iter().filter_map(|m| fits(m, to));
+            return Some(of.all(|fit| fit));
+        }
+        if to.is_union() {
+            let mut of = (to.members().into_iter())
+                .filter_map(|m| fits(from, m))
+                .peekable();
+            of.peek()?;
+            return Some(of.any(|fit| fit));
+        }
+        let each = |mut pairs: Vec<(Ty, Ty)>| {
+            pairs.retain(|&(a, b)| fits(a, b) == Some(false));
+            Some(pairs.is_empty())
         };
-        Some(sigs.iter().map(overload).collect())
+        if let (Some((_, a)), Some((_, b))) = (from.signature(), to.signature()) {
+            return Some(b == Ty::Void || fits(a, b) != Some(false));
+        }
+        if let (Some(a), Some(b)) = (typeops::tuple_elems(from), typeops::tuple_elems(to)) {
+            return (a.len() == b.len())
+                .then(|| each(a.into_iter().zip(b).collect()))
+                .flatten();
+        }
+        if let (Some(a), Some(b)) = (from.elem(), to.elem()) {
+            return Some(fits(a, b) != Some(false));
+        }
+        if let (Some(a), Some(b)) = (typeops::tuple_elems(from), to.elem()) {
+            return each(a.into_iter().map(|a| (a, b)).collect());
+        }
+        if let (Some(a), Some(b)) = (from.dict_value(), to.dict_value()) {
+            return Some(fits(a, b) != Some(false));
+        }
+        if let (TyKind::Object(a, _), TyKind::Object(b, _)) = (from.kind(), to.kind()) {
+            let same = |(name, t): (String, Ty)| Some((t, b.iter().find(|f| f.0 == name)?.1));
+            return each(a.into_iter().filter_map(same).collect());
+        }
+        if let (Some(a), Some(b)) = (self.class_index(from), self.class_index(to)) {
+            let (a, b) = (&self.classes[a], &self.classes[b]);
+            if a.template.is_some() && a.template == b.template {
+                let args = a.type_args.iter().zip(&b.type_args);
+                return each(args.map(|(a, b)| (a.1, b.1)).collect());
+            }
+        }
+        None
+    }
+
+    /// The arguments with `any` values used as of other types when `args`
+    /// were checked as `params`.
+    fn any_arguments(&self, args: &[ast::Expr], params: &[Ty], has_rest: bool) -> Vec<usize> {
+        let Some(uses) = &self.any_uses else {
+            return Vec::new();
+        };
+        let param = |i: usize| match has_rest && i + 1 >= params.len() {
+            true => params.last().and_then(|p| p.elem()),
+            false => params.get(i).copied(),
+        };
+        let uses_any = |(i, a): &(usize, &ast::Expr)| {
+            let mut own = uses.own.iter().filter(|(e, _)| *e == a.span);
+            own.any(|&(_, ty)| param(*i).is_some_and(|p| self.any_fits(ty, p, 4) == Some(false)))
+                || !uses.used.is_empty() && gives(a, &|e| uses.used.contains(&e))
+        };
+        let found = args.iter().enumerate().filter(uses_any);
+        found.map(|(i, _)| i).collect()
+    }
+
+    /// Arguments `which`, checked as `checked` for an overload, of their own
+    /// types. (A function's parameters are those of the overload's.)
+    fn own_arguments(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        which: &[usize],
+        checked: &[Option<hir::Expr>],
+    ) -> Vec<(usize, hir::Expr)> {
+        let context = |i: usize| {
+            let ty = checked[i].as_ref()?.ty;
+            Some(Context {
+                params: ty.signature()?.0,
+                rest: ty.has_rest(),
+                ret: None,
+            })
+        };
+        let own = |&i: &usize| Some((i, self.own_argument(ctx, &args[i], context(i))?));
+        which.iter().filter_map(own).collect()
+    }
+
+    /// Argument `a` of its own type, a function in `context`; `None` for one
+    /// that has none without the type of its parameter.
+    fn own_argument(
+        &mut self,
+        ctx: &mut FnCtx,
+        a: &ast::Expr,
+        context: Option<Context>,
+    ) -> Option<hir::Expr> {
+        let (e, d) = self.speculate(|c| match &a.kind {
+            ast::ExprKind::Spread(_) => None,
+            ast::ExprKind::Lambda(lam) => Some(c.check_lambda_in(ctx, lam, context)),
+            _ => Some(c.check_expr(ctx, a, None)),
+        });
+        e.filter(|_| !d.has_errors())
+    }
+
+    /// The functions among `args` whose parameters are of the types of an
+    /// overload that an `any` value was taken for: taking `any`, as the
+    /// value may be for another overload (`each(rows, (row, key) => ...)`).
+    fn any_functions(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        checked: &[Option<hir::Expr>],
+    ) -> Vec<(usize, hir::Expr)> {
+        let mut own = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let ast::ExprKind::Lambda(lam) = &a.kind else {
+                continue;
+            };
+            let ty = checked[i].as_ref().map(|e| e.ty);
+            let params = ty.filter(|t| !t.has_rest()).and_then(Ty::signature);
+            let Some((params, _)) = params else {
+                continue;
+            };
+            if lam.params.iter().any(|p| p.ty.is_none() && !p.rest) {
+                let context = Context {
+                    params: vec![Ty::Any; params.len()],
+                    rest: false,
+                    ret: None,
+                };
+                own.extend(self.own_argument(ctx, a, Some(context)).map(|e| (i, e)));
+            }
+        }
+        own
+    }
+
+    /// The overload of `sigs`, of the standard library with `prelude`, that a
+    /// call with `args` matches, or the errors of
+    /// the last tried.
+    pub(crate) fn match_overload(
+        &mut self,
+        ctx: &mut FnCtx,
+        sigs: &[Overload],
+        args: &[ast::Expr],
+        prelude: bool,
+    ) -> Result<Matched, Vec<Diagnostic>> {
+        let outer = self.any_uses.take();
+        let mut last: Vec<Diagnostic> = Vec::new();
+        let mut found: Option<(Matched, Vec<usize>)> = None;
+        for sig in sigs {
+            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
+                lits.as_ref()
+                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
+            });
+            if literal_mismatch {
+                continue;
+            }
+            let mark = self.diags.len();
+            self.any_uses = Some(AnyUses::default());
+            let checked =
+                self.check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new());
+            let reported = self.diags.split_off(mark);
+            let Some(checked) = checked else {
+                keep_errors(&mut last, reported);
+                continue;
+            };
+            let uses = self.any_arguments(args, &sig.params, sig.has_rest);
+            let exact = uses.is_empty();
+            if exact || found.is_none() {
+                let matched = Matched {
+                    env: Vec::new(),
+                    ret: sig.ret,
+                    checked,
+                    own: Vec::new(),
+                    warnings: reported,
+                };
+                found = Some((matched, uses));
+            }
+            if exact {
+                break;
+            }
+        }
+        self.any_uses = outer;
+        let Some((mut matched, uses)) = found else {
+            return Err(last);
+        };
+        for d in matched.warnings.drain(..) {
+            self.diags.push(d);
+        }
+        if !uses.is_empty() && !prelude {
+            matched.own = self.own_arguments(ctx, args, &uses, &matched.checked);
+            let functions = self.any_functions(ctx, args, &matched.checked);
+            matched.own.extend(functions);
+        }
+        Ok(matched)
     }
 
     /// Checks `args` against a candidate overload's `(params, has_rest)`,
@@ -283,7 +547,10 @@ impl Checker<'_> {
                 return None;
             }
             let e = match checked[i].take() {
-                Some(e) => self.coerce(e, params[i]),
+                Some(e) => {
+                    self.note_any_use(a.span, e.ty, params[i]);
+                    self.coerce(e, params[i])
+                }
                 None => self.check_expr_coerce(ctx, a, params[i]),
             };
             checked[i] = Some(e);
@@ -298,7 +565,10 @@ impl Checker<'_> {
                             let _ = self.check_expr_coerce(ctx, inner, rest_ty);
                         } else if tuple_es.len() == 1 {
                             let e = match checked[fixed].take() {
-                                Some(e) => self.coerce(e, tuple_es[0]),
+                                Some(e) => {
+                                    self.note_any_use(tail[0].span, e.ty, tuple_es[0]);
+                                    self.coerce(e, tuple_es[0])
+                                }
                                 None => self.check_expr_coerce(ctx, &tail[0], tuple_es[0]),
                             };
                             checked[fixed] = Some(e);
@@ -312,7 +582,10 @@ impl Checker<'_> {
                             }
                             let idx = fixed + offset;
                             let e = match checked[idx].take() {
-                                Some(e) => self.coerce(e, et),
+                                Some(e) => {
+                                    self.note_any_use(a.span, e.ty, et);
+                                    self.coerce(e, et)
+                                }
                                 None => self.check_expr_coerce(ctx, a, et),
                             };
                             checked[idx] = Some(e);
@@ -331,7 +604,10 @@ impl Checker<'_> {
                     } else {
                         let idx = fixed + offset;
                         let e = match checked[idx].take() {
-                            Some(e) => self.coerce(e, elem_ty),
+                            Some(e) => {
+                                self.note_any_use(a.span, e.ty, elem_ty);
+                                self.coerce(e, elem_ty)
+                            }
                             None => self.check_expr_coerce(ctx, a, elem_ty),
                         };
                         checked[idx] = Some(e);
@@ -395,6 +671,7 @@ impl Checker<'_> {
     /// `=> unknown`: checked again with the implementation's).
     fn recheck_for_impl(
         &mut self,
+        ctx: &mut FnCtx,
         id: FuncId,
         args: &[ast::Expr],
         mut checked: Vec<Option<hir::Expr>>,
@@ -410,7 +687,7 @@ impl Checker<'_> {
             if matches!(a.kind, ast::ExprKind::Spread(_)) {
                 continue;
             }
-            let Some(e) = &checked[i] else {
+            let Some(e) = checked[i].clone() else {
                 continue;
             };
             let param = if i < fixed {
@@ -418,11 +695,48 @@ impl Checker<'_> {
             } else {
                 params[fixed].elem().unwrap_or(Ty::Error)
             };
+            let own = match (&a.kind, e.ty.signature(), param.non_null().signature()) {
+                // (What a function given for a `() => void` gives, where the
+                // implementation reads it.)
+                (ast::ExprKind::Lambda(_), Some((_, Ty::Void)), to) => {
+                    to.is_none_or(|(_, ret)| ret != Ty::Void)
+                }
+                // (A function takes what it says itself, not what the
+                // signature does: `(v: any) => ...` for a `(v: string) =>
+                // void`, of an implementation that gives it any value.)
+                (
+                    ast::ExprKind::Ident(_) | ast::ExprKind::Member { .. },
+                    Some((of, _)),
+                    Some((to, _)),
+                ) => of != to,
+                _ => false,
+            };
+            if own {
+                let own = self.own_arguments(ctx, args, &[i], &checked).pop();
+                if let Some((_, own)) = own.filter(|(_, own)| self.can_coerce_to(own.ty, param)) {
+                    checked[i] = Some(own);
+                    continue;
+                }
+            }
+            let of_impl = match (&a.kind, e.ty.signature(), param.non_null().signature()) {
+                (ast::ExprKind::Lambda(lam), Some((of, _)), Some((to, _)))
+                    if !e.ty.has_rest() && !lam.params.iter().any(|p| p.rest) =>
+                {
+                    // (Nothing uses what it is given for parameters it does
+                    // not have.)
+                    let own = |i: usize| lam.params.get(i).is_none_or(|p| p.ty.is_some());
+                    let mut differ = (of.iter().zip(&to).enumerate())
+                        .filter(|(_, (a, b))| a != b)
+                        .peekable();
+                    differ.peek().is_some() && differ.all(|(i, _)| own(i))
+                }
+                _ => false,
+            };
             let mark = self.diags.len();
-            let _ = self.coerce(e.clone(), param);
+            let _ = self.coerce(e, param);
             let failed = self.has_errors_since(mark);
             self.diags.truncate(mark);
-            if failed {
+            if failed || of_impl {
                 checked[i] = None;
             }
         }
@@ -446,7 +760,7 @@ impl Checker<'_> {
         if self.funcs[id.0 as usize].ret.is_none() {
             self.ensure_checked(id, Some(span));
         }
-        let checked = self.recheck_for_impl(id, args, checked);
+        let checked = self.recheck_for_impl(ctx, id, args, checked);
         let (callee, rest) = self.finish_call(ctx, name, id, args, checked, span);
         let impl_ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
         let call = match target {
@@ -503,25 +817,15 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let sigs = self.overloads[&id].clone();
-        let mut last: Vec<Diagnostic> = Vec::new();
-        for sig in &sigs {
-            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
-                lits.as_ref()
-                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
-            });
-            if literal_mismatch {
-                continue;
+        let prelude = (self.param_decls(id).first()).is_some_and(|p| self.in_prelude(p.span));
+        let last = match self.match_overload(ctx, &sigs, args, prelude) {
+            Ok(mut m) => {
+                let given = m.given();
+                return self
+                    .emit_concrete_overload(ctx, target, id, name, args, given, m.ret, span);
             }
-            let mark = self.diags.len();
-            let Some(checked) =
-                self.check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
-            else {
-                keep_errors(&mut last, self.diags.split_off(mark));
-                continue;
-            };
-            return self
-                .emit_concrete_overload(ctx, target, id, name, args, checked, sig.ret, span);
-        }
+            Err(last) => last,
+        };
         for a in args {
             let mark = self.diags.len();
             self.check_expr(ctx, a, None);
@@ -562,27 +866,14 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let mut last: Vec<Diagnostic> = Vec::new();
-        for sig in &sigs {
-            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
-                lits.as_ref()
-                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
-            });
-            if literal_mismatch {
-                continue;
+        let last = match self.match_overload(ctx, &sigs, args, false) {
+            Ok(m) => {
+                let call = self.call_value(ctx, callee, args, span);
+                let impl_ret = call.ty;
+                return self.convert_overload_ret(call, impl_ret, m.ret);
             }
-            let mark = self.diags.len();
-            if self
-                .check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
-                .is_none()
-            {
-                keep_errors(&mut last, self.diags.split_off(mark));
-                continue;
-            }
-            let call = self.call_value(ctx, callee, args, span);
-            let impl_ret = call.ty;
-            return self.convert_overload_ret(call, impl_ret, sig.ret);
-        }
+            Err(last) => last,
+        };
         for a in args {
             let mark = self.diags.len();
             self.check_expr(ctx, a, None);
@@ -614,10 +905,9 @@ impl Checker<'_> {
     /// Matches a call against AST overload signatures where one or more
     /// signatures (or the implementation) may be generic: the first of
     /// `overloads` matching a call with `args` (after a receiver of type
-    /// `first`, checked already, for parameter 0), with its type arguments,
-    /// return type and the checked arguments; `ns` is the namespace the
+    /// `first`, checked already, for parameter 0); `ns` is the namespace the
     /// signatures are declared in.
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn match_generic_overload(
         &mut self,
         ctx: &mut FnCtx,
@@ -629,43 +919,30 @@ impl Checker<'_> {
         span: Span,
         first: Option<Ty>,
         ns: &str,
-    ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
-        // (An `any` argument is of no other type at run time than it says for
-        // an overload that takes any, `fs.reduce((x, f) => f(x), input)`:
-        // that one first.)
-        let mut is_any = |a: &ast::Expr| {
-            use ast::ExprKind as E;
-            let read = matches!(
-                a.kind,
-                E::Ident(_) | E::Member { .. } | E::Index { .. } | E::Call { .. } | E::As { .. }
-            );
-            read && self.speculate(|c| c.check_expr(ctx, a, None).ty).0 == Ty::Any
-        };
-        let any_args: Vec<bool> = match overloads.len() > 1 {
-            true => args.iter().map(&mut is_any).collect(),
-            false => Vec::new(),
-        };
-        let mut pick = |c: &mut Self, any_args: &[bool]| {
-            c.match_overload(
-                ctx, name, overloads, outer, type_args, args, span, first, ns, any_args,
-            )
-        };
-        if any_args.contains(&true) {
-            let mark = self.diags.len();
-            let expected = self.call_expected;
-            if let Some(found) = pick(self, &any_args) {
-                return Some(found);
-            }
-            self.diags.truncate(mark);
-            self.call_expected = expected;
+    ) -> Option<Matched> {
+        let outer_uses = self.any_uses.take();
+        let found = self.find_generic_overload(
+            ctx, name, overloads, outer, type_args, args, span, first, ns,
+        );
+        self.any_uses = outer_uses;
+        let (mut matched, uses) = found?;
+        for d in matched.warnings.drain(..) {
+            self.diags.push(d);
         }
-        pick(self, &[])
+        // (What is generic in the standard library counts on the types of
+        // its signatures.)
+        if !uses.is_empty() && !self.in_prelude(overloads[0].span) {
+            matched.own = self.own_arguments(ctx, args, &uses, &matched.checked);
+            let functions = self.any_functions(ctx, args, &matched.checked);
+            matched.own.extend(functions);
+        }
+        Some(matched)
     }
 
-    /// [`Self::match_generic_overload`]; the arguments of `any_args` only for
-    /// parameters that take a value of any type.
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn match_overload(
+    /// [`Self::match_generic_overload`], with the arguments that have `any`
+    /// values used as of other types.
+    #[allow(clippy::too_many_arguments)]
+    fn find_generic_overload(
         &mut self,
         ctx: &mut FnCtx,
         name: &str,
@@ -676,8 +953,7 @@ impl Checker<'_> {
         span: Span,
         first: Option<Ty>,
         ns: &str,
-        any_args: &[bool],
-    ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
+    ) -> Option<(Matched, Vec<usize>)> {
         let saved_expected = self.call_expected;
         // (The errors of the last overload tried, reported with the
         // mismatch, as TypeScript does.)
@@ -685,6 +961,7 @@ impl Checker<'_> {
         // (The errors every overload tried gave: an argument's own, `<If
         // when={c}>{<V bad={1} />}</If>`, reported alone.)
         let mut common: Option<Vec<Diagnostic>> = None;
+        let mut by_any: Option<(Matched, Vec<usize>)> = None;
         for ov in overloads {
             // Check explicit type argument arity against this overload.
             if !type_args.is_empty() {
@@ -712,6 +989,7 @@ impl Checker<'_> {
             }
             let mark = self.diags.len();
             self.call_expected = saved_expected;
+            self.any_uses = Some(AnyUses::default());
             let (ov_env, pre_checked) = if !ov.type_params.is_empty() {
                 let ov_sig = GenericSig {
                     type_params: &ov.type_params,
@@ -776,21 +1054,6 @@ impl Checker<'_> {
                 },
                 None => ov_params,
             };
-            let takes_any = |(i, _): (usize, &bool)| {
-                let rest = ov_has_rest && i + 1 >= ov_params.len();
-                let param = match rest {
-                    true => ov_params.last().and_then(|p| p.elem()),
-                    false => ov_params.get(i).copied(),
-                };
-                param.is_some_and(Ty::is_dynamic)
-            };
-            if !(any_args.iter().enumerate())
-                .filter(|a| *a.1)
-                .all(takes_any)
-            {
-                self.diags.truncate(mark);
-                continue;
-            }
             let Some(checked) =
                 self.check_overload_args(ctx, &ov_params, ov_has_rest, args, pre_checked)
             else {
@@ -805,7 +1068,35 @@ impl Checker<'_> {
                 keep_errors(&mut last, found);
                 continue;
             }
-            return Some((ov_env, ov_ret, checked));
+            let mut uses = self.any_arguments(args, &ov_params, ov_has_rest);
+            // (`const n: () => number = computed(() => state.n)`: `any` is
+            // used as the `T` expected only, being one of its own.)
+            let expected = saved_expected.is_some_and(|(s, _)| s == span);
+            if !uses.is_empty() && expected && !ov.type_params.is_empty() {
+                let before = std::mem::take(&mut self.call_expected);
+                let one = std::slice::from_ref(ov);
+                let (own, _) = self.speculate(|c| {
+                    c.find_generic_overload(ctx, name, one, outer, type_args, args, span, first, ns)
+                });
+                self.call_expected = before;
+                if own.is_some_and(|(_, own)| own.is_empty()) {
+                    uses.clear();
+                }
+            }
+            let matched = Matched {
+                env: ov_env,
+                ret: ov_ret,
+                checked,
+                own: Vec::new(),
+                warnings: self.diags.split_off(mark),
+            };
+            if uses.is_empty() {
+                return Some((matched, uses));
+            }
+            by_any.get_or_insert((matched, uses));
+        }
+        if by_any.is_some() {
+            return by_any;
         }
         self.call_expected = saved_expected;
         if let Some(c) = common.filter(|c| !c.is_empty()) {
@@ -913,12 +1204,13 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let GenericOverloads { outer, sigs, ns } = self.generic_overloads[&id].clone();
-        let Some((_ov_env, ov_ret, checked)) =
+        let Some(mut m) =
             self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span, None, &ns)
         else {
             return error_expr(span);
         };
-        self.emit_concrete_overload(ctx, target, id, name, args, checked, ov_ret, span)
+        let given = m.given();
+        self.emit_concrete_overload(ctx, target, id, name, args, given, m.ret, span)
     }
 
     /// Calls a generic top-level function that has overload signatures.
@@ -939,7 +1231,7 @@ impl Checker<'_> {
             _ => unreachable!(),
         };
         let ns = self.item_ns(item);
-        let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
+        let Some(mut matched) = self.match_generic_overload(
             ctx,
             &decl.name.name,
             &decl.overloads,
@@ -952,6 +1244,8 @@ impl Checker<'_> {
         ) else {
             return error_expr(span);
         };
+        let checked = matched.given();
+        let (ov_env, ov_ret) = (matched.env, matched.ret);
         // (The implementation's types are those of its module.)
         let impl_tys = self.with_ns(ns.clone(), |c| {
             c.infer_impl_type_args(
@@ -996,7 +1290,7 @@ impl Checker<'_> {
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let outer = self.classes[g.owner].type_args.clone();
         let ns = self.class_ns(g.owner);
-        let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
+        let Some(mut matched) = self.match_generic_overload(
             ctx,
             &m.name.name,
             &m.overloads,
@@ -1009,6 +1303,8 @@ impl Checker<'_> {
         ) else {
             return error_expr(span);
         };
+        let checked = matched.given();
+        let (ov_env, ov_ret) = (matched.env, matched.ret);
         // (The implementation's types are those of its module.)
         let impl_tys = self.with_ns(ns.clone(), |c| {
             c.infer_impl_type_args(
@@ -1061,7 +1357,7 @@ impl Checker<'_> {
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let outer = self.classes[g.owner].type_args.clone();
         let ns = self.class_ns(g.owner);
-        let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
+        let Some(mut matched) = self.match_generic_overload(
             ctx,
             &m.name.name,
             &m.overloads,
@@ -1074,6 +1370,8 @@ impl Checker<'_> {
         ) else {
             return error_expr(span);
         };
+        let checked = matched.given();
+        let (ov_env, ov_ret) = (matched.env, matched.ret);
         // (The implementation's types are those of its module.)
         let impl_tys = self.with_ns(ns.clone(), |c| {
             c.infer_impl_type_args(
@@ -1094,6 +1392,57 @@ impl Checker<'_> {
             None => OverloadTarget::Direct,
         };
         self.emit_concrete_overload(ctx, target, func, &g.name, args, checked, ov_ret, span)
+    }
+}
+
+/// Whether `is` holds for an expression that gives the value of `e`: itself, a
+/// branch of it, an element or property, or what a function returns.
+fn gives(e: &ast::Expr, is: &dyn Fn(Span) -> bool) -> bool {
+    use ast::ExprKind as E;
+    is(e.span)
+        || match &e.kind {
+            E::Cond { then, else_, .. } => gives(then, is) || gives(else_, is),
+            E::Logical { lhs, rhs, .. } => gives(lhs, is) || gives(rhs, is),
+            E::Comma(items) => items.last().is_some_and(|e| gives(e, is)),
+            E::NonNull(e) | E::Satisfies { expr: e, .. } | E::Spread(e) => gives(e, is),
+            E::Array(items) => items.iter().any(|e| gives(e, is)),
+            E::Object(props) => props.iter().any(|(_, e)| gives(e, is)),
+            // (One with a result type gives that.)
+            E::Lambda(lam) if lam.ret.is_none() => match &lam.body {
+                ast::LambdaBody::Expr(e) => gives(e, is),
+                ast::LambdaBody::Block(b) => b.stmts.iter().any(|s| returns(s, is)),
+            },
+            _ => false,
+        }
+}
+
+/// Whether [`gives`] holds for what a `return` in `s` returns.
+fn returns(s: &ast::Stmt, is: &dyn Fn(Span) -> bool) -> bool {
+    use ast::StmtKind as S;
+    let any = |stmts: &[ast::Stmt]| stmts.iter().any(|s| returns(s, is));
+    match &s.kind {
+        S::Return(Some(e)) => gives(e, is),
+        S::If { then, else_, .. } => {
+            returns(then, is) || else_.as_ref().is_some_and(|s| returns(s, is))
+        }
+        S::While { body, .. }
+        | S::DoWhile { body, .. }
+        | S::For { body, .. }
+        | S::ForIn { body, .. }
+        | S::ForOf { body, .. }
+        | S::Labeled { body, .. } => returns(body, is),
+        S::Block(b) => any(&b.stmts),
+        S::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            any(&body.stmts)
+                || catch.as_ref().is_some_and(|c| any(&c.body.stmts))
+                || finally.as_ref().is_some_and(|b| any(&b.stmts))
+        }
+        S::Switch { cases, .. } => cases.iter().any(|c| any(&c.body)),
+        _ => false,
     }
 }
 

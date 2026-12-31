@@ -1605,11 +1605,24 @@ impl Checker<'_> {
             );
             return self.check_expr(ctx, x, None);
         }
+        let e = |kind| ast::Expr { kind, span };
+        // (`await (x as Promise<T>)` of an `any` that may be no promise: what
+        // it gives is said to be a `T`.)
+        if let ast::ExprKind::As { expr, ty } = &x.kind {
+            if self.speculate(|c| c.check_expr(ctx, expr, None).ty).0 == Ty::Any {
+                let said = self.resolve_type_in(ctx, ty);
+                if let Some(value) = self.promise_elem(said) {
+                    let awaited = e(ast::ExprKind::Await(expr.clone()));
+                    let ty = ast::TypeExpr::Internal(value.to_raw(), span);
+                    let expr = Box::new(awaited);
+                    return self.check_expr(ctx, &e(ast::ExprKind::As { expr, ty }), None);
+                }
+            }
+        }
         let v = self.check_expr(ctx, x, None);
         if matches!(v.ty, Ty::Error | Ty::Never) {
             return v;
         }
-        let e = |kind| ast::Expr { kind, span };
         // `Promise.resolve(x)`, whose promise is of a `ty`.
         let resolve = |ty: Ty, args: Vec<ast::Expr>| {
             let promise = e(ast::ExprKind::Ident(prelude_ident("Promise", span)));

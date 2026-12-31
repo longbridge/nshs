@@ -512,9 +512,8 @@ namespace Object {
   export function fromEntries<V>(entries: Iterable<readonly [string, V]>): Record<string, V>;
   export function fromEntries<V>(entries: Iterable<readonly [string | number | symbol, V]>): Record<string, V>;
   export function fromEntries(entries: Iterable<any>): any;
-  export function fromEntries<V>(
-    entries: [string, V][] | Map<string, V> | Iterable<readonly [string | number | symbol, V]> | Iterable<any>,
-  ): Record<string, V> {
+  export function fromEntries(entries: any): any;
+  export function fromEntries<V>(entries: any): Record<string, V> {
     const out: Record<string, V> = {};
     if (entries instanceof Map) {
       for (const e of entries) {

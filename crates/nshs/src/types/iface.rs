@@ -26,7 +26,7 @@ use crate::{
     types::{
         class::ResolveState,
         hir_build::{error_expr, mk},
-        overload::MethodSig,
+        overload::{Matched, MethodSig, Overload},
         prof,
         signature::Signature,
         synth::{return_call, Params},
@@ -1537,7 +1537,7 @@ impl Checker<'_> {
         let outer = self.ifaces[decl].type_args.clone();
         let ns = self.iface_ns(decl);
         let name = &method.name;
-        let Some((_, ret, checked)) =
+        let Some(m) =
             self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span, None, &ns)
         else {
             return error_expr(span);
@@ -1547,13 +1547,13 @@ impl Checker<'_> {
         let (_, params, all_ret) = &members.methods[slot];
         let has_rest = members.rest_methods.contains(name);
         let iface = self.iface_id(obj.ty);
-        let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &checked, span);
+        let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &m, span);
         let call = ExprKind::CallIface {
             iface,
             method: slot as u32,
             args: all,
         };
-        self.convert_overload_ret(mk(call, *all_ret, span), *all_ret, ret)
+        self.convert_overload_ret(mk(call, *all_ret, span), *all_ret, m.ret)
     }
 
     /// The object and the checked arguments of a call of an overloaded
@@ -1564,11 +1564,22 @@ impl Checker<'_> {
         obj: hir::Expr,
         (params, has_rest): (&[Ty], bool),
         args: &[ast::Expr],
-        checked: &[Option<hir::Expr>],
+        matched: &Matched,
         span: Span,
     ) -> Vec<hir::Expr> {
         let mut all = vec![obj];
         let fixed = params.len() - has_rest as usize;
+        // (An `any` value as it is, where the method takes it so.)
+        let mut checked = matched.checked.clone();
+        for (i, own) in &matched.own {
+            let param = match has_rest && *i >= fixed {
+                true => params[fixed].elem(),
+                false => params.get(*i).copied(),
+            };
+            if param.is_some_and(|p| self.can_coerce_to(own.ty, p)) {
+                checked[*i] = Some(own.clone());
+            }
+        }
         for (k, &p) in params[..fixed].iter().enumerate() {
             let e = match checked.get(k).cloned().flatten() {
                 Some(e) => {
@@ -1608,27 +1619,23 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let mut last = Vec::new();
-        for sig in sigs {
-            let mark = self.diags.len();
-            let Some(checked) =
-                self.check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
-            else {
-                crate::types::overload::keep_errors(&mut last, self.diags.split_off(mark));
-                continue;
-            };
-            let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &checked, span);
-            let call = mk(
-                ExprKind::CallIface {
-                    iface,
-                    method: slot,
-                    args: all,
-                },
-                ret,
-                span,
-            );
-            return self.convert_overload_ret(call, ret, sig.ret);
-        }
+        let overloads: Vec<Overload> = sigs.iter().map(Overload::of).collect();
+        let last = match self.match_overload(ctx, &overloads, args, false) {
+            Ok(m) => {
+                let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &m, span);
+                let call = mk(
+                    ExprKind::CallIface {
+                        iface,
+                        method: slot,
+                        args: all,
+                    },
+                    ret,
+                    span,
+                );
+                return self.convert_overload_ret(call, ret, m.ret);
+            }
+            Err(last) => last,
+        };
         for a in args {
             let mark = self.diags.len();
             self.check_expr(ctx, a, None);

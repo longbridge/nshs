@@ -703,6 +703,13 @@ impl<'a> Checker<'a> {
         let it = match self.union_values(ctx, it, true, span) {
             Ok(values) | Err(values) => values,
         };
+        let it = match it.ty {
+            Ty::Any => {
+                let elems = crate::types::prelude::PreludeFn::AnyAsyncElems;
+                self.call_prelude_fn_hir(elems, &[], vec![it], iterable.span)
+            }
+            _ => it,
+        };
         // A class or interface with `[Symbol.asyncIterator]()`
         // (other than `AsyncGenerator`, which is already an async
         // iterator).
