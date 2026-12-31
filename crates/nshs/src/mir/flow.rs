@@ -38,6 +38,7 @@
 //! runs only when it passes a type test ([`Flow::ends`],
 //! [`Flow::enter_block`]).
 
+mod cases;
 mod members;
 mod narrow;
 mod places;
@@ -50,6 +51,7 @@ mod types;
 use std::{collections::VecDeque, rc::Rc};
 
 use self::{
+    cases::Cases,
     members::{member_names, Families},
     narrow::{tests, Narrowings},
     resolve::{same_called, same_code, New},
@@ -263,6 +265,8 @@ struct Flow<'p> {
     live: Vec<Option<Vec<bool>>>,
     /// Sets to lose.
     losing: Vec<Set>,
+    /// What calls of functions that test their argument become.
+    cases: Cases,
 }
 
 impl<'p> Flow<'p> {
@@ -338,6 +342,7 @@ impl<'p> Flow<'p> {
             queued: vec![false; n],
             live: vec![None; n],
             losing: Vec::new(),
+            cases: Cases::default(),
         };
         flow.start(roots);
         flow
@@ -435,6 +440,7 @@ pub fn resolve_flows(prog: &mut Program, roots: &[FuncId]) -> usize {
         report::explain(prog, &flow, &changes, &cuts);
     }
     let n = changes.len();
+    let cases = std::mem::take(&mut flow.cases);
     for ((f, b), k) in cuts {
         let block = &mut prog.funcs[f as usize].blocks[b as usize];
         block.insts.truncate(k as usize);
@@ -452,5 +458,6 @@ pub fn resolve_flows(prog: &mut Program, roots: &[FuncId]) -> usize {
         }
         block.insts.splice(k..=k, insts);
     }
+    cases.add(prog);
     n
 }

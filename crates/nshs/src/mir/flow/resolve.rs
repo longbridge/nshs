@@ -204,6 +204,17 @@ impl Flow<'_> {
                     {
                         self.cast_undefined(f, dst, src, target)
                     }
+                    Inst::Call {
+                        dst,
+                        func,
+                        ref args,
+                    } if !args.is_empty() => {
+                        let case = self.case(func, vars[args[0].0 as usize]);
+                        case.map(|func| {
+                            let args = args.clone();
+                            Inst::Call { dst, func, args }.into()
+                        })
+                    }
                     _ => Site {
                         flow: self,
                         f,
@@ -263,7 +274,11 @@ impl Flow<'_> {
     }
 
     /// What `each` gives for every origin of `s`, when it is the same.
-    fn same<T: PartialEq>(&self, s: Set, each: impl Fn(Origin) -> Option<T>) -> Option<T> {
+    pub(super) fn same<T: PartialEq>(
+        &self,
+        s: Set,
+        each: impl Fn(Origin) -> Option<T>,
+    ) -> Option<T> {
         let set = self.sets.get(s);
         let (first, rest) = set.split_first()?;
         let first = each(*first)?;

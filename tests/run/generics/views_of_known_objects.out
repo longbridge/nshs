@@ -1,0 +1,35 @@
+console.log: a 2 0
+console.log: 1 2 0
+console.log: true 2 0
+console.log: null 2 0
+console.log: [ 'x' ] 2 0
+console.log: 0 2 0
+console.log: loud
+console.log: 2 2 0
+console.log: 5 1
+console.log: 2005000
+console.log: loud
+console.log: 12 11
+console.log: number
+console.log: TypeError Cannot read properties of undefined (reading 'get')
+console.log: number
+console.log: TypeError Cannot read properties of undefined (reading 'value')
+console.log: number
+console.log: TypeError Cannot set properties of undefined (setting 'value')
+console.log: object
+console.log: TypeError Cannot read properties of undefined (reading 'twice')
+console.log: object
+console.log: TypeError Cannot read properties of undefined (reading 'set')
+console.log: done 10
+console.log: done 2
+console.log: done 2
+console.log: done 1
+console.log: 21 [ 'a', 'b', 0, null ]
+console.log: done 2
+console.log: 2
+console.log: 2
+console.log: done 1
+console.log: 4
+console.log: 1
+console.log: done 3
+console.log: at 1

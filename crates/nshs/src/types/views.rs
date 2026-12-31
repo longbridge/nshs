@@ -1035,7 +1035,8 @@ impl Checker<'_> {
         let own = own.expect("the class's own member");
         // (First, when there are many: most objects are used as what they
         // are.)
-        if by_name.is_none() && from.len() > MANY {
+        let own_first = from.len() > MANY;
+        if own_first {
             body.push(hir::Stmt::If {
                 cond: is(class),
                 then: own.clone(),
@@ -1063,11 +1064,13 @@ impl Checker<'_> {
         }
         match by_name {
             Some(by_name) => {
-                body.push(hir::Stmt::If {
-                    cond: is(class),
-                    then: own,
-                    else_: Vec::new(),
-                });
+                if !own_first {
+                    body.push(hir::Stmt::If {
+                        cond: is(class),
+                        then: own,
+                        else_: Vec::new(),
+                    });
+                }
                 body.extend(by_name);
             }
             None => body.extend(own),
