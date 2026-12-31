@@ -7,7 +7,7 @@
 //! rewritten into the qualified name before checking.
 
 use crate::{
-    diagnostics::{codes, names, Span},
+    diagnostics::{codes, map::HashMap, names, Span},
     hir::{self, ExprKind, Place, Ty},
     syntax::ast,
     types::{
@@ -42,7 +42,7 @@ use crate::syntax::ast::{GLOBAL_REF, PRELUDE_REF, ROOT_REF};
 
 /// An identifier for the prelude's top-level declaration `name`, for code
 /// the compiler synthesizes (user code may shadow `name`).
-pub(crate) fn prelude_ident(name: &str, span: crate::diagnostics::Span) -> ast::Ident {
+pub(crate) fn prelude_ident(name: &str, span: Span) -> ast::Ident {
     ast::Ident::prelude(name, span)
 }
 
@@ -62,7 +62,7 @@ fn prelude_scoped(ns: String) -> String {
 }
 
 /// The name span of a declaration item.
-pub(crate) fn item_name_span(item: &ast::Item) -> Option<crate::diagnostics::Span> {
+pub(crate) fn item_name_span(item: &ast::Item) -> Option<Span> {
     match item {
         ast::Item::Function(f) => Some(f.name.span),
         ast::Item::Class(c) => Some(c.name.span),
@@ -155,6 +155,81 @@ fn accessors(
         ),
         (ident(names::setter(name)), lambda(vec![value], None, set)),
     ]
+}
+
+/// What a module declares in its namespaces.
+#[derive(Default)]
+pub(crate) struct Declared {
+    /// By statement (an index of the module's items), the one it is in.
+    pub(crate) stmts: HashMap<usize, String>,
+    of: HashMap<String, InNamespace>,
+}
+
+/// What is declared in a namespace.
+#[derive(Default)]
+struct InNamespace {
+    /// The first declaration, also of those nested in it.
+    first: Option<Span>,
+    /// The first value of its own.
+    first_value: Option<Span>,
+    /// Whether it or one nested in it declares any value.
+    has_values: bool,
+}
+
+impl Declared {
+    pub(crate) fn of(module: &ast::Module) -> Self {
+        let mut declared = Self::default();
+        for (index, ns) in &module.stmt_ns {
+            if let Some(item @ ast::Item::Stmt(_)) = module.items.get(*index) {
+                declared.add(ns, item_name_span(item), true);
+            }
+            let known = declared.stmts.entry(*index);
+            known.or_insert_with(|| ns.clone());
+        }
+        for item in &module.items {
+            let is_value = matches!(
+                item,
+                ast::Item::Function(_) | ast::Item::Class(_) | ast::Item::Enum(_)
+            );
+            let ns = item_decl_ns(item);
+            if !ns.is_empty() {
+                declared.add(&ns, item_name_span(item), is_value);
+            }
+        }
+        declared
+    }
+
+    /// Something, a value if `is_value`, is declared in `ns`.
+    fn add(&mut self, ns: &str, span: Option<Span>, is_value: bool) {
+        let first = |a: Option<Span>| a.into_iter().chain(span).min_by_key(|s| (s.file, s.start));
+        let of = self.of.entry(ns.to_string()).or_default();
+        if is_value {
+            let all = of.first_value.into_iter().chain(span);
+            of.first_value = all.min_by_key(|s| s.start);
+        }
+        let mut at = ns;
+        loop {
+            let of = self.of.entry(at.to_string()).or_default();
+            of.first = first(of.first);
+            of.has_values |= is_value;
+            match at.rfind('.') {
+                Some(i) => at = &at[..i],
+                None => break,
+            }
+        }
+    }
+}
+
+/// The namespace part of a declaration item's name.
+fn item_decl_ns(item: &ast::Item) -> String {
+    match item {
+        ast::Item::Function(f) => ns_of(&f.name.name),
+        ast::Item::Class(c) => ns_of(&c.name.name),
+        ast::Item::Interface(i) => ns_of(&i.name.name),
+        ast::Item::TypeAlias { name, .. } => ns_of(&name.name),
+        ast::Item::Enum(d) => ns_of(&d.name.name),
+        _ => String::new(),
+    }
 }
 
 impl Checker<'_> {
@@ -380,13 +455,13 @@ impl Checker<'_> {
     }
 
     /// Whether `span` lies in a prelude source file.
-    pub(crate) fn in_prelude(&self, span: crate::diagnostics::Span) -> bool {
+    pub(crate) fn in_prelude(&self, span: Span) -> bool {
         self.module.prelude_files.contains(&span.file)
     }
 
     /// Whether `span` lies in the prelude, a module of the embedder's or a
     /// global file of its own.
-    pub(crate) fn in_library(&self, span: crate::diagnostics::Span) -> bool {
+    pub(crate) fn in_library(&self, span: Span) -> bool {
         self.in_prelude(span) || self.module.host_globals.contains(&span.file)
     }
 
@@ -404,7 +479,7 @@ impl Checker<'_> {
 
     /// The lookup namespace of a declaration named `name` at `span`
     /// (prelude declarations are marked, see [`prelude_scoped`]).
-    pub(crate) fn decl_ns(&self, name: &str, span: Option<crate::diagnostics::Span>) -> String {
+    pub(crate) fn decl_ns(&self, name: &str, span: Option<Span>) -> String {
         let mut ns = ns_of(name);
         // (What a function with properties refers to by its name is not
         // itself, but the object.)
@@ -415,7 +490,7 @@ impl Checker<'_> {
     }
 
     /// `ns`, marked as prelude code if `span` is in the prelude.
-    fn scoped_ns(&self, ns: String, span: Option<crate::diagnostics::Span>) -> String {
+    fn scoped_ns(&self, ns: String, span: Option<Span>) -> String {
         if span.is_some_and(|s| self.in_prelude(s)) {
             prelude_scoped(ns)
         } else if ns.is_empty() && span.is_some_and(|s| self.module.global_files.contains(&s.file))
@@ -475,7 +550,7 @@ impl Checker<'_> {
     /// The namespace what is at `span` is looked up in, if it is not the
     /// current one's module: that of a module adding to an interface of
     /// another (`declare module "x" { interface I { ... } }`).
-    pub(crate) fn augmenting_ns(&self, span: crate::diagnostics::Span) -> Option<String> {
+    pub(crate) fn augmenting_ns(&self, span: Span) -> Option<String> {
         let (_, ns) = (self.module.augmenting.iter()).find(|(file, _)| *file == span.file)?;
         let current = self.ns.split('.').next().unwrap_or_default();
         (current.starts_with("#m") && current != ns).then(|| ns.clone())
@@ -516,13 +591,8 @@ impl Checker<'_> {
             ast::Item::TypeAlias { name, .. } => self.decl_ns(&name.name, span),
             ast::Item::Enum(d) => self.decl_ns(&d.name.name, span),
             ast::Item::Stmt(_) => {
-                let ns = module
-                    .stmt_ns
-                    .iter()
-                    .find(|(k, _)| *k == index)
-                    .map(|(_, ns)| ns.clone())
-                    .unwrap_or_default();
-                self.scoped_ns(ns, span)
+                let ns = self.declared_in.stmts.get(&index);
+                self.scoped_ns(ns.cloned().unwrap_or_default(), span)
             }
             ast::Item::Import(_) | ast::Item::Export(_) => String::new(),
         }
@@ -922,7 +992,7 @@ impl Checker<'_> {
 
     /// Whether the standard library declares namespace `ns`.
     fn is_prelude_namespace(&self, ns: &str) -> bool {
-        let of = |item: &&ast::Item| self.item_decl_ns(item) == ns;
+        let of = |item: &&ast::Item| item_decl_ns(item) == ns;
         let first = self.module.items.iter().find(of);
         first
             .and_then(item_name_span)
@@ -931,19 +1001,7 @@ impl Checker<'_> {
 
     /// Whether namespace `ns` (or a nested one) declares any value.
     fn ns_instantiated(&self, ns: &str) -> bool {
-        let module = self.module;
-        let inside = |n: &str| n == ns || n.starts_with(&format!("{ns}."));
-        module
-            .items
-            .iter()
-            .enumerate()
-            .any(|(index, item)| match item {
-                ast::Item::Function(_) | ast::Item::Class(_) | ast::Item::Enum(_) => {
-                    inside(&self.item_decl_ns(item))
-                }
-                ast::Item::Stmt(_) => module.stmt_ns.iter().any(|(k, n)| *k == index && inside(n)),
-                _ => false,
-            })
+        self.declared_in.of.get(ns).is_some_and(|d| d.has_values)
     }
 
     /// The namespace merged with function, class or enum `b`, if any.
@@ -1060,50 +1118,13 @@ impl Checker<'_> {
 
     /// The span of the first declaration in namespace `ns` (or a nested
     /// one).
-    pub(crate) fn first_ns_member_span(&self, ns: &str) -> Option<crate::diagnostics::Span> {
-        let module = self.module;
-        let inside = |n: &str| n == ns || n.starts_with(&format!("{ns}."));
-        module
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(index, item)| match item {
-                ast::Item::Stmt(_) => module.stmt_ns.iter().any(|(k, n)| k == index && inside(n)),
-                ast::Item::Import(_) | ast::Item::Export(_) => false,
-                _ => item_name_span(item).is_some() && inside(&self.item_decl_ns(item)),
-            })
-            .filter_map(|(_, item)| item_name_span(item))
-            .min_by_key(|s| (s.file, s.start))
-    }
-
-    /// The namespace part of a declaration item's name.
-    fn item_decl_ns(&self, item: &ast::Item) -> String {
-        match item {
-            ast::Item::Function(f) => ns_of(&f.name.name),
-            ast::Item::Class(c) => ns_of(&c.name.name),
-            ast::Item::Interface(i) => ns_of(&i.name.name),
-            ast::Item::TypeAlias { name, .. } => ns_of(&name.name),
-            ast::Item::Enum(d) => ns_of(&d.name.name),
-            _ => String::new(),
-        }
+    pub(crate) fn first_ns_member_span(&self, ns: &str) -> Option<Span> {
+        self.declared_in.of.get(ns)?.first
     }
 
     /// The span of the first value declared directly in namespace `ns`.
-    fn first_ns_value_span(&self, ns: &str) -> Option<crate::diagnostics::Span> {
-        let module = self.module;
-        module
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(index, item)| match item {
-                ast::Item::Function(f) => ns_of(&f.name.name) == ns,
-                ast::Item::Class(c) => ns_of(&c.name.name) == ns,
-                ast::Item::Enum(d) => ns_of(&d.name.name) == ns,
-                ast::Item::Stmt(_) => module.stmt_ns.iter().any(|(k, n)| k == index && n == ns),
-                _ => false,
-            })
-            .filter_map(|(_, item)| item_name_span(item))
-            .min_by_key(|s| s.start)
+    fn first_ns_value_span(&self, ns: &str) -> Option<Span> {
+        self.declared_in.of.get(ns)?.first_value
     }
 
     /// The qualified name of the namespace `e` refers to, if any; `true`

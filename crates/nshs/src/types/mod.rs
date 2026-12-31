@@ -1085,6 +1085,8 @@ struct Checker<'a> {
     /// name (`function f() {}` + `namespace f { ... }`): the namespace's
     /// index in `Module::namespaces`.
     pub(crate) ns_merges: Vec<(Binding, usize)>,
+    /// What the module declares in its namespaces.
+    declared_in: namespace::Declared,
     init: Option<hir::Function>,
     next_label: u32,
 }
@@ -1524,6 +1526,7 @@ impl<'a> Checker<'a> {
             absent_ok: false,
             by_name_stack: Vec::new(),
             ns_merges: Vec::new(),
+            declared_in: namespace::Declared::of(module),
             init: None,
             next_label: 0,
         }

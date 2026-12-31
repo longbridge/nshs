@@ -208,12 +208,8 @@ impl<'a> Checker<'a> {
                 }) => {
                     let mut names = Vec::new();
                     generator::pattern_names(pattern, &mut names);
-                    let ns = module
-                        .stmt_ns
-                        .iter()
-                        .find(|(k, _)| *k == index)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_default();
+                    let ns = self.declared_in.stmts.get(&index);
+                    let ns = ns.cloned().unwrap_or_default();
                     let mut globals = Vec::new();
                     for n in names {
                         let id = GlobalId(self.globals.len() as u32);
