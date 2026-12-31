@@ -495,20 +495,20 @@ impl Checker<'_> {
                 | hir::TyKind::U8
                 | hir::TyKind::Bool
                 | hir::TyKind::Str => hir::TypeDesc::Value(ty),
-                hir::TyKind::Literal(base, values) if base == Ty::Str => hir::TypeDesc::StrIn(
+                hir::TyKind::Literal(base, values) if *base == Ty::Str => hir::TypeDesc::StrIn(
                     values
-                        .into_iter()
+                        .iter()
                         .filter_map(|v| match v {
-                            hir::Lit::Str(s) => Some(s),
+                            hir::Lit::Str(s) => Some(s.clone()),
                             _ => None,
                         })
                         .collect(),
                 ),
-                hir::TyKind::Literal(base, values) if base == Ty::F64 => hir::TypeDesc::NumIn(
+                hir::TyKind::Literal(base, values) if *base == Ty::F64 => hir::TypeDesc::NumIn(
                     values
-                        .into_iter()
+                        .iter()
                         .filter_map(|v| match v {
-                            hir::Lit::Num(bits) => Some(bits),
+                            hir::Lit::Num(bits) => Some(*bits),
                             _ => None,
                         })
                         .collect(),
@@ -518,16 +518,16 @@ impl Checker<'_> {
                     _ => hir::TypeDesc::Value(Ty::Bool),
                 },
                 hir::TyKind::Array(elem) | hir::TyKind::ReadonlyArray(elem) => hir::TypeDesc::Array {
-                    elem: self.type_desc(elem),
-                    elem_ty: elem,
+                    elem: self.type_desc(*elem),
+                    elem_ty: *elem,
                     tuple: Vec::new(),
                 },
                 hir::TyKind::Dict(value) => hir::TypeDesc::Dict {
-                    value: self.type_desc(value),
-                    value_ty: value,
+                    value: self.type_desc(*value),
+                    value_ty: *value,
                 },
                 hir::TyKind::Union(members) => {
-                    hir::TypeDesc::Union(members.into_iter().map(|m| self.type_desc(m)).collect())
+                    hir::TypeDesc::Union(members.iter().map(|m| self.type_desc(*m)).collect())
                 }
                 hir::TyKind::Object(..) | hir::TyKind::Interface(_) => {
                     match self.members_of(ty) {

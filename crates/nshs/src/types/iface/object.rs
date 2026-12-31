@@ -118,9 +118,10 @@ impl Checker<'_> {
         if let Some(&c) = self.shape_classes.get(&shape) {
             return c;
         }
-        let TyKind::Object(mut fields, _) = shape.kind() else {
+        let TyKind::Object(fields, _) = shape.kind() else {
             unreachable!("object type")
         };
+        let mut fields = fields.clone();
         fields.sort_by_key(|(n, _)| order.iter().position(|o| o == n).unwrap_or(usize::MAX));
         sort_index_names(&mut fields, |(n, _)| array_index(n));
         // (Those of a program this one goes on from are laid out as there.)

@@ -370,8 +370,8 @@ impl Checker<'_> {
             return Some(fits(a, b) != Some(false));
         }
         if let (TyKind::Object(a, _), TyKind::Object(b, _)) = (from.kind(), to.kind()) {
-            let same = |(name, t): (String, Ty)| Some((t, b.iter().find(|f| f.0 == name)?.1));
-            return each(a.into_iter().filter_map(same).collect());
+            let same = |(name, t): &(String, Ty)| Some((*t, b.iter().find(|f| f.0 == *name)?.1));
+            return each(a.iter().filter_map(same).collect());
         }
         if let (Some(a), Some(b)) = (self.class_index(from), self.class_index(to)) {
             let (a, b) = (&self.classes[a], &self.classes[b]);

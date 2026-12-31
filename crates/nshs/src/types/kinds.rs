@@ -68,7 +68,7 @@ fn kinds_of(ty: Ty) -> Option<Kinds> {
             | TyKind::Ext(..)
             | TyKind::AnyObject
             | TyKind::AnyFunction => OBJECT,
-            TyKind::Literal(base, _) => kinds_of(base)?,
+            TyKind::Literal(base, _) => kinds_of(*base)?,
             TyKind::Union(_) => return None,
             TyKind::Void | TyKind::Never | TyKind::Error | TyKind::Unknown | TyKind::Any => {
                 return None;
@@ -135,7 +135,8 @@ impl Checker<'_> {
     /// Whether no value of type `from` converts to `to`, as far as the kinds
     /// of the values, their literals and the names of their members tell.
     pub(crate) fn never_converts(&mut self, from: Ty, to: Ty) -> bool {
-        // (Except as a promise. What functions return is checked where it is called.)
+        // (Except as a promise. What functions return is checked where it is
+        // called.)
         if from == Ty::Unknown {
             return self.kinds(to).is_some_and(|k| k & INSTANCE == 0);
         }

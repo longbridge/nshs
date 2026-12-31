@@ -118,9 +118,9 @@ fn cast_target_in(
     if let hir::TyKind::Literal(Ty::Str, values) = t.kind() {
         return Some(CastTarget::StrIn(
             values
-                .into_iter()
+                .iter()
                 .filter_map(|v| match v {
-                    hir::Lit::Str(s) => Some(s),
+                    hir::Lit::Str(s) => Some(s.clone()),
                     _ => None,
                 })
                 .collect(),

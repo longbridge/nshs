@@ -605,7 +605,7 @@ impl Checker<'_> {
         // (Not for the same properties of other types.)
         let names = |t: Ty| {
             let mut v: Vec<String> = match t.kind() {
-                crate::hir::TyKind::Object(f, _) => f.into_iter().map(|x| x.0).collect(),
+                crate::hir::TyKind::Object(f, _) => f.iter().map(|x| x.0.clone()).collect(),
                 _ => Vec::new(),
             };
             v.sort();

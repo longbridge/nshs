@@ -964,7 +964,7 @@ impl Checker<'_> {
                 };
                 if let (Some(p), TyKind::Union(members)) = (&param, c.kind()) {
                     let mut out = Vec::new();
-                    for m in members {
+                    for &m in members {
                         let env = vec![(p.clone(), m)];
                         let r = self.with_type_env(&env, |this| {
                             this.eval_conditional_branch(m, extends, then, else_)
@@ -1137,7 +1137,7 @@ impl Checker<'_> {
             if self.resolve_type(of) == obj {
                 let mut out = Vec::new();
                 for m in members {
-                    match self.fields_of(m) {
+                    match self.fields_of(*m) {
                         Some(fs) if m.elem().is_none() && m.dict_value().is_none() => {
                             out.extend(fs.into_iter().map(|f| f.1))
                         }
@@ -1155,7 +1155,7 @@ impl Checker<'_> {
         if let TyKind::Union(members) = obj.kind() {
             let mut out = Vec::new();
             for m in members {
-                let t = self.resolve_index_type(m, index, span);
+                let t = self.resolve_index_type(*m, index, span);
                 if t == Ty::Error {
                     return Ty::Error;
                 }
@@ -1328,13 +1328,13 @@ impl Checker<'_> {
             return self.is_function(a);
         }
         if let TyKind::Union(members) = a.kind() {
-            return members.into_iter().all(|m| self.extends_ty(m, b));
+            return members.iter().all(|m| self.extends_ty(*m, b));
         }
         if let TyKind::Union(members) = b.kind() {
             if members.contains(&a) {
                 return true;
             }
-            return members.into_iter().any(|m| self.extends_ty(a, m));
+            return members.iter().any(|m| self.extends_ty(a, *m));
         }
         if let (Some(x), Some(y)) = (self.class_index(a), self.class_index(b)) {
             return self.is_subclass(x, y) || self.is_instance_view(a, b);
@@ -1580,7 +1580,7 @@ impl Checker<'_> {
             ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
                 // (A tuple is one of the union of its elements; a `readonly`
                 // array no `(infer U)[]`.)
-                let fixed = matches!(ty.kind_ref(), TyKind::ReadonlyArray(_))
+                let fixed = matches!(ty.kind(), TyKind::ReadonlyArray(_))
                     && matches!(pattern, ast::TypeExpr::Array(..));
                 let elem = (ty.elem()).or_else(|| Some(Ty::union(tuple_elems(ty)?)));
                 match elem.filter(|_| !fixed) {
@@ -1869,7 +1869,7 @@ impl Checker<'_> {
         names.dedup();
         'names: for name in names {
             let mut split: Vec<(Ty, Vec<Const>)> = Vec::new();
-            for &m in &members {
+            for &m in members {
                 let Some(values) = self.discriminant(m, &name) else {
                     continue 'names;
                 };
@@ -1954,7 +1954,7 @@ impl Checker<'_> {
         };
         let mut kept = Vec::new();
         let mut known = false;
-        for m in &members {
+        for m in members {
             let keep = match self.discriminant(*m, name) {
                 None => true,
                 Some(values) => {
@@ -2018,10 +2018,10 @@ impl Checker<'_> {
         };
         let mut common: Option<Vec<(String, Ty)>> = None;
         for m in members {
-            if !(m.is_structural() || self.class_index(m).is_some()) {
+            if !(m.is_structural() || self.class_index(*m).is_some()) {
                 return None;
             }
-            let fields = self.fields_of(m)?;
+            let fields = self.fields_of(*m)?;
             // (Fields of literal types of one base, e.g. the discriminants
             // `done: true` and `done: false`, are read as their union.)
             common = Some(match common {

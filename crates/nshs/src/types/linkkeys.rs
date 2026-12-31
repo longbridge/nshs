@@ -124,13 +124,13 @@ impl<'k, 'a> Keys<'k, 'a> {
         // type is part of itself but by such a class.)
         self.types.insert(t, 0);
         let key = match t.kind() {
-            TyKind::Array(e) => Key::new("array").num(self.ty(e)),
-            TyKind::ReadonlyArray(e) => Key::new("readonly").num(self.ty(e)),
-            TyKind::MatchArray(exec) => Key::new("match").num(exec.into()),
+            TyKind::Array(e) => Key::new("array").num(self.ty(*e)),
+            TyKind::ReadonlyArray(e) => Key::new("readonly").num(self.ty(*e)),
+            TyKind::MatchArray(exec) => Key::new("match").num((*exec).into()),
             TyKind::MatchGroups => Key::new("groups"),
-            TyKind::MatchIndices(e) => Key::new("indices").num(self.ty(e)),
+            TyKind::MatchIndices(e) => Key::new("indices").num(self.ty(*e)),
             TyKind::TemplateStrings => Key::new("template"),
-            TyKind::Dict(e) => Key::new("dict").num(self.ty(e)),
+            TyKind::Dict(e) => Key::new("dict").num(self.ty(*e)),
             TyKind::Class(_) => match self.classes.get(&t).copied() {
                 Some(c) => Key(self.class(c)),
                 None => Key::new("class").str(&unnumbered(&t.to_string())),
@@ -146,31 +146,31 @@ impl<'k, 'a> Keys<'k, 'a> {
             TyKind::Object(fields, kind) => {
                 let mut key = Key::new("object").num(kind.code());
                 for (name, ty) in fields {
-                    key = key.str(&name).num(self.ty(ty));
+                    key = key.str(name).num(self.ty(*ty));
                 }
                 key
             }
             TyKind::Func(params, ret, rest) => {
-                let params = self.list(params);
+                let params = self.list(params.iter().copied());
                 Key::new("func")
                     .all(params)
-                    .num(self.ty(ret))
-                    .num(rest.into())
+                    .num(self.ty(*ret))
+                    .num((*rest).into())
             }
             TyKind::Ext(base, fields) => {
-                let mut key = Key::new("ext").num(self.ty(base));
+                let mut key = Key::new("ext").num(self.ty(*base));
                 for (name, ty) in fields {
-                    key = key.str(&name).num(self.ty(ty));
+                    key = key.str(name).num(self.ty(*ty));
                 }
                 key
             }
-            TyKind::Literal(base, lits) => Key(self.ty(base)).all(
+            TyKind::Literal(base, lits) => Key(self.ty(*base)).all(
                 lits.iter()
                     .map(|l| Key::new("lit").str(&format!("{l:?}")).0),
             ),
             TyKind::Union(members) => {
                 // (They are in the order of their numbers.)
-                let mut members = self.list(members);
+                let mut members = self.list(members.iter().copied());
                 members.sort_unstable();
                 Key::new("union").all(members)
             }

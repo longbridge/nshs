@@ -96,7 +96,7 @@ fn holds_any(ty: Ty) -> bool {
     if let Some(e) = ty.elem().or(ty.dict_value()) {
         return e == Ty::Any || holds_any(e);
     }
-    match ty.kind_ref() {
+    match ty.kind() {
         // (A tuple's elements too.)
         TyKind::Object(fields, _) => fields.iter().any(|f| f.1 == Ty::Any || holds_any(f.1)),
         _ => false,

@@ -241,7 +241,7 @@ impl Checker<'_> {
     /// strings, generators, classes and interfaces with the method), or
     /// with `for await...of`, satisfies it (as in TypeScript).
     pub(crate) fn protocol_elem(&mut self, b: Ty, span: Span) -> Option<(Protocol, Ty)> {
-        if !matches!(b.kind_ref(), crate::hir::TyKind::Interface(_)) {
+        if !matches!(b.kind(), crate::hir::TyKind::Interface(_)) {
             return None;
         }
         let m = self.members_of(b)?;
@@ -280,7 +280,7 @@ impl Checker<'_> {
         let ret = if let Some(c) = self.resolved_class_index(ty) {
             let f = self.classes[c].method("@@asyncIterator")?.func;
             self.method_ret(f, span)
-        } else if matches!(ty.kind_ref(), crate::hir::TyKind::Interface(_)) {
+        } else if matches!(ty.kind(), crate::hir::TyKind::Interface(_)) {
             let m = self.members_of(ty)?;
             m.methods.iter().find(|x| x.0 == "@@asyncIterator")?.2
         } else {
@@ -324,7 +324,7 @@ impl Checker<'_> {
         if self.has_method(ty, "return") {
             return Closing::Always;
         }
-        let maybe = matches!(ty.kind_ref(), crate::hir::TyKind::Interface(_))
+        let maybe = matches!(ty.kind(), crate::hir::TyKind::Interface(_))
             && (self.members_of(ty)).is_some_and(|m| m.property("return").is_some());
         if maybe {
             Closing::Maybe

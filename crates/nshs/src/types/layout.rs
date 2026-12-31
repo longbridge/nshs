@@ -114,7 +114,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
             }
-            fields.extend(extra);
+            fields.extend(extra.iter().cloned());
             return Some(Ty::object(fields));
         }
         let saved = std::mem::take(&mut self.ns);
@@ -177,8 +177,8 @@ impl<'a> Checker<'a> {
                     let has = match t.kind() {
                         _ if !readable => String::new(),
                         hir::TyKind::Object(fs, _) => fs
-                            .into_iter()
-                            .map(|f| f.0)
+                            .iter()
+                            .map(|f| f.0.as_str())
                             .collect::<Vec<_>>()
                             .join("\u{3}"),
                         _ => String::new(),
@@ -275,7 +275,7 @@ impl<'a> Checker<'a> {
                     || m.is_nullish()
                     || m.is_literal()
                     || m.elem().is_some_and(simple)
-                    || matches!(m.kind_ref(), hir::TyKind::Object(fs, _) if fs.iter().all(|(_, f)| simple(*f)))
+                    || matches!(m.kind(), hir::TyKind::Object(fs, _) if fs.iter().all(|(_, f)| simple(*f)))
             })
         }
         let hir::TyKind::Object(fields, _) = own.kind() else {
@@ -283,14 +283,14 @@ impl<'a> Checker<'a> {
         };
         let want = self.members_of(iface)?;
         let extra: Vec<(String, Ty)> = fields
-            .into_iter()
+            .iter()
             .filter(|(n, _)| {
                 // (Or an accessor, the name being one of a class's somewhere.)
                 let getter = getter(n);
                 !want.fields.iter().any(|f| f.0 == *n)
                     && !want.methods.iter().any(|m| m.0 == getter)
             })
-            .map(|(n, t)| (n, t.widened()))
+            .map(|(n, t)| (n.clone(), t.widened()))
             .collect();
         (!extra.is_empty() && extra.iter().all(|(_, t)| simple(*t))).then(|| Ty::object(extra))
     }

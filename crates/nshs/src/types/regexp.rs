@@ -81,10 +81,10 @@ impl Checker<'_> {
         match from.kind() {
             hir::TyKind::MatchArray(exec) => {
                 from.elem().is_some_and(|el| to == Ty::array(el))
-                    || (exec && to == Ty::match_array(false))
+                    || (*exec && to == Ty::match_array(false))
             }
             hir::TyKind::MatchGroups => from.elem().is_some_and(|el| to == Ty::array(el)),
-            hir::TyKind::MatchIndices(el) => to == Ty::array(el),
+            hir::TyKind::MatchIndices(el) => to == Ty::array(*el),
             hir::TyKind::TemplateStrings => to == Ty::array(Ty::Str),
             _ => false,
         }
@@ -173,7 +173,9 @@ impl Checker<'_> {
             return Ok(seq(stmts, val, ty, span));
         }
         // `exec` results always have `index` and `input`.
-        if exec && !matches!(property.name.as_str(), "groups" | "indices") && field.ty.is_nullable()
+        if *exec
+            && !matches!(property.name.as_str(), "groups" | "indices")
+            && field.ty.is_nullable()
         {
             let ty = field.ty.non_null();
             return Ok(self.narrow_checked(field, ty));

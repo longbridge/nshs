@@ -959,7 +959,7 @@ impl Checker<'_> {
                             t.elem().unwrap_or(Ty::Error),
                             span,
                         );
-                        let first = first && t.kind() != crate::hir::TyKind::MatchGroups;
+                        let first = first && *t.kind() != crate::hir::TyKind::MatchGroups;
                         if missing_ok && !first {
                             read
                         } else {

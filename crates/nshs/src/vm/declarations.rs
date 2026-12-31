@@ -20,13 +20,13 @@ fn decl_type(t: Type) -> String {
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let dots = if rest && i + 1 == n { "..." } else { "" };
+                    let dots = if *rest && i + 1 == n { "..." } else { "" };
                     format!("{dots}a{i}: {}", decl_type(*p))
                 })
                 .collect();
-            format!("({}) => {}", ps.join(", "), decl_type(ret))
+            format!("({}) => {}", ps.join(", "), decl_type(*ret))
         }
-        TyKind::Array(e) => format!("{}[]", wrap(e)),
+        TyKind::Array(e) => format!("{}[]", wrap(*e)),
         TyKind::Union(members) => {
             let mut parts: Vec<String> = members
                 .iter()

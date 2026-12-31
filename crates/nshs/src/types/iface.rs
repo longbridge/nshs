@@ -1370,7 +1370,7 @@ impl Checker<'_> {
                     return Some(members.clone());
                 }
                 let mut members = Members {
-                    fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
+                    fields: fields.iter().map(|(n, t)| (n.clone(), *t, false)).collect(),
                     ..Members::default()
                 };
                 self.split_accessors(&mut members);

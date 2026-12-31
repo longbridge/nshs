@@ -315,7 +315,7 @@ impl Checker<'_> {
         let from = x.ty;
         // (No value, nor an object with a property of type `never`: in code
         // of a generic function not reached for this instance.)
-        let none = match from.kind_ref() {
+        let none = match from.kind() {
             hir::TyKind::Object(fields, _) => fields.iter().any(|f| f.1 == Ty::Never),
             _ => from == Ty::Never,
         };
@@ -795,7 +795,7 @@ impl Checker<'_> {
         // A property of an object type for a dictionary (`nodes: { a:
         // string }` for `nodes?: Record<string, string> | null`): read by
         // name, so copied into a dictionary when read.
-        if depth > 0 && matches!(from.kind_ref(), hir::TyKind::Object(..)) {
+        if depth > 0 && matches!(from.kind(), hir::TyKind::Object(..)) {
             if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
                 if self.dict_view(from, Ty::dict(v)) {
                     return true;
@@ -1208,7 +1208,7 @@ impl Checker<'_> {
     fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
         // An object type whose properties the target has (`{} as T`): the
         // target's other properties, required ones included.
-        if matches!(from.kind_ref(), crate::hir::TyKind::Object(..)) && target.is_structural() {
+        if matches!(from.kind(), crate::hir::TyKind::Object(..)) && target.is_structural() {
             let have = self.members_of(from)?;
             let want = self.members_of(target)?;
             let fits = have.only_properties()?.iter().all(|(n, t)| {

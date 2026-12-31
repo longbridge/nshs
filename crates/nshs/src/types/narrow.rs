@@ -233,13 +233,13 @@ impl Checker<'_> {
             // declared members.)
             // (An object for a dictionary among them, its copy: the
             // dictionary.)
-            if matches!(m.kind_ref(), crate::hir::TyKind::Object(..)) {
+            if matches!(m.kind(), crate::hir::TyKind::Object(..)) {
                 if let Some(d) = self.dict_for(m, declared) {
                     out.push(d);
                     continue;
                 }
             }
-            if m.is_structural() && matches!(m.kind_ref(), crate::hir::TyKind::Object(..)) {
+            if m.is_structural() && matches!(m.kind(), crate::hir::TyKind::Object(..)) {
                 let fits: Vec<Ty> = all
                     .iter()
                     .copied()
@@ -799,9 +799,7 @@ impl Checker<'_> {
                 let elem = match crate::types::typeops::tuple_elems(owner) {
                     Some(elems) => *elems.get(name.parse::<usize>().ok()?)?,
                     // (The match itself is a `string`.)
-                    None if name == "0"
-                        && matches!(owner.kind_ref(), hir::TyKind::MatchArray(_)) =>
-                    {
+                    None if name == "0" && matches!(owner.kind(), hir::TyKind::MatchArray(_)) => {
                         return None;
                     }
                     // (Nothing is found out about a `number`.)

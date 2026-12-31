@@ -645,7 +645,7 @@ impl Checker<'_> {
                     // A copy of the remaining elements.
                     self.temps += 1;
                     let name = format!("#rest{}", self.temps);
-                    let rest_ty = match src_ty.kind_ref() {
+                    let rest_ty = match src_ty.kind() {
                         hir::TyKind::ReadonlyArray(elem) => Ty::array(*elem),
                         _ => src_ty,
                     };

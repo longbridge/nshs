@@ -174,7 +174,7 @@ impl Checker<'_> {
         let methods = || decl.methods.iter().filter(|m| !m.is_static);
         if let Some(get) = methods().find(|m| m.name.name.getter_of() == Some(name)) {
             return match self.early_function(idx, get)?.kind() {
-                TyKind::Func(_, ret, _) => Some(ret),
+                TyKind::Func(_, ret, _) => Some(*ret),
                 _ => None,
             };
         }

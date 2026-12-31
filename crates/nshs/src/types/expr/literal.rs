@@ -406,7 +406,7 @@ impl Checker<'_> {
         let mut value = self.object_literal(ctx, &plain, expected, span);
         self.order_properties(&mut value, &names);
         let mut ty = value.ty;
-        if spreads.open && matches!(ty.kind_ref(), hir::TyKind::Object(..)) {
+        if spreads.open && matches!(ty.kind(), hir::TyKind::Object(..)) {
             // (Its type tells that it has others: `Object.values` gives them.)
             let fields = self.fields_of(ty).unwrap_or_default();
             ty = self.indexed_object(fields, Ty::Any);
@@ -459,7 +459,7 @@ impl Checker<'_> {
     fn makes_record(&mut self, spreads: &[Ty], named: bool, expected: Option<Ty>) -> bool {
         let members = || (spreads.iter()).flat_map(|t| t.members());
         let record = |m: Ty| m.dict_value().is_some();
-        let expected = expected.map_or(Vec::new(), |t| t.members());
+        let expected = expected.map(|t| t.members()).unwrap_or_default();
         if spreads.contains(&Ty::Any)
             || expected.iter().any(|t| t.is_structural())
             || !members().any(record)
@@ -1071,8 +1071,7 @@ impl Checker<'_> {
         }
         let mut found = Vec::new();
         for m in t.members() {
-            if matches!(m.kind_ref(), hir::TyKind::Interface(_)) && self.has_method(m, "@@iterator")
-            {
+            if matches!(m.kind(), hir::TyKind::Interface(_)) && self.has_method(m, "@@iterator") {
                 found.extend(self.iter_elem(m, Span::default()));
             }
         }
@@ -1216,7 +1215,7 @@ impl Checker<'_> {
         }
         // (A literal with getters is of a class of its own: its fields.)
         let fields_of = |t: Ty| match t.kind() {
-            crate::hir::TyKind::Object(fields, _) => Some(fields),
+            crate::hir::TyKind::Object(fields, _) => Some(fields.clone()),
             _ => self.class_index(t).map(|c| {
                 self.classes[c]
                     .fields
@@ -1247,7 +1246,7 @@ impl Checker<'_> {
         let checked: Vec<Ty> = checked.iter().map(|x| getters_as_fields(x.ty)).collect();
         let names = |t: Ty| {
             let mut v: Vec<String> = match t.kind() {
-                crate::hir::TyKind::Object(f, _) => f.into_iter().map(|x| x.0).collect(),
+                crate::hir::TyKind::Object(f, _) => f.iter().map(|x| x.0.clone()).collect(),
                 _ => Vec::new(),
             };
             v.sort();

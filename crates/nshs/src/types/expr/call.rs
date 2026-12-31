@@ -1312,7 +1312,7 @@ impl Checker<'_> {
             Class(usize),
             Other(hir::TypeTest),
         }
-        let mut members = obj.ty.members();
+        let mut members = obj.ty.members().to_vec();
         if members.len() < 2 {
             return Err(obj);
         }

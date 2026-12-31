@@ -4,7 +4,7 @@ use super::is_internal_numeric;
 use crate::{
     diagnostics::{codes, map::HashSet, names::MemberName, Diagnostic, Span},
     hir,
-    hir::{Const, ExprKind, Ty, TyKind},
+    hir::{Const, ExprKind, Members, Ty, TyKind},
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, possible, seq},
@@ -185,7 +185,7 @@ impl Checker<'_> {
             || x.ty.is_nullable()
             || x.ty.is_union()
             || x.ty.is_dynamic()
-            || matches!(x.ty.kind_ref(), TyKind::Object(..))
+            || matches!(x.ty.kind(), TyKind::Object(..))
             || fields
                 .iter()
                 .any(|(_, t)| t.non_null().signature().is_none())
@@ -517,7 +517,7 @@ impl Checker<'_> {
         }
         // (Strings all, as TypeScript has it.)
         if e.ty.is_match()
-            && matches!(target.non_null().kind(), TyKind::Array(t) | TyKind::ReadonlyArray(t) if t == Ty::Str)
+            && matches!(target.non_null().kind(), TyKind::Array(t) | TyKind::ReadonlyArray(t) if *t == Ty::Str)
         {
             let span = e.span;
             let mut groups = self.call_prelude_fn_hir(
@@ -639,11 +639,11 @@ impl Checker<'_> {
         if fty.signature().is_some() && !own_member {
             self.open_passed_dynamically(fty, target);
             let members = if target.signature().is_some() {
-                vec![target]
+                Members::One([target])
             } else if target.is_union() {
                 target.members()
             } else {
-                Vec::new()
+                Members::default()
             };
             for m in members {
                 let mut opened = Vec::new();
@@ -701,7 +701,7 @@ impl Checker<'_> {
         let mut members = if target.signature().is_some() {
             vec![target]
         } else {
-            target.members()
+            target.members().to_vec()
         };
         // (`(...args) => T` takes what a caller of any of them passes: the
         // member called with the most arguments.)
@@ -1310,7 +1310,7 @@ impl Checker<'_> {
         // this covariance sound).
         if let hir::TyKind::ReadonlyArray(te) = to.kind() {
             if let Some(fe) = from.elem() {
-                return from != to && self.same_repr_subtype(fe, te);
+                return from != to && self.same_repr_subtype(fe, *te);
             }
         }
         // An array as an array of supertypes (as in TypeScript): writes
@@ -1320,8 +1320,8 @@ impl Checker<'_> {
             if let Some(fe) = from.elem() {
                 // (`any[]` as `unknown[]` and back: the same values.)
                 return from != to
-                    && fe != te
-                    && ((fe.is_dynamic() && te.is_dynamic()) || self.store_covariant(fe, te));
+                    && fe != *te
+                    && ((fe.is_dynamic() && te.is_dynamic()) || self.store_covariant(fe, *te));
             }
         }
         match (self.class_index(from), self.class_index(to)) {
@@ -1407,7 +1407,7 @@ impl Checker<'_> {
             .into_iter()
             .filter(|&t| {
                 t != from
-                    && matches!(t.kind_ref(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
+                    && matches!(t.kind(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
                     && (!union_of_arrays || t.is_readonly_array())
             })
             .collect();
@@ -1612,7 +1612,7 @@ impl Checker<'_> {
                         // `object` as `{}`: the same reference.)
                         || (t == Ty::AnyObject
                             && matches!(
-                                m.kind_ref(),
+                                m.kind(),
                                 hir::TyKind::Object(..)
                                     | hir::TyKind::Array(_)
                                     | hir::TyKind::Dict(_)
@@ -1622,7 +1622,7 @@ impl Checker<'_> {
                             ))
                         || (t == Ty::AnyFunction && m.signature().is_some())
                         || (m == Ty::AnyObject
-                            && matches!(t.kind_ref(), hir::TyKind::Object(fs, _) if fs.is_empty()))
+                            && matches!(t.kind(), hir::TyKind::Object(fs, _) if fs.is_empty()))
                 })
         })
     }

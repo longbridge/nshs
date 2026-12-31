@@ -2370,7 +2370,7 @@ impl Checker<'_> {
                         );
                         self.unify_te(&args[0], keys, vars, bindings);
                         for (_, t) in fields {
-                            self.unify_te(&args[1], t, vars, bindings);
+                            self.unify_te(&args[1], *t, vars, bindings);
                         }
                     }
                 }

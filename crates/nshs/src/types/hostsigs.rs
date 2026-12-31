@@ -245,7 +245,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
 impl<'a> Checker<'a> {
     /// The `HostKind::Class` entry of a host class type.
     pub(crate) fn host_class_of(&self, ty: Ty) -> Option<u32> {
-        if !matches!(ty.kind_ref(), hir::TyKind::Class(_)) {
+        if !matches!(ty.kind(), hir::TyKind::Class(_)) {
             return None;
         }
         self.hosts

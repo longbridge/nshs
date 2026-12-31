@@ -384,9 +384,10 @@ impl Checker<'_> {
         let ast::Pattern::Object { props, .. } = pattern else {
             return ty;
         };
-        let hir::TyKind::Object(mut fields, _) = ty.kind() else {
+        let hir::TyKind::Object(fields, _) = ty.kind() else {
             return ty;
         };
+        let mut fields = fields.clone();
         for (key, part) in props {
             let given = fields.iter().position(|f| f.0 == key.name);
             let of = match (given, &part.default) {

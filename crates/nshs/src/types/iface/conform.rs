@@ -819,7 +819,7 @@ impl Checker<'_> {
             // An object type (an object literal's) without optional
             // properties of `to`: they are read by name (as in
             // `class_mismatch`, its objects' itables have no field for them).
-            if self.absent_ok && matches!(from.kind_ref(), hir::TyKind::Object(..)) {
+            if self.absent_ok && matches!(from.kind(), hir::TyKind::Object(..)) {
                 let mut read_by_name = HashSet::default();
                 for f in &want.fields {
                     let fits = match have.fields.iter().find(|h| h.0 == f.0) {

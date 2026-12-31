@@ -193,7 +193,7 @@ impl<'a> FnBuilder<'a> {
                     let elem = arr.elem().expect("array type");
                     let boxed = elem.is_reference() && !ty.is_reference();
                     let array_tuple = matches!(
-                        it.ty.kind_ref(),
+                        it.ty.kind(),
                         hir::TyKind::Object(_, kind) if kind.is_array_tuple()
                     );
                     let required = it.ty.tuple_required().unwrap_or_default();
@@ -679,7 +679,7 @@ impl<'a> FnBuilder<'a> {
             hir::TyKind::Array(e) => e,
             _ => return None,
         };
-        needs_store_check(elem).then(|| self.tables.array_type_of(site))
+        needs_store_check(*elem).then(|| self.tables.array_type_of(site))
     }
 
     /// The array type of the tuples of class `class` when they are stored

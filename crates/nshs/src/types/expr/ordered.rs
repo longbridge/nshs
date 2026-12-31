@@ -128,7 +128,7 @@ impl Checker<'_> {
         if !entries.iter().any(needs_object) {
             return None;
         }
-        let expected = expected.map_or(Vec::new(), |t| t.members());
+        let expected = expected.map(|t| t.members()).unwrap_or_default();
         let mut dicts = expected.into_iter().filter(|t| t.dict_value().is_some());
         let ty = match (dicts.next(), dicts.next()) {
             (Some(ty), None) => ty,

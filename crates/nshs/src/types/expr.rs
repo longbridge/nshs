@@ -938,7 +938,7 @@ impl Checker<'_> {
         target: Ty,
         convert: impl FnOnce(&mut Self, hir::Expr) -> hir::Expr,
     ) -> hir::Expr {
-        let copies = |t: Ty| matches!(t.kind_ref(), hir::TyKind::Array(e) if !e.is_reference());
+        let copies = |t: Ty| matches!(t.kind(), hir::TyKind::Array(e) if !e.is_reference());
         // (An argument is converted for what is called only.)
         let given = self.converts_any;
         if x.ty != Ty::Any || given || !target.members().into_iter().any(copies) {
