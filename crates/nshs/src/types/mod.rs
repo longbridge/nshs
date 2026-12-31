@@ -498,11 +498,12 @@ pub(crate) struct ResolvedPredicate {
 }
 
 /// A table that knows whether it was borrowed to change since its flag was
-/// last cleared.
+/// last cleared, and how often it ever was.
 #[derive(Debug, Default)]
 struct Tracked<T> {
     table: T,
     changed: bool,
+    version: u32,
 }
 
 impl<T> std::ops::Deref for Tracked<T> {
@@ -515,6 +516,7 @@ impl<T> std::ops::Deref for Tracked<T> {
 impl<T> std::ops::DerefMut for Tracked<T> {
     fn deref_mut(&mut self) -> &mut T {
         self.changed = true;
+        self.version += 1;
         &mut self.table
     }
 }
@@ -1051,6 +1053,12 @@ struct Checker<'a> {
     /// Those declared with `const`.
     constants: HashSet<GlobalId>,
     module_scope: Tracked<HashMap<String, Binding>>,
+    /// By module variable, its names in `module_scope` and whether it can be
+    /// assigned by them, of the version of the scope given.
+    global_names: (u32, HashMap<GlobalId, Vec<(String, bool)>>),
+    /// The functions whose check began, in order, each with the return type
+    /// it had (see [`Self::undo_check`]).
+    begun: Vec<(FuncId, Option<Ty>)>,
     /// Top-level names bound in `module_scope` by prelude declarations
     /// (user declarations may shadow them; see `declare_module_name`).
     pub(crate) prelude_names: HashSet<String>,
@@ -1515,6 +1523,8 @@ impl<'a> Checker<'a> {
             var_globals: HashSet::default(),
             constants: HashSet::default(),
             module_scope: Tracked::default(),
+            global_names: Default::default(),
+            begun: Vec::new(),
             root_names: HashSet::default(),
             namespace_objects: HashMap::default(),
             prelude_names: HashSet::default(),
@@ -1594,7 +1604,9 @@ impl<'a> Checker<'a> {
         // (Its signature first, when it waited for others' results: the
         // body is checked with its parameters' types.)
         self.settle_sig(id);
-        self.funcs[id.0 as usize].state = CheckState::InProgress;
+        let info = &mut self.funcs[id.0 as usize];
+        info.state = CheckState::InProgress;
+        self.begun.push((id, info.ret));
         let n_diags = self.diags.len();
         let site = self.inst_sites.get(&id).copied();
         let outer_site = std::mem::replace(&mut self.site, site);

@@ -1680,6 +1680,22 @@ impl Checker<'_> {
         });
     }
 
+    /// The names of module variable `g`, and whether it can be assigned by
+    /// each.
+    fn names_of_global(&mut self, g: hir::GlobalId) -> &[(String, bool)] {
+        let version = self.module_scope.version;
+        if self.global_names.0 != version {
+            let mut names: HashMap<hir::GlobalId, Vec<(String, bool)>> = HashMap::default();
+            for (name, b) in self.module_scope.iter() {
+                if let Binding::Global { id, mutable } = *b {
+                    names.entry(id).or_default().push((name.clone(), mutable));
+                }
+            }
+            self.global_names = (version, names);
+        }
+        self.global_names.1.get(&g).map_or(&[], Vec::as_slice)
+    }
+
     fn check_closure_body(&mut self, ctx: &mut FnCtx, spec: ClosureSpec<'_>) -> hir::Expr {
         let outer = std::mem::take(&mut self.takes_groups);
         let closure = self.checked_closure(ctx, spec);
@@ -1738,12 +1754,9 @@ impl Checker<'_> {
             // those nothing assigns any more.
             for (k, &v) in &ctx.narrow {
                 if let NKey::Global(g) = k {
-                    let holds = self.module_scope.iter().any(|(name, b)| match b {
-                        Binding::Global { id, mutable } if id == g => {
-                            let start = spec.span.start;
-                            !mutable || ctx.is_init && !ctx.assigned.after(own_name(name), start)
-                        }
-                        _ => false,
+                    let holds = self.names_of_global(*g).iter().any(|(name, mutable)| {
+                        let start = spec.span.start;
+                        !mutable || ctx.is_init && !ctx.assigned.after(own_name(name), start)
                     });
                     if holds {
                         child.narrow.insert(k.clone(), v);

@@ -80,7 +80,9 @@ pub(super) struct Pass<T> {
 /// [`Checker::undo_check`].
 pub(crate) struct Before {
     globals: Vec<(Option<Ty>, bool)>,
-    funcs: Vec<(CheckState, Option<Ty>)>,
+    /// How many functions there were, and how many of them were begun.
+    funcs: usize,
+    begun: usize,
     temps: u32,
     diags: usize,
 }
@@ -93,7 +95,8 @@ impl Checker<'_> {
     pub(crate) fn before_check(&self) -> Before {
         Before {
             globals: self.globals.iter().map(|g| (g.ty, g.maybe_unset)).collect(),
-            funcs: self.funcs.iter().map(|f| (f.state, f.ret)).collect(),
+            funcs: self.funcs.len(),
+            begun: self.begun.len(),
             temps: self.temps,
             diags: self.diags.len(),
         }
@@ -105,8 +108,9 @@ impl Checker<'_> {
     pub(crate) fn undo_check(&mut self, before: &Before, range: Option<Span>) {
         // Functions checked meanwhile saw provisional types: they are
         // checked again later (their diagnostics then).
-        for (i, &(state, ret)) in before.funcs.iter().enumerate() {
-            if state == CheckState::Pending && self.funcs[i].state != state {
+        for (id, ret) in self.begun.split_off(before.begun) {
+            let i = id.0 as usize;
+            if i < before.funcs && self.funcs[i].state != CheckState::Pending {
                 if let Some(span) = self.funcs[i].hir.as_ref().map(|h| h.span) {
                     self.drop_diags(before.diags, Some(span));
                     self.body_diags.retain(|d| {

@@ -1,7 +1,7 @@
 //! The method tables of a program, as native code reads them (see
 //! `crate::runtime::native::VmCtx`); the interpreter reads the same.
 
-use crate::{mir::table::Words, runtime::native::field_code};
+use crate::{diagnostics::map::HashMap, mir::table::Words, runtime::native::field_code};
 
 /// How a class implements an interface: an itable's entries.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,13 +185,17 @@ impl Index {
         };
         // (The words before it have no free slot.)
         let mut first_free = 0;
+        // Where a row of the same interfaces starts: none can before it.
+        let mut same: HashMap<Vec<u32>, usize> = HashMap::default();
         for r in order {
             let row = &mut rows[r];
             row.sort_unstable();
             while free.get(first_free) == Some(&0) {
                 first_free += 1;
             }
+            let ifaces: Vec<u32> = row.iter().map(|e| e.0).collect();
             let mut base = (first_free * 64).saturating_sub(row[0].0 as usize);
+            base = base.max(same.get(&ifaces).copied().unwrap_or(0));
             // The starts, of the 64 from `base` on, where every entry falls
             // on a free slot.
             let fits = loop {
@@ -208,6 +212,7 @@ impl Index {
                 base += 64;
             };
             base += fits.trailing_zeros() as usize;
+            same.insert(ifaces, base);
             let end = base + row[row.len() - 1].0 as usize + 1;
             if slots.len() < end {
                 slots.resize(end, (Self::FREE, 0));
