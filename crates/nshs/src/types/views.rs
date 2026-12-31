@@ -56,6 +56,13 @@ enum Access {
     Cast(Ty, Ty),
 }
 
+impl Access {
+    /// Whether it only finds out what the object is.
+    fn is_test(self) -> bool {
+        matches!(self, Self::Is(_) | Self::Cast(..))
+    }
+}
+
 /// The instances of promises used as another by the class of each: more are
 /// used through what every promise is. (All are used as each other once a
 /// `Promise<any>` is made of one and used as others, and each would have
@@ -97,6 +104,9 @@ pub(crate) struct Views {
     uses: Vec<(usize, Access)>,
     looked: HashSet<FuncId>,
     exact: HashMap<FuncId, Exact>,
+    /// The step functions of generators, and the class of these: each is
+    /// called with the generator made with it.
+    steps: HashMap<FuncId, usize>,
     /// The interfaces the objects of generic classes' instances are used
     /// as.
     pub(crate) as_ifaces: HashSet<(usize, Ty)>,
@@ -192,6 +202,7 @@ impl<'a> Facts<'a> {
 /// Finds what is [`Exact`] in the functions with `facts`.
 struct ExactFinder<'a> {
     funcs: &'a [crate::types::FuncInfo],
+    steps: &'a HashMap<FuncId, usize>,
     facts: HashMap<FuncId, Facts<'a>>,
     /// Who makes each closure, and of what.
     makers: HashMap<FuncId, Vec<(FuncId, &'a [hir::Expr])>>,
@@ -208,7 +219,11 @@ impl ExactFinder<'_> {
         let info = self.funcs.get(id.0 as usize);
         let body = info.and_then(|f| f.hir.as_ref());
         if let Some((info, body)) = info.zip(body) {
-            exact.this = body.params.first().copied().zip(info.this_class);
+            exact.this = match self.steps.get(&id) {
+                // (After the closure itself.)
+                Some(&class) => body.params.get(1).map(|&g| (g, class)),
+                None => body.params.first().copied().zip(info.this_class),
+            };
         }
         for (i, &(maker, captures)) in self.makers.get(&id).into_iter().flatten().enumerate() {
             self.find(maker, found);
@@ -243,6 +258,11 @@ impl ExactFinder<'_> {
 }
 
 impl Views {
+    /// Function `func` runs the generators of class `class` made with it.
+    pub(crate) fn steps_of(&mut self, func: FuncId, class: usize) {
+        self.steps.insert(func, class);
+    }
+
     /// Leaves the uses of views in function `func` as they are: it tells
     /// the instances of a generic class apart itself.
     pub(crate) fn tests_exactly(&mut self, func: FuncId) {
@@ -711,6 +731,7 @@ impl Checker<'_> {
             exact.remove(&init);
             let mut finder = ExactFinder {
                 funcs: &self.funcs,
+                steps: &self.views.steps,
                 facts: HashMap::default(),
                 makers: HashMap::default(),
             };
@@ -871,10 +892,101 @@ impl Checker<'_> {
         self.views.dispatchers.insert((class, access), known);
         let types: Vec<Ty> = std::iter::once(object).chain(args).collect();
         let params = Params::function(&types, Span::default());
-        let body = self.dispatch(class, access, (from, maybe), &params, ret);
+        let body = if access.is_test() {
+            // (Once all classes are known: `finish_tests`.)
+            Vec::new()
+        } else {
+            self.dispatch(class, access, (from, maybe), &params, ret)
+        };
         let info = &mut self.funcs[func.0 as usize];
         info.params = types;
         info.hir = Some(params.into_function(name, ret, body, &[]));
+    }
+
+    /// Makes the bodies of the dispatchers that only test objects.
+    fn finish_tests(&mut self) {
+        let mut tests: Vec<_> = (self.views.dispatchers.iter())
+            .filter(|(of, _)| of.1.is_test())
+            .map(|(&(class, access), d)| (d.func, class, access))
+            .collect();
+        tests.sort_unstable_by_key(|t| t.0 .0);
+        for (func, class, access) in tests {
+            let body = self.test(class, access);
+            let made = self.funcs[func.0 as usize].hir.as_mut();
+            made.expect("a dispatcher").body = body;
+        }
+    }
+
+    /// The body of a dispatcher that tests whether an object is one of
+    /// `class`, or used as such.
+    fn test(&mut self, class: usize, access: Access) -> Vec<hir::Stmt> {
+        let span = Span::default();
+        let object = |ty: Ty| Params::function(&[ty], span).arg(0);
+        let mut classes = match self.promise_of_any(class) {
+            Some(base) => vec![base],
+            None => self.views.all_seen_as(class),
+        };
+        classes.push(class);
+        match access {
+            Access::Is(ty) => {
+                let is = self.is_one_of(&object(ty), &classes);
+                vec![hir::Stmt::Return(Some(is))]
+            }
+            Access::Cast(from, to) => {
+                let as_it_is = Params::function(&[from], span).arg_as(0, to);
+                let checked = ExprKind::CheckedCast(Box::new(object(from)));
+                vec![
+                    hir::Stmt::If {
+                        cond: self.is_one_of(&object(from), &classes),
+                        then: vec![hir::Stmt::Return(Some(as_it_is))],
+                        else_: Vec::new(),
+                    },
+                    hir::Stmt::Return(Some(mk(checked, to, span))),
+                ]
+            }
+            _ => unreachable!("a test"),
+        }
+    }
+
+    /// Whether `object` is of one of `classes`: instances of one template,
+    /// or a class these extend.
+    fn is_one_of(&self, object: &hir::Expr, classes: &[usize]) -> hir::Expr {
+        let span = Span::default();
+        let logical = |and: bool, lhs: hir::Expr, rhs: hir::Expr| {
+            let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+            mk(ExprKind::Logical { and, lhs, rhs }, Ty::Bool, span)
+        };
+        let any = |classes: &[usize]| {
+            let tests = classes.iter().map(|&c| {
+                let kind = ExprKind::TypeTest {
+                    expr: Box::new(object.clone()),
+                    test: hir::TypeTest::Class(ClassId(c as u32)),
+                };
+                mk(kind, Ty::Bool, span)
+            });
+            tests.reduce(|lhs, rhs| logical(false, lhs, rhs))
+        };
+        // (Most instances of a template whose objects all have a class that
+        // is not generic too: those of it but the others.)
+        let base = (classes.first().and_then(|&c| self.classes[c].parent))
+            .filter(|&p| self.classes[p].template.is_none() && self.classes[p].is_abstract);
+        if let Some(base) = base {
+            let others: Vec<usize> = (0..self.classes.len())
+                .filter(|c| self.classes[*c].parent == Some(base) && !classes.contains(c))
+                .collect();
+            if others.len() + 1 < classes.len() {
+                let is = any(&[base]).expect("a class");
+                let Some(other) = any(&others) else {
+                    return is;
+                };
+                let not = ExprKind::Unary {
+                    op: hir::UnOp::Not,
+                    expr: Box::new(other),
+                };
+                return logical(true, is, mk(not, Ty::Bool, span));
+            }
+        }
+        any(classes).unwrap_or_else(|| mk(ExprKind::Const(hir::Const::Bool(false)), Ty::Bool, span))
     }
 
     /// The body of a dispatcher: by the classes `from` of objects used as
@@ -896,9 +1008,7 @@ impl Checker<'_> {
             };
             mk(kind, Ty::Bool, span)
         };
-        let of_any = self.promise_of_any(class);
-        let checks = matches!(access, Access::Is(_) | Access::Cast(..));
-        let by_name = if checks || maybe.is_empty() {
+        let by_name = if maybe.is_empty() {
             None
         } else {
             self.access_by_name(class, access, params, ret)
@@ -906,34 +1016,7 @@ impl Checker<'_> {
         if by_name.is_none() {
             from.extend(&maybe);
         }
-        if let Access::Is(_) = access {
-            if let Some(base) = of_any {
-                return vec![hir::Stmt::Return(Some(is(base)))];
-            }
-            let any = from.iter().fold(is(class), |lhs, &c| {
-                let kind = ExprKind::Logical {
-                    and: false,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(is(c)),
-                };
-                mk(kind, Ty::Bool, span)
-            });
-            return vec![hir::Stmt::Return(Some(any))];
-        }
         let mut body = Vec::new();
-        if let Access::Cast(..) = access {
-            let checked = |to: Ty| mk(ExprKind::CheckedCast(Box::new(params.arg(0))), to, span);
-            let of_any = of_any.map(|base| vec![base]);
-            for &c in of_any.as_deref().unwrap_or(&from) {
-                body.push(hir::Stmt::If {
-                    cond: is(c),
-                    then: vec![hir::Stmt::Return(Some(params.arg_as(0, ret)))],
-                    else_: Vec::new(),
-                });
-            }
-            body.push(hir::Stmt::Return(Some(checked(ret))));
-            return body;
-        }
         let any_promise = self.views.open.contains(&class) || from.len() > MANY;
         let promise = any_promise
             .then(|| self.promise_access(class, access, params, ret))
@@ -947,6 +1030,17 @@ impl Checker<'_> {
             });
             body.extend(any);
             return body;
+        }
+        let own = self.access_body(class, access, class, params, ret);
+        let own = own.expect("the class's own member");
+        // (First, when there are many: most objects are used as what they
+        // are.)
+        if by_name.is_none() && from.len() > MANY {
+            body.push(hir::Stmt::If {
+                cond: is(class),
+                then: own.clone(),
+                else_: Vec::new(),
+            });
         }
         for &c in &from {
             let done = self.for_unknown(c, |this| this.access_body(class, access, c, params, ret));
@@ -967,8 +1061,6 @@ impl Checker<'_> {
                 else_: Vec::new(),
             });
         }
-        let own = self.access_body(class, access, class, params, ret);
-        let own = own.expect("the class's own member");
         match by_name {
             Some(by_name) => {
                 body.push(hir::Stmt::If {
@@ -1240,6 +1332,7 @@ impl Checker<'_> {
         if self.views.dispatchers.is_empty() {
             return;
         }
+        self.finish_tests();
         let exact = std::mem::take(&mut self.views.exact);
         for i in 0..self.funcs.len() {
             let id = FuncId(i as u32);

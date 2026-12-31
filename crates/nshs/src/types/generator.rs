@@ -896,6 +896,9 @@ impl Checker<'_> {
         }
         let step_id = FuncId(self.funcs.len() as u32);
         let (outer, step) = crate::types::resumable::lower(f, &glue, step_id);
+        if let Some(class) = gen.and_then(|_| self.class_index(ret)) {
+            self.views.steps_of(step_id, class);
+        }
         self.push_synth_func(crate::types::synth::SynthFunc {
             name: step.name.clone(),
             params: gen.map(|_| vec![ret]).unwrap_or_default(),

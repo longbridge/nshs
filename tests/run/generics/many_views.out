@@ -1,0 +1,52 @@
+console.log: feed of string a 1
+console.log: feed of number 1 1
+console.log: feed of boolean true 1
+console.log: feed of bigint 2n 1
+console.log: feed of object null 1
+console.log: feed of object [ 'x', 'y' ] 1
+console.log: feed of object 1970-01-01T00:00:00.000Z 1
+console.log: feed of string any 1
+console.log: loud
+console.log: feed of number 3 1
+console.log: feed of string
+console.log: feed of number
+console.log: feed of boolean
+console.log: feed of bigint
+console.log: feed of object
+console.log: feed of object
+console.log: feed of object
+console.log: feed of string
+console.log: feed of number
+console.log: source other
+console.log: promise
+console.log: promise
+console.log: object
+console.log: object
+console.log: string
+console.log: a false
+console.log: b false
+console.log: 2 true
+console.log: 1 false
+console.log: 1 true
+console.log: true false
+console.log: 1 true
+console.log: 3n false
+console.log: 1 true
+console.log: null false
+console.log: 1 true
+console.log: [ 'z' ] false
+console.log: 1 true
+console.log: 1 false
+console.log: b false
+console.log: 2 true
+console.log: true p
+console.log: true 1
+console.log: true true
+console.log: true 2
+console.log: true null
+console.log: true q
+console.log: true 5
+console.log: false plain
+console.log: false null
+console.log: 2
+console.log: undefined
