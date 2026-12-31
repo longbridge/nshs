@@ -707,6 +707,8 @@ impl Checker<'_> {
         stmts: &mut Vec<hir::Stmt>,
     ) -> ast::Expr {
         let ty = self.check_expr(ctx, f, None).ty;
+        // (The method of that name of another object.)
+        self.any_called_by_key |= !self.in_prelude(f.span);
         let args = vec![f.clone(), receiver.clone()];
         let call = crate::types::destructure::prelude_call("__rebound", args, f.span);
         let of = self.check_expr(ctx, &call, None);

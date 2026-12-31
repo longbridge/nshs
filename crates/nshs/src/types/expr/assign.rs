@@ -640,6 +640,9 @@ impl Checker<'_> {
                 }
             }
             let idx = self.check_index(ctx, index);
+            if let Some(elem) = obj.ty.elem() {
+                self.note_values_written(&obj, elem, target.span);
+            }
             return match obj.ty {
                 Ty::Error => None,
                 t if t.is_readonly_array() => {
@@ -1050,6 +1053,7 @@ impl Checker<'_> {
             if let Some((object, index, property)) = parts {
                 if let Some(v) = self.object_ty(ctx, object).and_then(Ty::dict_value) {
                     let dict = self.check_expr(ctx, object, None);
+                    self.note_values_written(&dict, v, span);
                     let key = match (index, property) {
                         (Some(i), _) => self.check_dict_key(ctx, i),
                         (_, Some(p)) => mk(

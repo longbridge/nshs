@@ -194,7 +194,7 @@ impl Checker<'_> {
                 return self.any_prototype(obj, span);
             }
             if self.is_class_object(obj.ty) {
-                return self.call_prelude_fn_hir(PreludeFn::PrototypeOf, &[], vec![obj], span);
+                return self.prototype_of(obj, span);
             }
         }
         let obj = if property.name == "length" {

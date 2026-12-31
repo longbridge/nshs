@@ -243,7 +243,10 @@ impl Checker<'_> {
         }
         let object = self.check_expr(ctx, object, None);
         let key = self.check_dict_key(ctx, index);
-        self.any_called_by_key = true;
+        // (What calls that of the prelude has named it.)
+        if !self.in_prelude(span) {
+            self.note_called_by_key();
+        }
         self.any_call(ctx, object, Some(Err(key)), args, span)
             .into()
     }
@@ -1003,6 +1006,9 @@ impl Checker<'_> {
             return self.failed_call(ctx, args, span);
         }
         if let Some(elem) = obj.ty.elem() {
+            if method.name == "push" {
+                self.note_values_written(&obj, elem, span);
+            }
             match method.name.as_str() {
                 // (Spread values go through its rest parameter.)
                 "push"

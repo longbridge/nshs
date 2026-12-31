@@ -886,7 +886,10 @@ impl Checker<'_> {
             // A function called through `any` gets `any` arguments, which
             // convert to its parameters' types: their objects may be
             // dynamic ones (`JSON.parse`'s), read by name.
-            self.open_called_dynamically(e.ty);
+            match e.kind {
+                ExprKind::Closure { func, .. } => self.open_called_closure(func, e.ty),
+                _ => self.open_called_dynamically(e.ty),
+            }
             // Any value becomes `any` / `unknown`; primitives are boxed.
             if e.ty.is_dynamic() || e.ty.is_reference() {
                 // Same representation; wrapped so that the expression keeps
@@ -1486,6 +1489,18 @@ impl Checker<'_> {
         wp.iter()
             .zip(&hp)
             .all(|(&w, &h)| w == h || self.elem_upcasts(w, h, opened))
+    }
+
+    /// Whether a function of type `from` may be one that a value of the
+    /// function type `to` is.
+    pub(crate) fn may_be_function(&mut self, from: Ty, to: Ty) -> bool {
+        if from == to || to.is_structural() {
+            return true;
+        }
+        self.probing += 1;
+        let same = self.fn_retypes(from, to, &mut Vec::new());
+        self.probing -= 1;
+        same
     }
 
     /// Whether every value of `x` is one of `te` with the same

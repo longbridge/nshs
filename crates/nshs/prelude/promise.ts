@@ -474,7 +474,7 @@ class Promise<T> extends __AnyPromise {
     const fail = once((e: any): void => this.fail(__thrown(e)));
     __queueMicrotask((): void => {
       try {
-        v.then(once((x: any): void => this.follow(x as T)), fail);
+        v.then(once((x: any): void => this.follow(Promise.ofUnknown<T>(x))), fail);
       } catch (e) {
         fail(e);
       }

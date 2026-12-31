@@ -785,13 +785,15 @@ namespace Array {
     const out: U[] = [];
     if (__isIterableOf(src)) {
       let i = 0;
-      if (__isArrayLike(src)) {
+      if (__isType<any>(src)) {
         // (An `any` that is `{ length: n }`.)
-        for (const x of __anyElems(src)) {
-          out.push(f !== undefined ? f(x as __FromElem<S>, i) : (x as U));
-          i++;
+        if (__isArrayLike(src)) {
+          for (const x of __anyElems(src)) {
+            out.push(f !== undefined ? f(x as __FromElem<S>, i) : (x as U));
+            i++;
+          }
+          return out;
         }
-        return out;
       }
       for (const x of src) {
         out.push(f !== undefined ? f(x, i) : __sameType<U>(x));

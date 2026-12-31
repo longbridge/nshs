@@ -788,6 +788,18 @@ struct Checker<'a> {
     /// `any_entries_of`.
     any_entries: Vec<(FuncId, FuncId)>,
     any_entries_of: usize,
+    /// The closures among those taking callbacks that are of no type called
+    /// through `any` so far.
+    uncalled_closures: Vec<FuncId>,
+    /// The function types in `called_dynamically`, but those of
+    /// `closures_only`: only the closures `closures_as_any` of those types
+    /// are used as `any`.
+    functions_as_any: Vec<Ty>,
+    closures_only: HashSet<Ty>,
+    closures_as_any: HashSet<FuncId>,
+    /// Whether a function type converts to one of the first so many of
+    /// `functions_as_any`.
+    called_as: HashMap<Ty, (bool, usize)>,
     /// Imports of functions of native modules the prelude declares
     /// (`FnDecl::native`): the qualified local name and the declaration's
     /// item, bound once the functions are declared.
@@ -1421,6 +1433,11 @@ impl<'a> Checker<'a> {
             closures: Vec::new(),
             any_entries: Vec::new(),
             any_entries_of: 0,
+            uncalled_closures: Vec::new(),
+            functions_as_any: Vec::new(),
+            closures_only: HashSet::default(),
+            closures_as_any: HashSet::default(),
+            called_as: HashMap::default(),
             native_imports: Vec::new(),
             proto_methods: HashMap::default(),
             builtin_entries: HashMap::default(),

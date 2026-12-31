@@ -115,7 +115,14 @@ impl Checker<'_> {
             return None;
         }
         let object = self.class_object(ctx, class)?;
-        Some(self.call_prelude_fn_hir(PreludeFn::PrototypeOf, &[], vec![object], span))
+        Some(self.prototype_of(object, span))
+    }
+
+    /// The prototype of `class`, a class object, whose methods may be asked
+    /// for by any name.
+    pub(super) fn prototype_of(&mut self, class: hir::Expr, span: Span) -> hir::Expr {
+        self.any_called_by_key |= !self.in_prelude(span);
+        self.call_prelude_fn_hir(PreludeFn::PrototypeOf, &[], vec![class], span)
     }
 
     /// The names of the class `C` (see [`Self::named_class`]) of `prototype`,
@@ -453,6 +460,7 @@ impl Checker<'_> {
 
     /// `prototype` of `obj`, an `any` value that may be a class.
     pub(super) fn any_prototype(&mut self, obj: hir::Expr, span: Span) -> hir::Expr {
+        self.any_called_by_key = true;
         let args = vec![obj, self.classes_used(span)];
         self.call_prelude_fn_hir(PreludeFn::AnyPrototype, &[], args, span)
     }

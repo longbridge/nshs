@@ -184,7 +184,21 @@ impl Checker<'_> {
     /// code reads or writes ones of the name of an `any` value (see
     /// [`AnyProperties`]).
     pub(super) fn open_called_dynamically(&mut self, t: Ty) {
-        if self.probing == 0 && !self.called_dynamically.contains(&t) {
+        let new = !self.called_dynamically.contains(&t) || self.closures_only.contains(&t);
+        if self.probing == 0 && new {
+            self.open_given(vec![t], Vec::new());
+        }
+    }
+
+    /// The same for the closure `func` of type `t`: other functions of that
+    /// type are not called for it.
+    pub(super) fn open_called_closure(&mut self, func: hir::FuncId, t: Ty) {
+        if self.probing > 0 {
+            return;
+        }
+        self.closures_as_any.insert(func);
+        if !self.called_dynamically.contains(&t) {
+            self.closures_only.insert(t);
             self.open_given(vec![t], Vec::new());
         }
     }
@@ -200,7 +214,16 @@ impl Checker<'_> {
             false => std::mem::take(&mut self.given_dynamically),
         };
         while let Some(t) = todo.pop() {
-            if !self.called_dynamically.insert(t) {
+            // (Of a closure's type its closures only, unless it is met again.)
+            let known = !self.called_dynamically.insert(t);
+            let functions = match known {
+                true => self.closures_only.remove(&t),
+                false => !self.closures_only.contains(&t),
+            };
+            if functions {
+                self.note_functions_as_any(t);
+            }
+            if known {
                 continue;
             }
             for m in t.flat().members() {
@@ -211,11 +234,14 @@ impl Checker<'_> {
                     given.extend(params);
                     // (A function it returns is called so too.)
                     todo.push(ret);
-                } else if let Some(e) = m.elem().or_else(|| m.dict_value()) {
+                } else if let Some(e) = m.elem() {
                     if !m.is_readonly_array() {
-                        given.push(e);
+                        given.extend(self.any_properties.written(ELEMENTS, e));
                     }
                     todo.push(e);
+                } else if let Some(v) = m.dict_value() {
+                    given.extend(self.any_properties.written(VALUES, v));
+                    todo.push(v);
                 } else if let Some(es) = m.tuple_fields() {
                     given.extend(&es);
                     todo.extend(es);
@@ -230,10 +256,18 @@ impl Checker<'_> {
                         given.extend(params);
                     }
                 } else if let Some(c) = self.class_index(m) {
-                    // (Its methods convert what they take themselves.)
                     for f in &self.classes[c].fields {
                         given.extend(self.any_properties.written(&f.name, f.ty));
                         todo.extend(self.any_properties.read(&f.name, f.ty));
+                    }
+                    for m in &self.classes[c].methods {
+                        for &p in &self.funcs[m.func.0 as usize].params {
+                            given.extend(self.any_properties.called(&m.name, p));
+                        }
+                    }
+                    // (A function in a field may be read by a name computed.)
+                    for i in 0..self.classes[c].fields.len() {
+                        self.note_functions_as_any(self.classes[c].fields[i].ty);
                     }
                 }
             }
@@ -249,6 +283,16 @@ impl Checker<'_> {
         self.sticky_opened.extend(opened);
     }
 
+    /// Notes that the functions of type `t`, or of its members, are values
+    /// used as `any`.
+    fn note_functions_as_any(&mut self, t: Ty) {
+        for m in t.flat().members() {
+            if m.signature().is_some() && !self.functions_as_any.contains(&m) {
+                self.functions_as_any.push(m);
+            }
+        }
+    }
+
     /// Notes that code reads (or calls), or writes, property `key` of a
     /// value that is `any`. (A read by a name it computes is none of a
     /// known name: most programs have one, and all types would be opened.)
@@ -256,14 +300,58 @@ impl Checker<'_> {
         if self.probing > 0 {
             return;
         }
-        let (todo, given) = match &key.kind {
+        let of_program = !self.in_prelude(span);
+        let (todo, mut given) = match &key.kind {
             ExprKind::Const(Const::Str(name)) => self.any_properties.note(name, write),
-            _ if !write || key.ty.is_numeric() || self.is_symbol(key.ty) => return,
-            _ if self.in_prelude(span) => return,
+            _ if !write || self.is_symbol(key.ty) => return,
+            _ if key.ty.is_numeric() => (Vec::new(), Vec::new()),
+            _ if !of_program => return,
             _ => (Vec::new(), self.any_properties.written.note_all()),
         };
+        if of_program && write {
+            for of in [ELEMENTS, VALUES] {
+                given.extend(self.any_properties.written.note(of));
+            }
+        }
+        // (The prelude gives the methods it calls no objects of its own.)
+        if let (true, false, ExprKind::Const(Const::Str(name))) = (of_program, write, &key.kind) {
+            given.extend(self.any_properties.called.note(name));
+        }
         if !(todo.is_empty() && given.is_empty()) {
             self.open_given(todo, given);
+        }
+    }
+
+    /// Notes that the program calls methods of `any` values by names it
+    /// computes.
+    pub(super) fn note_called_by_key(&mut self) {
+        self.any_called_by_key = true;
+        if self.probing == 0 {
+            let given = self.any_properties.called.note_all();
+            self.open_given(Vec::new(), given);
+        }
+    }
+
+    /// Notes that code writes elements of `array`, or values of a dictionary
+    /// with any keys, of type `value`: when that is dynamic, it may be of
+    /// another type that was used as `any`.
+    pub(crate) fn note_values_written(&mut self, array: &hir::Expr, value: Ty, span: Span) {
+        if !value.is_dynamic() || self.probing > 0 {
+            return;
+        }
+        // (The prelude's functions write to arrays they make, but for the
+        // methods of arrays that change them: `unshift`.)
+        let is_this = matches!(array.kind, ExprKind::Load(Place::Local(hir::LocalId(0))));
+        if self.in_prelude(span) && !is_this {
+            return;
+        }
+        let of = match array.ty.dict_value() {
+            Some(_) => VALUES,
+            None => ELEMENTS,
+        };
+        let given = self.any_properties.written.note(of);
+        if !given.is_empty() {
+            self.open_given(Vec::new(), given);
         }
     }
 
@@ -1386,6 +1474,11 @@ impl Checker<'_> {
     }
 }
 
+/// What stands for the name of the elements of arrays, and of the values of
+/// dictionaries, in [`AnyProperties`].
+const ELEMENTS: &str = "[]";
+const VALUES: &str = "{}";
+
 /// The names of the properties that code reads and writes of `any` values,
 /// with the types of those it may reach once it does: a program has many
 /// objects as `any` somewhere, and looks into few of their properties.
@@ -1394,6 +1487,8 @@ pub(crate) struct AnyProperties {
     /// Those of instances of classes.
     read: Names,
     written: Names,
+    /// The parameters of the methods of instances of classes.
+    called: Names,
 }
 
 #[derive(Default)]
@@ -1441,6 +1536,10 @@ impl AnyProperties {
 
     fn written(&mut self, name: &str, ty: Ty) -> Option<Ty> {
         self.written.used(name, ty)
+    }
+
+    fn called(&mut self, name: &str, ty: Ty) -> Option<Ty> {
+        self.called.used(name, ty)
     }
 
     /// The types of the properties `name` that are looked into, and those

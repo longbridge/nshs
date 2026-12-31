@@ -94,6 +94,18 @@ pub(crate) fn accepts_undefined(t: Ty) -> bool {
     t.is_nullable() || t.is_dynamic()
 }
 
+/// Whether one of the arguments of `f`, a method or a closure, is a callback.
+fn takes_callback(f: &hir::Function) -> bool {
+    let is_callback = |t: Ty| {
+        let mut members = t.members().into_iter();
+        members.any(|m| m.signature().is_some() && !m.is_structural())
+    };
+    let given = f.params.iter().skip(1);
+    given
+        .into_iter()
+        .any(|p| is_callback(f.locals[p.0 as usize].ty))
+}
+
 impl Checker<'_> {
     /// Whether the last parameter of `f` is a rest parameter.
     pub(crate) fn func_shape(&self, f: FuncId) -> Shape {
@@ -638,10 +650,25 @@ impl Checker<'_> {
             }
         }
         let known: HashSet<FuncId> = self.any_entries.iter().map(|e| e.0).collect();
-        let closures = std::mem::replace(&mut self.any_entries_of, self.funcs.len());
         let mut of: Vec<FuncId> = methods.into_iter().filter(|f| !known.contains(f)).collect();
         of.sort_by_key(|f| f.0);
-        of.extend((closures..self.any_entries_of).map(|i| FuncId(i as u32)));
+        // (A method of no name called gets none: what a callback for it is
+        // given would be open to any code.)
+        let checked = std::mem::replace(&mut self.any_entries_of, self.funcs.len());
+        for i in checked..self.any_entries_of {
+            let hir = self.funcs[i].hir.as_ref();
+            if hir.is_some_and(|f| f.captures.is_some() && takes_callback(f)) {
+                self.uncalled_closures.push(FuncId(i as u32));
+            }
+        }
+        for f in std::mem::take(&mut self.uncalled_closures) {
+            let hir = self.funcs[f.0 as usize].hir.as_ref().expect("a body");
+            let ty = hir.locals[hir.params[0].0 as usize].ty;
+            match self.closures_as_any.contains(&f) || self.is_called_dynamically(ty) {
+                true => of.push(f),
+                false => self.uncalled_closures.push(f),
+            }
+        }
         for f in of {
             if let Some(entry) = self.any_entry(f) {
                 self.any_entries.push((f, entry));
@@ -650,13 +677,24 @@ impl Checker<'_> {
         self.any_entries.len() > before
     }
 
+    /// Whether a function of type `ty` may be called through `any`: one it
+    /// is used as is that of a value used as `any`.
+    fn is_called_dynamically(&mut self, ty: Ty) -> bool {
+        let (mut called, from) = match self.called_as.get(&ty) {
+            Some(&(called, seen)) => (called, seen),
+            None => (false, 0),
+        };
+        let functions = self.functions_as_any.len();
+        for i in from..functions {
+            called = called || self.may_be_function(ty, self.functions_as_any[i]);
+        }
+        self.called_as.insert(ty, (called, functions));
+        called
+    }
+
     /// The function calling `f`, a closure's or a method taking callbacks,
     /// with arguments of `any`.
     fn any_entry(&mut self, f: FuncId) -> Option<FuncId> {
-        let is_callback = |t: &Ty| {
-            let mut members = t.members().into_iter();
-            members.any(|m| m.signature().is_some() && !m.is_structural())
-        };
         let info = &self.funcs[f.0 as usize];
         let hir = info.hir.as_ref()?;
         let tys: Vec<Ty> = (hir.params.iter())
@@ -664,7 +702,7 @@ impl Checker<'_> {
             .collect();
         let (closure, ret, span) = (hir.captures.is_some(), hir.ret, hir.span);
         let (&this, given) = tys.split_first()?;
-        if !(closure || info.this_class.is_some()) || !given.iter().any(is_callback) {
+        if !(closure || info.this_class.is_some()) || !takes_callback(hir) {
             return None;
         }
         let name = format!("<any {}>", info.name);
