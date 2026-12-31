@@ -103,6 +103,18 @@ fn signature_of(t: Ty) -> Option<Signature> {
     Some(Signature { params, rest, ret })
 }
 
+/// Why something does not match: a message, but where only whether it does is
+/// asked.
+macro_rules! why {
+    ($checker:expr, $($t:tt)*) => {
+        if $checker.quiet_mismatch || $checker.trial {
+            String::new()
+        } else {
+            format!($($t)*)
+        }
+    };
+}
+
 impl Checker<'_> {
     /// Whether a value of type `from` converts to `to` as it is (its static
     /// type changed: `MenuEntry[] | null` as `{ label: string }[] | null`).
@@ -249,12 +261,6 @@ impl Checker<'_> {
         members: &Members,
         only: Option<&[Slot]>,
     ) -> Option<String> {
-        // (Why it does not match, unless only whether it does is asked.)
-        macro_rules! why {
-            ($($t:tt)*) => {
-                Some(if self.quiet_mismatch { String::new() } else { format!($($t)*) })
-            };
-        }
         self.settle_fields(class);
         if let Some(wc) = &members.ctor {
             if !wc.is_abstract && self.classes[class].method(NEW_MEMBER).is_none() {
@@ -283,7 +289,10 @@ impl Checker<'_> {
                         Some(fty) if self.field_type_fits(fty, *ty, FieldUse::Field) => {}
                         Some(fty) if self.fn_field_narrows(fty, *ty) => {}
                         Some(fty) => {
-                            return why!("field `{name}` has type `{fty}`, but `{ty}` is required")
+                            return Some(why!(
+                                self,
+                                "field `{name}` has type `{fty}`, but `{ty}` is required"
+                            ))
                         }
                         // An optional property the class does not have (`{
                         // opacity: 0.5 }` as a `ViewStyle`): read by name, so
@@ -303,7 +312,7 @@ impl Checker<'_> {
                         None if self.absent_ok
                             && optional_field(*ty)
                             && self.class_method_for(class, name, *ty) => {}
-                        None => return why!("field `{name}` is missing"),
+                        None => return Some(why!(self, "field `{name}` is missing")),
                     }
                     continue;
                 }
@@ -311,7 +320,7 @@ impl Checker<'_> {
             let (name, params, ret) = &members.methods[i];
             if let Some(m) = self.classes[class].method(name).cloned() {
                 if !self.method_fits(class, &m, &members.signature(i)) {
-                    return why!("method `{name}` has a different signature");
+                    return Some(why!(self, "method `{name}` has a different signature"));
                 }
                 continue;
             }
@@ -325,7 +334,10 @@ impl Checker<'_> {
                     {
                         continue;
                     }
-                    return why!("field `{prop}` has type `{fty}`, but `{ret}` is required");
+                    return Some(why!(
+                        self,
+                        "field `{prop}` has type `{fty}`, but `{ret}` is required"
+                    ));
                 }
                 // A property whose value is a function, `f: (...) => R`, or an
                 // optional method, `f?(...): R`: a method `f` of the class
@@ -335,7 +347,7 @@ impl Checker<'_> {
                         if self.method_fits(class, &m, &want) {
                             continue;
                         }
-                        return why!("method `{prop}` has a different signature");
+                        return Some(why!(self, "method `{prop}` has a different signature"));
                     }
                     if ret.is_nullable() {
                         continue;
@@ -346,7 +358,7 @@ impl Checker<'_> {
                 if self.absent_ok && optional_field(*ret) && !self.has_member_named(class, prop) {
                     continue;
                 }
-                return why!("property `{prop}` is missing");
+                return Some(why!(self, "property `{prop}` is missing"));
             }
             if let Some(prop) = name.setter_of() {
                 if let Some(fty) = self.classes[class].field(prop).map(|(_, f)| f.ty) {
@@ -359,11 +371,12 @@ impl Checker<'_> {
                     {
                         continue;
                     }
-                    return why!(
+                    return Some(why!(
+                        self,
                         "field `{prop}` has type `{}`, but `{}` is required",
                         fty,
                         params.first().copied().unwrap_or(Ty::Error)
-                    );
+                    ));
                 }
                 // A getter without a setter (as TypeScript allows): writes
                 // through the interface throw a `TypeError`, as in
@@ -380,7 +393,10 @@ impl Checker<'_> {
                 {
                     continue;
                 }
-                return why!("property `{prop}` is read-only or missing a setter");
+                return Some(why!(
+                    self,
+                    "property `{prop}` is read-only or missing a setter"
+                ));
             }
             if name == NEW_MEMBER {
                 return Some(
@@ -393,13 +409,13 @@ impl Checker<'_> {
                 if self.signature_fits(&have, &members.signature(i), None) {
                     continue;
                 }
-                return why!("method `{name}` has a different signature");
+                return Some(why!(self, "method `{name}` has a different signature"));
             }
-            return why!("method `{name}` is missing");
+            return Some(why!(self, "method `{name}` is missing"));
         }
         for (name, decl, si, _) in &members.generic {
             if let Some(why) = self.generic_mismatch(class, name, (*decl, *si)) {
-                return why!("{why}");
+                return Some(why!(self, "{why}"));
             }
         }
         None
@@ -572,7 +588,8 @@ impl Checker<'_> {
             let fits = self.can_coerce_to(t, value);
             self.index_fits_assumed.pop();
             if !fits {
-                return Some(format!(
+                return Some(why!(
+                        self,
                     "property `{name}` has type `{t}`, but `{value}` is required by the index signature"
                 ));
             }
@@ -588,7 +605,7 @@ impl Checker<'_> {
         if self.is_prelude_class(class) {
             let alone = want.fields.is_empty() && want.methods.is_empty();
             return (alone && info.index.is_none())
-                .then(|| format!("an index signature of type `{value}` is missing"));
+                .then(|| why!(self, "an index signature of type `{value}` is missing"));
         }
         let public = |f: &&crate::types::class::FieldInfo| !f.name.contains('#');
         let fields = info.fields.iter().filter(public);
@@ -625,12 +642,13 @@ impl Checker<'_> {
                 Some(t) if self.is_any_of(t, *ty) => {}
                 Some(t) if self.field_retypes(t, *ty) => {}
                 Some(t) => {
-                    return Some(format!(
+                    return Some(why!(
+                        self,
                         "property `{name}` has type `{t}`, but `{ty}` is required"
                     ))
                 }
                 None if self.has_method_for(have, name, *ty) => {}
-                None => return Some(format!("property `{name}` is missing")),
+                None => return Some(why!(self, "property `{name}` is missing")),
             }
         }
         let others = have.fields.iter().map(|f| (f.0.clone(), f.1));
@@ -667,7 +685,7 @@ impl Checker<'_> {
                     _ => false,
                 };
                 if !fits {
-                    return Some(format!("method `{name}` has a different signature"));
+                    return Some(why!(self, "method `{name}` has a different signature"));
                 }
                 continue;
             }
@@ -691,7 +709,7 @@ impl Checker<'_> {
                 Some(_) if name == NEW_MEMBER => {}
                 Some(k) => {
                     if !self.signature_fits(&have.signature(k), &want.signature(i), None) {
-                        return Some(format!("method `{name}` has a different signature"));
+                        return Some(why!(self, "method `{name}` has a different signature"));
                     }
                 }
                 None => {
@@ -720,9 +738,9 @@ impl Checker<'_> {
                         if ok {
                             continue;
                         }
-                        return Some(format!("method `{name}` has a different signature"));
+                        return Some(why!(self, "method `{name}` has a different signature"));
                     }
-                    return Some(format!("method `{name}` is missing"));
+                    return Some(why!(self, "method `{name}` is missing"));
                 }
             }
         }
@@ -730,11 +748,12 @@ impl Checker<'_> {
             match have.generic.iter().find(|g| &g.0 == name) {
                 Some(g) if g.3 == *n => {}
                 Some(_) => {
-                    return Some(format!(
+                    return Some(why!(
+                        self,
                         "generic method `{name}` has a different number of type parameters"
                     ))
                 }
-                None => return Some(format!("generic method `{name}` is missing")),
+                None => return Some(why!(self, "generic method `{name}` is missing")),
             }
         }
         None
@@ -795,7 +814,7 @@ impl Checker<'_> {
             return Some(None);
         }
         match (from.tuple_fields(), to.tuple_fields()) {
-            (None, Some(_)) => return Some(Some(format!("`{from}` is not a tuple"))),
+            (None, Some(_)) => return Some(Some(why!(self, "`{from}` is not a tuple"))),
             // (One stored as an array is an array for its methods.)
             (Some(_), None) => {
                 if let Some(array) = from.tuple_array() {
@@ -891,7 +910,7 @@ impl Checker<'_> {
         if let Some(mismatch) = self.builtin_mismatch(from, &want) {
             return Some(mismatch);
         }
-        Some(Some(format!("`{from}` is not an object type")))
+        Some(Some(why!(self, "`{from}` is not an object type")))
     }
 
     /// Why a value of built-in type `from` (a string or an array, see
@@ -907,18 +926,19 @@ impl Checker<'_> {
             return None;
         }
         if members.ctor.is_some() {
-            return Some(Some(format!("`{from}` is not a constructor")));
+            return Some(Some(why!(self, "`{from}` is not a constructor")));
         }
         if members.index.is_some() && members.fields.is_empty() && members.methods.is_empty() {
             return Some(Some("an index signature is missing".into()));
         }
         if let Some((name, _, _)) = members.fields.first() {
-            return Some(Some(format!(
+            return Some(Some(why!(
+                self,
                 "property `{name}` of `{from}` cannot be read through an interface"
             )));
         }
         if let Some((name, ..)) = members.generic.first() {
-            return Some(Some(format!("generic method `{name}` is missing")));
+            return Some(Some(why!(self, "generic method `{name}` is missing")));
         }
         for (name, params, ret) in &members.methods {
             if self.builtin_entry(from, name, params, *ret).is_some() {
@@ -926,11 +946,11 @@ impl Checker<'_> {
             }
             let named = name.accessor_of().unwrap_or(name);
             return Some(Some(if self.has_builtin_method(from, named) {
-                format!("method `{named}` has a different signature")
+                why!(self, "method `{named}` has a different signature")
             } else if name.is_accessor() {
-                format!("property `{named}` is missing")
+                why!(self, "property `{named}` is missing")
             } else {
-                format!("method `{name}` is missing")
+                why!(self, "method `{name}` is missing")
             }));
         }
         Some(None)

@@ -433,11 +433,13 @@ impl Checker<'_> {
         // the trial conversion stay closed.)
         let opened = self.opened_ifaces.len();
         self.probing += 1;
+        let outer = std::mem::replace(&mut self.trial, true);
         let (_, diags) = crate::types::prof("can_coerce_to", || {
             self.speculate(|c| {
                 c.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to)
             })
         });
+        self.trial = outer;
         self.probing -= 1;
         self.opened_ifaces.truncate(opened);
         let ok = !diags

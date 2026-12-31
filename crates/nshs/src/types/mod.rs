@@ -933,6 +933,9 @@ struct Checker<'a> {
     enum_values: HashMap<usize, (GlobalId, hir::Expr)>,
     /// Whether mismatches with interfaces are found without their message.
     quiet_mismatch: bool,
+    /// Whether a conversion is only tried ([`Checker::can_coerce_to`]): its
+    /// errors are counted, not read, and have no text.
+    trial: bool,
     /// The function types [`Checker::fn_field_converts`] is trying (a
     /// signature naming the interface being matched stops there).
     fn_field_trials: Vec<(Ty, Ty)>,
@@ -1471,6 +1474,7 @@ impl<'a> Checker<'a> {
             self_names: HashSet::default(),
             enum_values: HashMap::default(),
             quiet_mismatch: false,
+            trial: false,
             fn_field_trials: Vec::new(),
             enums: Vec::new(),
             ns: String::new(),
@@ -1626,12 +1630,15 @@ impl<'a> Checker<'a> {
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
         self.checking.push(id);
+        // (The errors of its body are reported whoever asks for it.)
+        let trial = std::mem::take(&mut self.trial);
         self.with_ns(ns, |this| {
             // (A function around it may be checked for other type arguments.)
             let typeof_params = this.typeof_params.clone();
             this.with_type_env(&env, |this| this.check_function_body(id));
             this.typeof_params = typeof_params;
         });
+        self.trial = trial;
         self.checking.pop();
         self.inst_depth = outer_depth;
         self.site = outer_site;

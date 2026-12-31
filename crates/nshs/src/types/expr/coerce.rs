@@ -877,14 +877,8 @@ impl Checker<'_> {
                 } else {
                     "primitives, `null` and `undefined` are not objects"
                 };
-                self.diags.push(
-                    Diagnostic::error(
-                        codes::TYPE_MISMATCH,
-                        format!("expected `{target}`, found `{}`", e.ty),
-                    )
-                    .with_span(e.span)
-                    .with_help(help),
-                );
+                self.diags
+                    .push(self.not_of(e.ty, target).with_span(e.span).with_help(help));
             }
             return error_expr(e.span);
         }
@@ -1023,13 +1017,7 @@ impl Checker<'_> {
                             Err(back) => e = back,
                         }
                     }
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::TYPE_MISMATCH,
-                            format!("expected `{target}`, found `{}`", e.ty),
-                        )
-                        .with_span(e.span),
-                    );
+                    self.diags.push(self.not_of(e.ty, target).with_span(e.span));
                     error_expr(e.span)
                 }
             };
@@ -1093,12 +1081,9 @@ impl Checker<'_> {
                         Err(e) => e,
                     };
                     self.diags.push(
-                        Diagnostic::error(
-                            codes::TYPE_MISMATCH,
-                            format!("expected `{target}`, found `{}`", e.ty),
-                        )
-                        .with_span(e.span)
-                        .with_note(reason),
+                        self.not_of(e.ty, target)
+                            .with_span(e.span)
+                            .with_note(reason),
                     );
                     return error_expr(e.span);
                 }
@@ -1118,11 +1103,11 @@ impl Checker<'_> {
         if e.ty.signature().is_some_and(|(_, r)| r == Ty::Error) {
             return error_expr(e.span);
         }
-        let mut d = Diagnostic::error(
-            codes::TYPE_MISMATCH,
-            format!("expected `{target}`, found `{}`", e.ty),
-        )
-        .with_span(e.span);
+        let mut d = self.not_of(e.ty, target).with_span(e.span);
+        if self.trial {
+            self.diags.push(d);
+            return error_expr(e.span);
+        }
         if e.ty.is_numeric() && target.is_numeric() && !e.ty.is_literal() && !target.is_literal() {
             let conv = match target {
                 Ty::F64 => "f64".to_string(),
@@ -1159,6 +1144,15 @@ impl Checker<'_> {
         }
         self.diags.push(d);
         error_expr(e.span)
+    }
+
+    /// The error of a value of type `found` where one of `target` is needed.
+    fn not_of(&self, found: Ty, target: Ty) -> Diagnostic {
+        let message = match self.trial {
+            true => String::new(),
+            false => format!("expected `{target}`, found `{found}`"),
+        };
+        Diagnostic::error(codes::TYPE_MISMATCH, message)
     }
 
     /// Converts an `unknown` value to a static type (an error: it must be
