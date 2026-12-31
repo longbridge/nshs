@@ -21,6 +21,6 @@ for (let i: number = 0; i < N; i++) {
 let sum: number = 0;
 for (let i: number = 0; i < items.length; i++) {
   const r = items[i];
-  sum += (r.id) + (r.flags) + (r.x) + (r.y);
+  sum += r.id + r.flags + Math.trunc(r.x) + Math.trunc(r.y);
 }
 print(`${items.length} ${sum}`);
