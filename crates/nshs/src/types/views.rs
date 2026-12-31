@@ -168,8 +168,8 @@ impl<'a> Facts<'a> {
             self.lets.push((*local, init));
         }
         let (stmts, exprs) = stmt_parts(s);
-        stmts.into_iter().for_each(|s| self.stmt(s));
-        exprs.into_iter().for_each(|e| self.expr(e));
+        stmts.for_each(|s| self.stmt(s));
+        exprs.for_each(|e| self.expr(e));
     }
 
     fn expr(&mut self, e: &'a hir::Expr) {
@@ -184,7 +184,7 @@ impl<'a> Facts<'a> {
             ExprKind::Closure { func, captures } => self.closures.push((*func, captures)),
             _ => {}
         }
-        children(e).into_iter().for_each(|e| self.expr(e));
+        children(e).for_each(|e| self.expr(e));
         seq_stmts(e).iter().for_each(|s| self.stmt(s));
     }
 }

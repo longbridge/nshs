@@ -856,7 +856,7 @@ impl Lower<'_> {
             _ => {
                 // Operands before the last one that suspends are evaluated
                 // first, into temporaries.
-                let children = crate::types::hirwalk::children_mut(&mut e);
+                let children: Vec<_> = crate::types::hirwalk::children_mut(&mut e).collect();
                 let last = children
                     .iter()
                     .rposition(|c| expr_suspends(c))
@@ -1225,17 +1225,15 @@ fn stmt_has_finally(s: &Stmt) -> bool {
     ) {
         return true;
     }
-    let (stmts, exprs) = crate::types::hirwalk::stmt_parts(s);
-    stmts.iter().any(|st| stmt_has_finally(st)) || exprs.iter().any(|e| expr_has_finally(e))
+    let (mut stmts, mut exprs) = crate::types::hirwalk::stmt_parts(s);
+    stmts.any(stmt_has_finally) || exprs.any(expr_has_finally)
 }
 
 fn expr_has_finally(e: &hir::Expr) -> bool {
     crate::types::hirwalk::seq_stmts(e)
         .iter()
         .any(stmt_has_finally)
-        || crate::types::hirwalk::children(e)
-            .into_iter()
-            .any(expr_has_finally)
+        || crate::types::hirwalk::children(e).any(expr_has_finally)
 }
 
 fn rewrite_sync_returns(

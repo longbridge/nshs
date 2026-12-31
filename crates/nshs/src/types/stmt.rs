@@ -40,8 +40,8 @@ pub(super) fn leaves(stmts: &[hir::Stmt]) -> bool {
 /// Whether `body` ends on every path without a `return`.
 pub(crate) fn only_throws(body: &[hir::Stmt]) -> bool {
     fn returns(s: &hir::Stmt) -> bool {
-        let within = crate::types::hirwalk::stmt_parts(s).0;
-        matches!(s, hir::Stmt::Return(_)) || within.into_iter().any(returns)
+        let mut within = crate::types::hirwalk::stmt_parts(s).0;
+        matches!(s, hir::Stmt::Return(_)) || within.any(returns)
     }
     terminates(body) && !body.iter().any(returns)
 }
