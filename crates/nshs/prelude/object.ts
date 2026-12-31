@@ -48,17 +48,23 @@ function __spreadIs(src: unknown, names: string): boolean {
  * Gives `target`, an object literal made of the static types of the values
  * spread in it (`sources`), the properties the values have at run time, in
  * the order they are written. `parts`: `.name` for a property written, `*`
- * and the names of `__spreadIs` for the next of the sources.
+ * and the names of `__spreadIs` for the next of the sources. Returns it, or
+ * an object without declared fields when one of them cannot hold the value a
+ * source gives it (`{ a: 1, ...record }` of a record of strings) and `open`.
  */
-function __spreadAll(target: any, sources: unknown[], parts: string[]): boolean {
+function __spreadAll(target: any, sources: unknown[], parts: string[], open: boolean): any {
   const order: string[] = [];
+  let free: Record<string, any> | undefined;
   const own: (string[] | undefined)[] = [];
+  const told: string[][] = [];
   let n = 0;
   for (const part of parts) {
     if (!part.startsWith("*")) {
       own.push(undefined);
+      told.push([]);
       continue;
     }
+    told.push(part.slice(1).split("\0"));
     const src = sources[n++];
     own.push(src === null || src === undefined ? [] : __fieldNames(src).concat(__symbolNames(src)));
   }
@@ -73,7 +79,7 @@ function __spreadAll(target: any, sources: unknown[], parts: string[]): boolean 
       continue;
     }
     const src: any = sources[n++];
-    const given = parts[i].slice(1).split("\0");
+    const given = told[i];
     for (const key of names) {
       if (given.includes("-" + key)) {
         continue;
@@ -81,18 +87,40 @@ function __spreadAll(target: any, sources: unknown[], parts: string[]): boolean 
       if (!order.includes(key)) {
         order.push(key);
       }
-      // (The object has those its type says, or what is written after it.)
-      let has = given.includes("!" + key) || given.includes("*" + key) || given.includes("?" + key);
+      // (The object has those its type says, or what is written after it.
+      // One that a later source has besides is given its place here.)
+      const tells = (names: string[]) => names.some((n) => n.length > key.length && n.slice(1) === key);
+      let has = tells(given);
       for (let k = i + 1; k < parts.length && !has; k++) {
-        has = own[k]?.includes(key) ?? parts[k] === "." + key;
+        const later = own[k];
+        has = later === undefined ? parts[k] === "." + key : later.includes(key) && tells(told[k]);
       }
-      if (!has) {
-        target[key] = src[key];
+      if (has) {
+        continue;
       }
+      const value: any = src[key];
+      if (free === undefined && open) {
+        try {
+          target[key] = value;
+          continue;
+        } catch {
+          free = __asRecord(target);
+        }
+      }
+      (free ?? target)[key] = value;
     }
   }
-  __arrange(target, order);
-  return true;
+  if (free === undefined) {
+    __arrange(target, order);
+    return target;
+  }
+  const arranged: Record<string, any> = {};
+  for (const key of order) {
+    if (key in free) {
+      arranged[key] = free[key];
+    }
+  }
+  return arranged;
 }
 
 /**

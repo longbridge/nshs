@@ -46,6 +46,12 @@ pub(super) fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
     }
 }
 
+/// The name of a spread value among the properties of a literal.
+fn spread_name(span: Span) -> ast::Ident {
+    let name = "...".into();
+    ast::Ident { name, span }
+}
+
 /// Whether `ty` has a union of several literals of one base (`Outcome`).
 pub(super) fn several_literals(ty: Ty) -> bool {
     ty.members()
@@ -349,20 +355,16 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        // If expected type is a dictionary or any spread operand is a
-        // dictionary (`Record<string, V>`), build a dictionary literal.
-        let is_dict_target = expected.is_some_and(|t| {
-            t.non_null().dict_value().is_some()
-                || t.is_union() && self.spreads_for_record(ctx, t, props)
-        });
-        let has_dict_spread = is_dict_target
-            || props.iter().any(|(k, v)| {
-                k.name == "..."
-                    && self
-                        .path_of(ctx, v)
-                        .is_some_and(|(_, t)| t.non_null().dict_value().is_some())
-            });
-        if has_dict_spread {
+        // A dictionary where one is expected, or by its type (`{ ...record
+        // }`).
+        let spreads = self.spread_types(ctx, props.iter().map(|(k, v)| (k.name == "...", v)));
+        let named = props.len() > spreads.len();
+        let record = expected.is_some_and(|t| t.non_null().dict_value().is_some())
+            || self.makes_record(&spreads, named, expected)
+            || expected.is_some_and(|t| t.is_union() && self.spreads_for_record(ctx, t, props));
+        let dynamic = expected.is_some_and(|t| t.members().into_iter().any(Ty::is_dynamic));
+        let open = |m: Ty| m.is_dynamic() || m.dict_value().is_some();
+        if record || dynamic && spreads.iter().flat_map(|t| t.members()).any(open) {
             let entries: Vec<ast::ObjEntry> = props
                 .iter()
                 .map(|(k, v)| {
@@ -376,10 +378,14 @@ impl Checker<'_> {
             if let Some(e) = self.ordered_dict(ctx, &entries, expected, span) {
                 return e;
             }
-            return self.build_dict_literal(ctx, &entries, expected, span);
+            if record {
+                return self.build_dict_literal(ctx, &entries, expected, span);
+            }
         }
-        if let Some(value) = self.any_spread(ctx, props, expected, span) {
-            return value;
+        if spreads.contains(&Ty::Any) {
+            if let Some(value) = self.any_spread(ctx, props, expected, span) {
+                return value;
+            }
         }
         // (A copy of an object with an index signature has it too.)
         let mut expected = expected;
@@ -387,9 +393,8 @@ impl Checker<'_> {
         if let Some(m) = told.and_then(|t| self.spread_target(t, props)) {
             expected = Some(m);
         }
-        if let ([(_, copied)], None) = (props, expected) {
-            let (ty, _) = self.speculate(|c| c.check_expr(ctx, copied, None).ty);
-            expected = self.index_type(ty).map(|_| ty);
+        if let ([ty], false, None) = (&spreads[..], named, expected) {
+            expected = self.index_type(*ty).map(|_| *ty);
         }
         let mut stmts = Vec::new();
         let mut spreads = Spreads::default();
@@ -400,8 +405,13 @@ impl Checker<'_> {
         };
         let mut value = self.object_literal(ctx, &plain, expected, span);
         self.order_properties(&mut value, &names);
-        let ty = value.ty;
-        let value = self.settled(ctx, value, &spreads, span);
+        let mut ty = value.ty;
+        if spreads.open && matches!(ty.kind_ref(), hir::TyKind::Object(..)) {
+            // (Its type tells that it has others: `Object.values` gives them.)
+            let fields = self.fields_of(ty).unwrap_or_default();
+            ty = self.indexed_object(fields, Ty::Any);
+        }
+        let value = self.settled(ctx, value, &spreads, ty, span);
         seq(stmts, value, ty, span)
     }
 
@@ -417,23 +427,53 @@ impl Checker<'_> {
         if records.count() != 1 {
             return false;
         }
-        let ((plain, spreads), diags) = self.speculate(|c| {
+        let (plain, diags) = self.speculate(|c| {
             let (mut stmts, mut spreads) = (Vec::new(), Spreads::default());
-            let plain = c.expand_object_spread(ctx, props, None, &mut stmts, &mut spreads);
-            (plain, spreads)
+            c.expand_object_spread(ctx, props, None, &mut stmts, &mut spreads)
         });
         match plain {
-            Some((plain, _)) if !spreads.unknown && !diags.has_errors() => {
-                self.literal_fits(t, &plain).is_empty()
-            }
+            Some((plain, _)) if !diags.has_errors() => self.literal_fits(t, &plain).is_empty(),
             _ => false,
         }
     }
 
+    /// The types of the values that an object literal spreads (of its
+    /// values, each whether it is spread).
+    fn spread_types<'a>(
+        &mut self,
+        ctx: &mut FnCtx,
+        values: impl Iterator<Item = (bool, &'a ast::Expr)>,
+    ) -> Vec<Ty> {
+        let spread = values.filter(|v| v.0);
+        let mut of = |v: &ast::Expr| match self.path_of(ctx, v) {
+            Some((_, ty)) => ty,
+            None => self.speculate(|c| c.check_expr(ctx, v, None).ty).0,
+        };
+        spread.map(|(_, v)| of(v)).collect()
+    }
+
+    /// Whether an object literal that spreads values of the types `spreads`,
+    /// `named` with other properties, is a dictionary where none but
+    /// `expected` says so: as in TypeScript, it has an index signature when
+    /// all of it does, and no other property is known of it.
+    fn makes_record(&mut self, spreads: &[Ty], named: bool, expected: Option<Ty>) -> bool {
+        let members = || (spreads.iter()).flat_map(|t| t.members());
+        let record = |m: Ty| m.dict_value().is_some();
+        let expected = expected.map_or(Vec::new(), |t| t.members());
+        if spreads.contains(&Ty::Any)
+            || expected.iter().any(|t| t.is_structural())
+            || !members().any(record)
+        {
+            return false;
+        }
+        let nothing = |m: Ty| m.is_nullish() || m == Ty::object(Vec::new()) || m == Ty::Never;
+        expected.iter().any(|&t| record(t)) || !named && members().all(|m| record(m) || nothing(m))
+    }
+
     /// `{ ...a, b: 1 }` with an `a` of type `any`: an `any`, as in
     /// TypeScript, its properties set one after the other (converted where
-    /// an `expected` type has properties only `a` can give). `None` for
-    /// others, and with accessors or methods using `this`.
+    /// an `expected` type has properties only `a` can give). `None` with
+    /// accessors or methods using `this`.
     fn any_spread(
         &mut self,
         ctx: &mut FnCtx,
@@ -445,13 +485,6 @@ impl Checker<'_> {
             !k.name.is_accessor() && !matches!(&v.kind, ast::ExprKind::Lambda(l) if !l.is_arrow)
         };
         if !props.iter().all(plain) {
-            return None;
-        }
-        let of_any = props.iter().any(|(k, v)| {
-            let of_any = |c: &mut Self| c.check_expr(ctx, v, None).ty == Ty::Any;
-            k.name == "..." && self.speculate(of_any).0
-        });
-        if !of_any {
             return None;
         }
         if let Some(t) = expected.filter(|t| !t.is_dynamic()) {
@@ -520,22 +553,7 @@ impl Checker<'_> {
             for en in entries {
                 match en {
                     ast::ObjEntry::Named(k, v) => plain.push((k.clone(), v.clone())),
-                    ast::ObjEntry::Spread(v) => {
-                        if self
-                            .path_of(ctx, v)
-                            .is_some_and(|(_, t)| t.non_null().dict_value().is_some())
-                        {
-                            all_static = false;
-                            break;
-                        }
-                        plain.push((
-                            ast::Ident {
-                                name: "...".into(),
-                                span: v.span,
-                            },
-                            v.clone(),
-                        ));
-                    }
+                    ast::ObjEntry::Spread(v) => plain.push((spread_name(v.span), v.clone())),
                     ast::ObjEntry::Computed(k, v, kind) => match self.static_prop_key(ctx, k) {
                         Some(name) => {
                             let name = match kind {
@@ -569,7 +587,58 @@ impl Checker<'_> {
         if let Some(e) = self.ordered_dict(ctx, entries, expected, span) {
             return e;
         }
+        if !is_dict_target && !self.computed_record(ctx, entries, expected) {
+            // (`{ ...a, [k]: v }` is `{ ...a, ...{ [k]: v } }`.)
+            let plain = entries.iter().map(|entry| match entry {
+                ast::ObjEntry::Named(k, v) => (k.clone(), v.clone()),
+                ast::ObjEntry::Spread(v) => (spread_name(v.span), v.clone()),
+                ast::ObjEntry::Computed(k, v, _) => {
+                    let one = ast::ExprKind::ObjectComputed(vec![entry.clone()]);
+                    let expr = ast::Expr {
+                        kind: one,
+                        span: v.span,
+                    };
+                    match self.static_prop_key(ctx, k) {
+                        Some(name) => (ast::Ident { name, span: k.span }, v.clone()),
+                        None => (spread_name(k.span), expr),
+                    }
+                }
+            });
+            let kind = ast::ExprKind::Object(plain.collect());
+            return self.check_expr(ctx, &ast::Expr { kind, span }, expected);
+        }
         self.build_dict_literal(ctx, entries, expected, span)
+    }
+
+    /// Whether an object literal with properties named at run time is a
+    /// dictionary where no type says so: as in TypeScript, one that spreads
+    /// a value of a type without an index signature, or named properties
+    /// before another value, has the properties it names only.
+    fn computed_record(
+        &mut self,
+        ctx: &mut FnCtx,
+        entries: &[ast::ObjEntry],
+        expected: Option<Ty>,
+    ) -> bool {
+        let object = |t: &Ty| t.is_structural() && *t != Ty::object(Vec::new());
+        if expected.is_some_and(|t| t.members().iter().any(object)) {
+            return false;
+        }
+        let spreads = entries.iter().map(|entry| match entry {
+            ast::ObjEntry::Spread(v) => (true, v),
+            ast::ObjEntry::Named(_, v) | ast::ObjEntry::Computed(_, v, _) => (false, v),
+        });
+        let spreads = self.spread_types(ctx, spreads);
+        if spreads.contains(&Ty::Any) {
+            return true;
+        }
+        let last = entries
+            .iter()
+            .rposition(|x| matches!(x, ast::ObjEntry::Spread(_)));
+        let before = &entries[..last.unwrap_or(0)];
+        let record = self.makes_record(&spreads, false, expected);
+        spreads.is_empty()
+            || record && !before.iter().any(|x| matches!(x, ast::ObjEntry::Named(..)))
     }
 
     /// An object literal with computed keys of string literal union types
@@ -603,13 +672,7 @@ impl Checker<'_> {
         for en in entries {
             match en {
                 ast::ObjEntry::Named(k, v) => plain.push((k.clone(), v.clone())),
-                ast::ObjEntry::Spread(v) => plain.push((
-                    ast::Ident {
-                        name: "...".into(),
-                        span: v.span,
-                    },
-                    v.clone(),
-                )),
+                ast::ObjEntry::Spread(v) => plain.push((spread_name(v.span), v.clone())),
                 ast::ObjEntry::Computed(_, _, ast::EntryKind::Getter | ast::EntryKind::Setter) => {
                     return None;
                 }

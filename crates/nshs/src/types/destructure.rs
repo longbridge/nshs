@@ -175,9 +175,25 @@ fn has_property(object: &ast::Expr, name: &str, nullable: bool, span: Span) -> a
         },
         span,
     );
-    if !nullable {
-        return has;
+    match nullable {
+        true => unless_null(object, has, span),
+        false => has,
     }
+}
+
+/// Whether the value `object`, which may be of any type, has a property
+/// `name` of its own.
+fn has_own(object: &ast::Expr, name: &str, nullable: bool, span: Span) -> ast::Expr {
+    let name = e(ast::ExprKind::Str(name.to_string()), span);
+    let has = prelude_call("__hasOwn", vec![object.clone(), name], span);
+    match nullable {
+        true => unless_null(object, has, span),
+        false => has,
+    }
+}
+
+/// `object != null && test`.
+fn unless_null(object: &ast::Expr, test: ast::Expr, span: Span) -> ast::Expr {
     let there = ast::ExprKind::Binary {
         op: ast::BinaryOp::LooseNe,
         lhs: Box::new(object.clone()),
@@ -187,10 +203,18 @@ fn has_property(object: &ast::Expr, name: &str, nullable: bool, span: Span) -> a
         ast::ExprKind::Logical {
             op: ast::LogicalOp::And,
             lhs: Box::new(e(there, span)),
-            rhs: Box::new(has),
+            rhs: Box::new(test),
         },
         span,
     )
+}
+
+/// `value as ty`.
+fn as_type(value: ast::Expr, ty: Ty) -> ast::Expr {
+    let span = value.span;
+    let ty = ast::TypeExpr::Internal(ty.to_raw(), span);
+    let expr = Box::new(value);
+    e(ast::ExprKind::As { expr, ty }, span)
 }
 
 /// The properties of an object literal.
@@ -813,7 +837,8 @@ impl Checker<'_> {
                                 let ty = Ty::object(fs);
                                 let value = self.check_expr_coerce(ctx, &object, ty);
                                 let spreads = Spreads::rest(src, names, except);
-                                let value = self.settled(ctx, value, &spreads, span);
+                                let ty = value.ty;
+                                let value = self.settled(ctx, value, &spreads, ty, span);
                                 ctx.narrow = saved.clone();
                                 types.push(ty);
                                 parts.push((test, value));
@@ -896,7 +921,8 @@ impl Checker<'_> {
                     let names = may_lack(&names, &types);
                     let except = taken.iter().map(|t| t.to_string()).collect();
                     let spreads = Spreads::rest(src, names, except);
-                    let value = self.settled(ctx, value, &spreads, span);
+                    let ty = value.ty;
+                    let value = self.settled(ctx, value, &spreads, ty, span);
                     let tmp = self.bind_temp(ctx, value, out);
                     self.destructure_part(ctx, mode, rest, &tmp, out);
                 }
@@ -1432,6 +1458,27 @@ impl Checker<'_> {
             })
     }
 
+    /// The types of the values that spreading a value of type `m`, no union,
+    /// gives.
+    fn spread_values(&mut self, m: Ty) -> Vec<Ty> {
+        if m.is_dynamic() {
+            return vec![Ty::Any];
+        }
+        if m.widened() == Ty::Str {
+            // (`"" | T`, of `s && o`, has none.)
+            let empty = m == Ty::lit(hir::Lit::Str(String::new()));
+            return if empty { Vec::new() } else { vec![Ty::Str] };
+        }
+        match m.dict_value().or(m.elem()) {
+            Some(value) => vec![value],
+            None => {
+                let fields = self.fields_of(m).unwrap_or_default();
+                let index = self.index_type(m);
+                fields.into_iter().map(|f| f.1).chain(index).collect()
+            }
+        }
+    }
+
     /// Builds a `Record<string, V>` dictionary from object entries that
     /// include a spread of a dictionary or dynamic computed keys.
     pub(crate) fn build_dict_literal(
@@ -1441,8 +1488,12 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        // (Of a union, `"live" | Record<string, V>`, its one dictionary.)
+        // (Of a union, `"live" | Record<string, V>`, its one dictionary. One
+        // of a dynamic type may be given any property later.)
         let mut val_ty = expected.and_then(|t| {
+            if t.members().into_iter().any(Ty::is_dynamic) {
+                return Some(Ty::Any);
+            }
             let dicts: Vec<Ty> = t
                 .members()
                 .into_iter()
@@ -1455,7 +1506,6 @@ impl Checker<'_> {
         });
         // (The expected value type stays: the values are converted to it.)
         let fixed = val_ty.is_some();
-        let mut stmts = Vec::new();
         // Pre-evaluate spreads and values to determine common value type when
         // no `Record<string, V>` expected type is given.
         enum EvalEntry {
@@ -1466,94 +1516,86 @@ impl Checker<'_> {
             /// The properties of one of several object types, some of which
             /// the value may not have.
             SpreadParts(Properties, Spreads),
+            /// A value whose properties are known only at run time.
+            SpreadAny(ast::Expr),
             Named(String, hir::Expr, Span),
             Computed(hir::Expr, hir::Expr, Span),
         }
+        let common = |val_ty: &mut Option<Ty>, t: Ty| {
+            if !fixed {
+                *val_ty = Some(match *val_ty {
+                    Some(cur) => crate::types::typeops::common_type(cur, t),
+                    None => t,
+                });
+            }
+        };
+        // (Each with the statements that evaluate the value it spreads, run
+        // when the entries before it are in the dictionary.)
         let mut evals = Vec::with_capacity(entries.len());
         for en in entries {
-            match en {
+            let mut before = Vec::new();
+            let eval = match en {
                 ast::ObjEntry::Spread(v) if self.spreads_one_of(ctx, v) => {
                     let spread = [(ident("...", v.span), v.clone())];
                     let mut spreads = Spreads::default();
                     let parts =
-                        self.expand_object_spread(ctx, &spread, None, &mut stmts, &mut spreads);
+                        self.expand_object_spread(ctx, &spread, None, &mut before, &mut spreads);
                     let Some((parts, _)) = parts else {
                         return error_expr(span);
                     };
                     for (_, read) in parts.iter().filter(|_| !fixed) {
                         let t = self.speculate(|c| c.check_expr(ctx, read, None).ty).0;
-                        let t = t.without(Ty::Undefined);
-                        val_ty = Some(match val_ty {
-                            Some(cur) => crate::types::typeops::common_type(cur, t),
-                            None => t,
-                        });
+                        common(&mut val_ty, t.without(Ty::Undefined));
                     }
-                    evals.push(EvalEntry::SpreadParts(parts, spreads));
+                    EvalEntry::SpreadParts(parts, spreads)
                 }
                 ast::ObjEntry::Spread(v) => {
-                    let (mut src, mut ty) = self.pattern_temp(ctx, v, None, &mut stmts);
-                    // (What it has is known when it runs.)
-                    let dynamic = |m: Ty| m.is_dynamic() || m == Ty::AnyObject;
-                    if ty.members().into_iter().any(dynamic) {
-                        let record = prelude_call("__asRecord", vec![src], v.span);
-                        (src, ty) = self.pattern_temp(ctx, &record, None, &mut stmts);
+                    let (src, ty) = self.pattern_temp(ctx, v, None, &mut before);
+                    if ty == Ty::Error {
+                        return error_expr(span);
                     }
-                    let nullable = ty.is_nullable() && ty.dict_value().is_none();
-                    let dict = if nullable {
-                        ty.non_null().dict_value()
-                    } else {
-                        ty.dict_value()
-                    };
-                    if let Some(dv) = dict {
-                        if !fixed {
-                            val_ty = Some(match val_ty {
-                                Some(cur) => crate::types::typeops::common_type(cur, dv),
-                                None => dv,
-                            });
+                    let of = ty.non_null();
+                    if of == Ty::Never {
+                        EvalEntry::SpreadParts(Vec::new(), Spreads::default())
+                    } else if let Some(dv) = of
+                        .dict_value()
+                        .filter(|&dv| val_ty.is_none_or(|t| !fixed || self.extends_ty(dv, t)))
+                    {
+                        common(&mut val_ty, dv);
+                        EvalEntry::SpreadDict(src, ty.is_nullable())
+                    } else if let Some(mut fields) = self.static_fields(of) {
+                        fields.retain(|f| f != ast::CALL_MEMBER && !self.is_private_field(of, f));
+                        let types = self.fields_of(of).unwrap_or_default();
+                        for (_, ft) in types.into_iter().filter(|t| fields.contains(&t.0)) {
+                            common(&mut val_ty, ft);
                         }
-                        evals.push(EvalEntry::SpreadDict(src, nullable));
-                    } else if let Some(fields) = self.static_fields(ty.non_null()) {
-                        if let Some(fmap) = self.fields_of(ty.non_null()) {
-                            for (_, ft) in fmap.into_iter().filter(|_| !fixed) {
-                                val_ty = Some(match val_ty {
-                                    Some(cur) => crate::types::typeops::common_type(cur, ft),
-                                    None => ft,
-                                });
+                        EvalEntry::SpreadStatic(src, of, fields, ty.is_nullable())
+                    } else {
+                        for m in of.members() {
+                            for t in self.spread_values(m) {
+                                common(&mut val_ty, t);
                             }
                         }
-                        let of = ty.non_null();
-                        evals.push(EvalEntry::SpreadStatic(src, of, fields, ty.is_nullable()));
-                    } else if ty != Ty::Error && ty != Ty::Never {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            format!("spreading a value of type `{ty}` is not implemented yet"),
-                            v.span,
-                        );
-                        return error_expr(span);
+                        EvalEntry::SpreadAny(src)
                     }
                 }
                 ast::ObjEntry::Named(k, v) => {
                     let e = self.check_expr(ctx, v, val_ty);
-                    if e.ty != Ty::Error && !fixed {
-                        val_ty = Some(match val_ty {
-                            Some(cur) => crate::types::typeops::common_type(cur, e.ty),
-                            None => e.ty,
-                        });
+                    if e.ty != Ty::Error {
+                        common(&mut val_ty, e.ty);
                     }
-                    evals.push(EvalEntry::Named(k.name.clone(), e, k.span));
+                    EvalEntry::Named(k.name.clone(), e, k.span)
                 }
                 ast::ObjEntry::Computed(k, v, _) => {
                     let ke = self.check_dict_key(ctx, k);
                     let ve = self.check_expr(ctx, v, val_ty);
-                    if ve.ty != Ty::Error && !fixed {
-                        val_ty = Some(match val_ty {
-                            Some(cur) => crate::types::typeops::common_type(cur, ve.ty),
-                            None => ve.ty,
-                        });
+                    if ve.ty != Ty::Error {
+                        common(&mut val_ty, ve.ty);
                     }
-                    evals.push(EvalEntry::Computed(ke, ve, v.span));
+                    EvalEntry::Computed(ke, ve, v.span)
                 }
-            }
+            };
+            evals.push((before, eval));
         }
         let Some(vty) = val_ty.filter(|t| *t != Ty::Error) else {
             return error_expr(span);
@@ -1569,21 +1611,26 @@ impl Checker<'_> {
                 mutable: false,
             },
         );
-        stmts.push(hir::Stmt::Let {
+        let mut stmts = vec![hir::Stmt::Let {
             local,
             init: hir::Expr {
                 kind: ExprKind::DictNew(Vec::new()),
                 ty: dict_ty,
                 span,
             },
-        });
+        }];
         let dref = || hir::Expr {
             kind: ExprKind::Load(hir::Place::Local(local)),
             ty: dict_ty,
             span,
         };
-        for ev in evals {
+        for (before, ev) in evals {
+            stmts.extend(before);
             match ev {
+                EvalEntry::SpreadAny(src) => {
+                    let copy = spread_into(&dname, &src, span);
+                    stmts.push(hir::Stmt::Expr(self.check_expr(ctx, &copy, None)));
+                }
                 EvalEntry::SpreadDict(src, nullable) => {
                     self.temps += 1;
                     let kname = format!("#dk{}", self.temps);
@@ -1792,28 +1839,31 @@ impl Checker<'_> {
 
     /// The expected type of spread operand `value` (object literals, also
     /// as branches of conditionals) in an object literal of expected type
-    /// `t`: the properties of `t` the literals give, all optional.
+    /// `t`: the properties of `t` the literals give, optional where some does
+    /// not.
     fn spread_context(&mut self, value: &ast::Expr, t: Ty) -> Option<Ty> {
         // (A branch of a conditional expression that is no literal, a call:
         // no properties named, the literal branches given the context.)
-        fn keys(e: &ast::Expr, out: &mut Vec<String>) -> bool {
+        // Each name with the number of literals that give it.
+        fn keys(e: &ast::Expr, out: &mut Vec<(String, usize)>, leaves: &mut usize) -> bool {
             match &e.kind {
-                ast::ExprKind::Cond { then, else_, .. } => {
-                    let leaf = |x: &ast::Expr| {
-                        matches!(
-                            x.kind,
-                            ast::ExprKind::Object(_) | ast::ExprKind::Cond { .. }
-                        )
-                    };
-                    (!leaf(then) || keys(then, out)) && (!leaf(else_) || keys(else_, out))
-                }
+                ast::ExprKind::Cond { then, else_, .. } => [then, else_].into_iter().all(|x| {
+                    let nested = matches!(
+                        x.kind,
+                        ast::ExprKind::Object(_) | ast::ExprKind::Cond { .. }
+                    );
+                    *leaves += usize::from(!nested);
+                    !nested || keys(x, out, leaves)
+                }),
                 ast::ExprKind::Object(props) => {
+                    *leaves += 1;
                     for (k, _) in props {
                         if k.name == "..." {
                             return false;
                         }
-                        if !out.contains(&k.name) {
-                            out.push(k.name.clone());
+                        match out.iter_mut().find(|o| o.0 == k.name) {
+                            Some(found) => found.1 += 1,
+                            None => out.push((k.name.clone(), 1)),
                         }
                     }
                     true
@@ -1821,8 +1871,8 @@ impl Checker<'_> {
                 _ => false,
             }
         }
-        let mut names = Vec::new();
-        if !keys(value, &mut names) || names.is_empty() {
+        let (mut names, mut leaves) = (Vec::new(), 0);
+        if !keys(value, &mut names, &mut leaves) || names.is_empty() {
             return None;
         }
         // (Of a union, its one object type: `ViewStyle` of `false |
@@ -1838,9 +1888,14 @@ impl Checker<'_> {
         let fields = self.fields_of(t)?;
         let props = names
             .into_iter()
-            .map(|n| {
+            .map(|(n, given)| {
                 let (_, ft) = fields.iter().find(|f| f.0 == n)?;
-                Some((n, Ty::union([*ft, Ty::Undefined])))
+                // (Some may not have it.)
+                let ty = match given == leaves {
+                    true => *ft,
+                    false => Ty::union([*ft, Ty::Undefined]),
+                };
+                Some((n, ty))
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Ty::object(props))
@@ -1866,8 +1921,9 @@ impl Checker<'_> {
                 _ => false,
             }
         }
+        let callable = props.iter().any(|(k, _)| k.name == ast::CALL_MEMBER);
         let mut plain = Properties::new();
-        for (key, value) in props {
+        for (i, (key, value)) in props.iter().enumerate() {
             if key.name != "..." {
                 plain.retain(|(k, _)| k.name != key.name);
                 plain.push((key.clone(), value.clone()));
@@ -1916,6 +1972,7 @@ impl Checker<'_> {
             }
             let rewritten = and_to_cond(value);
             let value = rewritten.as_ref().unwrap_or(value);
+            self.evaluate_before(ctx, &mut plain, value, expected, out);
             // Object literals spread (`...(c ? {} : { s: "solid" })`) take
             // the properties they give from the enclosing literal's
             // expected type, as in TypeScript (literal types kept).
@@ -1947,23 +2004,24 @@ impl Checker<'_> {
                 continue;
             }
             // A value of a type without known properties (`object`,
-            // `unknown`, maybe with `{}`; an array or a string, whose are
-            // its elements): its own properties copied at run time, into the
-            // new object's dynamic area (design doc 11.17).
+            // `unknown`, a dictionary, maybe with `{}`; an array or a string,
+            // whose are its elements): its own properties copied at run time,
+            // into the new object's dynamic area (design doc 11.17).
             // (A value of type `{}` may have any.)
             let empty = |m: Ty| m.is_structural() && m == Ty::object(Vec::new());
-            let unknown = |m: &Ty| {
+            let open = |m: Ty| {
                 m.is_dynamic()
-                    || empty(*m)
-                    || *m == Ty::AnyObject
+                    || m.dict_value().is_some()
                     || m.widened() == Ty::Str
-                    || (m.elem().is_some() && *m != Ty::array(Ty::Never))
+                    || (m.elem().is_some() && m != Ty::array(Ty::Never))
             };
-            if objs.iter().any(unknown)
-                && objs
-                    .iter()
-                    .all(|m| unknown(m) || self.static_fields(*m).is_some_and(|f| f.is_empty()))
-            {
+            // (Of a union, `Headers | Record<string, string>`, those the
+            // others have are read where the value has them.)
+            let mixed = objs.iter().any(|&m| open(m));
+            let unknown = |m: Ty| open(m) || empty(m);
+            let mut src = src;
+            spreads.open |= (objs.iter()).any(|&m| unknown(m) || self.index_type(m).is_some());
+            if mixed {
                 self.perf(
                     codes::PERF_OPEN_IFACE,
                     format!(
@@ -1972,7 +2030,20 @@ impl Checker<'_> {
                     value.span,
                     "give the value an object type",
                 );
-                spreads.unknown = true;
+                // (Copied last: what is evaluated before may change them.)
+                let made = matches!(
+                    value.kind,
+                    ast::ExprKind::Object(_) | ast::ExprKind::ObjectComputed(_)
+                );
+                if !made && !props[i + 1..].iter().all(|(_, x)| changes_nothing(x)) {
+                    let copy = prelude_call("__asRecord", vec![src], value.span);
+                    src = self.pattern_temp(ctx, &copy, None, out).0;
+                }
+            }
+            if objs.iter().any(|&m| unknown(m))
+                && (objs.iter())
+                    .all(|&m| unknown(m) || self.static_fields(m).is_some_and(|f| f.is_empty()))
+            {
                 spreads.parts.push(SpreadPart::Source {
                     src,
                     names: Vec::new(),
@@ -1981,18 +2052,22 @@ impl Checker<'_> {
                 });
                 continue;
             }
-            // (With an index signature: its other properties too.)
-            spreads.unknown |= objs.iter().any(|m| self.index_type(*m).is_some());
             let per: Option<Vec<Vec<(String, Ty)>>> = objs
                 .iter()
                 .map(|m| {
+                    if open(*m) {
+                        return Some(Vec::new());
+                    }
                     let names = self.static_fields(*m)?;
                     let types = self.fields_of(*m).unwrap_or_default();
-                    let methods = self.interface_methods(*m).into_iter();
+                    let methods = self.interface_methods(*m).into_iter().filter(|_| !mixed);
                     let mut of: Vec<(String, Ty)> = methods.map(|n| (n, Ty::Unknown)).collect();
                     of.extend(
                         names
                             .into_iter()
+                            // (What a function with properties calls is none,
+                            // but for a literal that is such a function.)
+                            .filter(|n| callable || n != ast::CALL_MEMBER)
                             .filter(|n| !self.is_private_field(*m, n))
                             .filter_map(|n| {
                                 let t = types
@@ -2070,6 +2145,17 @@ impl Checker<'_> {
             let mut given = Vec::with_capacity(names.len());
             let sp = value.span;
             let undef = || e(ast::ExprKind::Ident(ident("undefined", sp)), sp);
+            let has = |f: &str| match mixed {
+                true => has_own(&src, f, nullable, sp),
+                false => has_property(&src, f, nullable, sp),
+            };
+            // (What the ones without known properties may have in its place.)
+            let others: Vec<Ty> = match mixed {
+                true => (objs.iter().filter(|&&m| open(m)))
+                    .map(|m| m.dict_value().unwrap_or(Ty::Unknown))
+                    .collect(),
+                false => Vec::new(),
+            };
             for f in names {
                 let everywhere = per.iter().all(|fs| fs.iter().any(|(n, _)| *n == f));
                 let optional = per.iter().any(|fs| {
@@ -2089,11 +2175,18 @@ impl Checker<'_> {
                     );
                     e(ast::ExprKind::Chain(Box::new(link)), sp)
                 } else {
-                    let cond = has_property(&src, &f, nullable, sp);
+                    let read = match mixed {
+                        true => {
+                            let types = per.iter().flatten().filter(|p| p.0 == f).map(|p| p.1);
+                            let ty = Ty::union(types.chain(others.iter().copied()));
+                            as_type(member(&as_type(src.clone(), Ty::Any), &f, sp), ty)
+                        }
+                        false => member(&src, &f, sp),
+                    };
                     e(
                         ast::ExprKind::Cond {
-                            cond: Box::new(cond),
-                            then: Box::new(member(&src, &f, sp)),
+                            cond: Box::new(has(&f)),
+                            then: Box::new(read),
                             else_: Box::new(undef()),
                         },
                         sp,
@@ -2134,7 +2227,7 @@ impl Checker<'_> {
                                     ast::ExprKind::Logical {
                                         op: ast::LogicalOp::Or,
                                         lhs: Box::new(defined),
-                                        rhs: Box::new(has_property(&src, &f, nullable, sp)),
+                                        rhs: Box::new(has(&f)),
                                     },
                                     sp,
                                 ),
@@ -2193,6 +2286,54 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
+    /// Evaluates those of the properties `plain`, written before the spread
+    /// of `value`, that must be evaluated before it: one of them or `value`
+    /// may change what the other reads.
+    fn evaluate_before(
+        &mut self,
+        ctx: &mut FnCtx,
+        plain: &mut Properties,
+        value: &ast::Expr,
+        expected: Option<Ty>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let quiet = changes_nothing(value);
+        for (key, x) in plain {
+            if is_constant(x) || quiet && changes_nothing(x) || key.name.is_accessor() {
+                continue;
+            }
+            let read = match &mut x.kind {
+                ast::ExprKind::IfDefined(read) => read,
+                _ => x,
+            };
+            let context = expected.and_then(|t| self.property_context(t, &key.name));
+            // (Where it needs a context that none of several types tells:
+            // evaluated later.)
+            let unknown = context.is_none() && expected.is_some();
+            if unknown {
+                let (_, found) = self.speculate(|c| c.check_expr(ctx, read, None));
+                if found.has_errors() {
+                    continue;
+                }
+            }
+            let e = self.check_expr(ctx, read, context);
+            *read = self.bind_temp(ctx, e, out);
+        }
+    }
+
+    /// The type of the property `name` in a literal of type `t`: that of
+    /// its one object type.
+    fn property_context(&mut self, t: Ty, name: &str) -> Option<Ty> {
+        let mut objs = (t.members().into_iter()).filter(|m| m.is_structural());
+        let (Some(t), None) = (objs.next(), objs.next()) else {
+            return None;
+        };
+        self.fields_of(t)?
+            .into_iter()
+            .find(|f| f.0 == name)
+            .map(|f| f.1)
+    }
+
     /// Whether `name` is a `private` or `protected` field of class `t`: no
     /// property its spread has, by its type.
     fn is_private_field(&self, t: Ty, name: &str) -> bool {
@@ -2203,24 +2344,28 @@ impl Checker<'_> {
     }
 
     /// `value`, an object literal made of what the types of the values spread
-    /// in it tell, with the properties they have at run time.
+    /// in it tell, with the properties they have at run time (of type `ty`,
+    /// its own unless one is open).
     pub(crate) fn settled(
         &mut self,
         ctx: &mut FnCtx,
         value: hir::Expr,
         spreads: &Spreads,
+        ty: Ty,
         span: Span,
     ) -> hir::Expr {
-        let ty = value.ty;
-        if ty == Ty::Error {
+        if value.ty == Ty::Error {
             return value;
         }
         let mut stmts = Vec::new();
         let object = self.bind_temp(ctx, value.clone(), &mut stmts);
-        let Some(settle) = spreads.settle(&object, span) else {
+        let Some(settle) = spreads.settle(&object, ty, span) else {
             return value;
         };
         let settle = self.check_expr(ctx, &settle, None);
+        if spreads.open {
+            return seq(stmts, settle, ty, span);
+        }
         stmts.push(hir::Stmt::Expr(settle));
         let value = self.check_expr(ctx, &object, None);
         seq(stmts, value, ty, span)
@@ -2243,9 +2388,7 @@ impl Checker<'_> {
         let Some(test) = spreads.are(span) else {
             return sets;
         };
-        let none = e(ast::ExprKind::Array(Vec::new()), span);
-        let args = vec![name_expr(dict, span), src.clone(), none];
-        let copy = prelude_call("__spreadInto", args, span);
+        let copy = spread_into(dict, src, span);
         vec![hir::Stmt::If {
             cond: self.check_expr(ctx, &test, None),
             then: sets,
@@ -2263,6 +2406,69 @@ impl Checker<'_> {
     }
 }
 
+/// Copies the own properties of `src` into `dict`, a variable.
+fn spread_into(dict: &str, src: &ast::Expr, span: Span) -> ast::Expr {
+    let none = e(ast::ExprKind::Array(Vec::new()), span);
+    let args = vec![name_expr(dict, span), src.clone(), none];
+    prelude_call("__spreadInto", args, span)
+}
+
+/// Whether evaluating `e` runs no code that may change a variable or an
+/// object (a getter is not expected to).
+fn changes_nothing(e: &ast::Expr) -> bool {
+    use ast::ExprKind as E;
+    match &e.kind {
+        E::Number { .. }
+        | E::Bool(_)
+        | E::Str(_)
+        | E::BigInt(_)
+        | E::Null
+        | E::Ident(_)
+        | E::This
+        | E::Lambda(_) => true,
+        E::Member { object: x, .. }
+        | E::As { expr: x, .. }
+        | E::Satisfies { expr: x, .. }
+        | E::Instantiation { expr: x, .. }
+        | E::ConstAssert(x)
+        | E::NonNull(x)
+        | E::Chain(x)
+        | E::Spread(x)
+        | E::IfDefined(x) => changes_nothing(x),
+        E::Unary { op, expr } => *op != ast::UnaryOp::Delete && changes_nothing(expr),
+        E::Index {
+            object: a,
+            index: b,
+            ..
+        }
+        | E::Binary { lhs: a, rhs: b, .. }
+        | E::Logical { lhs: a, rhs: b, .. } => changes_nothing(a) && changes_nothing(b),
+        E::Cond { cond, then, else_ } => {
+            [cond, then, else_].into_iter().all(|x| changes_nothing(x))
+        }
+        E::Template { exprs: xs, .. } | E::Array(xs) => xs.iter().all(changes_nothing),
+        E::Object(props) => props.iter().all(|(_, x)| changes_nothing(x)),
+        E::ObjectComputed(entries) => entries.iter().all(|entry| match entry {
+            ast::ObjEntry::Named(_, x) | ast::ObjEntry::Spread(x) => changes_nothing(x),
+            ast::ObjEntry::Computed(k, x, _) => changes_nothing(k) && changes_nothing(x),
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `e` has the same value whenever it is evaluated.
+fn is_constant(e: &ast::Expr) -> bool {
+    use ast::ExprKind as E;
+    match &e.kind {
+        E::Number { .. } | E::Bool(_) | E::Str(_) | E::BigInt(_) | E::Null | E::Lambda(_) => true,
+        E::Ident(name) => name.name == "undefined",
+        E::Unary { expr, .. } | E::ConstAssert(expr) => is_constant(expr),
+        E::Array(items) => items.iter().all(is_constant),
+        E::Object(props) => props.iter().all(|(_, x)| is_constant(x)),
+        _ => false,
+    }
+}
+
 /// Each of `names`, and whether an object of type `types` may lack it.
 fn may_lack<'a>(
     names: impl IntoIterator<Item = &'a String>,
@@ -2277,8 +2483,9 @@ fn may_lack<'a>(
 #[derive(Default)]
 pub(crate) struct Spreads {
     parts: Vec<SpreadPart>,
-    /// Whether some value has properties its type does not tell.
-    pub(crate) unknown: bool,
+    /// Whether a value may be of a type that does not tell all properties,
+    /// which may give those of the others values of any type.
+    pub(crate) open: bool,
 }
 
 enum SpreadPart {
@@ -2317,7 +2524,7 @@ impl Spreads {
         };
         Self {
             parts: vec![rest],
-            unknown: false,
+            open: false,
         }
     }
 
@@ -2386,9 +2593,10 @@ impl Spreads {
         })
     }
 
-    /// What gives `object`, made of what the types of the values tell, the
-    /// properties they have at run time; `None` when it has them.
-    pub(crate) fn settle(&self, object: &ast::Expr, span: Span) -> Option<ast::Expr> {
+    /// What gives `object` of type `ty`, made of what the types of the values
+    /// tell, the properties they have at run time (its value the object to
+    /// use when `open`); `None` when it has them.
+    fn settle(&self, object: &ast::Expr, ty: Ty, span: Span) -> Option<ast::Expr> {
         let are = self.are(span)?;
         let (mut sources, mut parts) = (Vec::new(), Vec::new());
         for part in &self.parts {
@@ -2404,11 +2612,18 @@ impl Spreads {
             parts.push(e(ast::ExprKind::Str(text), span));
         }
         let array = |items| e(ast::ExprKind::Array(items), span);
-        let args = vec![object.clone(), array(sources), array(parts)];
-        let (lhs, rhs) = (
-            Box::new(are),
-            Box::new(prelude_call("__spreadAll", args, span)),
-        );
+        let open = e(ast::ExprKind::Bool(self.open), span);
+        let args = vec![object.clone(), array(sources), array(parts), open];
+        let all = prelude_call("__spreadAll", args, span);
+        if self.open {
+            let cond = ast::ExprKind::Cond {
+                cond: Box::new(are),
+                then: Box::new(as_type(object.clone(), ty)),
+                else_: Box::new(as_type(all, ty)),
+            };
+            return Some(e(cond, span));
+        }
+        let (lhs, rhs) = (Box::new(are), Box::new(all));
         let op = ast::LogicalOp::Or;
         Some(e(ast::ExprKind::Logical { op, lhs, rhs }, span))
     }

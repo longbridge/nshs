@@ -209,6 +209,9 @@ impl Checker<'_> {
         if bound.dict_value() == Some(Ty::Any) && self.is_non_primitive(t) {
             return true;
         }
+        if let (Some(value), Some(of)) = (bound.dict_value(), t.dict_value()) {
+            return of == value || value.is_dynamic() || self.satisfies(of, value);
+        }
         // An object for a dictionary: each of its properties (`{ a: [string] }`
         // for `Record<string, unknown[]>`).
         if let (Some(value), None) = (bound.dict_value(), t.dict_value()) {

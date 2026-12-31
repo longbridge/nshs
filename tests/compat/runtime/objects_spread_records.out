@@ -1,0 +1,172 @@
+{ b: '2' }
+{ b: '9', z: '1' } [ 'z', 'b', 'a' ]
+{ b: '2', c: '3' } 2 [ 'b', 'c' ]
+{ a: '0', b: '2', c: '3' } {"a":"0","b":"2","c":"3"}
+{ a: '1' } { b: '2', a: '1' } { '0': [ 'a', 'b' ], a: '1' } { q: 'z', a: '1' }
+{ b: 5, a: '1' } { b: '2', a: '1' } { '0': [ 'a', 'b' ], b: 5, a: '1' } { b: 5, q: 'z', a: '1' } 1
+{ method: 'GET', headers: { c: 'd', a: '1' } }
+{ a: 1, b: 'x', c: 'y' } { b: 2, c: 'y', a: 1 } {"a":1,"b":2}
+a 2
+b 1
+c 1
+{ a: 5, b: 2 } 5
+{ a: 5, b: 2 }
+{ a: 5, b: 2 } 6
+{ b: 2, a: 1, s: 'x' } 1 1.0
+{ a: 1, b: 2, c: 3 } { c: 3, a: 9, b: 2 }
+{ b: 2, c: 3 } { a: 7, b: 2 }
+{ z: 1, y: 2 } { y: 1, z: 1 }
+{ y: 2, x: 1 }
+{ q: 1, x: 5 } [ 'q', 'x' ]
+{ x: 5, q: 1 } [ 'x', 'q' ]
+{ q: 1, x: 3 }
+{ x: 3, q: 1 }
+{ q: 1, x: 3 } 1
+a { method: 'GET', headers: { accept: 'json' } } {"method":"GET","headers":{"accept":"json"}}
+b { method: 'POST', headers: { accept: 'x', b: 'y' }, body: 'z' } {"method":"POST","headers":{"accept":"x","b":"y"},"body":"z"}
+c { method: 'GET', headers: { accept: 'json' } } {"method":"GET","headers":{"accept":"json"}}
+{ a: 1, b: 2 }
+{ a: 1, b: 2 } { b: 0, a: 1 }
+{ b: 2 } { b: 0 } {}
+yo [ 'hi', 'yo' ]
+{ a: { n: 1 }, b: { n: 2 } } 2
+a 1
+b 2
+{ A: '1', B: undefined, C: '3' } [ 'A', 'B', 'C' ] true
+{ C: '0', A: '1', B: undefined }
+{ a: 1, b: 1 } { a: 1, b: 1 } { a: 1, b: 1 } { b: 1 } { b: 1, a: 2 } { b: 1, a: 1 }
+{ a: 1, b: 2 } { a: 1 }
+{ a: 1, c: 1 } { a: 1 }
+{ data: { a: 1, d: 1 }, list: [ { a: 1 }, { a: 1, e: 5 } ] } {"data":{"a":1,"d":1},"list":[{"a":1},{"a":1,"e":5}]}
+{ '1': 'a', '3': 'c', '5': 'b' } { '1': 'a', '5': 'b', z: 1 }
+{ a: 3, b: 2 }
+{ a: 1, b: 9 }
+{ a: 's', m: 1 }
+{"a":"s","m":1,"b":2}
+{ a: 1, b: 2, s: 'x' }
+{ a: 1, b: 2, c: 3 }
+{ a: 1, b: 2, c: 3, d: 4 } 5
+{ a: 1, s: 'x', l: [ 1 ], k: 'v' } 1
+{ k: 1, a: 1, s: 'x', l: [ 1 ] }
+{ x: '1', z: 1 } 2
+{ k: 'x', v: { a: 1, q: 2 } }
+[ { a: 1, q: 2 }, { a: 1 } ]
+Map(1) { 'a' => { a: 1, z: 1 } }
+{ a: { color: 'r' }, b: { width: 1 } } 2
+{ b: 's', a: 1, z: 'q' } [ 'b', 'a', 'z' ] string 2 {"b":"s","z":"q","m":{"b":"s","z":"q"}}
+[ { b: 's', z: 'q' }, { b: 's', a: 1, z: 'q' } ]
+a {"method":"POST","headers":{"content-type":"json"}} false false
+b {"method":"POST","headers":{"content-type":"json","x":"y"},"body":null} false false
+{ a: '1', b: '2' }
+{ z: '1' } { z: '1', q: 'w' }
+{ b: '1', x: 1 } { x: 1, b: '1' } { z: 0, b: '1', x: 1, y: 1 }
+{ a: 1, b: 2, c: 1 }
+{ z: 1, k: 2 }
+{ z: 1 }
+{ '0': 1, '1': 'b' } { '0': 1, '1': 'b', a: 1 } { '0': 1, '1': 'b', z: 1 }
+{ a: 1 } {}
+{ tag: 't' } { tag: 't', b: 'c' }
+{ a: 1, b: 3, Symbol(k1): 2 } 2
+{ a: 1, Symbol(k1): 2 } 2
+{ a: 1, z: 1, Symbol(k1): 2 }
+{ a: 1, z: 1 } { a: 1 } { z: 1 } {} { z: 1, a: 1 }
+{ base: true, big: true }
+{ a: 'x', b: true, extra: '1' } 1
+{ a: 'x', b: true }
+{ a: { x: 1, y: 2 }, b: { z: 3 } } 4
+{ env: { PATH: '/bin', X: undefined, FOO: '1' } } 2
+{ cwd: '.', env: { PATH: '/bin', X: undefined } } 1
+{ n: 'n', x: 1, y: 9, m: 1, w: 4 } [ 'n', 'x', 'y', 'm', 'w' ]
+{ x: 1, y: 3, w: 4, k: 's' } {"x":1,"y":3,"w":4,"k":"s"}
+{ y: 3, w: 4, x: 5, k: 't' }
+{ v: 1, s: 'p', t: 1, id: 1 } [ 'v', 's', 't', 'id' ]
+{ v: 2, s: 'p', t: 1, z: 1 }
+{ z: 0, v: 7, u: 1 } { z: 0, v: 3, s: 'p', t: 1 }
+{ name: 'a', k: 1, z: 2 } 1
+{ name: 'b', k: 1, j: 3 } 1 3
+{ q: 1, name: 'c' } 1
+Map(2) { 'a' => { x: 1, y: 2 }, 'b' => { z: 3 } }
+{ x: 1, y: 2, t: 's' } { t: 's' } 1
+{ q: 1, r: 2, s: 3 } { k: 'v', n: 1 }
+{ id: 'x', style: { w: 3, h: '2' }, attrs: { q: undefined } } { style: {}, attrs: {} }
+{ a: 1, l: [ 1, 2 ], o: { z: null }, added: true } {"a":1,"l":[1,2],"o":{"z":null},"added":true} true
+{ a: 1, b: 2 } 3
+{ a: 1, b: 2 } 1
+{ a: 1, b: '2' }
+{ a: 1, b: 5 } { a: 1, b: 2, c: 'x' }
+{ a: [ 'q' ], b: [ 'w' ] }
+2
+{ '1': 4, '2': 2, x: 0, b: 1, a: 3 } [ '0', '1', '2', 'x', 'b', 'a' ] { '1': 4, '2': 2, b: 1, a: 3 }
+{ '1': 4, '2': 2, a: 3, q: 1, z: 5 } true 3
+{ a: { sm: 1, md: 2 }, b: { sm: 1 } } 2
+4 [ [ 'k', 'x' ], [ 'sm', 1 ] ]
+sm
+l
+1 { k: 2 }
+{ sm: 1, r: 1 }
+{ b: 'x', c: null }
+{ a: 1, s: 'x' }
+{ a: { sm: 1, md: 2 }, b: { sm: 1 } } 2
+4 [ [ 'k', 'x' ], [ 'sm', 1 ] ]
+sm
+l
+1 { k: 2 }
+{ sm: 1, r: 1 }
+2 { sm: 1 }
+3 6 [ 1, 2 ]
+{ c: 'x', a: 1, d: 1 }
+{ z: 0 } { z: 0, a: 1 } 5
+{ a: undefined, b: '2' }
+{ a: 1n, d: null, z: 1 } { a: 1n, d: null }
+{ on: false, x: true, off: true } true 1
+5 {"d":"1970-01-01T00:00:00.000Z","n":"1970-01-01T00:00:00.005Z"}
+a,constructor,toString,length,__p,name n {"a":"x","constructor":"c","toString":"t","length":"l","__p":"q","name":"n"}
+{} { a: 1 } { a: 1 } {}
+a {"method":"POST","headers":{"content-type":"json"}}
+b {"method":"POST","headers":{"content-type":"json","x":"y"},"body":null}
+c {"method":"PUT","headers":{"content-type":"json","a":"b"}}
+d {"method":"POST","headers":{"content-type":"json","k":"v"}}
+{ a: '1', b: '2' }
+{ z: '1' } { z: '1', q: 'w' }
+{ headers: { z: '1', 'x-a': '1' } }
+[ [ 'k', 'x' ], [ 'a', 1 ] ] [ 'x', 1 ] [ 'k', 'a' ]
+[ [ 'k', 'x' ], [ 'a', 1 ] ]
+[ [ 'k', 'x' ], [ 'a', 1 ] ] [ 'x', 1 ]
+[ [ 'k', 'x' ], [ 'a', 1 ] ]
+[ [ 'a', 1 ], [ 'k', 'x' ] ] [ 1, 'x' ]
+1
+{ a: 1, q: 3, k: 'x' } 3
+{ k: 'z' }
+{ k: 'v' }
+[ [ 'a', 1 ], [ 'q', 3 ], [ 'k', 'x' ], [ 'n', 1 ] ] 2
+x { a: 1, q: 3 }
+{ a: 1, q: 3, k: 'x' }
+[ 'x', 'plain' ] [ { a: 1, q: 3, k: 'x' }, { k: 'plain' } ]
+1
+{ a: 1, q: 3, k: 'x' }
+true {"a":1,"q":3,"k":"x"}
+{ tag: 't', n: 2, z: 1 } [ 'tag', 'n', 'z' ] object
+{ tag: 't', n: 2 }
+2 t true
+{ label: 'L' }
+{ z: 1, a: 2, b: 's', Symbol(k): 1 } 1 1
+{ a: 2, y: 1, Symbol(k): 1 }
+{} 0
+{} { a: '1' } { b: '2' } { a: '3' }
+1 undefined
+{ t: 'a', m: { x: 1, y: 2 } }
+{ t: 'a', m: { q: 1 } }
+{ list: [ 1 ], k: 1 } true [ [ 'list', [ 1 ] ], [ 'k', 1 ] ]
+5 function
+function 2 [ 'a', 'f', 'l' ]
+8 { a: 1, f: [Function: f], l: [ 1, 2 ], z: 0 }
+{"a":1,"b":[null,"x"],"c":{"d":true},"e":{"d":true,"f":null}} null
+{"a":1,"b":[null,"x"],"c":{"d":true},"z":1}
+{ z: 1, a: 2, w: 1 } 2
+{ a: 4 } 4
+{ a: 5, k: 's' } 5
+true 0
+number
+{ '0': 'y', '1': 'x' } { '0': 'y', '1': 'x', b: 1 } [ '0', '1', 'b' ]
+{ '0': 'p', '1': 'q', extra: true } [ [ '0', 'p' ], [ '1', 'q' ], [ 'extra', true ] ] true 3
+{ '0': 1, '1': 'a', z: 0 } 2 0

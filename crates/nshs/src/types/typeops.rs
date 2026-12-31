@@ -1268,6 +1268,9 @@ impl Checker<'_> {
                 return ts.into_iter().all(|t| self.extends_ty(t, be));
             }
         }
+        if let (Some(av), Some(bv)) = (a.dict_value(), b.dict_value()) {
+            return bv == Ty::Any || self.extends_ty(av, bv);
+        }
         // Iteration protocols (`Iterable<T>`, `AsyncIterable<T>`): anything
         // iterable whose elements extend `T`.
         if let Some((p, be)) = self.protocol_elem(b, Span::default()) {
@@ -2039,6 +2042,9 @@ impl Checker<'_> {
             if t == Ty::Any {
                 return Ty::dict(Ty::Any);
             }
+            if let Some(value) = t.dict_value() {
+                return Ty::dict(f(value));
+            }
             // (Over a union, of each member, as TypeScript's homomorphic
             // mapped types: `Partial<A | B>` is `Partial<A> | Partial<B>`;
             // `null` / `undefined` stay.)
@@ -2047,6 +2053,10 @@ impl Checker<'_> {
                 for m in t.members() {
                     if m.is_nullish() {
                         out.push(m);
+                        continue;
+                    }
+                    if let Some(value) = m.dict_value() {
+                        out.push(Ty::dict(f(value)));
                         continue;
                     }
                     match this.properties_of(m, span) {
@@ -2229,6 +2239,12 @@ impl Checker<'_> {
                     return Some(match pick {
                         true => Ty::object(keys.into_iter().map(|k| (k, Ty::Any)).collect()),
                         false => Ty::dict(Ty::Any),
+                    });
+                }
+                if let Some(value) = t.dict_value() {
+                    return Some(match pick {
+                        true => Ty::object(keys.into_iter().map(|k| (k, value)).collect()),
+                        false => t,
                     });
                 }
                 let Some(fields) = self.properties_of(t, span) else {
