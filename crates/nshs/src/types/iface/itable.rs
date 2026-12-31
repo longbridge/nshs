@@ -18,48 +18,6 @@ use crate::{
     types::{class::ResolveState, prelude::PreludeFn, prof, synth::Params, Checker, FuncSource},
 };
 
-/// The names under which values of a type with members `m` have
-/// properties: fields (an object literal's getter `get#n#fn` as `n`),
-/// methods, and accessors (as their properties).
-fn member_names(m: &Members) -> HashSet<String> {
-    let mut out = HashSet::default();
-    for (n, _, _) in &m.fields {
-        if let Some(p) = n.getter_of().and_then(MemberName::method_of) {
-            out.insert(p.to_string());
-        }
-        out.insert(n.clone());
-    }
-    for (n, _, _) in &m.methods {
-        if let Some(p) = n.accessor_of() {
-            out.insert(p.to_string());
-        }
-        out.insert(n.clone());
-    }
-    out
-}
-
-/// The properties a value must have to convert to a type with members
-/// `m` (see [`member_names`]): those that cannot be `undefined`, and the
-/// methods.
-fn required_names(m: &Members) -> Vec<String> {
-    let optional = |t: Ty| t.has_member(Ty::Undefined) || matches!(t, Ty::Unknown | Ty::Any);
-    let mut out: Vec<String> = m
-        .fields
-        .iter()
-        .filter(|f| !optional(f.1))
-        .map(|f| f.0.clone())
-        .collect();
-    for (n, ps, r) in &m.methods {
-        let required = match (n.getter_of(), n.setter_of()) {
-            (Some(p), _) => (!optional(*r)).then_some(p),
-            (_, Some(p)) => ps.first().is_none_or(|&t| !optional(t)).then_some(p),
-            _ => Some(n.as_str()),
-        };
-        out.extend(required.map(str::to_string));
-    }
-    out
-}
-
 /// For matching classes to an interface (see [`Checker::class_mismatch`]):
 /// which of its members a class must have, and the others by the names of
 /// the class members that decide whether a class has them. A class is
@@ -507,42 +465,13 @@ impl Checker<'_> {
     }
 
     /// Which of the interfaces `used` are open: one of `opened`, or one
-    /// a value of them converts to. (A conversion needs every property
-    /// the target requires: pairs without one are not tried, a trial
-    /// costing as much as a failed conversion with its message.
-    /// `NSHS_VERIFY_OPEN` tries them all, to check that.) `known` says so of
-    /// the first ones, and how many of `opened` were looked at.
+    /// a value of them converts to. `known` says so of the first ones, and
+    /// how many of `opened` were looked at.
     fn open_ifaces(&mut self, used: &[Ty], opened: &[Ty], known: &mut Vec<(bool, usize)>) {
-        let verify = std::env::var_os("NSHS_VERIFY_OPEN").is_some();
-        let names: Vec<Option<HashSet<String>>> = opened
-            .iter()
-            .map(|&t| self.members_of(t).map(|m| member_names(&m)))
-            .collect();
         known.resize(used.len(), (false, 0));
-        for (&u, known) in used.iter().zip(known) {
-            let (mut open, from) = *known;
-            *known = (open, opened.len());
-            if open || from == opened.len() {
-                continue;
-            }
-            let required = self.members_of(u).map(|m| required_names(&m));
-            for (k, &t) in opened.iter().enumerate().skip(from) {
-                let may = match (&required, &names[k]) {
-                    (Some(req), Some(have)) => req.iter().all(|n| have.contains(n)),
-                    _ => true,
-                };
-                let fits = t == u || (may && self.can_coerce_to(t, u));
-                if verify && !may && t != u && self.can_coerce_to(t, u) {
-                    panic!("`{t}` converts to `{u}` without all of its required properties");
-                }
-                if fits {
-                    open = true;
-                    if !verify {
-                        break;
-                    }
-                }
-            }
-            known.0 = open;
+        for (&u, (open, looked)) in used.iter().zip(known) {
+            let from = std::mem::replace(looked, opened.len());
+            *open = *open || opened[from..].iter().any(|&t| self.can_coerce_to(t, u));
         }
     }
 

@@ -27,6 +27,7 @@ mod hirwalk;
 mod hostsigs;
 mod iface;
 mod init;
+mod kinds;
 mod late;
 mod layout;
 mod link;
@@ -683,6 +684,12 @@ struct Checker<'a> {
     /// (`hir::Program::types`), and their indices by type.
     types: Vec<hir::TypeDesc>,
     type_descs: HashMap<Ty, u32>,
+    /// By type, the kinds of its values.
+    kinds: HashMap<Ty, Option<kinds::Kinds>>,
+    /// By object type, the names of its members.
+    shapes: HashMap<Ty, std::rc::Rc<kinds::Shape>>,
+    /// Whether to check what they tell (`NSHS_VERIFY_KINDS`).
+    verify_kinds: bool,
     /// Interned constructor type interfaces (`[abstract] new (...) => R`).
     ctor_ifaces: HashMap<(Vec<Ty>, Ty, bool, bool), Ty>,
     /// `typeof C` structural interfaces, by class index.
@@ -1362,6 +1369,9 @@ impl<'a> Checker<'a> {
             class_literals: HashMap::default(),
             types: Vec::new(),
             type_descs: HashMap::default(),
+            kinds: HashMap::default(),
+            shapes: HashMap::default(),
+            verify_kinds: std::env::var_os("NSHS_VERIFY_KINDS").is_some(),
             ctor_ifaces: HashMap::default(),
             class_typeofs: HashMap::default(),
             class_values: HashMap::default(),

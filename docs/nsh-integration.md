@@ -148,7 +148,7 @@ The earlier fixes, to algorithms:
   retry has the same signature. Speculation nested through JSX's component
   thunks had multiplied the copies.
 - **Interfaces opened by one another**: pairs whose required properties
-  are missing are not tried (`NSHS_VERIFY_OPEN` tries them all).
+  are missing are not tried (`NSHS_VERIFY_KINDS` tries them all).
 - **Itables of interfaces of optional members** (the props of a
   component): a class is matched on the methods it must have and those
   it has a member for, by a set of its member names

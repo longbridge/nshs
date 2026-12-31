@@ -424,6 +424,11 @@ impl Checker<'_> {
         if from == to || from == Ty::Never || to == Ty::Unknown {
             return true;
         }
+        // (`NSHS_VERIFY_KINDS` tries those too, to check that.)
+        let never = self.never_converts(from, to);
+        if never && !self.verify_kinds {
+            return false;
+        }
         // (Warnings about dynamic paths do not count; interfaces opened by
         // the trial conversion stay closed.)
         let opened = self.opened_ifaces.len();
@@ -438,6 +443,7 @@ impl Checker<'_> {
         let ok = !diags
             .iter()
             .any(|d| d.severity == crate::diagnostics::Severity::Error);
+        assert!(!(ok && never), "`{from}` converts to `{to}`");
         ok
     }
 
