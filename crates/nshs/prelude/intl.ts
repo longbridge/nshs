@@ -29,9 +29,14 @@ function __intlSpec(locales: string | readonly string[] | undefined, options: un
   return JSON.stringify({ locales: tags, options: options });
 }
 
+/** `String(value)`, but `-0` with its sign. */
+function __signed(value: number): string {
+  return Object.is(value, -0) ? "-0" : String(value);
+}
+
 /** A number as text its host reads exactly. */
 function __intlNumber(value: number | bigint | string): string {
-  return typeof value === "string" ? "s" + value : typeof value === "bigint" ? "s" + value.toString() : "n" + String(value);
+  return typeof value === "string" ? "s" + value : typeof value === "bigint" ? "s" + value.toString() : "n" + __signed(value);
 }
 
 /** The time `date` stands for: now by default. */
@@ -215,7 +220,7 @@ function __enUsNumber(
     int = int.slice(0, int.length - 3);
   }
   grouped = int + grouped;
-  const sign = value < 0 ? "-" : "";
+  const sign = value < 0 || Object.is(value, -0) ? "-" : "";
   return sign + grouped + (frac.length > 0 ? "." + frac : "");
 }
 
@@ -502,12 +507,12 @@ namespace Intl {
     }
     /** `value` units from now as text. */
     format(value: number, unit: RelativeTimeFormatUnit): string {
-      return __intl("RelativeTimeFormat.format:" + unit, this.spec, String(value));
+      return __intl("RelativeTimeFormat.format:" + unit, this.spec, __signed(value));
     }
     /** The text in its parts. */
     formatToParts(value: number, unit: RelativeTimeFormatUnit): RelativeTimeFormatPart[] {
       return JSON.parse<RelativeTimeFormatPart[]>(
-        __intl("RelativeTimeFormat.formatToParts:" + unit, this.spec, String(value)),
+        __intl("RelativeTimeFormat.formatToParts:" + unit, this.spec, __signed(value)),
       );
     }
     /** The language and options used. */

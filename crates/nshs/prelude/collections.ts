@@ -112,6 +112,11 @@ class __MapMoves {
   }
 }
 
+/** What a map keeps of the key `k`: `0` for `-0`. */
+function __asKey<K>(k: K): K {
+  return typeof k === "number" && k === 0 ? (0 as any as K) : k;
+}
+
 /**
  * An insertion-ordered collection of key-value pairs supporting arbitrary key
  * types compared with SameValueZero equality.
@@ -341,7 +346,7 @@ class Map<K, V> {
         this.vs[e] = v;
         return this;
       }
-      ks.push(k);
+      ks.push(__asKey(k));
       this.vs.push(v);
       this.live.push(true);
       this.count++;
@@ -374,7 +379,7 @@ class Map<K, V> {
       return this.set(k, v);
     }
     const idx = ks.length;
-    ks.push(k);
+    ks.push(__asKey(k));
     this.vs.push(v);
     this.live.push(true);
     slots[firstDel >= 0 ? firstDel : h] = idx;
