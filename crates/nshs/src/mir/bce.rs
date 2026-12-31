@@ -31,32 +31,40 @@ struct Facts {
     /// Variables proven to be `>= 0` and, for `F64`, whole numbers (or
     /// infinite): an index of another number is that of no element.
     non_neg: HashSet<Var>,
-    /// Variables whose exact value is `array.length` (either `I32` from
-    /// `ArrayLen`, or `F64` from `Convert(I32 -> F64)` of one).
-    len_of: HashMap<Var, Vec<Var>>,
     /// Pairs `(v, arr)` proven `v < arr.length` (signed `I32` or `F64`).
     lt_len: HashSet<(Var, Var)>,
     /// Pairs `(v, arr)` proven `v <= arr.length` (signed `I32` or `F64`).
     le_len: HashSet<(Var, Var)>,
     /// Known non-negative `I32` constants (used to bound small positive steps).
     const_i32: HashMap<Var, i32>,
-    /// Known non-negative finite `F64` constants.
-    const_f64: HashMap<Var, u64>,
     /// `(cond_var) -> (op, ty, lhs, rhs)` for a comparison defined in this
     /// block (used at `Terminator::Branch` to refine successor facts).
     cmps: HashMap<Var, (CmpOp, MTy, Var, Var)>,
+}
+
+/// The arrays `v` is paired with in `pairs`.
+fn arrays_of(pairs: &HashSet<(Var, Var)>, v: Var) -> Vec<Var> {
+    let of = pairs.iter().filter(|&&(x, _)| x == v);
+    of.map(|&(_, a)| a).collect()
+}
+
+/// The variables array `a` is paired with in `pairs`.
+fn indices_of(pairs: &HashSet<(Var, Var)>, a: Var) -> Vec<Var> {
+    let of = pairs.iter().filter(|&&(_, x)| x == a);
+    of.map(|&(x, _)| x).collect()
+}
+
+/// Keeps what `other` has too. Returns whether that is less.
+fn keep_shared(pairs: &mut HashSet<(Var, Var)>, other: &HashSet<(Var, Var)>) -> bool {
+    let before = pairs.len();
+    pairs.retain(|p| other.contains(p));
+    pairs.len() != before
 }
 
 impl Facts {
     fn kill_var(&mut self, v: Var) {
         self.non_neg.remove(&v);
         self.const_i32.remove(&v);
-        self.const_f64.remove(&v);
-        self.len_of.remove(&v);
-        for arrs in self.len_of.values_mut() {
-            arrs.retain(|&a| a != v);
-        }
-        self.len_of.retain(|_, arrs| !arrs.is_empty());
         self.lt_len.retain(|&(x, a)| x != v && a != v);
         self.le_len.retain(|&(x, a)| x != v && a != v);
         self.cmps
@@ -64,7 +72,6 @@ impl Facts {
     }
 
     fn invalidate_lengths(&mut self) {
-        self.len_of.clear();
         self.lt_len.clear();
         self.le_len.clear();
     }
@@ -75,50 +82,16 @@ impl Facts {
         }
         let nn = self.non_neg.contains(&src);
         let ci = self.const_i32.get(&src).copied();
-        let cf = self.const_f64.get(&src).copied();
-        let lo = self.len_of.get(&src).cloned();
-        let lt: Vec<Var> = self
-            .lt_len
-            .iter()
-            .filter(|&&(x, _)| x == src)
-            .map(|&(_, a)| a)
-            .collect();
-        let le: Vec<Var> = self
-            .le_len
-            .iter()
-            .filter(|&&(x, _)| x == src)
-            .map(|&(_, a)| a)
-            .collect();
-        let lt_arr: Vec<Var> = self
-            .lt_len
-            .iter()
-            .filter(|&&(_, a)| a == src)
-            .map(|&(x, _)| x)
-            .collect();
-        let le_arr: Vec<Var> = self
-            .le_len
-            .iter()
-            .filter(|&&(_, a)| a == src)
-            .map(|&(x, _)| x)
-            .collect();
-        let len_for_src: Vec<Var> = self
-            .len_of
-            .iter()
-            .filter(|(_, arrs)| arrs.contains(&src))
-            .map(|(&lv, _)| lv)
-            .collect();
+        let lt = arrays_of(&self.lt_len, src);
+        let le = arrays_of(&self.le_len, src);
+        let lt_arr = indices_of(&self.lt_len, src);
+        let le_arr = indices_of(&self.le_len, src);
         self.kill_var(dst);
         if nn {
             self.non_neg.insert(dst);
         }
         if let Some(k) = ci {
             self.const_i32.insert(dst, k);
-        }
-        if let Some(bits) = cf {
-            self.const_f64.insert(dst, bits);
-        }
-        if let Some(arrs) = lo {
-            self.len_of.insert(dst, arrs);
         }
         for a in lt {
             self.lt_len.insert((dst, a));
@@ -131,9 +104,6 @@ impl Facts {
         }
         for x in le_arr {
             self.le_len.insert((x, dst));
-        }
-        for lv in len_for_src {
-            self.len_of.entry(lv).or_default().push(dst);
         }
     }
 
@@ -159,36 +129,8 @@ impl Facts {
             .retain(|k, v| other.const_i32.get(k) == Some(v));
         changed |= self.const_i32.len() != before;
 
-        let before = self.const_f64.len();
-        self.const_f64
-            .retain(|k, v| other.const_f64.get(k) == Some(v));
-        changed |= self.const_f64.len() != before;
-
-        let before = self.lt_len.len();
-        self.lt_len.retain(|p| other.lt_len.contains(p));
-        changed |= self.lt_len.len() != before;
-
-        let before = self.le_len.len();
-        self.le_len.retain(|p| other.le_len.contains(p));
-        changed |= self.le_len.len() != before;
-
-        let mut new_len_of: HashMap<Var, Vec<Var>> = HashMap::default();
-        for (k, arrs) in &self.len_of {
-            if let Some(o_arrs) = other.len_of.get(k) {
-                let kept: Vec<Var> = arrs
-                    .iter()
-                    .copied()
-                    .filter(|a| o_arrs.contains(a))
-                    .collect();
-                if !kept.is_empty() {
-                    new_len_of.insert(*k, kept);
-                }
-            }
-        }
-        if new_len_of != self.len_of {
-            self.len_of = new_len_of;
-            changed = true;
-        }
+        changed |= keep_shared(&mut self.lt_len, &other.lt_len);
+        changed |= keep_shared(&mut self.le_len, &other.le_len);
         changed |= !self.cmps.is_empty();
         self.cmps.clear();
         changed
@@ -211,7 +153,6 @@ impl Facts {
                     }
                     Const::F64(x) if x >= 0.0 && x.is_finite() && x.fract() == 0.0 => {
                         self.non_neg.insert(dst);
-                        self.const_f64.insert(dst, x.to_bits());
                     }
                     _ => {}
                 }
@@ -222,7 +163,6 @@ impl Facts {
             Inst::ArrayLen { dst, array } => {
                 self.kill_var(dst);
                 self.non_neg.insert(dst);
-                self.len_of.entry(dst).or_default().push(array);
                 self.le_len.insert((dst, array));
             }
             Inst::StrLen { dst, .. } => {
@@ -243,18 +183,8 @@ impl Facts {
                 // `dst` is `src`, or -1 when that is not a possible index: it
                 // is below what `src` is below. It is not negative when `src`
                 // is a whole number that is small enough (below a length).
-                let lt: Vec<Var> = self
-                    .lt_len
-                    .iter()
-                    .filter(|&&(x, _)| x == src)
-                    .map(|&(_, a)| a)
-                    .collect();
-                let le: Vec<Var> = self
-                    .le_len
-                    .iter()
-                    .filter(|&&(x, _)| x == src)
-                    .map(|&(_, a)| a)
-                    .collect();
+                let lt = arrays_of(&self.lt_len, src);
+                let le = arrays_of(&self.le_len, src);
                 let nn = self.non_neg.contains(&src) && !(lt.is_empty() && le.is_empty());
                 self.kill_var(dst);
                 if nn {
@@ -396,13 +326,7 @@ impl Facts {
             // `a < b`
             CmpOp::Lt => {
                 // If `b <= arr.len`, then `a < arr.len`.
-                let arrs: Vec<Var> = self
-                    .le_len
-                    .iter()
-                    .filter(|&&(x, _)| x == b)
-                    .map(|&(_, arr)| arr)
-                    .collect();
-                for arr in arrs {
+                for arr in arrays_of(&self.le_len, b) {
                     self.lt_len.insert((a, arr));
                     self.le_len.insert((a, arr));
                 }
@@ -416,22 +340,10 @@ impl Facts {
             CmpOp::Le => {
                 // If `b <= arr.len`, then `a <= arr.len`; if `b < arr.len`, `a
                 // < arr.len`.
-                let le_arrs: Vec<Var> = self
-                    .le_len
-                    .iter()
-                    .filter(|&&(x, _)| x == b)
-                    .map(|&(_, arr)| arr)
-                    .collect();
-                for arr in le_arrs {
+                for arr in arrays_of(&self.le_len, b) {
                     self.le_len.insert((a, arr));
                 }
-                let lt_arrs: Vec<Var> = self
-                    .lt_len
-                    .iter()
-                    .filter(|&&(x, _)| x == b)
-                    .map(|&(_, arr)| arr)
-                    .collect();
-                for arr in lt_arrs {
+                for arr in arrays_of(&self.lt_len, b) {
                     self.lt_len.insert((a, arr));
                 }
                 if ty == MTy::I32 && self.non_neg.contains(&a) {
@@ -443,8 +355,107 @@ impl Facts {
     }
 }
 
+/// The instructions of a function that change what is known of the indices
+/// and the lengths of its arrays: in most functions few do.
+struct Steps {
+    /// Where those of each block start in `list`.
+    starts: Vec<u32>,
+    /// By block, where they are in it.
+    list: Vec<u32>,
+}
+
+impl Steps {
+    fn of(f: &Function) -> Self {
+        let used = decisive(f);
+        let used = |v: Var| used[v.0 as usize];
+        let mut steps = Self {
+            starts: vec![0],
+            list: Vec::new(),
+        };
+        for b in &f.blocks {
+            let its = b.insts.iter().enumerate().filter(|(_, inst)| {
+                inst.def().is_some_and(used)
+                    || inst.may_call()
+                    || matches!(
+                        inst,
+                        Inst::ArrayGet { .. }
+                            | Inst::ArraySet { .. }
+                            | Inst::ArrayPush { .. }
+                            | Inst::ArrayPop { .. }
+                            | Inst::Call { .. }
+                            | Inst::CallHost { .. }
+                            | Inst::CallVirtual { .. }
+                            | Inst::CallIface { .. }
+                            | Inst::CallClosure { .. }
+                            | Inst::Intrinsic { .. }
+                            | Inst::DynCall { .. }
+                    )
+            });
+            steps.list.extend(its.map(|(i, _)| i as u32));
+            steps.starts.push(steps.list.len() as u32);
+        }
+        steps
+    }
+
+    /// Those of block `block`, with where they are.
+    fn in_block<'a>(
+        &'a self,
+        f: &'a Function,
+        block: usize,
+    ) -> impl Iterator<Item = (usize, &'a Inst)> {
+        let range = self.starts[block] as usize..self.starts[block + 1] as usize;
+        let insts = &f.blocks[block].insts;
+        (self.list[range].iter()).map(|&i| (i as usize, &insts[i as usize]))
+    }
+}
+
+/// The variables [`Facts`] of which may decide whether an index is in
+/// bounds: the indices, the arrays, and those they are made of or compared
+/// with.
+fn decisive(f: &Function) -> Vec<bool> {
+    let mut used = vec![false; f.vars.len()];
+    loop {
+        let mut changed = false;
+        let mut mark = |used: &mut Vec<bool>, v: Var| {
+            changed |= !std::mem::replace(&mut used[v.0 as usize], true);
+        };
+        for inst in f.blocks.iter().rev().flat_map(|b| b.insts.iter().rev()) {
+            match *inst {
+                Inst::ArrayGet { array, index, .. } | Inst::ArraySet { array, index, .. } => {
+                    mark(&mut used, array);
+                    mark(&mut used, index);
+                }
+                Inst::Copy { dst, src }
+                | Inst::Convert { dst, src, .. }
+                | Inst::ToIndex { dst, src }
+                | Inst::ArrayLen { dst, array: src }
+                    if used[dst.0 as usize] =>
+                {
+                    mark(&mut used, src);
+                }
+                Inst::Binary { dst, lhs, rhs, .. } if used[dst.0 as usize] => {
+                    mark(&mut used, lhs);
+                    mark(&mut used, rhs);
+                }
+                Inst::Compare { dst, lhs, rhs, .. }
+                    if [dst, lhs, rhs].iter().any(|v| used[v.0 as usize]) =>
+                {
+                    for v in [dst, lhs, rhs] {
+                        mark(&mut used, v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return used;
+        }
+    }
+}
+
 fn run_dataflow(
     f: &Function,
+    steps: &Steps,
     assumed_in_bounds_sets: &HashSet<(usize, usize)>,
 ) -> Vec<Option<Facts>> {
     let nb = f.blocks.len();
@@ -466,7 +477,7 @@ fn run_dataflow(
                 continue;
             };
             let block = &f.blocks[bi];
-            for (ii, inst) in block.insts.iter().enumerate() {
+            for (ii, inst) in steps.in_block(f, bi) {
                 cur.apply_inst(bi, ii, inst, assumed_in_bounds_sets);
             }
             let mut propagate = |target: usize, facts: Facts| match &mut in_facts[target] {
@@ -532,20 +543,21 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
         }
     }
 
+    let steps = Steps::of(f);
     let mut in_facts = loop {
-        let in_facts = run_dataflow(f, &assumed_sets);
+        let in_facts = run_dataflow(f, &steps, &assumed_sets);
         let mut to_remove = Vec::new();
         // By block, where its last one is.
         let mut last: Vec<Option<usize>> = vec![None; f.blocks.len()];
         for &(bi, ii) in &assumed_sets {
             last[bi] = last[bi].max(Some(ii));
         }
-        for (bi, block) in f.blocks.iter().enumerate() {
+        for bi in 0..f.blocks.len() {
             let (Some(last), Some(facts)) = (last[bi], &in_facts[bi]) else {
                 continue;
             };
             let mut cur = facts.clone();
-            for (k, inst) in block.insts.iter().enumerate().take(last + 1) {
+            for (k, inst) in steps.in_block(f, bi).take_while(|s| s.0 <= last) {
                 if let Inst::ArraySet { array, index, .. } = *inst {
                     if assumed_sets.contains(&(bi, k)) && !cur.is_in_bounds(array, index) {
                         to_remove.push((bi, k));
@@ -563,31 +575,35 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
     };
 
     // Apply proven bounds-check eliminations.
-    for bi in 0..f.blocks.len() {
-        let Some(mut cur) = in_facts[bi].take() else {
+    let mut proven = Vec::new();
+    for (bi, facts) in in_facts.iter_mut().enumerate() {
+        let Some(mut cur) = facts.take() else {
             continue;
         };
-        for (ii, inst) in f.blocks[bi].insts.iter_mut().enumerate() {
-            match inst {
-                Inst::ArrayGet {
-                    array,
-                    index,
-                    checked,
-                    ..
-                } if cur.is_in_bounds(*array, *index) => {
-                    *checked = false;
+        for (ii, inst) in steps.in_block(f, bi) {
+            let known = match *inst {
+                Inst::ArrayGet { array, index, .. } if cur.is_in_bounds(array, index) => {
+                    // (For what is compared with it: an unchecked read is
+                    // one of a valid index.)
+                    cur.le_len.insert((index, array));
+                    true
                 }
-                Inst::ArraySet {
-                    array,
-                    index,
-                    checked,
-                    ..
-                } if assumed_sets.contains(&(bi, ii)) && cur.is_in_bounds(*array, *index) => {
-                    *checked = false;
+                Inst::ArraySet { array, index, .. } => {
+                    assumed_sets.contains(&(bi, ii)) && cur.is_in_bounds(array, index)
                 }
-                _ => {}
+                _ => false,
+            };
+            if known {
+                proven.push((bi, ii));
             }
             cur.apply_inst(bi, ii, inst, &assumed_sets);
+        }
+    }
+    for (bi, ii) in proven {
+        if let Inst::ArrayGet { checked, .. } | Inst::ArraySet { checked, .. } =
+            &mut f.blocks[bi].insts[ii]
+        {
+            *checked = false;
         }
     }
 

@@ -72,20 +72,27 @@ impl Block {
     /// was removed.
     pub fn retain(&mut self, mut keep: impl FnMut(usize, &Inst) -> bool) -> bool {
         let has_locs = self.has_locs();
-        let kept: Vec<bool> = self
-            .insts
-            .iter()
-            .enumerate()
-            .map(|(i, x)| keep(i, x))
-            .collect();
-        if kept.iter().all(|&k| k) {
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        self.insts.retain(|x| {
+            let kept = keep(i, x);
+            if !kept {
+                dropped.push(i);
+            }
+            i += 1;
+            kept
+        });
+        if dropped.is_empty() {
             return false;
         }
-        let mut k = kept.iter();
-        self.insts.retain(|_| k.next() == Some(&true));
         if has_locs {
-            let mut k = kept.iter();
-            self.locs.retain(|_| k.next() == Some(&true));
+            let mut dropped = dropped.into_iter().peekable();
+            let mut i = 0;
+            self.locs.retain(|_| {
+                let kept = dropped.next_if_eq(&i).is_none();
+                i += 1;
+                kept
+            });
         }
         true
     }
