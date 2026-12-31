@@ -310,6 +310,9 @@ impl Checker<'_> {
             return new;
         }
         for class in 0..self.classes.len() {
+            if self.grown(class) {
+                continue;
+            }
             let named: Vec<(String, usize)> = (self.classes[class].generic_methods.iter())
                 .filter(|g| !g.is_static && self.called_on_any(&g.name))
                 .map(|g| {
@@ -328,7 +331,8 @@ impl Checker<'_> {
                     name: name.clone(),
                     type_args: Some(vec![Ty::Any; params]),
                 };
-                let func = self.class_method(class, &key);
+                let func = self.for_unknown(class, |this| this.class_method(class, &key));
+                let func = func.flatten();
                 self.any_method_fns.extend(func);
                 let slot = self.late_slot(class, key, None);
                 self.any_methods

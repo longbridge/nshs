@@ -115,14 +115,15 @@ impl Checker<'_> {
                 }
             } else if let Some(v) = m.dict_value() {
                 self.open_dynamic_target(v, seen);
-            } else if m.is_structural() {
+            } else if !m.is_structural() {
+                self.open_view_of(m);
+            } else {
                 if !self.opened_ifaces.contains(&m) {
                     self.opened_ifaces.push(m);
                 }
                 let members = self.members_of(m).unwrap_or_default();
                 for f in &members.fields {
                     self.open_dynamic_target(f.1, seen);
-                    self.open_view_of(f.1);
                 }
                 // (A `Box<number>` its method gives, or takes, as a
                 // `Box<any>`: which object it is of is not known.)
@@ -359,6 +360,7 @@ impl Checker<'_> {
             a.ty = Ty::Any;
             let (y, d) = self.speculate(|c| c.coerce(a, target));
             if !d.has_errors() && y.ty == target {
+                self.open_called_dynamically(from);
                 return y;
             }
         }

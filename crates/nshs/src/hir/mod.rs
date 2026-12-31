@@ -164,6 +164,9 @@ pub struct Class {
     pub kind: ClassKind,
     /// The tuple type whose tuples are its objects.
     pub tuple: Option<Ty>,
+    /// The other instances of its generic class whose objects are used as
+    /// its own.
+    pub viewed: Vec<ClassId>,
     /// What it is, in a program that others can go on from (else 0): that
     /// of the same class in each.
     pub key: u64,

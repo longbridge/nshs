@@ -1251,7 +1251,7 @@ impl Checker<'_> {
             return members.into_iter().any(|m| self.extends_ty(a, m));
         }
         if let (Some(x), Some(y)) = (self.class_index(a), self.class_index(b)) {
-            return self.is_subclass(x, y);
+            return self.is_subclass(x, y) || self.is_instance_view(a, b);
         }
         // A literal extends its base type, and a union of literals that has
         // it (one type, `"a" | "b"`).

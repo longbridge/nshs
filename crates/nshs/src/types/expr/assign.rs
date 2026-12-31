@@ -969,7 +969,11 @@ impl Checker<'_> {
                 if self.object_ty(ctx, object) == Some(Ty::Any) {
                     let obj = self.check_expr(ctx, object, None);
                     let key = match key {
-                        Err(p) => Self::str_const(&p.name, p.span),
+                        Err(p) => {
+                            // (A setter that runs then.)
+                            self.any_called.insert(p.name.clone());
+                            Self::str_const(&p.name, p.span)
+                        }
                         Ok(i) => {
                             let key = self.check_expr(ctx, i, None);
                             self.runtime_key(key)

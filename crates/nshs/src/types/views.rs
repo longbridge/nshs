@@ -15,6 +15,7 @@ use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
+        names::MemberName,
         Diagnostic, Span,
     },
     hir::{self as hir, ClassId, ExprKind, FuncId, LocalId, Place, Ty},
@@ -23,7 +24,7 @@ use crate::{
         hirwalk::{children, seq_stmts, stmt_parts, visit_stmt, visit_stmt_mut},
         prelude::PreludeClass,
         synth::{Params, SynthFunc},
-        ArrayTuples, Checker,
+        ArrayTuples, Checker, RetMode,
     },
 };
 
@@ -70,7 +71,8 @@ pub(crate) struct Views {
     /// Those that are, and where first.
     used: Vec<(usize, usize, Span)>,
     /// The instances values of unknown types are checked to be of
-    /// (`x as Promise<unknown>`): any other instance that fits may turn up.
+    /// (`x as Promise<unknown>`): any other instance that fits, or whose
+    /// objects may, may turn up.
     open: HashSet<usize>,
     /// The instances whose objects may be used as any other one they fit:
     /// what a method called through a type given to a value of an unknown
@@ -254,6 +256,13 @@ impl Views {
     fn has(&self, class: usize) -> bool {
         self.used.iter().any(|v| v.1 == class)
     }
+
+    /// Whether objects of `from` may only turn up as those of `to` when the
+    /// program runs: no use of one as the other is written.
+    fn unwritten(&self, from: usize, to: usize) -> bool {
+        let view = self.used.iter().find(|v| (v.0, v.1) == (from, to));
+        self.open.contains(&to) || view.is_some_and(|v| v.2 == Span::default())
+    }
 }
 
 /// The receiver of a use as such (without checks that it is not null).
@@ -273,6 +282,24 @@ impl Checker<'_> {
             return false;
         }
         (self.view_classes(from, to)).is_some_and(|k| self.views.fits.get(&k) == Some(&true))
+    }
+
+    /// Whether the objects of class type `from` may be used as those of `to`,
+    /// another instance of the same generic class or of one `from` extends.
+    pub(crate) fn is_instance_view(&mut self, from: Ty, to: Ty) -> bool {
+        (self.view_classes(from, to)).is_some_and(|(a, b)| self.view_fits(a, b))
+    }
+
+    /// Whether class type `a` has `any` or `unknown` as a type argument that
+    /// is another type in `b`, an instance of the same generic class.
+    pub(crate) fn says_less(&self, a: Ty, b: Ty) -> bool {
+        let Some((a, b)) = self.view_classes(a, b) else {
+            return false;
+        };
+        let args = |c: usize| self.classes[c].type_args.iter().map(|a| a.1);
+        args(a)
+            .zip(args(b))
+            .any(|(a, b)| a.is_dynamic() && !b.is_dynamic())
     }
 
     /// The instance `from` is or extends of the template `to` is another
@@ -405,16 +432,25 @@ impl Checker<'_> {
     }
 
     /// Notes that a value not known to be an instance of a class is checked
-    /// to be a `to` (in a program: the prelude knows its objects).
+    /// to be a `to`, or to hold some as its elements (in a program: the
+    /// prelude knows its objects).
     pub(crate) fn note_checked_instance(&mut self, to: Ty, span: Span) {
         if self.in_prelude(span) {
             return;
         }
-        let Some(class) = self.class_index(to.non_null().without_ext()) else {
-            return;
-        };
-        if self.classes[class].template.is_some() {
-            self.open_view(class);
+        let mut seen = vec![to];
+        let mut at = 0;
+        while let Some(&t) = seen.get(at) {
+            at += 1;
+            self.open_view_of(t);
+            for m in t.flat().members() {
+                let within = m.tuple_fields().unwrap_or_default().into_iter();
+                for e in within.chain(m.elem()).chain(m.dict_value()) {
+                    if !seen.contains(&e) {
+                        seen.push(e);
+                    }
+                }
+            }
         }
     }
 
@@ -450,6 +486,37 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// Has any instance that fits seen as the generic classes' that methods
+    /// and accessors called on `any` values take, and fields written of
+    /// them hold.
+    fn open_called_on_any(&mut self) {
+        for class in 0..self.classes.len() {
+            if self.is_prelude_class(class) {
+                continue;
+            }
+            let c = &self.classes[class];
+            let methods = (c.methods.iter())
+                .filter(|m| self.called_on_any(m.name.setter_of().unwrap_or(&m.name)))
+                .flat_map(|m| self.funcs[m.func.0 as usize].params.iter());
+            let fields = (c.fields.iter())
+                .filter(|f| self.called_on_any(&f.name))
+                .map(|f| &f.ty);
+            let types: Vec<Ty> = methods.chain(fields).copied().collect();
+            for t in types {
+                self.note_checked_instance(t, Span::default());
+            }
+        }
+    }
+
+    /// The other instances whose objects are used as those of `class`.
+    pub(crate) fn viewed_as(&self, class: usize) -> Vec<ClassId> {
+        if self.views.used.is_empty() {
+            return Vec::new();
+        }
+        let seen = self.views.seen_as(class);
+        seen.into_iter().map(|c| ClassId(c as u32)).collect()
+    }
+
     /// Records the views of [`Views::open`] classes.
     fn use_open_views(&mut self) {
         let mut open: Vec<usize> = self.views.open.iter().copied().collect();
@@ -458,7 +525,9 @@ impl Checker<'_> {
             let template = self.classes[to].template;
             for from in 0..self.classes.len() {
                 let instance = from != to && self.classes[from].template == template;
-                if instance && self.view_fits(from, to) {
+                // (A `List<Animal>` as a `List<Dog>` too: whether what it
+                // holds are dogs is checked where that is read.)
+                if instance && (self.view_fits(from, to) || self.view_fits(to, from)) {
                     self.use_view(from, to, Span::default());
                 }
             }
@@ -479,6 +548,9 @@ impl Checker<'_> {
     /// Makes what dispatches the uses of views in the functions checked so
     /// far. Returns whether there was anything to do.
     pub(crate) fn build_views(&mut self) -> bool {
+        if self.any_called_by_key || !self.any_called.is_empty() {
+            self.open_called_on_any();
+        }
         if !self.views.open.is_empty() || !self.views.open_from.is_empty() {
             self.use_open_views();
         }
@@ -818,15 +890,12 @@ impl Checker<'_> {
             return body;
         }
         for &c in from {
-            let then = match self.access_body(class, access, c, params, ret) {
+            let done = self.for_unknown(c, |this| this.access_body(class, access, c, params, ret));
+            let then = match done.flatten() {
                 Some(then) => then,
-                None if self.views.open.contains(&class) || self.of_never(c) => {
-                    // (Not one of the class itself: a `TypeError`. A
-                    // `Promise<never>` has no value to read or be given.)
-                    let object = self.coerce(params.arg(0), Ty::Any);
-                    let to = self.classes[class].ty;
-                    let cast = mk(ExprKind::CheckedCast(Box::new(object)), to, span);
-                    vec![hir::Stmt::Expr(cast)]
+                None if self.grown(c) || self.views.unwritten(c, class) || self.of_never(c) => {
+                    // (A `Promise<never>` has no value to read or be given.)
+                    self.unviewed(c, class)
                 }
                 None => {
                     self.view_error(c, class, access);
@@ -842,6 +911,18 @@ impl Checker<'_> {
         let own = self.access_body(class, access, class, params, ret);
         body.extend(own.expect("the class's own member"));
         body
+    }
+
+    /// Throws a `TypeError`: an object of `from` has no such use as one of
+    /// `to`.
+    fn unviewed(&mut self, from: usize, to: usize) -> Vec<hir::Stmt> {
+        let types = [from, to].map(|c| self.classes[c].ty);
+        let message = format!("`{}` cannot be used as `{}`", types[0], types[1]);
+        let mut ctx = self.method_ctx(None, None, RetMode::Known(Ty::Undefined));
+        let undefined = ExprKind::Const(hir::Const::Undefined);
+        let value = mk(undefined, Ty::Undefined, Span::default());
+        let thrown = self.fail_as(&mut ctx, value, Ty::Undefined, &message, Span::default());
+        vec![hir::Stmt::Expr(thrown)]
     }
 
     /// What every promise is, when `class` is the promise of `any` or

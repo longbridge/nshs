@@ -475,6 +475,8 @@ impl<'p> Flow<'p> {
             (CastTarget::Class(of), CastTarget::Class(c)) => {
                 self.types.passes(Origin::Class(*c), TypeTest::Class(*of)) != Some(false)
             }
+            // (Instances of a generic class used as each other.)
+            (CastTarget::Class(_), CastTarget::Union(_)) => true,
             (CastTarget::Class(_), _) => false,
             (CastTarget::Func { .. }, t) => matches!(t, CastTarget::Func { .. }),
             (CastTarget::Str | CastTarget::StrIn(_), t) => {

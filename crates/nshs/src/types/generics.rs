@@ -257,6 +257,25 @@ impl Checker<'_> {
         r
     }
 
+    /// Runs `f`, which makes what is called of class `class` for objects not
+    /// known to be of it. `None` when the class is there for such calls
+    /// alone (see [`Checker::grown`]).
+    pub(crate) fn for_unknown<R>(
+        &mut self,
+        class: usize,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        let depth = self.class_inst_depth.get(&class).copied().unwrap_or(0);
+        (!self.grown(class)).then(|| self.at_inst_depth(depth + Self::MAX_INST_DEPTH / 6, f))
+    }
+
+    /// Whether `class` was made for calls on objects of unknown classes that
+    /// such calls gave themselves, several times over: there would be no end
+    /// of the instances of a class with a method `zip<U>(): Box<[T, U]>`.
+    pub(crate) fn grown(&self, class: usize) -> bool {
+        (self.class_inst_depth.get(&class)).is_some_and(|&d| d >= Self::MAX_INST_DEPTH / 2)
+    }
+
     pub(crate) fn check_inst_depth(&mut self, template_name: &str, span: Span) -> bool {
         if self.inst_depth >= Self::MAX_INST_DEPTH {
             self.diags.push(
@@ -2131,6 +2150,11 @@ impl Checker<'_> {
                                     .unwrap_or(&name.name)
                                     == "Promise"
                                     && self.promise_elem(m).is_some()
+                                    || self.instance_args_of(&name.name, m).is_some()
+                            }
+                            // (`T | Pair<K, T>` for one of its instances.)
+                            ast::TypeExpr::Generic { name, .. } => {
+                                self.instance_args_of(&name.name, m).is_some()
                             }
                             _ => false,
                         });

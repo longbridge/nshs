@@ -1092,8 +1092,12 @@ impl Checker<'_> {
     ) -> hir::Expr {
         // A generic class: a test for each of its instantiations
         // among the members of the operand's type (`v instanceof
-        // Promise` on `Promise<number> | string`).
-        if !self.classes[target].type_params.is_empty() && !x.ty.is_dynamic() {
+        // Promise` on `Promise<number> | string`), if one says enough.
+        let members = x.ty.members();
+        if !self.classes[target].type_params.is_empty()
+            && !x.ty.is_dynamic()
+            && !(members.iter()).any(|&m| self.may_hold_instance(m, target, span))
+        {
             let classes: Vec<usize> =
                 x.ty.members()
                     .into_iter()

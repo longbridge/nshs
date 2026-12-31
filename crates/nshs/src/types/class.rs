@@ -410,6 +410,32 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether values of type `t`, no instance of the generic class
+    /// `template`, may be instances of it at run time: of a class it extends
+    /// (a `CustomEvent` in an `Event`), or of an object type. (For a test at
+    /// `span` in a program: the prelude knows its objects.)
+    pub(crate) fn may_hold_instance(&mut self, t: Ty, template: usize, span: Span) -> bool {
+        if self.in_prelude(span) {
+            return false;
+        }
+        let Some(class) = self.class_index(t) else {
+            return t == Ty::AnyObject || t.is_structural();
+        };
+        let mut at = template;
+        while let Some((base, _)) = &self.class_decl(at).extends {
+            let ns = self.class_ns(at);
+            let Some(Binding::Class(base)) = self.with_ns(ns, |this| this.module_get(&base.name))
+            else {
+                return false;
+            };
+            if self.is_instance_of(class, base) {
+                return true;
+            }
+            at = base;
+        }
+        false
+    }
+
     pub(crate) fn is_subclass(&self, mut class: usize, of: usize) -> bool {
         loop {
             if class == of {
@@ -2094,7 +2120,7 @@ impl Checker<'_> {
 
     /// Whether class `c` is one of the prelude's (not of a module of the
     /// standard library).
-    fn is_prelude_class(&self, c: usize) -> bool {
+    pub(crate) fn is_prelude_class(&self, c: usize) -> bool {
         let c = self.classes[c].template.unwrap_or(c);
         let known = |b| matches!(b, Some(Binding::Class(p)) if p == c);
         let prelude = &self.module.prelude_files[..self.module.prelude_parts];
@@ -2156,6 +2182,7 @@ impl Checker<'_> {
                 any_methods: (self.any_methods.get(&i)).map_or_else(Vec::new, |m| m.clone()),
                 is_abstract: c.is_abstract,
                 error: self.known_error(i),
+                viewed: self.viewed_as(i),
                 key: 0,
             })
             .collect()

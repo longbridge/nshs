@@ -114,11 +114,23 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
             .map(|v| format!("{v:?}"))
             .collect::<Vec<_>>()
             .join(" | "),
-        CastTarget::Union(members) => members
-            .iter()
-            .map(|m| target_name(prog, m))
-            .collect::<Vec<_>>()
-            .join(" | "),
+        CastTarget::Union(members) => {
+            // (The first of the instances of a generic class: the others are
+            // those used as it.)
+            let mut generic: Vec<String> = Vec::new();
+            let mut names = Vec::new();
+            for m in members {
+                let name = target_name(prog, m);
+                if let (CastTarget::Class(_), Some((of, _))) = (m, name.split_once('<')) {
+                    if generic.iter().any(|g| g == of) {
+                        continue;
+                    }
+                    generic.push(of.into());
+                }
+                names.push(name);
+            }
+            names.join(" | ")
+        }
         // (A recursive type's elements: named by the array of them.)
         CastTarget::Rec(_) => "...".into(),
     }

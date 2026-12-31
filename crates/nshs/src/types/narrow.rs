@@ -447,19 +447,21 @@ impl Checker<'_> {
 
     pub(crate) fn narrowed(&mut self, ctx: &FnCtx, key: &NKey) -> Option<Ty> {
         let ty = ctx.known(key)?;
-        // (`x instanceof Box` of an `unknown`: a `Box<any>`, as in
-        // TypeScript.)
+        // (`x instanceof Box` of an `unknown`.)
         let template = (self.class_index(ty)).filter(|&c| !self.classes[c].type_params.is_empty());
-        let Some(template) = template else {
-            return Some(ty);
-        };
+        Some(template.map_or(ty, |c| self.instance_of_any(c)))
+    }
+
+    /// What an instance of the generic class `template` is when nothing says
+    /// of which type arguments: a `Box<any>`, as in TypeScript.
+    fn instance_of_any(&mut self, template: usize) -> Ty {
         let args = vec![Ty::Any; self.classes[template].type_params.len()];
         let (instance, _) =
             self.speculate(|c| c.instantiate_class(template, args, Span::default()));
-        Some(instance.map_or(ty, |c| {
+        instance.map_or(self.classes[template].ty, |c| {
             self.open_view(c);
             self.classes[c].ty
-        }))
+        })
     }
 
     /// The type of property `name` of class or object type `of`, a field's
@@ -1159,9 +1161,12 @@ impl Checker<'_> {
                     return (Vec::new(), Vec::new());
                 };
                 let class_ty = self.classes[c].ty;
-                let matched: Vec<Ty> = ty
-                    .members()
-                    .into_iter()
+                let members = ty.members();
+                let generic = !self.classes[c].type_params.is_empty();
+                let others = generic
+                    && !ty.is_dynamic()
+                    && (members.iter()).any(|&m| self.may_hold_instance(m, c, cond.span));
+                let matched: Vec<Ty> = (members.into_iter())
                     .filter(|m| {
                         self.class_index(*m)
                             .is_some_and(|k| self.is_instance_of(k, c))
@@ -1169,10 +1174,9 @@ impl Checker<'_> {
                     .collect();
                 // (No instantiation of a generic class among the members:
                 // never, as in TypeScript.)
-                let t = if matched.is_empty()
-                    && !self.classes[c].type_params.is_empty()
-                    && !ty.is_dynamic()
-                {
+                let t = if others {
+                    Ty::union(matched.iter().copied().chain([self.instance_of_any(c)]))
+                } else if matched.is_empty() && generic && !ty.is_dynamic() {
                     Ty::Never
                 } else if matched.is_empty() {
                     class_ty
@@ -1271,7 +1275,7 @@ impl Checker<'_> {
                 let Some((key, cur_ty)) = self.path_of(ctx, arg) else {
                     return (Vec::new(), Vec::new());
                 };
-                let t = vec![(key.clone(), pred_ty)];
+                let t = vec![(key.clone(), self.predicated(cur_ty, pred_ty))];
                 let f = if cur_ty.is_union() {
                     // (Not the members the predicate's type includes, as in
                     // TypeScript; none left: the branch is unreachable.)
@@ -1327,6 +1331,25 @@ impl Checker<'_> {
                 (t, f)
             }
             _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// What a value of type `cur` that is a `pred` by a type predicate is:
+    /// the instances of generic classes among the members of `cur` that are
+    /// used as `pred` stay what they are (a `Signal<number>` that `x is
+    /// Signal<unknown>` holds of), if they say more.
+    fn predicated(&mut self, cur: Ty, pred: Ty) -> Ty {
+        let members = cur.members();
+        if members.contains(&pred) {
+            return pred;
+        }
+        let own: Vec<Ty> = (members.into_iter())
+            .filter(|&m| self.is_instance_view(m, pred) && !self.says_less(m, pred))
+            .collect();
+        if own.is_empty() {
+            pred
+        } else {
+            Ty::union(own)
         }
     }
 

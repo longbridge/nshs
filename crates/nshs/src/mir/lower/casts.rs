@@ -213,7 +213,15 @@ fn cast_target_in(
             let v = t.dict_value().expect("dictionary");
             return nested(prog, t, v, seen, casts, CastTarget::Dict);
         }
-        t => CastTarget::Class(casts.classes.of_type(t)?),
+        t => {
+            let class = casts.classes.of_type(t)?;
+            let viewed = &prog.classes[class as usize].viewed;
+            if viewed.is_empty() {
+                return Some(CastTarget::Class(class));
+            }
+            let all = std::iter::once(class).chain(viewed.iter().map(|c| c.0));
+            CastTarget::Union(all.map(CastTarget::Class).collect())
+        }
     })
 }
 
