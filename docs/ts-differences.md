@@ -83,6 +83,7 @@
 | `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
 | `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），函数显示名字；类值总是 `[class Name]`（不含 `extends` 与静态属性），无原型对象（`Object.groupBy` 的结果等）不带 `[Object: null prototype]` 前缀，错误对象显示 nshs 的 `stack`（抛出前为 `Name: message`） |
 | `console.log(N)` of a namespace or a module (`import * as N`) with variables (`export let`) | Shows their values | Shows them as `[Getter/Setter]`: they are read from the variables each time |
+| `console.log` of an iterator of a `Map` or `Set` | Shows what is left: `[Set Iterator] { 1, 2 }` | As it shows those of arrays: `Object [Set Iterator] {}` |
 
 ### 3.3 数组
 
@@ -161,8 +162,7 @@
 | 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | `bigint` 的性能 | 引擎内置 | 前导库中的 TS 实现（10^7 进制），大数除法较慢 |
-| 联合类型中的 `bigint` 比较 | 按值 | `bigint \| null` 等联合中的 `===` 按引用比较（两边都是 `bigint` 时按值） |
-| `"" + sym` | 抛 `TypeError` | 编译错误；用 `sym.toString()` |
+| A symbol made text without `String` or `toString` (`` `${s}` ``, `"" + s`, `[s].join()`) | A `TypeError` (tsc rejects the first two for the type `symbol`) | The text `Symbol(description)` |
 | `number` 的 `toLocaleString(locales?, options?)` | 按区域设置与 `Intl` 选项格式化 | 总是按 `en-US` 格式（千位 `,` 分组，小数点后至多 `maximumFractionDigits`（默认 3）、至少 `minimumFractionDigits`（默认 0）位）；`locales` 接受但不使用，`options` 只支持这两项 |
 | `bigint` 值的方法 | 只有 `toString` / `toLocaleString` / `valueOf` | 另有实现运算符的 `add`、`sub`、`cmp`、`eq`、`inc` 等（前导库用 `@operator` 声明，不对用户开放该装饰器） |
 
