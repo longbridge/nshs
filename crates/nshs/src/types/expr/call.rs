@@ -2062,8 +2062,8 @@ impl Checker<'_> {
         if ty != Ty::Any && ty.elem() != Some(Ty::Any) {
             return None;
         }
-        let array = self.check_expr_coerce(ctx, array, Ty::array(Ty::Any));
-        let array = self.bind_temp(ctx, array, stmts);
+        let list = self.spread_values_of_any(ctx, array, ty);
+        let array = self.bind_temp(ctx, list, stmts);
         let e = |kind| ast::Expr {
             kind,
             span: last.span,

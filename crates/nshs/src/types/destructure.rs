@@ -594,22 +594,14 @@ impl Checker<'_> {
                     }
                     return;
                 }
-                // (An `any`: what iterating it gives.)
-                if src_ty == Ty::Any {
-                    let spread = e(ast::ExprKind::Spread(Box::new(src.clone())), span);
-                    let items = e(ast::ExprKind::Array(vec![spread]), span);
-                    let items = self.check_expr(ctx, &items, Some(Ty::array(Ty::Any)));
-                    let ty = items.ty;
-                    if ty.elem().is_some() {
-                        let items = self.bind_temp(ctx, items, out);
-                        self.destructure(ctx, mode, pattern, &items, ty, out);
-                    }
-                    return;
-                }
-                // (Another iterable, a `Set`: an array of its values, no more
-                // than the pattern names without a rest.)
+                // (Another iterable, a `Set` or an `any`: an array of its
+                // values, no more than the pattern names without a rest.)
                 if src_ty.elem().is_none() {
-                    if let Some(elem) = self.spread_elem(src_ty, span) {
+                    let elem = match src_ty {
+                        Ty::Any => Some(Ty::Any),
+                        _ => self.spread_elem(src_ty, span),
+                    };
+                    if let Some(elem) = elem {
                         let count = rest.is_none().then_some(elems.len());
                         let items = self.first_values(ctx, src, elem, count, span);
                         let items = self.bind_temp(ctx, items, out);

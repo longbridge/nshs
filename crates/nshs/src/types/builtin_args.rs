@@ -753,6 +753,21 @@ impl Checker<'_> {
         })
     }
 
+    /// The values of `spread`, an `any[]`, or an `any` (`ty`) that may be
+    /// iterable in another way, spread among arguments.
+    pub(crate) fn spread_values_of_any(
+        &mut self,
+        ctx: &mut FnCtx,
+        spread: &ast::Expr,
+        ty: Ty,
+    ) -> hir::Expr {
+        if ty != Ty::Any {
+            return self.check_expr_coerce(ctx, spread, Ty::array(Ty::Any));
+        }
+        let value = self.check_expr(ctx, spread, None);
+        self.call_prelude_fn_hir(PreludeFn::AnyElems, &[], vec![value], spread.span)
+    }
+
     /// The `any[]` spread as the last arguments, `tail`, of a function that
     /// takes an `array`, with its elements converted.
     pub(crate) fn converted_rest(
@@ -781,7 +796,7 @@ impl Checker<'_> {
             let elements = self.converting(false, |c| c.check_expr_coerce(ctx, spread, Ty::Any));
             return self.converted_any(elements, array).ok();
         };
-        let elements = self.check_expr_coerce(ctx, spread, Ty::array(Ty::Any));
+        let elements = self.spread_values_of_any(ctx, spread, ty);
         let span = spread.span;
         Some(self.call_prelude_fn_hir(which, &[], vec![elements], span))
     }

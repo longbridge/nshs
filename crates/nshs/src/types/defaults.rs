@@ -202,6 +202,17 @@ pub(crate) fn is_plain(e: &ast::Expr) -> bool {
     }
 }
 
+/// Whether `e` gives an array nothing else has: a literal, or a temporary of
+/// the checker's.
+fn made_for_spread(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Array(_) => true,
+        // (`SPREAD_TEMP` holds what the program spreads.)
+        ast::ExprKind::Ident(id) => id.name.starts_with('#') && !id.name.starts_with(SPREAD_TEMP),
+        _ => false,
+    }
+}
+
 impl Checker<'_> {
     /// The types of a parameter list: declared, or for a parameter without
     /// a type annotation, that of its default value (which may refer to
@@ -790,6 +801,20 @@ impl Checker<'_> {
         out
     }
 
+    /// The array a rest parameter gets of `array`, which `spread` gives: one
+    /// of its own, which the function may keep and change.
+    fn spread_copy(&mut self, spread: &ast::Expr, mut array: hir::Expr) -> hir::Expr {
+        let (ty, span) = (array.ty, array.span);
+        let elem = ty.tuple_array().unwrap_or(ty).elem();
+        let Some(elem) = elem.filter(|_| !made_for_spread(spread)) else {
+            return array;
+        };
+        array.ty = Ty::array(elem);
+        let mut copy = self.call_prelude_fn_hir(PreludeFn::SpreadCopy, &[elem], vec![array], span);
+        copy.ty = ty;
+        copy
+    }
+
     fn rest_array_of(
         &mut self,
         ctx: &mut FnCtx,
@@ -807,7 +832,8 @@ impl Checker<'_> {
                     ..
                 }] = tail
                 {
-                    return self.check_expr_coerce(ctx, inner, array_ty);
+                    let given = self.check_expr_coerce(ctx, inner, array_ty);
+                    return self.spread_copy(inner, given);
                 }
                 let arr = ast::Expr {
                     kind: ast::ExprKind::Array(tail.to_vec()),
@@ -822,7 +848,8 @@ impl Checker<'_> {
                 kind: ast::ExprKind::Spread(inner),
                 ..
             }] if !self.spread_copies(ctx, inner, array_ty) => {
-                self.check_expr_coerce(ctx, inner, array_ty)
+                let given = self.check_expr_coerce(ctx, inner, array_ty);
+                self.spread_copy(inner, given)
             }
             _ if tail
                 .iter()
@@ -862,6 +889,8 @@ impl Checker<'_> {
             Some(e) => !self.can_coerce_to(t, array_ty) && self.can_coerce_to(e, elem),
             // (Another iterable, `...bytes` of a `Uint8Array`, `...set`:
             // its elements, as in JavaScript.)
+            // (An `any` may be one.)
+            None if t == Ty::Any => true,
             None if t != Ty::Error && !t.is_dynamic() && t != Ty::Str => {
                 let (e, d) = self.speculate(|c| c.iter_elem(t, inner.span));
                 !d.has_errors() && e.is_some_and(|e| self.can_coerce_to(e, elem))

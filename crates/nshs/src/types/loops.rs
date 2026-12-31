@@ -628,22 +628,20 @@ impl<'a> Checker<'a> {
         }
         // `any`: its elements (a string's characters or an array's
         // elements, found at run time) as `any` values.
+        if it.ty == Ty::Any {
+            let span = it.span;
+            self.perf(
+                codes::PERF_ANY_ACCESS,
+                "`for...of` over an `any` value".into(),
+                span,
+                "give the value a type",
+            );
+            let values = crate::types::prelude::PreludeFn::AnyValues;
+            let it = self.call_prelude_fn_hir(values, &[Ty::Any], vec![it], span);
+            self.check_for_of_generator(ctx, stmt, it, kind, name, body, labels, out);
+            return;
+        }
         let it = match it.ty {
-            Ty::Any => {
-                let span = it.span;
-                self.perf(
-                    codes::PERF_ANY_ACCESS,
-                    "`for...of` over an `any` value".into(),
-                    span,
-                    "give the value a type",
-                );
-                self.call_prelude_fn_hir(
-                    crate::types::prelude::PreludeFn::AnyElems,
-                    &[],
-                    vec![it],
-                    span,
-                )
-            }
             // (One of several kinds of arrays, strings, sets...)
             t => match self.union_elem(t, it.span) {
                 Some(elem) => {

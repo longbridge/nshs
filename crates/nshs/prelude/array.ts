@@ -785,6 +785,14 @@ namespace Array {
     const out: U[] = [];
     if (__isIterableOf(src)) {
       let i = 0;
+      if (__isArrayLike(src)) {
+        // (An `any` that is `{ length: n }`.)
+        for (const x of __anyElems(src)) {
+          out.push(f !== undefined ? f(x as __FromElem<S>, i) : (x as U));
+          i++;
+        }
+        return out;
+      }
       for (const x of src) {
         out.push(f !== undefined ? f(x, i) : __sameType<U>(x));
         i++;
@@ -801,6 +809,12 @@ namespace Array {
     }
     return out;
   }
+}
+
+/** Whether `x` is an object with a length and no elements to iterate over. */
+function __isArrayLike(x: any): boolean {
+  if (typeof x !== "object" || x === null || __isArray(x)) return false;
+  return !(Symbol.iterator in x) && typeof x.length === "number";
 }
 
 /** Whether the type of `x` is iterable (decided at compile time). */

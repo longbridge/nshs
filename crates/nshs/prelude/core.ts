@@ -165,6 +165,12 @@ function __elementIndex(key: unknown): number {
   throw new TypeError(`"${String(key)}" is no index of an array`);
 }
 
+/** The array the rest parameter of a function gets of `xs`, spread as the
+ * arguments. */
+function __spreadCopy<T>(xs: T[]): T[] {
+  return xs.slice();
+}
+
 /**
  * The elements that a tuple `xs` whose elements from `required` on are
  * optional has, made of parameters: without the `undefined` ones at the end.
@@ -328,9 +334,25 @@ function __typeofMember(o: any, name: string, optional: boolean): string {
   return methods.includes(` ${name} `) ? "function" : "undefined";
 }
 
-/** The elements `for...of` visits in an `any` value (design doc 11.17):
- * the characters of a string, the elements of an array (or of an
- * array-like object, for `Array.from`), what an iterable object gives. */
+/** The values `for...of` visits in an `any` value (design doc 11.17), each
+ * when the loop gets there: the characters of a string, the elements an array
+ * has then, what an iterable object gives (generic, `T` being `any`: only the
+ * programs that use it have it). */
+function* __anyValues<T>(x: any): Generator<T> {
+  if (typeof x === "string") {
+    for (const c of x) yield c as any;
+  } else if (__isArray(x)) {
+    for (let i = 0; i < x.length; i++) yield x[i];
+  } else if (typeof x === "object" && x !== null && Symbol.iterator in x) {
+    for (const v of x as Iterable<any>) yield v;
+  } else {
+    throw new TypeError("the value is not iterable");
+  }
+}
+
+/** All the values of an `any` value: the characters of a string, the elements
+ * of an array (or of an array-like object, for `Array.from`), what an iterable
+ * object gives. */
 function __anyElems(x: any): any[] {
   const out: any[] = [];
   if (typeof x === "string") {
