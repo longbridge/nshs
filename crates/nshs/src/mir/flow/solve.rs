@@ -520,7 +520,7 @@ impl<'p> Flow<'p> {
                 class,
                 ..
             } if is_ref(value) => {
-                let v = self.held(at(value), self.field_type(*class, *offset));
+                let v = self.held(at(value), self.field_cast(*class, *offset));
                 if self.sets.unknown(at(object)) {
                     self.stray((*class, *offset), v, func.name.ends_with(".constructor"));
                 }
@@ -631,13 +631,13 @@ impl<'p> Flow<'p> {
             | Inst::ArrayPush {
                 array, value, ty, ..
             } if is_ref(value) => {
-                let v = self.held(at(value), self.elem_type(*ty));
+                let v = self.held(at(value), prog.array_types[*ty as usize].check);
                 if self.sets.unknown(at(array)) {
                     self.stray_elem(*ty, v);
                 }
                 self.each(at(array), vars, &[*value], |c, o, _| match o {
                     Origin::Array(t) => {
-                        let v = c.stored(v, c.elem_type(t));
+                        let v = c.stored(v, t);
                         c.write(Cell::Elem(t), v);
                         Some(Sets::EMPTY)
                     }

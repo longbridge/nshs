@@ -36,6 +36,7 @@ impl<'p> Flow<'p> {
             None => Sets::EMPTY,
         };
         self.places.push(Place {
+            cell: c,
             set,
             readers: Vec::new(),
         });
@@ -111,8 +112,17 @@ impl<'p> Flow<'p> {
             let field = self.families.get(class, off).expect("a field");
             if layout.assigned[i] || self.ctor_strays.contains(&field) {
                 let mut all = Sets::EMPTY;
-                for (site, v) in self.strays.get(&field).cloned().unwrap_or_default() {
-                    if self.same_field(site, class, off) {
+                for n in 0..self.types.instance_of[k].len() {
+                    let site = self.types.instance_of[k][n];
+                    if let Some(&v) = self.strays.get(&(site, off)) {
+                        all = self.join(all, v);
+                    }
+                }
+                let shared = self
+                    .families
+                    .standing_for(class, self.is_literal(class), field);
+                if shared != class {
+                    if let Some(&v) = self.strays.get(&(shared, off)) {
                         all = self.join(all, v);
                     }
                 }
@@ -137,10 +147,18 @@ impl<'p> Flow<'p> {
         let Some(field) = self.families.get(k, off) else {
             return;
         };
-        for n in 0..self.lost_reads.get(&field).map_or(0, Vec::len) {
-            let class = self.lost_reads[&field][n];
-            if self.same_field(class, k, off) {
-                let i = self.cell(Cell::Lost(class, off));
+        if !self.lost_reads.contains(&field) {
+            return;
+        }
+        for n in 0..self.types.instance_of[k as usize].len() {
+            let class = self.types.instance_of[k as usize][n];
+            if let Some(&i) = self.cells.get(&Cell::Lost(class, off)) {
+                self.write_place(i, s);
+            }
+        }
+        let shared = (self.families).standing_for(k, self.is_literal(k), field);
+        if shared != k {
+            if let Some(&i) = self.cells.get(&Cell::Lost(shared, off)) {
                 self.write_place(i, s);
             }
         }
@@ -213,8 +231,25 @@ impl<'p> Flow<'p> {
     /// Property `name` of an unknown object is written.
     pub(super) fn write_named(&mut self, name: &str) {
         let name = self.name(name);
-        if self.named.insert(name) {
-            self.write_unseen_of_lost();
+        if !self.named.insert(name) {
+            return;
+        }
+        let prog = self.prog;
+        for i in 0..self.places.len() as u32 {
+            let c = self.places[i as usize].cell;
+            let (k, same) = match c {
+                Cell::Field(k, off) => {
+                    let class = &prog.classes[k as usize];
+                    let at = class.fields.iter().position(|f| f.0 == off);
+                    let field = at.map(|at| &class.field_names[at]);
+                    (k, field.and_then(|n| self.names.get(n)) == Some(&name))
+                }
+                Cell::Absent(k, n) => (k, n == name),
+                _ => continue,
+            };
+            if same && self.lost.contains(&Origin::Class(k)) {
+                self.write_unseen_place(k, c, i);
+            }
         }
     }
 
@@ -224,22 +259,22 @@ impl<'p> Flow<'p> {
         let Some(field) = self.families.get(class, off) else {
             return;
         };
+        let class = (self.families).standing_for(class, self.is_literal(class), field);
         let all = ctor && self.ctor_strays.insert(field);
-        let of = self.strays.entry(field).or_default();
-        let at = of.iter().position(|s| s.0 == class).unwrap_or(of.len());
-        if at == of.len() {
-            of.push((class, Sets::EMPTY));
-        }
-        let old = of[at].1;
+        let old = self.strays.get(&(class, off)).copied();
+        let old = old.unwrap_or(Sets::EMPTY);
         let new = self.join(old, v);
         if new != old || all {
-            self.strays.get_mut(&field).expect("made above")[at].1 = new;
+            self.strays.insert((class, off), new);
             for n in 0..self.families.members[field as usize].len() {
                 let k = self.families.members[field as usize][n];
                 let c = Cell::Field(k, off);
                 if self.lost.contains(&Origin::Class(k)) {
                     if let Some(&i) = self.cells.get(&c) {
-                        self.write_unseen_place(k, c, i);
+                        let old = self.places[i as usize].set;
+                        if all || self.join(old, new) != old {
+                            self.write_unseen_place(k, c, i);
+                        }
                     }
                 }
             }
@@ -257,14 +292,13 @@ impl<'p> Flow<'p> {
         if let Some(f) = prog.ifaces[iface as usize].fields.get(member as usize) {
             self.write_named(&f.name);
         }
-        for t in prog.itables.iter().filter(|t| t.iface == iface) {
-            if (t.class as usize) < prog.classes.len() {
-                match t.fields.get(member as usize) {
-                    Some(&(off, _)) if off != ABSENT_FIELD => {
-                        self.write(Cell::Field(t.class, off), v);
-                    }
-                    _ => {}
+        for n in 0..self.of_iface[iface as usize].len() {
+            let t = &prog.itables[self.of_iface[iface as usize][n]];
+            match t.fields.get(member as usize) {
+                Some(&(off, _)) if off != ABSENT_FIELD => {
+                    self.write(Cell::Field(t.class, off), v);
                 }
+                _ => {}
             }
         }
     }
@@ -425,7 +459,7 @@ impl<'p> Flow<'p> {
     pub(super) fn rewrite_elems(&mut self, s: Set, v: Set) {
         for o in self.sets.get(s).to_vec() {
             if let Origin::Array(t) = o {
-                let v = self.stored(v, self.elem_type(t));
+                let v = self.stored(v, t);
                 self.write(Cell::Elem(t), v);
             }
         }
@@ -447,12 +481,12 @@ impl<'p> Flow<'p> {
 
     /// What [`Self::stray_elem`] may have put in arrays of type `t`.
     fn strayed(&mut self, t: u32) -> Set {
-        let mut all = self.stored(self.any_strays, self.elem_type(t));
+        let mut all = self.stored(self.any_strays, t);
         let mut sites: Vec<(u32, Set)> = self.elem_strays.iter().map(|(&s, &v)| (s, v)).collect();
         sites.sort_unstable();
         for (site, v) in sites {
             if site == t || self.seen_as(t, site) {
-                let v = self.stored(v, self.elem_type(t));
+                let v = self.stored(v, t);
                 all = self.join(all, v);
             }
         }
@@ -514,34 +548,53 @@ impl<'p> Flow<'p> {
         self.prog.casts.get(check as usize)
     }
 
-    /// What an element of type `ty` holds after a write of `s`: a function
-    /// called in another way becomes one of an adapter.
-    pub(super) fn stored(&mut self, s: Set, ty: Option<&CastTarget>) -> Set {
-        let held = self.held(s, ty);
-        let Some(ty) = ty else { return held };
-        let func = |o: &Origin| matches!(o, Origin::Func(_));
-        let adapted = |o: &Origin| func(o) && self.types.cast(*o, ty).1;
-        if !self.sets.get(held).iter().any(adapted) {
-            return held;
+    /// What the elements of arrays of type `t` hold after a write of `s`: a
+    /// function called in another way becomes one of an adapter.
+    pub(super) fn stored(&mut self, s: Set, t: u32) -> Set {
+        let Some(check) = self.prog.array_types[t as usize].check else {
+            return s;
+        };
+        if let Some(&s) = self.stored.get(&(s, check)) {
+            return s;
         }
-        self.lose(held);
-        let made = self.sets.any(Source::Cast);
-        self.join(held, made)
+        let mut all = self.held(s, Some(check));
+        let adapted = |o: &Origin| {
+            let to = matches!(o, Origin::Func(_)).then(|| self.elem_type(t));
+            to.flatten().is_some_and(|to| self.types.cast(*o, to).1)
+        };
+        if self.sets.get(all).iter().any(adapted) {
+            self.lose(all);
+            let made = self.sets.any(Source::Cast);
+            all = self.join(all, made);
+        }
+        self.stored.insert((s, check), all);
+        all
     }
 
-    /// The origins of `s` that a place of type `ty` may hold: others only
-    /// come from values of another type in the same variables.
-    pub(super) fn held(&mut self, s: Set, ty: Option<&CastTarget>) -> Set {
+    /// The origins of `s` that a place of a type (of [`Program::casts`],
+    /// when known) may hold: others only come from values of another type in
+    /// the same variables.
+    pub(super) fn held(&mut self, s: Set, ty: Option<u32>) -> Set {
         let Some(ty) = ty else { return s };
+        if s == Sets::EMPTY || s == Sets::FULL {
+            return s;
+        }
+        if let Some(&s) = self.held.get(&(s, ty)) {
+            return s;
+        }
+        let Some(to) = self.prog.casts.get(ty as usize) else {
+            return s;
+        };
         let all = self.sets.get(s);
         let left: Vec<Origin> = (all.iter().copied())
-            .filter(|&o| self.types.held(o, ty))
+            .filter(|&o| self.types.held(o, to))
             .collect();
-        if s == Sets::FULL || left.len() == all.len() {
-            s
-        } else {
-            self.sets.make(left)
-        }
+        let left = match left.len() == all.len() {
+            true => s,
+            false => self.sets.make(left),
+        };
+        self.held.insert((s, ty), left);
+        left
     }
 
     /// Follows what was lost to all that is reached from it.
@@ -562,7 +615,7 @@ impl<'p> Flow<'p> {
                         // (Those already read of unknown objects.)
                         for n in 0..self.families.of[c as usize].len() {
                             let (off, field) = self.families.of[c as usize][n];
-                            if self.lost_reads.contains_key(&field) {
+                            if self.lost_reads.contains(&field) {
                                 self.cell(Cell::Field(c, off));
                             }
                         }
@@ -590,6 +643,12 @@ impl<'p> Flow<'p> {
         }
     }
 
+    /// Whether `class` is that of an object literal.
+    fn is_literal(&self, class: u32) -> bool {
+        let class = self.prog.classes.get(class as usize);
+        class.is_some_and(|c| c.kind == ClassKind::ObjectLiteral)
+    }
+
     /// Whether an object the program's types take for a `class` may be a `k`,
     /// and `offset` that of a field: `k` is `class` or a subclass (instances
     /// of a generic class do not stand for each other).
@@ -598,10 +657,11 @@ impl<'p> Flow<'p> {
         if there.is_none() || class == NO_CLASS {
             return there.is_some();
         }
-        let literal = |k: u32| self.prog.classes[k as usize].kind == ClassKind::ObjectLiteral;
         self.types.instances[class as usize].binary_search(&k).is_ok()
             // (Object types are told apart by their fields.)
-            || literal(class) && literal(k) && there == self.families.get(class, offset)
+            || self.is_literal(class)
+                && self.is_literal(k)
+                && there == self.families.get(class, offset)
     }
 
     /// What reading field `off` of an unknown object that is a `class` gives,
@@ -610,10 +670,11 @@ impl<'p> Flow<'p> {
         let Some(field) = self.families.get(class, off) else {
             return self.sets.any(Source::Runtime);
         };
+        let class = (self.families).standing_for(class, self.is_literal(class), field);
         let c = Cell::Lost(class, off);
         if !self.cells.contains_key(&c) {
             let i = self.cell(c);
-            self.lost_reads.entry(field).or_default().push(class);
+            self.lost_reads.insert(field);
             for n in 0..self.families.members[field as usize].len() {
                 let k = self.families.members[field as usize][n];
                 if self.lost.contains(&Origin::Class(k)) && self.same_field(class, k, off) {
@@ -626,13 +687,13 @@ impl<'p> Flow<'p> {
         self.read(c, f)
     }
 
-    /// The type of the field of class `k` ([`NO_CLASS`]: not known) at
-    /// `offset`, when it says what it holds.
-    pub(super) fn field_type(&self, k: u32, offset: u32) -> Option<&'p CastTarget> {
+    /// The type (of [`Program::casts`]) of the field of class `k`
+    /// ([`NO_CLASS`]: not known) at `offset`, when it says what it holds.
+    pub(super) fn field_cast(&self, k: u32, offset: u32) -> Option<u32> {
         let class = self.prog.classes.get(k as usize)?;
         let i = class.fields.iter().position(|f| f.0 == offset)?;
         match class.field_casts.get(i)? {
-            DynParam::Cast(c) => self.prog.casts.get(*c as usize),
+            DynParam::Cast(c) => Some(*c),
             DynParam::Any | DynParam::Unsupported => None,
         }
     }

@@ -758,9 +758,9 @@ impl<'a, 'p> Site<'a, 'p> {
         let to = flow.prog.casts.get(target as usize)?;
         // (What its own type says it holds.)
         let typed = match held {
-            Cell::Field(k, off) if !matches!(to, CastTarget::Prim(_)) => {
-                flow.field_type(k, off).is_some_and(|from| fits(from, to))
-            }
+            Cell::Field(k, off) if !matches!(to, CastTarget::Prim(_)) => (flow.field_cast(k, off))
+                .and_then(|from| flow.prog.casts.get(from as usize))
+                .is_some_and(|from| fits(from, to)),
             _ => false,
         };
         let kept = typed || flow.content(held).is_some_and(|s| flow.keeps(s, to));

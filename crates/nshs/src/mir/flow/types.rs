@@ -11,15 +11,25 @@ pub(super) struct Types<'p> {
     prog: &'p Program,
     /// By class, those whose objects are instances of it.
     pub(super) instances: Vec<Vec<u32>>,
+    /// By class, those its objects are instances of.
+    pub(super) instance_of: Vec<Vec<u32>>,
     /// The classes and interfaces that have an itable.
     itables: HashSet<(u32, u32)>,
 }
 
 impl<'p> Types<'p> {
     pub(super) fn new(prog: &'p Program) -> Self {
+        let instances = crate::mir::instances(&prog.classes);
+        let mut instance_of = vec![Vec::new(); instances.len()];
+        for (of, list) in instances.iter().enumerate() {
+            for &k in list {
+                instance_of[k as usize].push(of as u32);
+            }
+        }
         Self {
             prog,
-            instances: crate::mir::instances(&prog.classes),
+            instances,
+            instance_of,
             itables: (prog.itables.iter().map(|t| (t.class, t.iface))).collect(),
         }
     }

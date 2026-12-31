@@ -153,8 +153,8 @@ enum Cell {
 }
 
 /// The contents of a [`Cell`] and the functions that read it.
-#[derive(Default)]
 struct Place {
+    cell: Cell,
     set: Set,
     readers: Vec<u32>,
 }
@@ -166,10 +166,16 @@ struct Flow<'p> {
     narrowed: HashMap<u32, Rc<Vec<Vec<Narrow>>>>,
     /// The origins of a set that pass (or fail) a test.
     passing: HashMap<(Set, TypeTest, bool), Set>,
+    /// The origins of a set that a place of a type (of [`Program::casts`])
+    /// may hold, and what it does when they are written to it.
+    held: HashMap<(Set, u32), Set>,
+    stored: HashMap<(Set, u32), Set>,
     /// Where each class implements each interface (`Program::itables`).
     itables: HashMap<(u32, u32), usize>,
     /// By class, its itables.
     of_class: Vec<Vec<usize>>,
+    /// By interface, those of the program's classes.
+    of_iface: Vec<Vec<usize>>,
     sets: Sets,
     /// By function, what its variables hold.
     vars: Vec<Vec<Set>>,
@@ -208,11 +214,11 @@ struct Flow<'p> {
     named: HashSet<u32>,
     /// The fields of the program's classes.
     families: Families,
-    /// By field (of `families`), the [`Cell::Lost`] ones.
-    lost_reads: HashMap<u32, Vec<u32>>,
-    /// By field, what is written to it in unknown objects, by the class of
-    /// the site.
-    strays: HashMap<u32, Vec<(u32, Set)>>,
+    /// The fields (of `families`) that have [`Cell::Lost`] places.
+    lost_reads: HashSet<u32>,
+    /// What is written to fields of unknown objects, by the class of the
+    /// site ([`Families::standing_for`]) and offset.
+    strays: HashMap<(u32, u32), Set>,
     /// The fields among them written in constructors (whose `this` is only
     /// unknown in a class with a great many subclasses).
     ctor_strays: HashSet<u32>,
@@ -261,9 +267,11 @@ struct Flow<'p> {
 impl<'p> Flow<'p> {
     fn new(prog: &'p Program, roots: &[FuncId]) -> Self {
         let mut of_class = vec![Vec::new(); prog.classes.len()];
+        let mut of_iface = vec![Vec::new(); prog.ifaces.len()];
         for (i, t) in prog.itables.iter().enumerate() {
             if let Some(list) = of_class.get_mut(t.class as usize) {
                 list.push(i);
+                of_iface[t.iface as usize].push(i);
             }
         }
         let mut boxed = 0;
@@ -280,10 +288,13 @@ impl<'p> Flow<'p> {
             types: Types::new(prog),
             narrowed: HashMap::default(),
             passing: HashMap::default(),
+            held: HashMap::default(),
+            stored: HashMap::default(),
             itables: (prog.itables.iter().enumerate())
                 .map(|(i, t)| ((t.class, t.iface), i))
                 .collect(),
             of_class,
+            of_iface,
             sets: Sets::new(),
             vars: (prog.funcs.iter())
                 .map(|f| vec![Sets::EMPTY; f.vars.len()])
@@ -307,7 +318,7 @@ impl<'p> Flow<'p> {
             extended_funcs: HashSet::default(),
             named: HashSet::default(),
             families: Families::new(prog),
-            lost_reads: HashMap::default(),
+            lost_reads: HashSet::default(),
             strays: HashMap::default(),
             ctor_strays: HashSet::default(),
             elem_strays: HashMap::default(),

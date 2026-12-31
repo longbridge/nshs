@@ -15,6 +15,9 @@ pub(super) struct Families {
     pub(super) of: Vec<Vec<(u32, u32)>>,
     /// By field, the classes that have it.
     pub(super) members: Vec<Vec<u32>>,
+    /// By field, the first of them that is of an object literal: those are
+    /// told apart by their fields only, so it stands for all of them.
+    literal: Vec<Option<u32>>,
 }
 
 impl Families {
@@ -51,7 +54,24 @@ impl Families {
             }
             of.push(fields);
         }
-        Self { of, members }
+        let is_literal = |k: &u32| prog.classes[*k as usize].kind == ClassKind::ObjectLiteral;
+        let literal = (members.iter())
+            .map(|of| of.iter().copied().find(is_literal))
+            .collect();
+        Self {
+            of,
+            members,
+            literal,
+        }
+    }
+
+    /// The class that stands for `class`, one of an object literal or not
+    /// (`is_literal`), as what has field `field`.
+    pub(super) fn standing_for(&self, class: u32, is_literal: bool, field: u32) -> u32 {
+        match self.literal[field as usize] {
+            Some(first) if is_literal => first,
+            _ => class,
+        }
     }
 
     pub(super) fn get(&self, class: u32, offset: u32) -> Option<u32> {
