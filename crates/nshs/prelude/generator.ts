@@ -246,12 +246,15 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * Creates a new `Generator` backed by a compiled step function.
    *
    * @param step - State-machine step function that advances to the next `yield` and returns `true`, or stores the return value and returns `false`.
-   * @param lasting - Whether it is the iterator of an array, a string or a collection, which has no `return()` in JavaScript: a `break` or a pattern leaves it as it is, to go on from.
+   * @param kind - What it is when it is the iterator of an array, a string or a collection (`Array Iterator`), which has no `return()` in JavaScript: a `break` or a pattern leaves it as it is, to go on from.
    */
   constructor(
     private step: (g: Generator<T, TReturn, TNext>) => boolean,
-    private lasting: boolean = false,
+    private kind: string = "",
   ) {}
+  get [Symbol.toStringTag](): string {
+    return this.kind === "" ? "Generator" : this.kind;
+  }
   /**
    * Advances the generator state machine to the next `yield` point.
    *
@@ -341,7 +344,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    */
   return(v?: TReturn): IteratorResult<T, TReturn> {
     this.ret = v!;
-    if (this.lasting) {
+    if (this.kind !== "") {
       return { value: this.ret, done: true };
     }
     if (this.done || !this.started) {
@@ -395,7 +398,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
     return { value: this.ret, done: true };
   }
   __close(): void {
-    if (this.lasting) {
+    if (this.kind !== "") {
       return;
     }
     if (this.done || !this.started) {

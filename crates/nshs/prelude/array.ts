@@ -85,7 +85,7 @@ Array.prototype.forEach = function <T>(
 
 /** A generator of the elements, in order. */
 Array.prototype.values = function* <T>(this: readonly T[]): Generator<T> {
-  ("lasting");
+  ("Array Iterator");
   for (let i: i32 = 0; i < this.length; i++) {
     yield this[i];
   }
@@ -96,7 +96,7 @@ Array.prototype.values = function* <T>(this: readonly T[]): Generator<T> {
  * `Iterable<T>` (`for...of` over an array does not call it).
  */
 Array.prototype[Symbol.iterator] = function* <T>(this: readonly T[]): Generator<T> {
-  ("lasting");
+  ("Array Iterator");
   for (let i: i32 = 0; i < this.length; i++) {
     yield this[i];
   }
@@ -104,7 +104,7 @@ Array.prototype[Symbol.iterator] = function* <T>(this: readonly T[]): Generator<
 
 /** A generator of the indices, in order. */
 Array.prototype.keys = function* <T>(this: readonly T[]): Generator<number> {
-  ("lasting");
+  ("Array Iterator");
   for (let i: i32 = 0; i < this.length; i++) {
     yield i;
   }
@@ -112,7 +112,7 @@ Array.prototype.keys = function* <T>(this: readonly T[]): Generator<number> {
 
 /** A generator of `[index, element]` pairs, in order. */
 Array.prototype.entries = function* <T>(this: readonly T[]): Generator<[number, T]> {
-  ("lasting");
+  ("Array Iterator");
   for (let i: i32 = 0; i < this.length; i++) {
     yield [i, this[i]];
   }

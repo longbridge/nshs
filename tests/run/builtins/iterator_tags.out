@@ -1,0 +1,18 @@
+console.log: [object Array Iterator] [object Array Iterator] Array Iterator
+console.log: [object Array Iterator] [object Array Iterator] Array Iterator
+console.log: [object Array Iterator] [object Array Iterator] Array Iterator
+console.log: [object Array Iterator] [object Array Iterator] Array Iterator
+console.log: [object Map Iterator] [object Map Iterator] Map Iterator
+console.log: [object Map Iterator] [object Map Iterator] Map Iterator
+console.log: [object Map Iterator] [object Map Iterator] Map Iterator
+console.log: [object Map Iterator] [object Map Iterator] Map Iterator
+console.log: [object Set Iterator] [object Set Iterator] Set Iterator
+console.log: [object Set Iterator] [object Set Iterator] Set Iterator
+console.log: [object Set Iterator] [object Set Iterator] Set Iterator
+console.log: [object String Iterator] [object String Iterator] String Iterator
+console.log: [object RegExp String Iterator] [object RegExp String Iterator] RegExp String Iterator
+console.log: [object Array Iterator] [object Array Iterator] Array Iterator
+console.log: [object Generator] [object Generator] Generator
+console.log: [object AsyncGenerator]
+console.log: Object [Array Iterator] {} Object [Generator] {} { it: Object [Array Iterator] {} }
+console.log: a1b p1q2r

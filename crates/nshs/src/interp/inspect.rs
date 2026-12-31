@@ -535,6 +535,14 @@ impl<'a> Inspector<'a> {
                             let flags = text(self.field_named(raw, class, "flags"));
                             return format!("/{source}/{flags}");
                         }
+                        if class.kind == ClassKind::Generator {
+                            let kind = match self.field_named(raw, class, "kind") {
+                                Some(Val::Ref(r)) if r != 0 => str_ref(r).into_owned(),
+                                _ => String::new(),
+                            };
+                            let kind = if kind.is_empty() { "Generator" } else { &kind };
+                            return format!("Object [{kind}] {{}}");
+                        }
                         if *class.name == *"Date" && !class.internal.is_empty() {
                             if let Some(Val::Prim(k, t)) = self.field_named(raw, class, "t") {
                                 return date_text(crate::interp::dynamic::to_f64(k, t));

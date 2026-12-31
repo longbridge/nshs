@@ -2278,6 +2278,7 @@ impl Checker<'_> {
             ("Set", K::Set),
             ("ArrayBuffer", K::ArrayBuffer),
             ("DataView", K::DataView),
+            ("Generator", K::Generator),
         ];
         let typed = hir::TypedArrayKind::ALL
             .iter()

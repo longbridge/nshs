@@ -539,7 +539,24 @@ class Map<K, V> {
    * ```
    */
   *keys(): Generator<K> {
-    ("lasting");
+    ("Map Iterator");
+    let moves = this.followed();
+    for (let i: i32 = 0; ; i++) {
+      if (moves.next !== null) {
+        i = moves.now(i);
+        moves = this.followed();
+      }
+      if (i >= this.ks.length) {
+        return;
+      }
+      if (this.live[i]) {
+        yield this.ks[i];
+      }
+    }
+  }
+  /** The keys, as the elements of the `Set` this is the map of. */
+  *__elements(): Generator<K> {
+    ("Set Iterator");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
       if (moves.next !== null) {
@@ -570,7 +587,7 @@ class Map<K, V> {
    * ```
    */
   *values(): Generator<V> {
-    ("lasting");
+    ("Map Iterator");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
       if (moves.next !== null) {
@@ -599,7 +616,7 @@ class Map<K, V> {
    * ```
    */
   *entries(): Generator<[K, V]> {
-    ("lasting");
+    ("Map Iterator");
     let moves = this.followed();
     for (let i: i32 = 0; ; i++) {
       if (moves.next !== null) {
@@ -622,7 +639,7 @@ class Map<K, V> {
    * @returns Generator of `[key, value]` entry tuples.
    */
   *[Symbol.iterator](): Generator<[K, V]> {
-    ("lasting");
+    ("Map Iterator");
     yield* this.entries();
   }
 }
@@ -753,7 +770,7 @@ class Set<T> {
    * @returns Generator of set elements.
    */
   values(): Generator<T> {
-    return this.map.keys();
+    return this.map.__elements();
   }
   /**
    * Alias for {@link values}, yielding every element in the set in insertion
@@ -762,7 +779,7 @@ class Set<T> {
    * @returns Generator of set elements.
    */
   keys(): Generator<T> {
-    return this.map.keys();
+    return this.map.__elements();
   }
   /**
    * Returns a generator yielding `[value, value]` for every element in the
@@ -771,7 +788,7 @@ class Set<T> {
    * @returns Generator of `[value, value]` pairs.
    */
   *entries(): Generator<[T, T]> {
-    ("lasting");
+    ("Set Iterator");
     for (const x of this.map.keys()) {
       yield [x, x];
     }
@@ -782,7 +799,7 @@ class Set<T> {
    * @returns Generator of set elements.
    */
   *[Symbol.iterator](): Generator<T> {
-    ("lasting");
+    ("Set Iterator");
     yield* this.map.keys();
   }
 }

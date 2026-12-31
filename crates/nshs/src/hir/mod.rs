@@ -201,6 +201,8 @@ pub enum ClassKind {
     /// The prelude's class of `symbol` values.
     Symbol,
     RegExp,
+    /// `Generator`, also the iterators of arrays and collections.
+    Generator,
     Map,
     Set,
     ArrayBuffer,

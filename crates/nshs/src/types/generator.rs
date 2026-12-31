@@ -671,18 +671,17 @@ impl Checker<'_> {
         mk(kind, ty, span)
     }
 
-    /// Whether `f`, a generator function of the prelude, says that it is the
-    /// iterator of an array, a string or a collection by beginning with
-    /// `("lasting")` (see the constructor of `Generator`).
-    fn is_lasting(&self, f: &hir::Function) -> bool {
-        self.module.prelude_files.contains(&f.span.file)
-            && matches!(
-                f.body.first(),
-                Some(hir::Stmt::Expr(hir::Expr {
-                    kind: hir::ExprKind::Const(hir::Const::Str(s)),
-                    ..
-                })) if s == "lasting"
-            )
+    /// What `f`, a generator function of the prelude, says that it gives by
+    /// beginning with it: `("Array Iterator")` (see the constructor of
+    /// `Generator`).
+    fn kind_of_iterator(&self, f: &hir::Function) -> Option<String> {
+        match f.body.first() {
+            Some(hir::Stmt::Expr(hir::Expr {
+                kind: hir::ExprKind::Const(hir::Const::Str(s)),
+                ..
+            })) if self.module.prelude_files.contains(&f.span.file) => Some(s.clone()),
+            _ => None,
+        }
     }
 
     /// The outer function of `f`, a function checked after
@@ -805,8 +804,8 @@ impl Checker<'_> {
                 let step_ty = Ty::func(vec![ret], Ty::Bool);
                 let step_var = self.hidden(ctx, STEP, step_ty);
                 let mut args = vec![name_expr(STEP, span)];
-                if self.is_lasting(&f) {
-                    args.push(e(ast::ExprKind::Bool(true), span));
+                if let Some(kind) = self.kind_of_iterator(&f) {
+                    args.push(e(ast::ExprKind::Str(kind), span));
                 }
                 let new = e(
                     ast::ExprKind::New {
