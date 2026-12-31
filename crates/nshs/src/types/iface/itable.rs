@@ -1168,7 +1168,10 @@ impl Checker<'_> {
             for m in x.flat().members() {
                 if let Some(e) = m.elem() {
                     todo.push(e);
-                } else if let Some(es) = m.tuple_fields().filter(|_| m.tuple_array().is_some()) {
+                } else if let Some(es) = m.tuple_fields() {
+                    // (One stored as an object: an array is converted into
+                    // one of its class.)
+                    self.register_cast_target(m);
                     todo.extend(es);
                 } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
                     self.iface_id(m);

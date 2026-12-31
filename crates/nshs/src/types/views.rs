@@ -1100,7 +1100,7 @@ impl Checker<'_> {
                 Ok(viewed) => return Some(vec![hir::Stmt::Return(Some(viewed))]),
                 Err(done) => done,
             };
-            if self.has_object_tuples(done.ty, 2) || self.has_object_tuples(ret, 2) {
+            if self.object_tuples_may_fit(done.ty, ret) {
                 self.array_tuples = ArrayTuples::Viewed;
             }
             let any = self.coerce(done, Ty::Any);
