@@ -656,7 +656,22 @@ impl Checker<'_> {
         if_defined: &[impl AsRef<str>],
         span: Span,
     ) -> hir::Expr {
+        self.shape_object_without(shape, values, if_defined, &[], span)
+    }
+
+    /// [`Self::shape_object`] without values for the properties `omitted`,
+    /// which are `undefined` in it: a component has hundreds it is mostly
+    /// not given.
+    fn shape_object_without<N: AsRef<str>>(
+        &mut self,
+        shape: Ty,
+        values: Vec<(N, hir::Expr)>,
+        if_defined: &[impl AsRef<str>],
+        omitted: &[&str],
+        span: Span,
+    ) -> hir::Expr {
         let mut order: Vec<&str> = values.iter().map(|(n, _)| n.as_ref()).collect();
+        order.extend(omitted);
         // (Methods and accessors of numbers too: `{ 1() {} }`.)
         sort_index_names(&mut order, |n| {
             let n = n.method_of().unwrap_or(n);
@@ -667,7 +682,8 @@ impl Checker<'_> {
             let (i, _) = self.classes[class].field(name).expect("shape field");
             i as u32
         };
-        let if_defined: HashSet<&str> = if_defined.iter().map(AsRef::as_ref).collect();
+        let if_defined = if_defined.iter().map(AsRef::as_ref);
+        let if_defined: HashSet<&str> = if_defined.chain(omitted.iter().copied()).collect();
         let own = order.iter().map(|n| {
             let optional = if_defined.contains(n);
             field(n) | if optional { hir::OWN_IF_DEFINED } else { 0 }
@@ -1065,21 +1081,24 @@ impl Checker<'_> {
                 }))
                 .filter(|(_, t)| *t == Ty::Any || *t == Ty::Unknown || t.has_member(Ty::Undefined))
                 .collect();
-            for (n, t) in optional {
-                if !given(&values, &n) {
-                    if_defined.push(n.clone().into());
-                    values.push((n, mk(ExprKind::Const(hir::Const::Undefined), t, span)));
-                }
-            }
+            let missing: Vec<(&str, Ty)> = (optional.iter())
+                .filter(|(n, _)| !given(&values, n))
+                .map(|(n, t)| (n.as_str(), *t))
+                .collect();
             if values.iter().any(|(_, e)| e.ty == Ty::Error) {
                 return error_expr(span);
             }
-            let shape = shape_of(&values);
-            let mut obj = self.shape_object(shape, values, &if_defined, span);
+            let fields = values.iter().map(|(n, e)| (n.clone(), e.ty));
+            let omitted = missing.iter().map(|&(n, t)| (n.to_string(), t));
+            let shape = Ty::object(fields.chain(omitted).collect());
+            let omitted: Vec<&str> = missing.iter().map(|m| m.0).collect();
+            let mut obj = self.shape_object_without(shape, values, &if_defined, &omitted, span);
             obj.ty = self.classes[self.shape_classes[&shape]].ty;
             return self.coerce(obj, t);
         }
         let of = target.map(|t| (t, self.literal_shape(t)));
+        // (Those that have no value, see `Self::shape_object_without`.)
+        let mut omitted: Vec<&str> = Vec::new();
         let (shape, values): (Ty, Vec<(Cow<str>, hir::Expr)>) = match &of {
             Some((t, of)) => {
                 let t = *t;
@@ -1143,18 +1162,9 @@ impl Checker<'_> {
                 let lacks = |name: &str| !partial && !given.contains(name);
                 for (name, fty) in &of.fields {
                     if lacks(name) {
+                        // An omitted optional property reads as `undefined`.
                         if fty.is_nullable() {
-                            // An omitted optional property reads as
-                            // `undefined`.
-                            if_defined.push(name.into());
-                            values.push((
-                                name.into(),
-                                hir::Expr {
-                                    kind: ExprKind::Const(hir::Const::Undefined),
-                                    ty: *fty,
-                                    span,
-                                },
-                            ));
+                            omitted.push(name);
                             continue;
                         }
                         // (Said to be of the type, with others in it, see
@@ -1229,7 +1239,7 @@ impl Checker<'_> {
         if values.iter().any(|(_, e)| e.ty == Ty::Error) {
             return error_expr(span);
         }
-        let mut object = self.shape_object(shape, values, &if_defined, span);
+        let mut object = self.shape_object_without(shape, values, &if_defined, &omitted, span);
         // With accessors, the object has the class type (reads and writes
         // of `x` call them).
         if has_accessors {

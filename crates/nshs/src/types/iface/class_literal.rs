@@ -207,15 +207,15 @@ impl Checker<'_> {
     ) -> Vec<(String, Ty)> {
         let mut more = Vec::new();
         visit_expr_mut(object, &mut |e| {
-            let ExprKind::ObjectLit { class, fields, .. } = &e.kind else {
+            let ExprKind::ObjectLit { class, own, .. } = &e.kind else {
                 return;
             };
             if e.span != span {
                 return;
             }
             let of = &self.classes[class.0 as usize].fields;
-            for (i, _) in fields {
-                let f = &of[*i as usize];
+            for i in own {
+                let f = &of[(i & !hir::OWN_IF_DEFINED) as usize];
                 let declared = self.classes[literal.class].field(&f.name).is_some();
                 if !declared && !more.iter().any(|m: &(String, Ty)| m.0 == f.name) {
                     more.push((f.name.clone(), f.ty));

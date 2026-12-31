@@ -1631,7 +1631,8 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     /// An object literal: a new object of (anonymous) class `class`; the
-    /// values, with their class field index, in source order.
+    /// values, with their class field index, in source order. (Those without
+    /// one are `undefined`, or zero.)
     ObjectLit {
         class: ClassId,
         fields: Vec<(u32, Expr)>,
