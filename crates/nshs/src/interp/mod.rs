@@ -4,6 +4,7 @@
 //! functions do not recurse on the Rust stack.
 
 mod any;
+mod arrays;
 mod dynamic;
 mod enter;
 mod errors;

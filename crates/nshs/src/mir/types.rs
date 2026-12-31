@@ -332,9 +332,14 @@ pub enum CastTarget {
         null: bool,
         undefined: bool,
     },
-    /// An array whose elements have the target (`None`: `any`); the array
-    /// is not converted, so primitive elements must match exactly.
-    Array(Option<Box<CastTarget>>),
+    /// An array of array type `ty` ([`Program::array_types`]), whose elements
+    /// have the target `elem` (`None`: `any`). The array is not converted, so
+    /// primitive elements must match exactly; what is written to it later is
+    /// checked against `ty` too.
+    Array {
+        elem: Option<Box<CastTarget>>,
+        ty: u32,
+    },
     /// A dictionary (`Record<string, T>`) whose values have the target
     /// (`None`: `any`), not converted either.
     Dict(Option<Box<CastTarget>>),
@@ -356,8 +361,10 @@ pub enum CastTarget {
         elems: Vec<Option<CastTarget>>,
     },
     /// A tuple stored as an array (see `Ty::tuple_array`): one that `array`
-    /// takes, whose elements each have the target of `elems`.
+    /// takes, whose elements each have the target of `elems`; `ty` is its
+    /// array type.
     ArrayTuple {
+        ty: u32,
         array: Box<CastTarget>,
         elems: Vec<Option<CastTarget>>,
     },

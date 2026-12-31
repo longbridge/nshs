@@ -1,11 +1,6 @@
 //! Machine types, element kinds and the layouts of objects.
 
-use crate::{
-    diagnostics::map::{HashMap, HashSet},
-    hir,
-    hir::Ty,
-    mir::*,
-};
+use crate::{diagnostics::map::HashMap, hir, hir::Ty, mir::*};
 
 /// Machine type of a HIR type; `None` for types without values.
 pub(super) fn mty(ty: Ty) -> Option<MTy> {
@@ -75,8 +70,6 @@ pub(super) fn untyped_array_rows(
 pub(super) struct ClassIndex {
     /// The first class of each type.
     by_type: HashMap<Ty, u32>,
-    /// The types of the classes that have subclasses.
-    extended: HashSet<Ty>,
     /// By class: the classes that extend it.
     children: Vec<Vec<u32>>,
 }
@@ -85,13 +78,11 @@ impl ClassIndex {
     pub(super) fn new(prog: &hir::Program) -> Self {
         let mut index = Self {
             by_type: HashMap::default(),
-            extended: HashSet::default(),
             children: vec![Vec::new(); prog.classes.len()],
         };
         for (i, c) in prog.classes.iter().enumerate() {
             index.by_type.entry(c.ty).or_insert(i as u32);
             if let Some(p) = c.parent {
-                index.extended.insert(prog.class(p).ty);
                 index.children[p.0 as usize].push(i as u32);
             }
         }
@@ -103,10 +94,6 @@ impl ClassIndex {
         self.by_type.get(&t).copied()
     }
 
-    fn has_subclass(&self, t: Ty) -> bool {
-        self.extended.contains(&t)
-    }
-
     /// Whether `test` holds for all classes that extend class `c`, also
     /// through others.
     pub(super) fn all_subclasses(&self, c: u32, test: &impl Fn(u32) -> bool) -> bool {
@@ -116,27 +103,12 @@ impl ClassIndex {
     }
 }
 
-/// Whether an array of elements of type `t` may be an array of a narrower
-/// element type (a `Dog[]` used as an `Animal[]`), so that writes to it
-/// must be checked ([`Inst::ArrayStoreCheck`]): `t` is a union, an object
-/// type or interface, a class with subclasses, or `unknown` / `object`.
-pub(super) fn needs_store_check(classes: &ClassIndex, t: Ty) -> bool {
-    // (Strings too: an array of string literals, `"a"[]`, may be used as
-    // one of `string`.)
-    if !t.is_reference() || t.is_nullish() {
-        return false;
-    }
-    match t.kind() {
-        hir::TyKind::Array(_)
-        | hir::TyKind::ReadonlyArray(_)
-        | hir::TyKind::MatchArray(_)
-        | hir::TyKind::MatchGroups
-        | hir::TyKind::MatchIndices(_)
-        | hir::TyKind::TemplateStrings
-        | hir::TyKind::Func(..) => false,
-        hir::TyKind::Class(_) | hir::TyKind::Ext(..) => classes.has_subclass(t.without_ext()),
-        _ => true,
-    }
+/// Whether writes to an array of elements of type `t` must be checked
+/// ([`Inst::ArrayStoreCheck`]), because it may be one of a narrower element
+/// type (a `Dog[]` used as an `Animal[]`), or used as one of another type too
+/// (an `any` cast to both).
+pub(super) fn needs_store_check(t: Ty) -> bool {
+    t.is_reference() && !t.is_nullish()
 }
 
 pub(super) fn elem_kind(ty: Ty) -> ElemKind {

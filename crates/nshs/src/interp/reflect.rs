@@ -31,9 +31,9 @@ use crate::{
 /// `arr` must be a live array of `heap`.
 unsafe fn elems_alike(heap: &Heap, prog: &Program, arr: Raw) -> bool {
     // SAFETY: guaranteed by the caller.
-    let k = heap.array_type_index(unsafe { type_id_of(arr) });
-    let checks = k.and_then(|k| prog.array_checks.get(k as usize));
-    checks.is_none_or(|c| c.by_index.is_empty())
+    let types = unsafe { heap.array_types_of(arr) };
+    let checks = |k: u32| &prog.array_checks[k as usize];
+    types.into_iter().all(|k| checks(k).by_index.is_empty())
 }
 
 /// The functions that need the program: `None` for the others.
@@ -116,6 +116,7 @@ pub(crate) unsafe fn program_intrinsic(
                 let ty = type_id_of(array);
                 let alike = ty != crate::runtime::ARRAY_TY
                     && ty == type_id_of(other)
+                    && heap.array_type_index(ty) != Some(crate::mir::MIXED_ARRAYS)
                     && elems_alike(heap, prog, array);
                 if alike {
                     heap.array_append(array, other, from as u32, end as u32)

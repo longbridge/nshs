@@ -201,6 +201,11 @@ pub struct ArrayType {
     pub key: u64,
 }
 
+/// The array type of arrays used as several types none of which has all that
+/// the others have (`any` cast to each): a write must fit all of them. Which
+/// they are is kept by the heap (`crate::runtime::Heap::array_types_of`).
+pub const MIXED_ARRAYS: u32 = 0;
+
 /// What the runtime checks of the values written to arrays of a type.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ArrayChecks {
@@ -210,6 +215,8 @@ pub struct ArrayChecks {
     pub by_index: Vec<Option<u32>>,
     /// See [`ArrayType::either`].
     pub either: bool,
+    /// The kind of the elements, of an array of numbers or booleans.
+    pub prim: Option<super::PrimKind>,
 }
 
 /// Rows of the itable index after those of the classes, before one row per

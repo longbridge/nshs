@@ -97,14 +97,16 @@ impl<'p> Types<'p> {
             // (An array of references as `any[]`.)
             let array = |t: u32| &self.prog.array_types[t as usize];
             return match (o, to) {
-                (Origin::Array(t), CastTarget::Array(None)) => array(t).elem.is_ref(),
-                (Origin::Array(t), CastTarget::Array(Some(to))) => match array(t).elem.prim() {
-                    Some(p) => **to == CastTarget::Prim(p),
-                    // (What the type of its elements says they are.)
-                    None => (array(t).check)
-                        .and_then(|i| self.prog.casts.get(i as usize))
-                        .is_some_and(|of| of == &**to || fits(of, to)),
-                },
+                (Origin::Array(t), CastTarget::Array { elem: None, .. }) => array(t).elem.is_ref(),
+                (Origin::Array(t), CastTarget::Array { elem: Some(to), .. }) => {
+                    match array(t).elem.prim() {
+                        Some(p) => **to == CastTarget::Prim(p),
+                        // (What the type of its elements says they are.)
+                        None => (array(t).check)
+                            .and_then(|i| self.prog.casts.get(i as usize))
+                            .is_some_and(|of| of == &**to || fits(of, to)),
+                    }
+                }
                 _ => false,
             };
         }
@@ -206,7 +208,7 @@ impl<'p> Types<'p> {
                 (_, Origin::Array(_)) => MADE,
                 _ => FAILS,
             },
-            CastTarget::Array(_) | CastTarget::ArrayTuple { .. } => match (class, o) {
+            CastTarget::Array { .. } | CastTarget::ArrayTuple { .. } => match (class, o) {
                 (Some(k), _) if !self.plain(k) => ANY,
                 (_, Origin::Array(_)) => ANY,
                 _ => FAILS,
@@ -263,7 +265,7 @@ pub(super) fn inner_cast(to: &CastTarget) -> (&CastTarget, bool) {
         CastTarget::Str
             | CastTarget::Class(_)
             | CastTarget::Tuple { .. }
-            | CastTarget::Array(_)
+            | CastTarget::Array { .. }
             | CastTarget::ArrayTuple { .. }
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
@@ -296,7 +298,7 @@ pub(super) fn fits(from: &CastTarget, to: &CastTarget) -> bool {
 pub(super) fn tuple_classes(t: &CastTarget, out: &mut Vec<u32>) {
     match t {
         CastTarget::OrNullish { inner, .. } => tuple_classes(inner, out),
-        CastTarget::Array(e) | CastTarget::Dict(e) => {
+        CastTarget::Array { elem: e, .. } | CastTarget::Dict(e) => {
             e.iter().for_each(|e| tuple_classes(e, out));
         }
         CastTarget::Union(ts) => ts.iter().for_each(|t| tuple_classes(t, out)),
@@ -304,7 +306,7 @@ pub(super) fn tuple_classes(t: &CastTarget, out: &mut Vec<u32>) {
             out.push(*class);
             elems.iter().flatten().for_each(|e| tuple_classes(e, out));
         }
-        CastTarget::ArrayTuple { array, elems } => {
+        CastTarget::ArrayTuple { array, elems, .. } => {
             tuple_classes(array, out);
             elems.iter().flatten().for_each(|e| tuple_classes(e, out));
         }
@@ -342,7 +344,7 @@ pub(super) fn array_elements<'p>(
 ) {
     match t {
         CastTarget::OrNullish { inner, .. } => array_elements(prog, inner, out),
-        CastTarget::Array(Some(e)) => {
+        CastTarget::Array { elem: Some(e), .. } => {
             out.push(e);
             array_elements(prog, e, out);
         }
@@ -351,14 +353,14 @@ pub(super) fn array_elements<'p>(
         CastTarget::Tuple { elems, .. } => {
             (elems.iter().flatten()).for_each(|t| array_elements(prog, t, out));
         }
-        CastTarget::ArrayTuple { array, elems } => {
+        CastTarget::ArrayTuple { array, elems, .. } => {
             array_elements(prog, array, out);
             (elems.iter().flatten()).for_each(|t| array_elements(prog, t, out));
         }
         // (One of a recursive type: its array's elements are again.)
         CastTarget::Rec(i) => {
             let of = prog.casts.get(*i as usize);
-            if let Some(CastTarget::Array(Some(e)) | CastTarget::Dict(Some(e))) = of {
+            if let Some(CastTarget::Array { elem: Some(e), .. } | CastTarget::Dict(Some(e))) = of {
                 if !out.iter().any(|o| std::ptr::eq(*o, &**e)) {
                     out.push(e);
                     array_elements(prog, e, out);

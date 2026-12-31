@@ -126,6 +126,30 @@ pub unsafe fn set_array_type(arr: Raw, tid: u32) {
     }
 }
 
+/// Makes `tid` the type id of `arr`, whatever it had.
+///
+/// # Safety
+///
+/// `arr` must be a live array, `tid` a type id of arrays.
+pub(super) unsafe fn retype_array(arr: Raw, tid: u32) {
+    // SAFETY: guaranteed by the caller; all array type ids are traced alike.
+    unsafe { (*obj(arr)).header.type_id = tid };
+}
+
+/// Takes the capacity of an empty array, so that code that stores in place
+/// while there is room asks the runtime first.
+///
+/// # Safety
+///
+/// `arr` must be a live, empty array.
+pub(super) unsafe fn lock_array(arr: Raw) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let a = &mut *obj(arr);
+        (a.buffer, a.cap) = (0, 0);
+    }
+}
+
 /// The greatest length of an array (JavaScript allows `2^32 - 1`): with
 /// it, the sum of two lengths or indices is an `i32` (bounds-check
 /// elimination relies on this).
@@ -640,7 +664,7 @@ impl Heap {
                 )
             };
             let min_cap = min_cap.min(MAX_ARRAY_LENGTH);
-            if min_cap <= cap {
+            if min_cap <= cap || cap == 0 && self.is_locked_array(arr) {
                 return;
             }
             let buffer = self.alloc_buffer_grow(layout, min_cap);
@@ -682,6 +706,9 @@ impl Heap {
             let count = end.saturating_sub(from);
             if count == 0 {
                 return Ok(true);
+            }
+            if (*obj(arr)).cap == 0 {
+                self.check_array_grows(arr)?;
             }
             let len = array_len(arr);
             let total = len + count;
@@ -823,6 +850,9 @@ impl Heap {
             if len == cap {
                 if len >= MAX_ARRAY_LENGTH {
                     return Err(invalid_length());
+                }
+                if cap == 0 {
+                    self.check_array_grows(arr)?;
                 }
                 // (Capacity never exceeds the maximum length, so code that
                 // stores in place while `len < cap` stays within it.)

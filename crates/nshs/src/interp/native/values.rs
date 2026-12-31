@@ -169,7 +169,7 @@ pub(super) unsafe extern "C" fn array_store_check(
 ) {
     unsafe {
         let e = env(ctx);
-        if let Err(err) = crate::interp::dynamic::array_store_check(
+        if let Err(err) = crate::interp::arrays::array_store_check(
             e.heap,
             &e.vm.prog,
             e.vm.first_class,

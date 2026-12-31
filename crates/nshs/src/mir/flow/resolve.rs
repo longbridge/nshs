@@ -334,8 +334,10 @@ impl Flow<'_> {
         let prog = self.prog;
         let mut fits = (prog.array_types.iter().enumerate()).filter_map(|(i, t)| {
             let cast = match to {
-                None | Some(CastTarget::Array(None)) => (t.name == "any[]").then_some(None)?,
-                Some(CastTarget::Array(Some(of))) => match (t.check, t.elem.prim()) {
+                None | Some(CastTarget::Array { elem: None, .. }) => {
+                    (t.name == "any[]").then_some(None)?
+                }
+                Some(CastTarget::Array { elem: Some(of), .. }) => match (t.check, t.elem.prim()) {
                     (Some(check), _) if t.index_checks.is_empty() => {
                         (prog.casts[check as usize] == **of).then_some(Some(check))?
                     }

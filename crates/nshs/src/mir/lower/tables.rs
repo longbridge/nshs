@@ -44,13 +44,6 @@ pub(super) struct Tables {
     /// See [`Program::own_lists`].
     pub(super) own_lists: Vec<Vec<u32>>,
     own_index: HashMap<Vec<u32>, u32>,
-    /// See [`Program::array_types`], by element type (or tuple type, for
-    /// tuples stored as arrays whose elements have different types).
-    pub(super) array_types: Vec<crate::mir::ArrayType>,
-    array_index: HashMap<Ty, u32>,
-    tuple_index: HashMap<Ty, u32>,
-    /// By array type: its element type, or its tuple type.
-    array_tys: Vec<Ty>,
 }
 
 impl Tables {
@@ -83,10 +76,6 @@ impl Tables {
             key_lists: Vec::new(),
             own_lists: Vec::new(),
             own_index: HashMap::default(),
-            array_types: Vec::new(),
-            array_index: HashMap::default(),
-            tuple_index: HashMap::default(),
-            array_tys: Vec::new(),
         }
     }
 
@@ -121,73 +110,9 @@ impl Tables {
         *self.fn_types.entry(t).or_insert(next)
     }
 
-    /// The index [`Self::array_type`] gave array type `arr`, if it has one.
-    pub(crate) fn known_array_type(&self, arr: Ty) -> Option<u32> {
-        self.array_index.get(&arr.elem()?).copied()
-    }
-
-    /// The index of array type `arr` in [`Program::array_types`] (a
-    /// `readonly` array has the type of the array it views).
-    pub(crate) fn array_type(&mut self, arr: Ty) -> u32 {
-        let elem = arr.elem().expect("array type");
-        if let Some(&i) = self.array_index.get(&elem) {
-            return i;
-        }
-        let i = self.array_types.len() as u32;
-        // (Also a literal type of several values, `"a" | "b"`.)
-        let name = if elem.is_union() || elem.literals().is_some_and(|(_, v)| v.len() > 1) {
-            format!("({elem})[]")
-        } else {
-            format!("{elem}[]")
-        };
-        self.array_types.push(crate::mir::ArrayType {
-            name,
-            elem: elem_kind(elem),
-            either: elem.holds_prims(),
-            check: None,
-            index_checks: Vec::new(),
-            key: 0,
-        });
-        self.array_tys.push(elem);
-        self.array_index.insert(elem, i);
-        i
-    }
-
-    /// The array type of the values of `t`: an array type, or a tuple type
-    /// stored as an array (see [`Ty::tuple_array`]), which has a type of
-    /// its own when its elements have different types (to check writes
-    /// to each through an array of their union, see
-    /// [`Inst::ArrayStoreCheck`]).
+    /// See [`ArrayTypes::of`].
     pub(crate) fn array_type_of(&mut self, t: Ty) -> u32 {
-        let Some(arr) = t.tuple_array() else {
-            return self.array_type(t);
-        };
-        let elems = t.tuple_fields().expect("tuple");
-        if elems.iter().all(|&e| e == elems[0]) {
-            return self.array_type(Ty::array(elems[0]));
-        }
-        if let Some(&i) = self.tuple_index.get(&t) {
-            return i;
-        }
-        let i = self.array_types.len() as u32;
-        self.array_types.push(crate::mir::ArrayType {
-            name: format!(
-                "[{}]",
-                elems
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            elem: elem_kind(arr.elem().expect("array type")),
-            either: false,
-            check: None,
-            index_checks: Vec::new(),
-            key: 0,
-        });
-        self.array_tys.push(t);
-        self.tuple_index.insert(t, i);
-        i
+        self.casts.arrays.of(t)
     }
 
     /// The type of arrays of the values of dictionaries with values of type
@@ -206,10 +131,13 @@ impl Tables {
             }
             cast_slot(prog, t, casts)
         };
-        for i in 0..self.array_types.len() {
-            let t = self.array_tys[i];
+        // (A check may be of an array type that is new.)
+        let mut i = crate::mir::MIXED_ARRAYS as usize;
+        while i + 1 < self.casts.arrays.types.len() {
+            i += 1;
+            let t = self.casts.arrays.tys[i];
             // (An array of tuples has the tuple as `t` too: its elements'.)
-            let tuple = self.tuple_index.get(&t) == Some(&(i as u32));
+            let tuple = self.casts.arrays.tuples.get(&t) == Some(&(i as u32));
             let (elem, index) = match t.tuple_fields().filter(|_| tuple) {
                 Some(elems) => {
                     let all = Ty::union(elems.iter().copied());
@@ -229,8 +157,9 @@ impl Tables {
                 }
                 None => (t, Vec::new()),
             };
-            self.array_types[i].check = check(&mut self.casts, elem);
-            self.array_types[i].index_checks = index;
+            let check = check(&mut self.casts, elem);
+            let ty = &mut self.casts.arrays.types[i];
+            (ty.check, ty.index_checks) = (check, index);
         }
     }
 
@@ -238,12 +167,14 @@ impl Tables {
     /// from).
     pub(crate) fn array_keys(&mut self, prog: &hir::Program) {
         let mut seen = std::collections::HashSet::new();
-        for (i, t) in self.array_types.iter_mut().enumerate() {
-            let ty = self.array_tys[i];
+        let arrays = &mut self.casts.arrays;
+        arrays.types[crate::mir::MIXED_ARRAYS as usize].key = 1;
+        for (i, t) in arrays.types.iter_mut().enumerate().skip(1) {
+            let ty = arrays.tys[i];
             let Some(&key) = prog.type_keys.get(&ty) else {
                 continue;
             };
-            let tuple = self.tuple_index.get(&ty) == Some(&(i as u32));
+            let tuple = arrays.tuples.get(&ty) == Some(&(i as u32));
             t.key = crate::hir::fnv1a(if tuple { "tuple" } else { "array" }, key);
             while !seen.insert(t.key) {
                 t.key = t.key.wrapping_add(1);
@@ -259,5 +190,104 @@ impl Tables {
         self.strings.push(s.to_string());
         self.string_index.insert(s.to_string(), i);
         StrId(i)
+    }
+}
+
+/// The array types of a program (see [`Program::array_types`]), by element
+/// type (or tuple type, for tuples stored as arrays whose elements have
+/// different types).
+pub(super) struct ArrayTypes {
+    pub(super) types: Vec<crate::mir::ArrayType>,
+    index: HashMap<Ty, u32>,
+    tuples: HashMap<Ty, u32>,
+    /// By array type: its element type, or its tuple type.
+    tys: Vec<Ty>,
+}
+
+impl ArrayTypes {
+    pub(super) fn new() -> Self {
+        let mixed = crate::mir::ArrayType {
+            name: "arrays of several types".into(),
+            elem: ElemKind::NullableRef,
+            either: false,
+            check: None,
+            index_checks: Vec::new(),
+            key: 0,
+        };
+        Self {
+            types: vec![mixed],
+            index: HashMap::default(),
+            tuples: HashMap::default(),
+            tys: vec![Ty::Any],
+        }
+    }
+
+    /// The index [`Self::array_type`] gave array type `arr`, if it has one.
+    pub(crate) fn known(&self, arr: Ty) -> Option<u32> {
+        self.index.get(&arr.elem()?).copied()
+    }
+
+    /// The index of array type `arr` in [`Program::array_types`] (a
+    /// `readonly` array has the type of the array it views).
+    pub(crate) fn array(&mut self, arr: Ty) -> u32 {
+        let elem = arr.elem().expect("array type");
+        if let Some(&i) = self.index.get(&elem) {
+            return i;
+        }
+        let i = self.types.len() as u32;
+        // (Also a literal type of several values, `"a" | "b"`.)
+        let name = if elem.is_union() || elem.literals().is_some_and(|(_, v)| v.len() > 1) {
+            format!("({elem})[]")
+        } else {
+            format!("{elem}[]")
+        };
+        self.types.push(crate::mir::ArrayType {
+            name,
+            elem: elem_kind(elem),
+            either: elem.holds_prims(),
+            check: None,
+            index_checks: Vec::new(),
+            key: 0,
+        });
+        self.tys.push(elem);
+        self.index.insert(elem, i);
+        i
+    }
+
+    /// The array type of the values of `t`: an array type, or a tuple type
+    /// stored as an array (see [`Ty::tuple_array`]), which has a type of
+    /// its own when its elements have different types (to check writes
+    /// to each through an array of their union, see
+    /// [`Inst::ArrayStoreCheck`]).
+    pub(crate) fn of(&mut self, t: Ty) -> u32 {
+        let Some(arr) = t.tuple_array() else {
+            return self.array(t);
+        };
+        let elems = t.tuple_fields().expect("tuple");
+        if elems.iter().all(|&e| e == elems[0]) {
+            return self.array(Ty::array(elems[0]));
+        }
+        if let Some(&i) = self.tuples.get(&t) {
+            return i;
+        }
+        let i = self.types.len() as u32;
+        self.types.push(crate::mir::ArrayType {
+            name: format!(
+                "[{}]",
+                elems
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            elem: elem_kind(arr.elem().expect("array type")),
+            either: false,
+            check: None,
+            index_checks: Vec::new(),
+            key: 0,
+        });
+        self.tys.push(t);
+        self.tuples.insert(t, i);
+        i
     }
 }

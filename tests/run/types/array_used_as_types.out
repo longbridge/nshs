@@ -1,0 +1,37 @@
+console.log: push TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: push object TypeError cannot store an object in a `string[]` (used as `any[]`)
+console.log: set TypeError cannot store an object in a `string[]` (used as `any[]`)
+console.log: grow TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: splice TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: unshift TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: fill TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: [ 'A' ] true
+console.log: union TypeError cannot store "a" in a `Dog[]` (used as `(string | Dog)[]`)
+console.log: [ 'rex' ]
+console.log: 0 0 0  true
+console.log: true [] true
+console.log: sizes TypeError cannot add elements to an array used both as one of numbers or booleans and as one of something else
+console.log: sizes set TypeError cannot add elements to an array used both as one of numbers or booleans and as one of something else
+console.log: sizes length TypeError cannot add elements to an array used both as one of numbers or booleans and as one of something else
+console.log: names TypeError cannot store "a" in a `Dog[]` (used as `string[]`)
+console.log: pets TypeError cannot store a `Dog` in a `string[]` (used as `Dog[]`)
+console.log: any TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: [] [ 1 ] [ 'a' ] [ 1 ] []
+console.log: p 2
+console.log: q 3
+console.log: p and q 4
+console.log: 4
+console.log: cat TypeError cannot store a `Cat` in a `string[]` (used as `Cat[]`)
+console.log: word TypeError cannot store "a" in a `Cat[]` (used as `string[]`)
+console.log: []
+console.log: cell TypeError cannot store a number in a `string[]` (used as `any[]`)
+console.log: row TypeError cannot store an array in a `string[][]` (used as `any[]`)
+console.log: [ [ 'x' ], [] ] [ [ 'x' ], [] ]
+console.log: odd TypeError cannot convert an array to `string[][]`
+console.log: inner 2
+console.log: wide TypeError cannot store a number in a `Dog[]` (used as `unknown[]`)
+console.log: objects TypeError cannot store an object in a `Dog[]` (used as `object[]`)
+console.log: [ 'a', 'b' ]
+console.log: tuple TypeError cannot store "b" in a `[string, number]` at index 1 (used as `any[]`)
+console.log: a 1 [ 'a', 2 ]
+console.log: 250 87750

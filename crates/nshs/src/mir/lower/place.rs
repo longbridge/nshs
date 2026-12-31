@@ -189,8 +189,7 @@ impl<'a> FnBuilder<'a> {
                         self.tables
                             .intern(&it.fields[*member as usize].name.clone()),
                     );
-                    let check =
-                        needs_store_check(self.index, ty).then(|| self.tables.array_type_of(it.ty));
+                    let check = needs_store_check(ty).then(|| self.tables.array_type_of(it.ty));
                     let elem = arr.elem().expect("array type");
                     let boxed = elem.is_reference() && !ty.is_reference();
                     let array_tuple = matches!(
@@ -675,7 +674,7 @@ impl<'a> FnBuilder<'a> {
             hir::TyKind::Array(e) => e,
             _ => return None,
         };
-        needs_store_check(self.index, elem).then(|| self.tables.array_type_of(site))
+        needs_store_check(elem).then(|| self.tables.array_type_of(site))
     }
 
     /// The array type of the tuples of class `class` when they are stored

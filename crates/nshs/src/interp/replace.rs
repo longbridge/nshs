@@ -218,6 +218,8 @@ impl Machine {
                 Is::Array(i) => (heap.array_type_id(i), aux),
             },
         );
+        let to = |i| *map.arrays.get(i as usize)?;
+        self.heap.mixed_arrays.renumber(to);
         let hosts = std::mem::take(&mut self.vm.hosts);
         let (pins, stress) = (self.vm.pins.clone(), self.vm.gc_stress);
         let linked = link(&mut self.heap, prog, hosts, pins, types, native, stress);

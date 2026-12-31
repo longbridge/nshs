@@ -3,7 +3,7 @@
 use native::Env;
 
 use super::{
-    dynamic,
+    arrays, dynamic,
     enter::{
         host_call, in_env, invoke_native, outer_frames, run_safepoint, Loaded, Outer, Stack, State,
         Unwind, MAX_CALL_DEPTH,
@@ -985,7 +985,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         // SAFETY: array registers hold live arrays, reference
                         // registers 0 or live objects.
                         let r = unsafe {
-                            dynamic::array_store_check(
+                            arrays::array_store_check(
                                 heap,
                                 prog,
                                 first_class,

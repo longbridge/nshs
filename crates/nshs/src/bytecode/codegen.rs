@@ -76,6 +76,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             elem: t.check,
             by_index: t.index_checks.clone(),
             either: t.either,
+            prim: t.elem.prim(),
         })
         .collect();
     let dyn_sig = |f: &mir::Function| {

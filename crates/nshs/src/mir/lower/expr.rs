@@ -31,7 +31,7 @@ impl<'a> FnBuilder<'a> {
                     | ExprKind::Await { .. }
             )
         {
-            let ty = self.tables.array_type(e.ty);
+            let ty = self.tables.array_type_of(e.ty);
             self.with_span(e.span, |this| this.emit(Inst::ArrayTag { array: v, ty }));
         }
         Some(v)
@@ -616,7 +616,7 @@ impl<'a> FnBuilder<'a> {
                 let items = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);
                 let elem = elem_kind(e.ty.elem().expect("array type"));
-                let ty = self.tables.array_type(e.ty);
+                let ty = self.tables.array_type_of(e.ty);
                 self.emit(Inst::ArrayNew {
                     dst,
                     elem,

@@ -294,7 +294,7 @@
 | `unknown` 转为接口或对象类型（C7a 起；含 `U[]`、`U \| null`、元组等含有它们的类型，赋值、传参、`as` 都算） | 允许（用 `as`） | 编译错误：装箱的值没有固定布局，不复制就无法成为结构体。JSON 用 `JSON.parse<U>(s)` 或写在期望 `U` 的位置；类实例用 `instanceof` 收窄后使用 |
 | 数字、布尔数组当作元素类型更多的数组（`number[]` 赋给 `any[]`、`unknown[]`、`(number \| string)[]`，含 `readonly` 的） | 允许，是同一个数组 | 相同，是同一个数组。但经它写入数组存不下的值（给 `number[]` 写字符串）抛 `TypeError`（JS 照常写入，原数组的类型从此不对） |
 | 对象、字典当作（值类型更宽的）字典（赋给 `Record<string, V>`，`V` 含其属性的类型；含 `implements Record<string, V>` 的类、函数为值的字典） | 允许，是同一个对象 | 相同，是同一个对象：经字典写入、删除的属性在原对象上可见，反之亦然。经它写入原对象存不下的值（给字段为 `number` 的对象写字符串、给 `Record<string, string>` 写数字）抛 `TypeError`（JS 照常写入，原对象的类型从此不对） |
-| `any`、`unknown` 中的数组转为数组类型（`a as any[]`、`const xs: number[] = json.list`） | 不检查，是同一个数组 | 是同一个数组；元素在转换时检查，不符抛 `TypeError`（转为 `any[]` / `unknown[]` 不检查） |
+| `any`、`unknown` 中的数组转为数组类型（`a as any[]`、`const xs: number[] = json.list`） | 不检查，是同一个数组 | 是同一个数组；元素在转换时检查，不符抛 `TypeError`（转为 `any[]` / `unknown[]` 不检查）。 From then on the array is one of that type for everybody who has it: `const xs: any[] = []; const names = xs as string[]; xs.push(1)` is a `TypeError` (JavaScript stores the number, and `names` holds something that is no string). An array used as several types takes what all of them take; an empty one used both as an array of numbers and as one of strings or objects (a shared `const EMPTY: any[] = []`) stays empty |
 | 把元组当作数组（赋给 `T[]`、传给数组参数，或调用 `push` / `sort` 等修改它的方法）、当作元素类型更宽的元组（`[string, number]` 当 `[string, unknown]`） | 允许（元组就是数组） | 相同：同一个数组，经任一方的修改另一方可见。写入的值在运行时按元组各位置的类型检查（见下条“数组的协变”），类型不符抛 `TypeError` |
 
 ### 4.2 比 TS 更宽松 🔓

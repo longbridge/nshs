@@ -860,6 +860,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.b.switch_to_block(slow);
             let raw = c.get_raw(*value);
             let r = c.rt1(Helper::ArrayPush, &[ctx, a, raw]);
+            // (A locked array, see `Heap::set_array_types`.)
+            c.check_pending();
             c.b.ins().jump(join, &[BlockArg::Value(r)]);
             c.b.switch_to_block(join);
             if let Some(d) = dst {

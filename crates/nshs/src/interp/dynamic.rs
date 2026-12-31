@@ -8,6 +8,7 @@ use crate::{
     bytecode::Program,
     diagnostics::names::{is_hidden_field, setter, MemberName, CALL_MEMBER},
     interp::{
+        arrays::{array_store_check, use_arrays_as},
         fields::field,
         functions::{class_value_name, function_info},
         value::{instance_of, BOOL_TAG, F64_TAG},
@@ -98,11 +99,11 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
                 elems.iter().map(name).collect::<Vec<_>>().join(", ")
             )
         }
-        CastTarget::Array(None) => "any[]".into(),
+        CastTarget::Array { elem: None, .. } => "any[]".into(),
         CastTarget::Dict(None) => "Record<string, any>".into(),
         CastTarget::Dict(Some(v)) => format!("Record<string, {}>", target_name(prog, v)),
         CastTarget::Iface(_, name) => name.clone(),
-        CastTarget::Array(Some(e)) => match **e {
+        CastTarget::Array { elem: Some(e), .. } => match **e {
             CastTarget::OrNullish { .. } | CastTarget::Union(_) => {
                 format!("({})[]", target_name(prog, e))
             }
@@ -136,75 +137,6 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
     }
 }
 
-/// Checks the write of `v` at `index` of array `arr` through a site of
-/// array type `ty` (`crate::mir::Inst::ArrayStoreCheck`; `None`: through an
-/// `any`): when the array has
-/// another type (a `Dog[]` used as an `Animal[]`), `v` must be a value of
-/// its element type (of its element at `index` for a tuple), with the same
-/// representation.
-///
-/// # Safety
-///
-/// `arr` must be a live array of `heap`, `v` 0 or a live object of it.
-pub(crate) unsafe fn array_store_check(
-    heap: &mut Heap,
-    prog: &Program,
-    first_class: u32,
-    arr: Raw,
-    index: i64,
-    v: Raw,
-    ty: Option<u32>,
-) -> Result<(), RuntimeError> {
-    // SAFETY: guaranteed by the caller.
-    let tid = unsafe { crate::runtime::type_id_of(arr) };
-    if tid == crate::runtime::ARRAY_TY || ty.is_some_and(|ty| tid == heap.array_type_id(ty)) {
-        return Ok(());
-    }
-    let Some(k) = heap.array_type_index(tid) else {
-        return Ok(());
-    };
-    let Some(crate::mir::ArrayChecks { elem, by_index, .. }) = prog.array_checks.get(k as usize)
-    else {
-        return Ok(());
-    };
-    let check = usize::try_from(index)
-        .ok()
-        .and_then(|i| by_index.get(i).copied())
-        .unwrap_or(*elem);
-    let Some(t) = check else {
-        return Ok(());
-    };
-    // SAFETY: as above.
-    let target = &prog.casts[t as usize];
-    if matches!(unsafe { cast(heap, prog, first_class, v, target, false) }, Ok(x) if x == v) {
-        return Ok(());
-    }
-    // SAFETY: as above.
-    let kind = unsafe { heap.kind_of(v) };
-    let what = match kind {
-        ValueKind::Object(t) => match prog.class_of_type(t, first_class) {
-            Some(class) if class.kind == ClassKind::Plain => format!("a `{}`", class.name),
-            _ => describe(kind).to_string(),
-        },
-        // SAFETY: a live string.
-        ValueKind::Str => format!("{:?}", &*unsafe { crate::runtime::str_ref(v) }),
-        _ => describe(kind).to_string(),
-    };
-    let name = &prog.array_types[k as usize];
-    let at = if by_index.is_empty() {
-        String::new()
-    } else {
-        format!(" at index {index}")
-    };
-    Err(RuntimeError::new(
-        ErrorKind::TypeError,
-        format!(
-            "cannot store {what} in a `{name}`{at} (used as `{}`)",
-            ty.map_or("any", |ty| &prog.array_types[ty as usize])
-        ),
-    ))
-}
-
 /// Converts `v` (an `any` value) to `target`. (A string that is none of a
 /// type's literals stays what it is, as in JavaScript: a `default:` is for
 /// it.)
@@ -221,14 +153,20 @@ pub(crate) unsafe fn checked_cast(
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        cast(heap, prog, first_class, v, target, false)
-            .or_else(|_| cast(heap, prog, first_class, v, target, true))
-            .map_err(|e| e.error(prog))
+        let mut uses = Vec::new();
+        let v = cast(heap, prog, first_class, v, target, false, &mut uses)
+            .or_else(|_| {
+                uses.clear();
+                cast(heap, prog, first_class, v, target, true, &mut uses)
+            })
+            .map_err(|e| e.error(prog))?;
+        use_arrays_as(heap, prog, uses);
+        Ok(v)
     }
 }
 
 /// A value of this kind is none of this type.
-struct CastError<'p>(ValueKind, &'p CastTarget);
+pub(super) struct CastError<'p>(ValueKind, &'p CastTarget);
 
 impl CastError<'_> {
     fn error(self, prog: &Program) -> RuntimeError {
@@ -256,18 +194,21 @@ fn takes_prim(t: &CastTarget, tag: u8) -> bool {
 
 /// [`checked_cast`], whose error is put in words only for the caller: most
 /// values are not of the first types of a union that are tried. `lenient`:
-/// string literal types take every string.
+/// string literal types take every string. `uses`: the arrays of the value
+/// that it is used as arrays of these types from now on, if the cast succeeds
+/// as a whole (for [`use_arrays_as`]).
 ///
 /// # Safety
 ///
 /// As for [`checked_cast`].
-unsafe fn cast<'p>(
+pub(super) unsafe fn cast<'p>(
     heap: &mut Heap,
     prog: &'p Program,
     first_class: u32,
     v: Raw,
     target: &'p CastTarget,
     lenient: bool,
+    uses: &mut Vec<(Raw, u32)>,
 ) -> Result<Raw, CastError<'p>> {
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(v) };
@@ -284,7 +225,7 @@ unsafe fn cast<'p>(
             CastTarget::Str
             | CastTarget::Class(_)
             | CastTarget::Tuple { .. }
-            | CastTarget::Array(_)
+            | CastTarget::Array { .. }
             | CastTarget::ArrayTuple { .. }
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
@@ -304,6 +245,7 @@ unsafe fn cast<'p>(
                 v,
                 &prog.casts[*i as usize],
                 lenient,
+                uses,
             )
         },
         CastTarget::Object if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
@@ -333,7 +275,12 @@ unsafe fn cast<'p>(
                     continue;
                 }
                 // SAFETY: as above.
-                if let Ok(raw) = unsafe { cast(heap, prog, first_class, v, m, lenient) } {
+                let n = uses.len();
+                let cast = unsafe { cast(heap, prog, first_class, v, m, lenient, uses) };
+                if cast.is_err() {
+                    uses.truncate(n);
+                }
+                if let Ok(raw) = cast {
                     return Ok(match m {
                         // (Primitives of a union are boxed.)
                         CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
@@ -372,7 +319,7 @@ unsafe fn cast<'p>(
                 values.push(match t {
                     None => x,
                     // SAFETY: `x` is 0 or a live object.
-                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient) }
+                    Some(t) => unsafe { cast(heap, prog, first_class, x, t, lenient, uses) }
                         .map_err(|_| fail())?,
                 });
             }
@@ -416,49 +363,49 @@ unsafe fn cast<'p>(
                 Ok(from_f64(want, to_f64(k, raw)))
             }
         }
+        CastTarget::Array { elem: None, .. } if kind == ValueKind::Array => Ok(v),
         // The same array: it is stored in another way when its elements
         // convert to others (and code that has it as one of more types works
         // on both, see `crate::hir::ViewFns`).
-        CastTarget::Array(elem) if kind == ValueKind::Array => {
+        CastTarget::Array { elem: Some(t), ty } if kind == ValueKind::Array => {
             // SAFETY: an array of the heap.
             let (tag, len) = unsafe { (array_prim(v), array_len(v)) };
-            match elem.as_deref() {
-                None => return Ok(v),
-                Some(CastTarget::Prim(p)) if tag == p.tag() => return Ok(v),
-                Some(t) if tag != PRIM_REF && takes_prim(t, tag) => return Ok(v),
-                Some(_) if tag != PRIM_REF && len > 0 => return Err(fail()),
-                _ => {}
+            let to = elem_layout(t);
+            let as_it_is =
+                to.prim == tag && tag != PRIM_REF || tag != PRIM_REF && takes_prim(t, tag);
+            if !as_it_is {
+                if tag != PRIM_REF && len > 0 {
+                    return Err(fail());
+                }
+                let mut items = Vec::with_capacity(len as usize);
+                let mut same = to.prim == tag;
+                for i in 0..len as i64 {
+                    // SAFETY: `i` is in bounds; elements are 0 or live objects.
+                    let x = unsafe { array_get(v, i) }.unwrap_or(0);
+                    // SAFETY: as above.
+                    let y = unsafe { cast(heap, prog, first_class, x, t, lenient, uses) }
+                        .map_err(|_| fail())?;
+                    same &= y == x;
+                    items.push(y);
+                }
+                // SAFETY: a live array.
+                let own = unsafe { heap.array_types_of(v) };
+                let either = own.iter().all(|&k| prog.array_checks[k as usize].either);
+                // (An empty array of another kind stays that.)
+                if !same && (either || len > 0) {
+                    let arr = if either { v } else { heap.alloc_array(to, 0) };
+                    // SAFETY: a live array; the elements are of its new layout.
+                    unsafe { heap.set_elements(arr, to, &items) };
+                    uses.push((arr, *ty));
+                    return Ok(arr);
+                }
             }
-            let to = elem_layout(elem.as_deref());
-            let mut items = Vec::with_capacity(len as usize);
-            let mut same = to.prim == tag;
-            for i in 0..len as i64 {
-                // SAFETY: `i` is in bounds; elements are 0 or live objects.
-                let x = unsafe { array_get(v, i) }.unwrap_or(0);
-                let t = elem.as_deref().expect("the type of the elements");
-                // SAFETY: as above.
-                let y =
-                    unsafe { cast(heap, prog, first_class, x, t, lenient) }.map_err(|_| fail())?;
-                same &= y == x;
-                items.push(y);
-            }
-            if same {
-                return Ok(v);
-            }
-            // SAFETY: a live array.
-            let tid = unsafe { crate::runtime::type_id_of(v) };
-            let either = match heap.array_type_index(tid) {
-                Some(k) => (prog.array_checks.get(k as usize)).is_some_and(|c| c.either),
-                None => true,
-            };
-            let arr = if either { v } else { heap.alloc_array(to, 0) };
-            // SAFETY: a live array; the elements are of its new layout.
-            unsafe { heap.set_elements(arr, to, &items) };
-            Ok(arr)
+            uses.push((v, *ty));
+            Ok(v)
         }
-        CastTarget::ArrayTuple { array, elems } => {
+        CastTarget::ArrayTuple { ty, array, elems } => {
             // SAFETY: as above.
-            let arr = unsafe { cast(heap, prog, first_class, v, array, lenient) }?;
+            let arr = unsafe { cast(heap, prog, first_class, v, array, lenient, uses) }?;
             // SAFETY: a live array.
             let (tag, len) = unsafe { (array_prim(arr), array_len(arr)) };
             // (All of one primitive type: so are its elements.)
@@ -470,9 +417,10 @@ unsafe fn cast<'p>(
                 // objects.
                 unsafe {
                     let x = array_get(arr, i as i64).unwrap_or(0);
-                    cast(heap, prog, first_class, x, t, lenient).map_err(|_| fail())?;
+                    cast(heap, prog, first_class, x, t, lenient, uses).map_err(|_| fail())?;
                 }
             }
+            uses.push((arr, *ty));
             Ok(arr)
         }
         // Any object is used as a dictionary as it is: what is no dictionary
@@ -502,7 +450,7 @@ unsafe fn cast<'p>(
         } if v == UNDEFINED => Ok(v),
         CastTarget::OrNullish { inner, .. } => {
             // SAFETY: as above.
-            let raw = unsafe { cast(heap, prog, first_class, v, inner, lenient) }?;
+            let raw = unsafe { cast(heap, prog, first_class, v, inner, lenient, uses) }?;
             match **inner {
                 CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
                     Ok(heap.alloc_prim(p.tag(), raw))
@@ -1102,14 +1050,14 @@ pub(crate) unsafe fn dyn_index(
 
 /// The element layout of an `any[]`.
 pub(crate) fn any_elem_layout() -> crate::runtime::ElemLayout {
-    elem_layout(None)
+    crate::runtime::ElemLayout::REFS
 }
 
 /// The element layout of an array (or dictionary) of `elem` values (any
 /// value for `None`).
-fn elem_layout(elem: Option<&CastTarget>) -> crate::runtime::ElemLayout {
+fn elem_layout(elem: &CastTarget) -> crate::runtime::ElemLayout {
     match elem {
-        Some(CastTarget::Prim(p)) => {
+        CastTarget::Prim(p) => {
             let size = match p {
                 PrimKind::U8 | PrimKind::Bool => 1,
                 PrimKind::I32 | PrimKind::F32 => 4,

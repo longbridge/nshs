@@ -122,7 +122,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             hir::Implementor::Builtin(ty) => ITable {
                 class: classes.len() as u32
                     + match ty.elem() {
-                        Some(_) => crate::mir::BUILTIN_ROWS + tables.array_type(ty),
+                        Some(_) => crate::mir::BUILTIN_ROWS + tables.array_type_of(ty),
                         None => crate::mir::STR_ROW,
                     },
                 iface: t.iface.0,
@@ -135,18 +135,24 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         .map(|t| type_desc(t, &mut tables))
         .collect();
     let itables = part("lower: untyped array rows", || {
-        let array_type = |i: &hir::Iface| tables.known_array_type(i.array?);
+        let array_type = |i: &hir::Iface| tables.casts.arrays.known(i.array?);
         let own: Vec<Option<u32>> = prog.ifaces.iter().map(array_type).collect();
-        untyped_array_rows(itables, classes.len() as u32, &tables.array_types, &own)
+        untyped_array_rows(
+            itables,
+            classes.len() as u32,
+            &tables.casts.arrays.types,
+            &own,
+        )
     });
-    part("lower: array checks", || tables.array_checks(prog));
-    tables.array_keys(prog);
     let ifaces = part("lower: interfaces", || {
         prog.ifaces
             .iter()
             .map(|i| iface_meta(prog, i, &mut tables.casts))
             .collect()
     });
+    // (Last: the casts of all the above are of array types too.)
+    part("lower: array checks", || tables.array_checks(prog));
+    tables.array_keys(prog);
     let errors = prog.errors.and_then(|e| {
         let base = &prog.classes[e.error.0 as usize];
         let offset = |name: &str| {
@@ -170,7 +176,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         n_ifaces: prog.ifaces.len() as u32,
         itables,
         ifaces,
-        array_types: std::mem::take(&mut tables.array_types),
+        array_types: std::mem::take(&mut tables.casts.arrays.types),
         globals: prog
             .globals
             .iter()

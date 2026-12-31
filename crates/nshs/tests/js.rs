@@ -80,6 +80,7 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/types/any_to_object_tuple.ts", CHECKS),
     ("run/types/any_writes_checked.ts", CHECKS),
     ("run/types/array_covariance.ts", CHECKS),
+    ("run/types/array_used_as_types.ts", CHECKS),
     ("run/types/as_downcast_checked.ts", CHECKS),
     ("run/types/as_function_downcast.ts", CHECKS),
     ("run/types/class_views_checked.ts", CHECKS),
@@ -94,7 +95,6 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/types/method_as_optional_function.ts", CHECKS),
     ("run/types/narrow_checked.ts", CHECKS),
     ("run/types/property_covariance_checked.ts", CHECKS),
-    ("run/types/string_literal_array_covariance.ts", CHECKS),
     ("run/types/this_types_and_ambient.ts", HOST),
     ("run/types/tuple_writes.ts", CHECKS),
 ];

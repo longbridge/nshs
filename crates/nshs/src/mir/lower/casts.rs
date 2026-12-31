@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::{
     layout::{elem_kind, mty, prim_kind, ClassIndex},
-    tables::Tables,
+    tables::{ArrayTypes, Tables},
 };
 use crate::{diagnostics::map::HashMap, hir, hir::Ty, mir::*};
 
@@ -101,7 +101,7 @@ fn cast_target_in(
         elem: Ty,
         seen: &mut Vec<(Ty, Option<u32>)>,
         casts: &mut Casts,
-        wrap: fn(Option<Box<CastTarget>>) -> CastTarget,
+        wrap: impl Fn(Option<Box<CastTarget>>) -> CastTarget,
     ) -> Option<CastTarget> {
         if elem.is_dynamic() || elem == Ty::Never {
             return Some(wrap(None));
@@ -167,7 +167,10 @@ fn cast_target_in(
             let class = prog.classes.iter().position(|c| c.tuple == Some(t));
             return recursive(t, seen, casts, |seen, casts| {
                 let array = match array {
-                    Some(array) => Some(Box::new(cast_target_in(prog, array, seen, casts)?)),
+                    Some(array) => Some((
+                        casts.arrays.of(t),
+                        Box::new(cast_target_in(prog, array, seen, casts)?),
+                    )),
                     None => None,
                 };
                 let elems = fields
@@ -184,7 +187,7 @@ fn cast_target_in(
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(match array {
-                    Some(array) => CastTarget::ArrayTuple { array, elems },
+                    Some((ty, array)) => CastTarget::ArrayTuple { ty, array, elems },
                     None => CastTarget::Tuple {
                         class: class? as u32,
                         elems,
@@ -213,7 +216,10 @@ fn cast_target_in(
         }
         t if t.elem().is_some() => {
             let e = t.elem().expect("element");
-            return nested(prog, t, e, seen, casts, CastTarget::Array);
+            let any = e.is_dynamic() || e == Ty::Never;
+            let ty = casts.arrays.of(if any { Ty::array(Ty::Any) } else { t });
+            let wrap = |elem| CastTarget::Array { elem, ty };
+            return nested(prog, t, e, seen, casts, wrap);
         }
         t if t.dict_value().is_some() => {
             let v = t.dict_value().expect("dictionary");
@@ -317,6 +323,8 @@ pub(super) struct Casts {
     /// By type, what [`cast_slot`] found.
     of_type: HashMap<Ty, Option<u32>>,
     classes: Rc<ClassIndex>,
+    /// The array types of the program.
+    pub(super) arrays: ArrayTypes,
 }
 
 impl Casts {
@@ -326,6 +334,7 @@ impl Casts {
             first: HashMap::default(),
             of_type: HashMap::default(),
             classes,
+            arrays: ArrayTypes::new(),
         }
     }
 

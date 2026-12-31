@@ -18,7 +18,8 @@
 use crate::{
     bytecode::{ConvOp, ExtOp, Function, MathOp, Op, PrimKind, Program, Reg, NO_REG},
     interp::{
-        dynamic::{array_store_check, checked_cast},
+        arrays::array_store_check,
+        dynamic::checked_cast,
         enter::{Loaded, MAX_CALL_DEPTH},
         fields::{field, iface_read, iface_write, set_field},
         machine::alloc_new,

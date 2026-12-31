@@ -4,6 +4,7 @@
 //! runtime errors.
 
 mod array;
+mod array_types;
 pub mod bytes;
 mod clock;
 mod intl;
@@ -398,6 +399,11 @@ pub struct Heap {
     /// The type ids of the program's array types (see
     /// [`ProgramTypes`]); other arrays have `array_ty`.
     array_types: std::ops::Range<u32>,
+    /// The types of the arrays that have several.
+    pub(crate) mixed_arrays: array_types::MixedArrays,
+    /// Of two array types, whether an array of the first holds only what one
+    /// of the second may (see `crate::interp::arrays::use_array_as`).
+    pub(crate) array_relations: std::collections::HashMap<(u32, u32), bool>,
     /// The type ids of closures (see [`ProgramTypes`]), registered
     /// one after another.
     closure_types: std::ops::Range<u32>,
@@ -619,6 +625,8 @@ impl Heap {
             weak_ty,
             ephemeron_ty,
             array_types: 0..0,
+            mixed_arrays: Default::default(),
+            array_relations: Default::default(),
             closure_types: 0..0,
             classes: None,
             fn_identities: Box::default(),
@@ -672,6 +680,7 @@ impl Heap {
         self.class_types = first..closures;
         self.closure_types = closures..arrays;
         self.array_types = arrays..self.n_types();
+        self.array_relations.clear();
         self.fn_identities = types.closures;
         first
     }
