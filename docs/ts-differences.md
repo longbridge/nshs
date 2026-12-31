@@ -202,6 +202,7 @@
 | 对象字面量的属性顺序（`JSON.stringify`、`Object.keys`、`for...in`、`console.log`） | 每个对象按自己创建时的属性顺序 | 相同；在编译期按字段展开的 `for...in`、`Object.values` / `entries` 按类型的属性顺序；展开（`{ ...a, x }`）中被后写的同名可选属性排在最后，运行时才知道的属性排在已知属性之后 |
 | 省略的可选属性（`const o: { a?: number } = {}`） | 对象没有这个属性 | 相同：`Object.keys`、`in`、`console.log`、展开都没有它；可用 `delete` 去掉。之后赋值（也包括 `o.a = undefined`）时才成为它的属性，排在已有属性之后 |
 | 类的静态字段（`Object.keys(C)`、`values`、`entries`、`{ ...C }`、`Object.assign({}, C)`） | 类自己的可枚举属性，按声明顺序 | 相同（含 `private` 的，不含 `#x`）；`for...in` 不列出继承的静态字段，`console.log(C)` 不显示它们 |
+| The order of a field that sets a method of the base class (`class B extends A { k = 4; a = () => 1 }`, `a` a method of `A`) | In the order the fields are declared: `k`, `a` | Before the other fields of the class: `a`, `k` (`console.log`, `Object.keys`); compiled to JavaScript as in JavaScript |
 | 函数或块内声明的类 | 每次执行到声明时创建新的类（静态成员各自独立） | 相同：静态成员每次执行到声明时初始化，可以读函数的变量。不同：在函数内用局部的 `const k = Symbol()` 命名成员时，该符号每个声明只有一个，不是每次执行各一个 |
 
 ### 3.6 函数与闭包

@@ -669,6 +669,12 @@ impl Checker<'_> {
         {
             return Err(obj);
         }
+        // (A key that is `any` may name anything: so is the value.)
+        if self.speculate(|c| c.check_expr(ctx, index, None).ty).0 == Ty::Any {
+            let object = obj.span;
+            let obj = self.coerce(obj, Ty::Any);
+            return Ok(self.index_expr(ctx, obj, object, index, span));
+        }
         let names = self.key_literals(obj.ty);
         let numbers: Vec<Lit> = (names.iter())
             .filter_map(|n| Some(Lit::Num(f64::from(array_index(n)?).to_bits())))

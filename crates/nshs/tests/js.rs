@@ -56,6 +56,10 @@ const DIFFERENT: &[(&str, &str)] = &[
         "run/classes/dicts.ts",
         "`in` does not look at `Object`'s members",
     ),
+    (
+        "run/classes/fields_for_methods.ts",
+        "fields that set methods of the base come first",
+    ),
     ("run/classes/iface_method_values.ts", BOUND),
     (
         "run/classes/replace_methods.ts",
