@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
 
 [features]
 default = ["vm", "jit", "native-dylib"]
@@ -139,7 +142,7 @@ std-crypto = [
 ]
 
 [dependencies]
-nshs-macros = { path = "../nshs-macros" }
+nshs-macros = { version = "0.0.1", path = "../nshs-macros" }
 
 # ----- `vm` -----
 base64 = { version = "0.22", optional = true }
