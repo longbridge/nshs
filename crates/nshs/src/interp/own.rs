@@ -3,11 +3,12 @@
 
 use crate::{
     bytecode::{Class, OwnFields, Program},
-    diagnostics::names::{getter, is_hidden_field, MemberName, BUILTIN_MEMBER},
-    mir::{items::Name, DynParam, ElemKind},
+    diagnostics::names::{getter, is_hidden_field, is_symbol, MemberName, BUILTIN_MEMBER},
+    mir::{items::Name, ClassKind, DynParam, ElemKind},
     runtime::{
-        array_index, sort_index_names, str_ref, ErrorKind, Heap, OwnKnown as Known, Raw,
-        RuntimeError, OWN_ADDED, OWN_IF_DEFINED,
+        array_get, array_index, array_len, sort_index_names, str_ref, ErrorKind, Heap,
+        OwnKnown as Known, OwnSpread, Raw, RuntimeError, ValueKind, EXT_BIT, OWN_ADDED,
+        OWN_IF_DEFINED,
     },
 };
 
@@ -513,19 +514,9 @@ unsafe fn know(heap: &Heap, class: &Class, raw: Raw, names: &str) -> Known {
     }
     // SAFETY: guaranteed by the caller.
     let list = unsafe { heap.own_list(raw) };
-    let mut all: Vec<(u32, bool)> = Vec::with_capacity(fields.len());
-    for &entry in list.into_iter().flatten() {
-        all.push((entry & !OWN_IF_DEFINED, entry & OWN_IF_DEFINED == 0));
-    }
-    let certain = list.is_none();
-    for i in 0..fields.len() as u32 {
-        if !all.iter().any(|a| a.0 == i) {
-            all.push((i, certain));
-        }
-    }
     let mut own: Vec<(&str, bool)> = Vec::new();
     let mut defined = Vec::new();
-    for &(i, certain) in &all {
+    for (i, certain) in listed(class, list) {
         if class.internal.get(i as usize) == Some(&true) {
             continue;
         }
@@ -577,6 +568,213 @@ pub(crate) unsafe fn arrange(heap: &mut Heap, class: &Class, raw: Raw, names: &[
         }
         heap.set_own_list(raw, &own);
     }
+}
+
+/// How many [`Heap::own_spreads`] keeps.
+const SPREADS: usize = 4096;
+
+/// `Intrinsic::AnyArrangeAs` of `raw`, an instance of `class`.
+///
+/// # Safety
+///
+/// `raw` must be a live instance of `class` of `heap`, `sources` a live array
+/// of values and `parts` one of texts of the program.
+pub(crate) unsafe fn arrange_as(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    class: &Class,
+    raw: Raw,
+    sources: Raw,
+    parts: Raw,
+) -> bool {
+    // SAFETY: guaranteed by the caller; the offsets are of its class.
+    unsafe {
+        let items =
+            |array| (0..array_len(array) as i64).map(move |i| array_get(array, i).unwrap_or(0));
+        // The type of the object and how many sources there are, the sources,
+        // the parts and, by values, the fields defined.
+        let mut key = [0u64; 24];
+        let n = array_len(sources) as usize;
+        let len = 1 + n + array_len(parts) as usize;
+        if len + n > key.len() || crate::runtime::aux_of(raw) & EXT_BIT != 0 {
+            return false;
+        }
+        key[0] = (n as u64) << 32 | u64::from(crate::runtime::type_id_of(raw));
+        for (of, source) in key[1..=n].iter_mut().zip(items(sources)) {
+            match heap.kind_of(source) {
+                ValueKind::Undefined | ValueKind::Null => {}
+                ValueKind::Object(t) if crate::runtime::aux_of(source) & EXT_BIT == 0 => {
+                    *of = u64::from(t) << 32 | u64::from(crate::runtime::aux_of(source));
+                }
+                _ => return false,
+            }
+        }
+        key[1 + n..len]
+            .iter_mut()
+            .zip(items(parts))
+            .for_each(|(of, part)| *of = part);
+        let know = |heap: &mut Heap, key: &[u64], by_values: bool| {
+            if !heap.own_spreads().contains_key(key) {
+                let sources: Vec<Raw> = items(sources).collect();
+                let parts: Vec<String> = items(parts).map(|p| str_ref(p).into_owned()).collect();
+                let order =
+                    spread_order(heap, prog, first_class, class, &sources, &parts, by_values);
+                let found = order.map(|order| {
+                    let all = 0..class.fields.len() as u32;
+                    let is_none = |i: &u32| {
+                        let property = property_of(&class.fields[*i as usize].0).is_some();
+                        property && !order.iter().any(|e| e & !OWN_IF_DEFINED == *i)
+                    };
+                    OwnSpread {
+                        none: all.clone().filter(is_none).collect(),
+                        list: match order.iter().copied().eq(all) {
+                            true => 0,
+                            false => heap.own_list_of(&order),
+                        },
+                    }
+                });
+                if heap.own_spreads().len() >= SPREADS {
+                    heap.own_spreads().clear();
+                }
+                heap.own_spreads().insert(key.into(), found);
+            }
+            heap.own_spreads()[key].is_some()
+        };
+        let mut used = len;
+        if !know(heap, &key[..len], false) {
+            for (of, source) in key[len..].iter_mut().zip(items(sources)) {
+                let ValueKind::Object(t) = heap.kind_of(source) else {
+                    continue;
+                };
+                let Some(of_source) = prog.class_of_type(t, first_class) else {
+                    return false;
+                };
+                if of_source.fields.len() > 64 {
+                    return false;
+                }
+                for (i, (_, off, elem, _)) in of_source.fields.iter().enumerate() {
+                    let v = crate::interp::read::read(source, *off, *elem);
+                    *of |= u64::from(!is_undefined(*elem, v)) << i;
+                }
+            }
+            key[0] |= 1 << 63;
+            used = len + n;
+            if !know(heap, &key[..used], true) {
+                return false;
+            }
+        }
+        let Some(found) = &heap.own_spreads()[&key[..used]] else {
+            return false;
+        };
+        for &i in &found.none {
+            let (_, off, elem, _) = &class.fields[i as usize];
+            if let Some(missing) = crate::runtime::missing_value(elem.prim_tag(), false) {
+                crate::interp::json::write_field(raw, *off, *elem, missing);
+            }
+        }
+        let list = found.list;
+        heap.set_own_list_number(raw, list);
+        true
+    }
+}
+
+/// The list of own properties that `parts` (see `__spreadAll` of
+/// `prelude/object.ts`) and `sources` give an instance of `class`, if it is
+/// the same for all objects with the types and lists of the `sources` (and,
+/// `by_values`, the same fields that are not `undefined`).
+///
+/// # Safety
+///
+/// The `sources` must be `null`, `undefined` or live objects of `heap` without
+/// dynamic areas.
+unsafe fn spread_order(
+    heap: &Heap,
+    prog: &Program,
+    first_class: u32,
+    class: &Class,
+    sources: &[Raw],
+    parts: &[String],
+    by_values: bool,
+) -> Option<Vec<u32>> {
+    // (See `know`; and symbols come after the others.)
+    let plain = |c: &Class| {
+        let varies =
+            |f: &Field| index_name(&f.0).is_some() || f.0.is_compiler_field() || is_symbol(&f.0);
+        matches!(c.kind, ClassKind::Plain | ClassKind::ObjectLiteral)
+            && c.error.is_none()
+            && !c.internal.contains(&true)
+            && c.fields.first().is_none_or(|f| f.0 != BUILTIN_MEMBER)
+            && !c.fields.iter().any(varies)
+    };
+    if !plain(class) {
+        return None;
+    }
+    let mut order: Vec<u32> = Vec::new();
+    let mut add = |name: &str, certain: bool| {
+        let i = (class.fields.iter()).position(|f| property_of(&f.0) == Some(name))? as u32;
+        match order.iter().find(|e| *e & !OWN_IF_DEFINED == i) {
+            Some(&e) if e == i => {}
+            // (It comes where the first object that has it is spread.)
+            Some(_) => return None,
+            None => order.push(if certain { i } else { i | OWN_IF_DEFINED }),
+        }
+        Some(())
+    };
+    let mut sources = sources.iter();
+    for part in parts {
+        let Some(names) = part.strip_prefix('*') else {
+            add(&part[1..], true)?;
+            continue;
+        };
+        let source = *sources.next()?;
+        // SAFETY: guaranteed by the caller.
+        let of = match unsafe { heap.kind_of(source) } {
+            ValueKind::Object(t) => prog.class_of_type(t, first_class).filter(|c| plain(c))?,
+            _ => continue,
+        };
+        // SAFETY: guaranteed by the caller.
+        let list = unsafe { heap.own_list(source) };
+        if list.is_some_and(|l| l.contains(&OWN_ADDED)) {
+            return None;
+        }
+        for (i, mut certain) in listed(of, list) {
+            let (field, off, elem, _) = &of.fields[i as usize];
+            let Some(name) = property_of(field) else {
+                continue;
+            };
+            if by_values && !certain {
+                // SAFETY: guaranteed by the caller; a field of its class.
+                let v = unsafe { crate::interp::read::read(source, *off, *elem) };
+                certain = !is_undefined(*elem, v);
+                if !certain {
+                    continue;
+                }
+            }
+            if is_marked(names, b'-', name) {
+                continue;
+            }
+            marked(names).find(|n| n.1 == name)?;
+            add(name, certain)?;
+        }
+    }
+    Some(order)
+}
+
+/// The fields of the objects of `class` whose own properties are `list`, in
+/// the order of these, and whether each is certain to be one.
+fn listed(class: &Class, list: Option<&[u32]>) -> Vec<(u32, bool)> {
+    let mut all: Vec<(u32, bool)> = Vec::with_capacity(class.fields.len());
+    for &entry in list.into_iter().flatten() {
+        all.push((entry & !OWN_IF_DEFINED, entry & OWN_IF_DEFINED == 0));
+    }
+    let certain = list.is_none();
+    for i in 0..class.fields.len() as u32 {
+        if !all.iter().any(|a| a.0 == i) {
+            all.push((i, certain));
+        }
+    }
+    all
 }
 
 /// `Intrinsic::OwnWritten`: see [`written`]; for objects of any kind.

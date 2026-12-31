@@ -194,11 +194,12 @@ impl Inst {
 pub fn intrinsic_effects(op: Intrinsic) -> Effects {
     use Intrinsic as I;
     match op {
+        // (Native code does not expect the collector to run in these.)
         I::HashStr
-        | I::HashRef
         | I::HashNum
-        | I::FnLength
+        | I::HashRef
         | I::HashValue
+        | I::FnLength
         | I::ParseInt
         | I::ArrayExtra
         | I::ArraySetExtra
@@ -235,6 +236,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyDelete
         | I::AnyOwnAre
         | I::AnyArrange
+        | I::AnyArrangeAs
         | I::FnBound
         | I::ClassNames
         | I::ClassMethods

@@ -1,0 +1,114 @@
+console.log: 20 copy id {"id":_}
+console.log: 20 before name,id {"name":"first","id":_}
+console.log: 20 after id,name {"id":_,"name":"last"}
+console.log: 20 both at,id,extra {"at":1,"id":_,"extra":true}
+console.log: 20 more id,at {"id":_,"at":2}
+console.log: 20 two id,tags,name {"id":_,"tags":["t"],"name":"late"}
+console.log: 20 three price,id,tags {"price":null,"id":_,"tags":["z"]}
+console.log: 54 maybe at {"at":3}
+console.log: 20 rest id {"id":_}
+console.log: 20 rest again id,name {"id":_}
+console.log: 80 class x,y,z {"x":1,"z":1}
+console.log: 20 wider id {"id":_}
+console.log: 20 any id,at {"id":_,"at":4}
+console.log: 20 copy price,id {"price":null,"id":_}
+console.log: 20 before name,price,id {"name":"first","price":null,"id":_}
+console.log: 20 after price,id,name {"price":null,"id":_,"name":"last"}
+console.log: 20 both at,price,id,extra {"at":1,"price":null,"id":_,"extra":true}
+console.log: 20 more price,id,at {"price":null,"id":_,"at":2}
+console.log: 20 two price,id {"price":1,"id":_}
+console.log: 20 three name,id,tags,price {"name":"n","id":_,"tags":["z"],"price":null}
+console.log: 13 maybe price,id,at {"price":null,"id":_,"at":3}
+console.log: 20 rest price,id {"price":null,"id":_}
+console.log: 20 rest again price,id,name {"price":null,"id":_}
+console.log: 40 class x,y,z {"x":1,"y":1,"z":1}
+console.log: 20 wider price,id {"price":null,"id":_}
+console.log: 20 any price,id,at {"price":null,"id":_,"at":4}
+console.log: 20 copy name,id,tags {"name":"n","id":_}
+console.log: 20 before name,id,tags {"name":"n","id":_}
+console.log: 20 after name,id,tags {"name":"last","id":_}
+console.log: 20 both at,name,id,tags,extra {"at":1,"name":"n","id":_,"extra":true}
+console.log: 20 more name,id,tags,at {"name":"n","id":_,"at":2}
+console.log: 20 two name,id,tags,price {"name":"back","id":_,"price":2}
+console.log: 20 three id,tags,name {"id":_,"tags":["z"],"name":"n"}
+console.log: 14 maybe name,id,tags,at {"name":"n","id":_,"at":3}
+console.log: 20 rest id,tags {"id":_}
+console.log: 20 rest again id,tags,name {"id":_,"name":"n"}
+console.log: 20 wider name,id,tags {"name":"n","id":_}
+console.log: 20 any name,id,tags,at {"name":"n","id":_,"at":4}
+console.log: 20 copy id,tags,name {"id":_,"tags":["t"],"name":"late"}
+console.log: 20 before name,id,tags {"name":"late","id":_,"tags":["t"]}
+console.log: 20 after id,tags,name {"id":_,"tags":["t"],"name":"last"}
+console.log: 20 both at,id,tags,name,extra {"at":1,"id":_,"tags":["t"],"name":"late","extra":true}
+console.log: 20 more id,tags,name,at {"id":_,"tags":["t"],"name":"late","at":2}
+console.log: 20 two id,tags,name,price {"id":_,"tags":[]}
+console.log: 20 three id,price,tags,name {"id":_,"price":1,"tags":["z"],"name":"late"}
+console.log: 20 rest id,tags {"id":_,"tags":["t"]}
+console.log: 20 rest again id,tags,name {"id":_,"tags":["t"],"name":"late"}
+console.log: 40 class x,y,z {"x":1,"y":3,"z":1}
+console.log: 20 wider id,tags,name {"id":_,"tags":["t"],"name":"late"}
+console.log: 20 any id,tags,name,at {"id":_,"tags":["t"],"name":"late","at":4}
+console.log: 20 copy id,price {"id":_,"price":1}
+console.log: 20 before name,id,price {"name":"first","id":_,"price":1}
+console.log: 20 after id,price,name {"id":_,"price":1,"name":"last"}
+console.log: 20 both at,id,price,extra {"at":1,"id":_,"price":1,"extra":true}
+console.log: 20 more id,price,at {"id":_,"price":1,"at":2}
+console.log: 10 two id,price,name {"id":_,"price":7,"name":"odd"}
+console.log: 20 three id,price,name,tags {"id":_,"price":1,"name":"back","tags":["z"]}
+console.log: 13 maybe id,price,at {"id":_,"price":1,"at":3}
+console.log: 20 rest id,price {"id":_,"price":1}
+console.log: 20 rest again id,price,name {"id":_,"price":1}
+console.log: 20 wider id,price {"id":_,"price":1}
+console.log: 20 any id,price,at {"id":_,"price":1,"at":4}
+console.log: 20 copy id,price,name {"id":_,"price":2,"name":"back"}
+console.log: 20 before name,id,price {"name":"back","id":_,"price":2}
+console.log: 20 after id,price,name {"id":_,"price":2,"name":"last"}
+console.log: 20 both at,id,price,name,extra {"at":1,"id":_,"price":2,"name":"back","extra":true}
+console.log: 20 more id,price,name,at {"id":_,"price":2,"name":"back","at":2}
+console.log: 20 two id,price,name {"id":_,"price":2,"name":"back"}
+console.log: 20 three tags,price,name,id {"tags":["z"],"price":2,"name":"back","id":_}
+console.log: 14 maybe id,price,name,at {"id":_,"price":2,"name":"back","at":3}
+console.log: 20 rest id,price {"id":_,"price":2}
+console.log: 20 rest again id,price,name {"id":_,"price":2,"name":"back"}
+console.log: 20 wider id,price,name {"id":_,"price":2,"name":"back"}
+console.log: 20 any id,price,name,at {"id":_,"price":2,"name":"back","at":4}
+console.log: 20 copy tags,price,name,id {"tags":[],"id":_}
+console.log: 20 before name,tags,price,id {"tags":[],"id":_}
+console.log: 20 after tags,price,name,id {"tags":[],"name":"last","id":_}
+console.log: 20 both at,tags,price,name,id,extra {"at":1,"tags":[],"id":_,"extra":true}
+console.log: 20 more tags,price,name,id,at {"tags":[],"id":_,"at":2}
+console.log: 20 two tags,price,name,id {"tags":[],"price":null,"id":_}
+console.log: 10 three price,id,name,tags {"id":_,"tags":["z"]}
+console.log: 20 rest tags,price,id {"tags":[],"id":_}
+console.log: 20 rest again tags,price,id,name {"tags":[],"id":_}
+console.log: 20 wider tags,price,name,id {"tags":[],"id":_}
+console.log: 20 any tags,price,name,id,at {"tags":[],"id":_,"at":4}
+console.log: 10 copy price,id,name {"price":7,"id":_,"name":"odd"}
+console.log: 10 before name,price,id {"name":"odd","price":7,"id":_}
+console.log: 20 after price,id,name {"price":7,"id":_,"name":"last"}
+console.log: 10 both at,price,id,name,extra {"at":1,"price":7,"id":_,"name":"odd","extra":true}
+console.log: 10 more price,id,name,at {"price":7,"id":_,"name":"odd","at":2}
+console.log: 20 two price,id,name,tags {"price":7,"id":_,"name":"n"}
+console.log: 10 three id,price,name,tags {"id":_,"price":7,"name":"odd","tags":["z"]}
+console.log: 7 maybe price,id,name,at {"price":7,"id":_,"name":"odd","at":3}
+console.log: 20 rest price,id {"price":7,"id":_}
+console.log: 10 rest again price,id,name {"price":7,"id":_,"name":"odd"}
+console.log: 10 wider price,id,name {"price":7,"id":_,"name":"odd"}
+console.log: 10 any price,id,name,at {"price":7,"id":_,"name":"odd","at":4}
+console.log: 13 maybe id,at {"id":_,"at":3}
+console.log: 13 maybe id,tags,name,at {"id":_,"tags":["t"],"name":"late","at":3}
+console.log: 10 two id,price {"id":_,"price":7}
+console.log: 10 three price,id,tags,name {"id":_,"tags":["z"]}
+console.log: 13 maybe tags,price,name,id,at {"tags":[],"id":_,"at":3}
+console.log: 10 copy price,id {"price":7,"id":_}
+console.log: 10 before name,price,id {"name":"first","price":7,"id":_}
+console.log: 10 both at,price,id,extra {"at":1,"price":7,"id":_,"extra":true}
+console.log: 10 more price,id,at {"price":7,"id":_,"at":2}
+console.log: 10 three id,price,tags {"id":_,"price":7,"tags":["z"]}
+console.log: 10 rest again price,id,name {"price":7,"id":_}
+console.log: 10 wider price,id {"price":7,"id":_}
+console.log: 10 any price,id,at {"price":7,"id":_,"at":4}
+console.log: 6 maybe price,id,at {"price":7,"id":_,"at":3}
+console.log: {"a":1,"b":7} {"b":0,"a":1}
+console.log: {"a":2,"c":5,"b":7} {"b":0,"a":2,"c":5}
+console.log: {"id":3,"tags":["t"],"name":"late"} {"id":3,"name":"late","price":4} {"id":3,"name":"late","price":4}

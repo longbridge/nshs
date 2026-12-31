@@ -13,8 +13,8 @@ use crate::{
         inspect::Inspector,
         json,
         own::{
-            arrange, each_own_field, fixed_member, has_own_field, note_written, own_are,
-            property_of, unlist_added, with_added, Field,
+            arrange, arrange_as, each_own_field, fixed_member, has_own_field, note_written,
+            own_are, property_of, unlist_added, with_added, Field,
         },
         views::View,
     },
@@ -169,6 +169,13 @@ pub(crate) unsafe fn program_intrinsic(
             Intrinsic::OwnWritten => {
                 note_written(heap, prog, first_class, a[0], a[1]);
                 Ok(0)
+            }
+            Intrinsic::AnyArrangeAs => {
+                let class = class_of(heap, a[0]).filter(|_| !heap.is_dyn(a[0]));
+                let done = class.is_some_and(|class| {
+                    arrange_as(heap, prog, first_class, class, a[0], a[1], a[2])
+                });
+                Ok(u64::from(done))
             }
             Intrinsic::AnyArrange => {
                 if let Some(class) = class_of(heap, a[0]).filter(|_| !heap.is_dyn(a[0])) {

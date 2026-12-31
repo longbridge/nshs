@@ -1084,6 +1084,11 @@ pub enum Intrinsic {
     /// properties of `obj`, in this order; its other declared fields are
     /// none.
     AnyArrange,
+    /// `AnyArrangeAs(obj, sources, parts)` (`native:object`): the same for
+    /// the properties that a literal with spreads gives (`__spreadAll` of
+    /// `prelude/object.ts`), when objects like the `sources` have no others
+    /// than are declared; whether it did.
+    AnyArrangeAs,
     /// `OwnWritten(obj, name)`: the declared property `name` of `obj` is
     /// about to be written: it is one of its own from now on, after those
     /// there are.
@@ -1244,7 +1249,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 97] = {
+    pub const ALL: [Intrinsic; 98] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1298,6 +1303,7 @@ impl Intrinsic {
             AnyOwnAre,
             FnBound,
             AnyArrange,
+            AnyArrangeAs,
             OwnWritten,
             AnyBlank,
             ClassNames,

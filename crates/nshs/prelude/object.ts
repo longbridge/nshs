@@ -3,6 +3,7 @@
 import {
   accessor as __objectAccessor,
   arrange as __arrange,
+  arrangeAs as __arrangeAs,
   classMethods as __classMethods,
   classNames as __classNames,
   blank as __blank,
@@ -55,6 +56,9 @@ function __spreadIs(src: unknown, names: string): boolean {
  * source gives it (`{ a: 1, ...record }` of a record of strings) and `open`.
  */
 function __spreadAll(target: any, sources: unknown[], parts: string[], open: boolean): any {
+  if (__arrangeAs(target, sources, parts)) {
+    return target;
+  }
   const order: string[] = [];
   let free: Record<string, any> | undefined;
   const own: (string[] | undefined)[] = [];

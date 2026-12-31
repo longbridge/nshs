@@ -652,7 +652,11 @@ impl<'p> Flow<'p> {
                 self.sets.one(Origin::Str)
             }
             Inst::Intrinsic {
-                op: op @ (Intrinsic::AnyDefine | Intrinsic::AnyDelete | Intrinsic::AnyArrange),
+                op:
+                    op @ (Intrinsic::AnyDefine
+                    | Intrinsic::AnyDelete
+                    | Intrinsic::AnyArrange
+                    | Intrinsic::AnyArrangeAs),
                 args,
                 ..
             } => {

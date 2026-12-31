@@ -44,6 +44,10 @@ pub struct OwnLists {
     /// What is known by the names (a text of the program), the type of the
     /// objects and their list.
     names: HashMap<(Raw, u32, u32), OwnKnown>,
+    /// What a literal with spreads is made of: its type, the texts saying
+    /// how it is written and the types and lists of the objects spread in it;
+    /// for those `None` is known of, also which fields of these are defined.
+    spreads: HashMap<Box<[u64]>, Option<OwnSpread>>,
     /// The list after a field is written, by the number of the one before,
     /// the field and whether the object had it.
     written: HashMap<(u32, u32, bool), u32>,
@@ -58,6 +62,14 @@ const CERTAIN: usize = 64;
 /// Where it keeps those of a list and a name.
 fn certain_at(list: u32, name: Raw) -> usize {
     (list as usize ^ (name >> 4) as usize) % CERTAIN
+}
+
+/// The properties of an object made of others.
+pub struct OwnSpread {
+    /// The number of its list.
+    pub list: u32,
+    /// The fields that are none.
+    pub none: Box<[u32]>,
 }
 
 /// What `Intrinsic::AnyOwnAre` found of the objects of a class with a list
@@ -184,6 +196,10 @@ impl Heap {
         &mut self.own_lists.names
     }
 
+    pub(crate) fn own_spreads(&mut self) -> &mut HashMap<Box<[u64]>, Option<OwnSpread>> {
+        &mut self.own_lists.spreads
+    }
+
     /// The list of the own properties of `obj` among the fields of its
     /// class: field numbers, with [`OWN_IF_DEFINED`]; fields that are not in it
     /// are properties (after those) when they are not `undefined`. `None`:
@@ -218,6 +234,11 @@ impl Heap {
         // SAFETY: guaranteed by the caller.
         let n = unsafe { aux_of(obj) } & !EXT_BIT;
         (n != 0).then_some(n)
+    }
+
+    /// The number of `list`.
+    pub(crate) fn own_list_of(&mut self, list: &[u32]) -> u32 {
+        self.own_lists.number(list)
     }
 
     /// Makes `list` the list of the own properties of `obj`.
