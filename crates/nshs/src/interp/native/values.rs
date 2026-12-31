@@ -348,6 +348,13 @@ pub(super) unsafe extern "C" fn intrinsic(
             Some(r) => r,
             None => e.heap.intrinsic(op, args, console),
         };
+        // (A value held only by the code that calls may have no root there.)
+        if !crate::mir::effects::intrinsic_effects(op).allocates {
+            return result.unwrap_or_else(|err| {
+                raise(ctx, err);
+                0
+            });
+        }
         match result {
             // Only a reference result is a root at the safepoint.
             Ok(v) if crate::interp::json::returns_ref(op, &e.vm.prog, args) => safepoint(ctx, v),

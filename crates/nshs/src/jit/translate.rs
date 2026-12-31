@@ -18,7 +18,10 @@ use analysis::{is_bytes_op, is_leaf, may_collect_inst, new_object_skip_zero, roo
 use arith::{binary, compare, convert, math};
 use cranelift_codegen::{
     ir,
-    ir::{condcodes::IntCC, types, BlockArg, InstBuilder, StackSlotData, StackSlotKind, Value},
+    ir::{
+        condcodes::{FloatCC, IntCC},
+        types, BlockArg, InstBuilder, StackSlotData, StackSlotKind, Value,
+    },
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
@@ -307,6 +310,19 @@ fn constant(c: &mut Ctx<'_, '_>, value: Const) -> Value {
     }
 }
 
+/// `crate::runtime::strfns::mix` of `x`.
+fn mixed(c: &mut Ctx<'_, '_>, mut x: Value) -> Value {
+    for (shift, factor) in [(30, 0xbf58_476d_1ce4_e5b9u64), (27, 0x94d0_49bb_1331_11eb)] {
+        let high = c.b.ins().ushr_imm_u(x, shift);
+        x = c.b.ins().bxor(x, high);
+        x = c.b.ins().imul_imm_u(x, factor as i64);
+    }
+    let high = c.b.ins().ushr_imm_u(x, 31);
+    x = c.b.ins().bxor(x, high);
+    let h = c.b.ins().ireduce(types::I32, x);
+    c.b.ins().band_imm_u(h, 0x7fff_ffff)
+}
+
 fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst: &Inst) {
     let ctx = c.ctx;
     match inst {
@@ -366,17 +382,24 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             op: mir::Intrinsic::HashRef,
             args,
         } => {
-            let mut x = c.get_raw(args[0]);
-            let s1 = c.b.ins().ushr_imm_u(x, 30);
-            x = c.b.ins().bxor(x, s1);
-            x = c.b.ins().imul_imm_u(x, 0xbf58_476d_1ce4_e5b9u64 as i64);
-            let s2 = c.b.ins().ushr_imm_u(x, 27);
-            x = c.b.ins().bxor(x, s2);
-            x = c.b.ins().imul_imm_u(x, 0x94d0_49bb_1331_11ebu64 as i64);
-            let s3 = c.b.ins().ushr_imm_u(x, 31);
-            x = c.b.ins().bxor(x, s3);
-            let h = c.b.ins().ireduce(types::I32, x);
-            let h = c.b.ins().band_imm_u(h, 0x7fff_ffff);
+            let x = c.get_raw(args[0]);
+            let h = mixed(c, x);
+            c.set(*d, h);
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::HashNum,
+            args,
+        } => {
+            // (0 for -0, and one NaN for all.)
+            let x = c.get(args[0]);
+            let zero = c.b.ins().f64const(0.0);
+            let x = c.b.ins().fadd(x, zero);
+            let nan = c.b.ins().fcmp(FloatCC::Unordered, x, x);
+            let bits = c.b.ins().bitcast(types::I64, ir::MemFlagsData::new(), x);
+            let one = c.b.ins().iconst(types::I64, f64::NAN.to_bits() as i64);
+            let bits = c.b.ins().select(nan, one, bits);
+            let h = mixed(c, bits);
             c.set(*d, h);
         }
         Inst::Intrinsic {

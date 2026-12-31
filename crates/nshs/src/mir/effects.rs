@@ -196,7 +196,9 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
     match op {
         I::HashStr
         | I::HashRef
+        | I::HashNum
         | I::FnLength
+        | I::HashValue
         | I::ParseInt
         | I::ArrayExtra
         | I::ArraySetExtra
