@@ -221,9 +221,10 @@ impl Checker<'_> {
     /// converts to: a function value becomes a closure of the type calling
     /// it at run time (its arguments as `any`, its result checked); other
     /// values convert to the other members (a `TypeError` when none fits).
+    /// `None` when they do not convert.
     pub(crate) fn any_to_callable(&mut self, target: Ty) -> Option<hir::FuncId> {
         if let Some(&f) = self.any_casts.get(&target) {
-            return Some(f);
+            return f;
         }
         let members = target.flat().members();
         let (fns, rest): (Vec<Ty>, Vec<Ty>) = members
@@ -252,8 +253,9 @@ impl Checker<'_> {
             this_class: None,
             class_scope: None,
         });
-        self.any_casts.insert(target, id);
+        self.any_casts.insert(target, Some(id));
         let opened_before = self.opened_ifaces.len();
+        let mark = self.diags.len();
         let value = || mk(ExprKind::Load(Place::Local(hir::LocalId(0))), Ty::Any, span);
         let adapter = self.any_fn_adapter(value(), fty);
         // (A function made as one of the type is itself.)
@@ -308,6 +310,11 @@ impl Checker<'_> {
                 span,
             )
         };
+        if self.has_errors_since(mark) {
+            self.diags.truncate(mark);
+            self.any_casts.insert(target, None);
+            return None;
+        }
         self.funcs[id.0 as usize].hir = Some(hir::Function {
             name,
             params: vec![hir::LocalId(0)],
@@ -338,7 +345,7 @@ impl Checker<'_> {
         let [promise] = promises[..] else {
             return None;
         };
-        if let Some(&f) = self.any_casts.get(&target) {
+        if let Some(&Some(f)) = self.any_casts.get(&target) {
             return Some(f);
         }
         let rest = Ty::union(rest);
@@ -389,7 +396,7 @@ impl Checker<'_> {
         let body = vec![hir::Stmt::Return(Some(result))];
         let id = self.build_func(format!("<any as {target}>"), params, target, body, &[]);
         self.views.tests_exactly(id);
-        self.any_casts.insert(target, id);
+        self.any_casts.insert(target, Some(id));
         Some(id)
     }
 
@@ -469,7 +476,10 @@ impl Checker<'_> {
         };
         args.extend(params.args());
         let call = self.any_prim(op, args, f.span);
-        let body = if ret == Ty::Void || ret == Ty::Undefined {
+        let body = if ret == Ty::Never {
+            // (As in `return_converted`.)
+            vec![hir::Stmt::Expr(call)]
+        } else if ret == Ty::Void || ret == Ty::Undefined {
             let none = mk(
                 ExprKind::Const(hir::Const::Undefined),
                 Ty::Undefined,

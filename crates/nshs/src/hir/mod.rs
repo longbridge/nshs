@@ -57,7 +57,8 @@ pub struct Iface {
     /// By field, for those of `field_classes`: a function `(v: any) =>
     /// T` making a value read from an object of another class (a dynamic
     /// one) a function of the field's type `T` (its arguments and result
-    /// converted when called), when the interface is open.
+    /// converted when called), when the interface is open or the property
+    /// optional.
     pub field_adapters: Vec<Option<FuncId>>,
     /// The same by method, for getters.
     pub getter_adapters: Vec<Option<FuncId>>,

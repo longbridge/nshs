@@ -247,6 +247,11 @@ function __signatureMismatch(message: string): void {
   throw new TypeError(message);
 }
 
+/** The body of the functions that have none, which nothing calls. */
+function __noBody(): void {
+  throw new TypeError("internal error: a function without a body was called");
+}
+
 /** The methods of arrays and of strings, for `typeof x.m`. */
 const __ARRAY_METHODS =
   " at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toLocaleString toReversed toSorted toSpliced toString unshift values with @@iterator ";

@@ -516,7 +516,7 @@ impl Checker<'_> {
         if have == want {
             return true;
         }
-        let key = (have, want, used);
+        let key = (have, want, used, self.absent_ok);
         if let Some(&fits) = self.field_fits.as_ref().and_then(|m| m.get(&key)) {
             return fits;
         }

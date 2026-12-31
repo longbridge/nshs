@@ -1,0 +1,2 @@
+console.log: 1
+console.log: TypeError: method `step` cannot be read as a function of another type

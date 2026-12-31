@@ -437,9 +437,9 @@ impl Checker<'_> {
                     .speculate(|c| c.coerce(call.clone(), protocol))
                     .1
                     .has_errors();
-                let by_name = iterated == PreludeFn::Iterated && self.has_method(call.ty, "next");
-                let (iterated, protocol) = match !fits && by_name {
-                    true => (PreludeFn::IteratedByName, Ty::Any),
+                let (iterated, protocol) = match !fits && self.has_method(call.ty, "next") {
+                    true if iterated == PreludeFn::Iterated => (PreludeFn::IteratedByName, Ty::Any),
+                    true => (PreludeFn::AsyncIteratedByName, Ty::Any),
                     false => (iterated, protocol),
                 };
                 let it = self.coerce(call, protocol);

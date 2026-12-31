@@ -666,6 +666,23 @@ async function* __asyncIterated<T>(it: AsyncIterator<T>): AsyncGenerator<T> {
   }
 }
 
+/** As {@link __asyncIterated}, of an iterator whose results have another
+ * type. */
+async function* __asyncIteratedByName<T>(it: any): AsyncGenerator<T> {
+  let open = false;
+  try {
+    for (;;) {
+      const r = await it.next();
+      if (r.done) return;
+      open = true;
+      yield r.value as T;
+      open = false;
+    }
+  } finally {
+    if (open && it.return !== undefined) await it.return();
+  }
+}
+
 /** As {@link __valuesOf}, for an async member of what a `for await...of`
  * iterates. */
 async function* __asyncValuesOf<T, U>(xs: AsyncIterable<T>): AsyncGenerator<U> {

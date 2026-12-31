@@ -238,8 +238,11 @@ impl Checker<'_> {
             hir::Const::Undefined => Ty::Undefined,
             _ => Ty::Bool,
         };
-        let missing = self.coerce(mk(ExprKind::Const(missing), ty, span), ret);
-        Some(hir::Stmt::If {
+        let missing = mk(ExprKind::Const(missing), ty, span);
+        let (missing, d) = self.speculate(|c| c.coerce(missing, ret));
+        // (A result that is never `undefined`: the key is checked to be one,
+        // a `TypeError`.)
+        (!d.has_errors()).then(|| hir::Stmt::If {
             cond,
             then: Vec::new(),
             else_: vec![hir::Stmt::Return(Some(missing))],

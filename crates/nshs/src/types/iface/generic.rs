@@ -604,13 +604,24 @@ impl Checker<'_> {
         Some(self.build_func(name, params, want.ret, body, &[]))
     }
 
-    /// The entry of a class with another generic method of that name.
-    pub(super) fn mismatch_entry(&mut self, name: &str) -> FuncId {
+    /// The body of a function standing for method `name` of another
+    /// signature, which cannot be called: a `TypeError`.
+    pub(super) fn mismatch(&mut self, name: &str) -> Vec<hir::Stmt> {
         let span = Span::default();
         let message = Self::str_const(&format!("`{name}` has a different signature"), span);
         let fail = self.call_prelude_fn_hir(PreludeFn::SignatureMismatch, &[], vec![message], span);
-        let params = Params::function(&[], span);
-        let body = vec![hir::Stmt::Expr(fail), hir::Stmt::Return(None)];
-        self.build_func("<mismatch>".into(), params, Ty::Void, body, &[])
+        vec![hir::Stmt::Expr(fail), hir::Stmt::Return(None)]
+    }
+
+    /// The entry of a class with another generic method of that name.
+    pub(super) fn mismatch_entry(&mut self, name: &str) -> FuncId {
+        if let Some(&entry) = self.mismatch_entries.get(name) {
+            return entry;
+        }
+        let body = self.mismatch(name);
+        let params = Params::function(&[], Span::default());
+        let entry = self.build_func("<mismatch>".into(), params, Ty::Void, body, &[]);
+        self.mismatch_entries.insert(name.to_string(), entry);
+        entry
     }
 }

@@ -94,6 +94,18 @@ pub(crate) struct Views {
     seen: (usize, usize, usize),
 }
 
+impl Views {
+    /// The functions the uses of views go through.
+    pub(crate) fn dispatchers(&self) -> impl Iterator<Item = FuncId> + '_ {
+        self.dispatching.iter().copied()
+    }
+
+    /// How many are used, and as interfaces.
+    pub(crate) fn known(&self) -> (usize, usize) {
+        (self.used.len(), self.iface_entries.len())
+    }
+}
+
 /// The variables of a function known to hold an object of just one class
 /// (or of a class that extends it), by class: `const p = new Promise<T>()`
 /// that is not assigned again, and `this` and such variables captured by a

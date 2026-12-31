@@ -127,19 +127,27 @@ fn check_named(
         let errors = errors.filter(|x| x.severity == crate::diagnostics::Severity::Error);
         errors.count()
     };
-    let again = match checker.array_tuples {
-        ArrayTuples::Unused => false,
-        ArrayTuples::Mismatched => diags.has_errors(),
-        ArrayTuples::Viewed => true,
+    let again = |used: ArrayTuples, diags: &Diagnostics| {
+        let again = match used {
+            ArrayTuples::Unused => false,
+            ArrayTuples::Mismatched => diags.has_errors(),
+            ArrayTuples::Viewed => true,
+        };
+        let checked = again.then(|| check_array_tuples(module, hosts, link));
+        checked.filter(|(_, diags2)| errors(diags2) < errors(diags) || !diags2.has_errors())
     };
-    if again {
-        let (program, diags2) = check_array_tuples(module, hosts, link);
-        let fixed = errors(&diags2) < errors(&diags);
-        if fixed || !diags2.has_errors() {
-            return (program, diags2);
+    let used = checker.array_tuples;
+    if let Some(checked) = again(used, &diags) {
+        return checked;
+    }
+    let (program, diags, used_after) = finish(checker, diags);
+    // (Found in the functions made and checked only then.)
+    if used_after > used {
+        if let Some(checked) = again(used_after, &diags) {
+            return checked;
         }
     }
-    (finish(checker), diags)
+    (program, diags)
 }
 
 /// [`check_layouts`] with the tuples stored as arrays.
@@ -150,7 +158,8 @@ fn check_array_tuples(
 ) -> (hir::Program, Diagnostics) {
     hir::with_tuples_as_arrays(|| {
         let (checker, diags) = check_layouts(module, hosts, link);
-        (finish(checker), diags)
+        let (program, diags, _) = finish(checker, diags);
+        (program, diags)
     })
 }
 
@@ -324,35 +333,8 @@ fn check_with<'a>(
     phase("implements");
     c.check_init();
     phase("init");
-    // Checking can create new instances of generic functions and classes,
-    // and of generic methods implementing generic interface methods.
     let mut slowest: Vec<(std::time::Duration, String)> = Vec::new();
-    let mut i = 0;
-    loop {
-        while i < c.funcs.len() {
-            let started = timing.then(std::time::Instant::now);
-            c.ensure_checked(FuncId(i as u32), None);
-            if let Some(started) = started {
-                slowest.push((started.elapsed(), c.funcs[i].name.clone()));
-            }
-            i += 1;
-        }
-        let generics = c.instantiate_iface_generics();
-        let builtins = c.instantiate_builtin_impls();
-        let named = c.instantiate_any_methods();
-        let entries = c.build_any_entries();
-        if !generics
-            && !builtins
-            && !named
-            && !entries
-            && !c.build_method_adapters()
-            && !c.build_views()
-        {
-            break;
-        }
-    }
-    c.make_enum_values();
-    c.dispatch_views();
+    c.check_bodies(timing.then_some(&mut slowest));
     phase("bodies");
     if timing {
         eprintln!(
@@ -410,42 +392,7 @@ fn check_with<'a>(
         }
         prof_report();
     }
-    // Without promises there is nothing for the host to run.
-    if !c.classes.iter().any(|k| k.name.starts_with("Promise<")) {
-        const HOST: [&str; 3] = ["__runMicrotasks", "__runJobs", "__throwUnhandled"];
-        for f in (c.funcs.iter_mut()).filter(|f| HOST.contains(&f.name.as_str())) {
-            f.exported = false;
-        }
-    }
-    let mut diags = std::mem::take(&mut c.diags);
-    for d in std::mem::take(&mut c.body_diags) {
-        diags.push(d);
-    }
-    // Uses of a name whose import failed (reported there; some uses are
-    // checked before the imports are reported).
-    if !c.failed_imports.is_empty() {
-        diags.retain(|d| {
-            if !matches!(
-                d.code,
-                codes::UNKNOWN_TYPE
-                    | codes::UNRESOLVED_NAME
-                    | codes::NOT_A_CLASS
-                    | codes::UNINITIALIZED
-            ) {
-                return true;
-            }
-            let (Some(span), Some(name)) = (d.span, d.message.split('`').nth(1)) else {
-                return true;
-            };
-            !c.failed_imports.contains(&(span.file, name.to_string()))
-        });
-    }
-    for d in diags.iter_mut() {
-        without_local_names(d);
-    }
-    diags.sort();
-    // Instances of generics may report the same problem more than once.
-    diags.dedup();
+    let diags = c.take_diags();
     let found = std::mem::take(&mut c.found_layouts);
     (c, diags, found)
 }
@@ -465,10 +412,17 @@ fn without_local_names(d: &mut Diagnostic) {
 }
 
 /// The program of a check (only that of the check `check` keeps: the
-/// interfaces' itables cost as much as checking the bodies).
-fn finish(c: Checker) -> hir::Program {
+/// interfaces' itables cost as much as checking the bodies), with the
+/// diagnostics `diags` it gave and those of the functions made and checked
+/// only now, and how its tuples are used by all of them.
+fn finish(mut c: Checker, mut diags: Diagnostics) -> (hir::Program, Diagnostics, ArrayTuples) {
     let started = std::time::Instant::now();
-    let program = c.finish();
+    let (ifaces, itables) = prof("finish: interfaces", || c.finish_ifaces());
+    diags.extend(c.take_diags());
+    diags.sort();
+    diags.dedup();
+    let array_tuples = c.array_tuples;
+    let program = c.finish(ifaces, itables);
     if timing_on() {
         eprintln!(
             "timing   check finish: {:.1} ms",
@@ -476,7 +430,7 @@ fn finish(c: Checker) -> hir::Program {
         );
         prof_report();
     }
-    program
+    (program, diags, array_tuples)
 }
 
 /// Prints and clears the times of `prof`.
@@ -641,6 +595,8 @@ struct Checker<'a> {
     hosts: Vec<HostSig>,
     diags: Diagnostics,
     funcs: Vec<FuncInfo>,
+    /// How many of them `check_bodies` has checked.
+    checked: usize,
     classes: Vec<ClassInfo>,
     /// `classes` by their types' class ids, for [`Checker::class_index`]:
     /// the first class of each id, filled up to `classes.len()` when asked
@@ -836,8 +792,8 @@ struct Checker<'a> {
     /// `restspec`).
     rest_specs: HashMap<(FuncId, usize), Option<FuncId>>,
     /// The functions converting an `any` value to a type with function
-    /// members (see `any_to_callable`), by type.
-    any_casts: HashMap<Ty, FuncId>,
+    /// members (see `any_to_callable`), by type (`None`: it does not convert).
+    any_casts: HashMap<Ty, Option<FuncId>>,
     /// The number of rest arguments of such versions.
     rest_arity: HashMap<FuncId, usize>,
     /// See `hir::Program::rest_methods`.
@@ -861,6 +817,9 @@ struct Checker<'a> {
     /// interface: the type, the interface and where that happened first
     /// (see `Checker::builtin_mismatch`).
     builtin_impls: Vec<(Ty, Ty, Span)>,
+    /// How many interfaces and conversions `instantiate_builtin_impls` has
+    /// looked at.
+    builtins_seen: (usize, usize),
     /// Arrays used as arrays of other element types (`Dog[]` as `readonly
     /// Animal[]`): the value keeps its own runtime type, which needs the
     /// itables of the type it is used as.
@@ -960,9 +919,14 @@ struct Checker<'a> {
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
     /// By class, the names of its fields and methods (see `itable_classes`).
     class_member_names: HashMap<usize, Vec<String>>,
-    /// Whether class fields' types fit interface members' (`field_type_fits`),
-    /// kept once the program is checked.
-    field_fits: Option<HashMap<(Ty, Ty, iface::conform::FieldUse), bool>>,
+    /// Whether class fields' types fit interface members' (`field_type_fits`,
+    /// the last part being `absent_ok`), kept once the program is checked.
+    #[allow(clippy::type_complexity)]
+    field_fits: Option<HashMap<(Ty, Ty, iface::conform::FieldUse, bool), bool>>,
+    /// The classes matching the interfaces (`itable_classes`), kept likewise.
+    matched: Option<HashMap<Ty, iface::itable::Matched>>,
+    /// The entries for methods of other signatures, by name.
+    mismatch_entries: HashMap<String, FuncId>,
     /// Where the classes and interfaces are named in their declarations: a
     /// type there is `this` (see [`thistype`]).
     self_names: HashSet<Span>,
@@ -1336,6 +1300,7 @@ impl<'a> Checker<'a> {
             hosts: hosts.to_vec(),
             diags: Diagnostics::new(),
             funcs: Vec::new(),
+            checked: 0,
             classes: Vec::new(),
             class_ids: Default::default(),
             class_fields: Default::default(),
@@ -1416,6 +1381,7 @@ impl<'a> Checker<'a> {
             proto_methods: HashMap::default(),
             builtin_entries: HashMap::default(),
             builtin_impls: Vec::new(),
+            builtins_seen: (0, 0),
             array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
@@ -1456,6 +1422,8 @@ impl<'a> Checker<'a> {
             opt_method_thunks: HashMap::default(),
             class_member_names: HashMap::default(),
             field_fits: None,
+            matched: None,
+            mismatch_entries: HashMap::default(),
             self_names: HashSet::default(),
             enum_values: HashMap::default(),
             quiet_mismatch: false,
@@ -1901,9 +1869,87 @@ impl<'a> Checker<'a> {
         false
     }
 
-    fn finish(mut self) -> hir::Program {
+    /// Checks the bodies of the functions made since the last time, with
+    /// those of the functions made for them, until there are no new ones;
+    /// how long each took is added to `took`.
+    fn check_bodies(&mut self, mut took: Option<&mut Vec<(std::time::Duration, String)>>) {
+        loop {
+            while self.checked < self.funcs.len() {
+                let i = self.checked;
+                self.checked += 1;
+                let started = took.is_some().then(std::time::Instant::now);
+                self.ensure_checked(FuncId(i as u32), None);
+                if let (Some(took), Some(started)) = (&mut took, started) {
+                    took.push((started.elapsed(), self.funcs[i].name.clone()));
+                }
+            }
+            // Checking can create new instances of generic functions and
+            // classes, and of generic methods implementing generic interface
+            // methods.
+            let generics = self.instantiate_iface_generics();
+            let builtins = self.instantiate_builtin_impls();
+            let named = self.instantiate_any_methods();
+            let entries = self.build_any_entries();
+            if !generics
+                && !builtins
+                && !named
+                && !entries
+                && !self.build_method_adapters()
+                && !self.build_views()
+                && self.checked == self.funcs.len()
+            {
+                break;
+            }
+        }
+    }
+
+    /// The diagnostics so far, as they are reported.
+    fn take_diags(&mut self) -> Diagnostics {
+        let mut diags = std::mem::take(&mut self.diags);
+        for d in std::mem::take(&mut self.body_diags) {
+            diags.push(d);
+        }
+        // Uses of a name whose import failed (reported there; some uses are
+        // checked before the imports are reported).
+        if !self.failed_imports.is_empty() {
+            diags.retain(|d| {
+                if !matches!(
+                    d.code,
+                    codes::UNKNOWN_TYPE
+                        | codes::UNRESOLVED_NAME
+                        | codes::NOT_A_CLASS
+                        | codes::UNINITIALIZED
+                ) {
+                    return true;
+                }
+                let (Some(span), Some(name)) = (d.span, d.message.split('`').nth(1)) else {
+                    return true;
+                };
+                !self.failed_imports.contains(&(span.file, name.to_string()))
+            });
+        }
+        for d in diags.iter_mut() {
+            without_local_names(d);
+        }
+        diags.sort();
+        // Instances of generics may report the same problem more than once.
+        diags.dedup();
+        diags
+    }
+
+    /// The program, whose functions are all checked, with `ifaces` and
+    /// `itables`.
+    fn finish(mut self, ifaces: Vec<hir::Iface>, itables: Vec<hir::ITable>) -> hir::Program {
         prof("finish: class values", || self.prepend_class_value_inits());
-        let (ifaces, itables) = prof("finish: interfaces", || self.finish_ifaces());
+        // Without promises there is nothing for the host to run.
+        if !(self.classes.iter()).any(|k| k.name.starts_with("Promise<")) {
+            const HOST: [&str; 3] = ["__runMicrotasks", "__runJobs", "__throwUnhandled"];
+            for f in (self.funcs.iter_mut()).filter(|f| HOST.contains(&f.name.as_str())) {
+                f.exported = false;
+            }
+        }
+        let no_body =
+            self.call_prelude_fn_hir(prelude::PreludeFn::NoBody, &[], Vec::new(), Span::default());
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
         let mut exported_names: HashSet<String> = HashSet::default();
@@ -1930,12 +1976,14 @@ impl<'a> Checker<'a> {
                     });
                 }
             }
+            // (A generic function has none itself, only its instances do, nor
+            // has a function of code that was only tried. None is called.)
             funcs.push(info.hir.take().unwrap_or_else(|| hir::Function {
                 name: info.name.clone(),
                 params: Vec::new(),
                 ret: Ty::Error,
                 locals: Vec::new(),
-                body: Vec::new(),
+                body: vec![hir::Stmt::Expr(no_body.clone())],
                 span: Span::default(),
                 captures: None,
             }));

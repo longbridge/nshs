@@ -1233,42 +1233,11 @@ impl Checker<'_> {
         )
     }
 
-    /// Prepends singleton initializations (`#cls#c = new #class:C()`) and
-    /// instantiated generic class static field initializations to the start of
-    /// `init` so class values and generic static fields are always ready before
-    /// any user code.
+    /// Prepends singleton initializations (`#cls#c = new #class:C()`) to the
+    /// start of `init` so class values are always ready before any user code.
     pub(crate) fn prepend_class_value_inits(&mut self) {
         // (Of a program others go on from: each value is made once.)
         let mut stmts = Vec::new();
-        // Initialize static fields of instantiated generic classes.
-        let generic_insts: Vec<usize> = (0..self.classes.len())
-            .filter(|&i| {
-                self.class_values.contains_key(&i)
-                    && self.classes[i].template.is_some()
-                    && !self.classes[i].statics.is_empty()
-                    && self.classes[i].item != usize::MAX
-            })
-            .collect();
-        if !generic_insts.is_empty() {
-            let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
-            for i in generic_insts {
-                let decl = self.class_decl(i);
-                let ns = self.class_ns(i);
-                let mut code = Vec::new();
-                self.with_ns(ns, |this| {
-                    this.init_statics_for(&mut ctx, i, decl, &mut code);
-                });
-                if let Some((file, key)) = self.class_run_key(i) {
-                    code = vec![self.run_once(file, &format!("{key} statics"), code)];
-                }
-                stmts.append(&mut code);
-            }
-            if !ctx.locals.is_empty() {
-                if let Some(init) = &mut self.init {
-                    init.locals.extend(ctx.locals);
-                }
-            }
-        }
         if !self.class_values.is_empty() {
             let mut pairs: Vec<(usize, (usize, GlobalId))> =
                 self.class_values.iter().map(|(&c, &v)| (c, v)).collect();

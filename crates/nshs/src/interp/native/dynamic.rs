@@ -662,7 +662,7 @@ pub(crate) unsafe fn iface_get_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member
             raise(ctx, no_itable());
             return 0;
         };
-        let v = dyn_prop_named(ctx, obj, &f.name);
+        let v = named_prop(ctx, obj, &f.name);
         if (*ctx).pending != 0 {
             return 0;
         }
@@ -672,6 +672,35 @@ pub(crate) unsafe fn iface_get_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member
         let r = from_any(ctx, v, &f.cast, &f.name);
         keep_converted(ctx, obj, &f.name, &f.cast, v, r);
         r
+    }
+}
+
+/// Property `name` of `obj`, read through an interface: a `TypeError` when
+/// it is a method of its class, which is no value here (and not `undefined`
+/// either). Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`iface_get_dyn`].
+unsafe fn named_prop(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
+    unsafe {
+        let v = dyn_prop_named(ctx, obj, name);
+        if v != crate::runtime::UNDEFINED || (*ctx).pending != 0 {
+            return v;
+        }
+        let e = env(ctx);
+        let class = type_id_of_object(e.heap.kind_of(obj));
+        let method = class.and_then(|t| e.vm.prog.method_of_type(t, e.vm.first_class, name));
+        if method.is_some() {
+            raise(
+                ctx,
+                RuntimeError::new(
+                    ErrorKind::TypeError,
+                    format!("method `{name}` cannot be read as a function of another type"),
+                ),
+            );
+        }
+        v
     }
 }
 
@@ -806,7 +835,7 @@ pub(crate) unsafe fn call_iface_dyn(ctx: *mut VmCtx, iface: u32, method: u32, ar
             None => 0,
         };
         if let Some(prop) = m.name.getter_of() {
-            let v = dyn_prop_named(ctx, args[0], prop);
+            let v = named_prop(ctx, args[0], prop);
             if let (Some(classes), 0) = (&m.classes, (*ctx).pending) {
                 return fn_read(ctx, args[0], v, classes, m.adapter, prop);
             }

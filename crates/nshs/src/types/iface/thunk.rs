@@ -4,7 +4,12 @@ use crate::{
     diagnostics::{names::setter, Span},
     hir,
     hir::{ExprKind, Place, Ty},
-    types::{hir_build::mk, synth::Params, Checker},
+    types::{
+        hir_build::mk,
+        signature::Signature,
+        synth::{return_call, Params},
+        Checker,
+    },
 };
 
 /// The body of a getter of the field at `place`, of type `ty`.
@@ -206,23 +211,37 @@ impl Checker<'_> {
         let entry = Params::method(class, self.classes[class].ty, &[]);
         let value = if let Some(m) = self.classes[class].method(prop).cloned() {
             let bound = self.bound_method(entry.this(), class, m.as_ref(), span);
-            self.coerce(bound, ret_ty)
+            let (value, d) = self.speculate(|c| c.coerce(bound, ret_ty));
+            match Signature::of(ret_ty.non_null()) {
+                // (It fits as methods do, whose parameters may be of narrower
+                // types: these are checked.)
+                Some(want) if d.has_errors() => {
+                    let func = self.method_thunk(class, &m, &want);
+                    let params = Params::closure(ret_ty.non_null(), span);
+                    let mut args = vec![params.captured(entry.this().ty)];
+                    args.extend(params.args());
+                    let call = mk(ExprKind::Call { func, args }, want.ret, span);
+                    let body = return_call(call, want.ret);
+                    let name = format!("<bound {prop}>");
+                    let bound = self.build_closure(&name, params, entry.this(), body);
+                    self.coerce(bound, ret_ty)
+                }
+                _ => value,
+            }
         } else {
             // Read by name: the object's dynamic area may have it (a spread
             // of an `object` value, `Object.assign`; design doc 11.17),
             // `undefined` when it does not.
             let args = vec![entry.this(), Self::str_const(prop, span)];
             let read = self.any_prim(hir::InstPrim::ReflectProp, args, span);
-            if let Some(&func) = self.any_casts.get(&ret_ty) {
-                // (A function: adapted.)
-                let args = vec![read];
-                mk(ExprKind::Call { func, args }, ret_ty, span)
-            } else if self.castable(ret_ty) && self.cast_ifaces_known(ret_ty) {
-                self.as_cast(read, ret_ty, span)
+            let (value, d) = self.speculate(|c| c.as_cast(read.clone(), ret_ty, span));
+            if d.has_errors() {
+                // (Of a type no value can be checked against: a `TypeError`
+                // when it is there.)
+                let absent = self.as_cast(read, Ty::Undefined, span);
+                self.coerce(absent, ret_ty)
             } else {
-                // (Of a type an `any` value cannot be checked against now:
-                // as if absent.)
-                mk(ExprKind::Const(hir::Const::Undefined), ret_ty, span)
+                value
             }
         };
         let name = if omitted {
