@@ -57,8 +57,13 @@ well: steps nsh does not have in a browser (`audio()`, `dragAndHold`,
 Not checked: Windows beyond its types (`cargo check`). On iOS there is no
 JIT: nshs interprets.
 
-Not supported: a package that ships only JavaScript. nshs compiles
-TypeScript, so what an app imports must have its `.ts` / `.tsx` sources.
+What an import names is found as nsh's bundler finds it (`src/resolve.rs`):
+`"resolve"` of `nsh.json` (`alias`, `conditions`), the TSX that `nsh.lock`
+exports, `paths` of `tsconfig.json`, `node_modules`.
+
+Not supported: a package that ships only JavaScript, and `.js` / `.jsx`
+modules of an app. nshs compiles TypeScript, so what an app imports must have
+its `.ts` / `.tsx` sources.
 
 ## Compile time (the gallery)
 
@@ -449,14 +454,10 @@ mobile.
 
 - **A removed view stays in the core until the next collection** (QuickJS
   frees it at once, by its reference count).
-- **No templates**: views are made one by one (`Op::CreateTemplate` is not
-  used).
-- **`merge` takes the last part's value that is not `undefined`**, not the
-  last part's value: `<C {...a} x={undefined} />` keeps `a.x`.
 - **`computed` takes a function for an async one by its first result**: there
   is no `util.types.isAsyncFunction`.
-- **Only an `Error` can be thrown or reject a promise**: an abort reason that
-  is none becomes an `AbortError`.
+- **The console names an error's class** (`RangeError: …`), where nsh-js's
+  writes `Error: …` for every one.
 
 ## What the port met in nshs
 
@@ -465,7 +466,6 @@ what differs. Left, in nsh's terms:
 
 - **An `any` number passed where a function is expected** is a `TypeError`
   at the call, not where the function is called.
-- **A global file runs after the modules it imports.**
 - **A property whose function has another signature than the interface's**
   (fewer parameters, a wider result) is adapted at every read through the
   interface: an allocation, not cached. A write that cannot be converted
@@ -513,13 +513,8 @@ what differs. Left, in nsh's terms:
 
 ## Dynamic features
 
-- **`any` → Record / `number[]` / `any[]` copies.** Converting a dynamic
-  object to a typed record or primitive array builds a new value; writes
-  through the typed view are not visible through the `any` view (the object
-  case writes the converted value back to the property, arrays do not).
-- **Missing arguments of dynamic calls** are padded with the raw `undefined`
-  value before the parameter casts; a primitive parameter may then fail its
-  cast instead of being `undefined`.
+- **An array keeps the element type it was made with**: a `string` pushed
+  through `any` to an array made as `number[]` is a `TypeError`.
 - **Functions read by name from dynamic objects are wrapped**: an open
   interface's function-typed field read from an object whose class does not
   hold it (props merged by `merge`) goes through an adapter `(v: any) => T`
@@ -545,5 +540,4 @@ what differs. Left, in nsh's terms:
   `(o: B) => …` passes unchecked).
 - **Promises reached through `unknown` / `any` are followed, not adopted**:
   every `Promise<T>` extends the prelude's `__AnyPromise`, whose
-  `followSettled` passes the value on as `unknown`; `Promise.resolve` and
-  `await` of a dynamic value make a new promise settled from it.
+  `followSettled` passes the value on as `unknown`.
