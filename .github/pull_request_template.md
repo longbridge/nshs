@@ -29,7 +29,6 @@ Please describe the tests that you ran to verify your changes. Provide instructi
 ## Checklist
 
 - [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document and followed the guidelines.
-- [ ] Reviewed the changes in this PR and confirmed AI generated code (if any) is accurate.
 - [ ] Passed `cargo test --workspace`, `cargo +nightly fmt --all` and clippy.
 - [ ] Added a test that fails without this change (if it changes behavior).
 - [ ] Updated `docs/ts-differences.md` (if it adds or removes a difference from TypeScript).
