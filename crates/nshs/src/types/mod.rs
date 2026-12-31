@@ -14,6 +14,7 @@ mod closure;
 mod constants;
 mod defaults;
 mod destructure;
+mod early;
 mod enums;
 mod evolve;
 mod expr;
@@ -941,6 +942,11 @@ struct Checker<'a> {
     /// The captured variables of the class whose methods' parameter types are
     /// being found (see [`Checker::waits_for_captures`]).
     captures_waited: Option<Vec<String>>,
+    /// While the type of a field is resolved: its class, and whether the type
+    /// depends on the class's members (see `early`).
+    own_members_of: Option<(usize, bool)>,
+    /// The members of classes being resolved whose types are looked up.
+    early_members: Vec<(usize, String)>,
     /// Whether the types of what the module declares are known.
     declared: bool,
     /// The variables local classes with type parameters capture, bound in
@@ -1436,6 +1442,8 @@ impl<'a> Checker<'a> {
             static_index: false,
             late_defaults: Vec::new(),
             captures_waited: None,
+            own_members_of: None,
+            early_members: Vec::new(),
             declared: false,
             template_captures: HashMap::default(),
             discriminants: HashMap::default(),

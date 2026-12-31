@@ -1,0 +1,17 @@
+error[NSHS2010]: type `Bad` has no property `b`, or its type uses itself
+ --> own_member_types.ts:3:6
+  |
+3 |   a: Bad["b"];
+  |      ^^^^^^^^
+
+error[NSHS2010]: type `Bad` has no property `a`, or its type uses itself
+ --> own_member_types.ts:4:6
+  |
+4 |   b: Bad["a"];
+  |      ^^^^^^^^
+
+error[NSHS2010]: type `Bad2` has no property `zz`, or its type uses itself
+  --> own_member_types.ts:11:6
+   |
+11 |   a: Bad2["zz"] = 1;
+   |      ^^^^^^^^^^

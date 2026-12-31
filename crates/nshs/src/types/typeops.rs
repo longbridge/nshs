@@ -216,7 +216,9 @@ impl Checker<'_> {
     /// The fields of a structural type or class: name, type.
     pub(crate) fn fields_of(&mut self, ty: Ty) -> Option<Vec<(String, Ty)>> {
         if let Some(c) = self.class_index(ty) {
-            self.resolve_class(c);
+            if self.is_unresolved(c) && self.is_for_later(c) {
+                return Some(Vec::new());
+            }
             if self.classes[c].state == ResolveState::Fields {
                 let mut fields = self.early_fields(c);
                 fields.retain(|f| !f.0.starts_with('#') && f.0.own_method_of().is_none());
@@ -276,6 +278,11 @@ impl Checker<'_> {
     /// The names of the properties of a structural type or class, as `keyof`
     /// gives them: its fields, accessors and methods.
     pub(crate) fn property_names(&mut self, ty: Ty) -> Option<Vec<String>> {
+        if let Some(c) = self.class_index(ty) {
+            if self.is_unresolved(c) {
+                return Some(self.early_names(c));
+            }
+        }
         let mut names: Vec<String> = self.fields_of(ty)?.into_iter().map(|f| f.0).collect();
         let methods: Vec<String> = match self.class_index(ty) {
             Some(c) => {
@@ -1205,6 +1212,11 @@ impl Checker<'_> {
             (!out.is_empty()).then_some(out)
         });
         if let Some(names) = names {
+            if let Some(c) = self.class_index(obj) {
+                if self.is_unresolved(c) {
+                    return self.early_index_type(c, &names, span);
+                }
+            }
             let Some(fields) = self.fields_of(obj) else {
                 // (`string["length"]`, `T[]["push"]`: of a built-in value.)
                 let members: Option<Vec<Ty>> = names

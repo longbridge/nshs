@@ -715,6 +715,8 @@ impl Checker<'_> {
             None => parent.and_then(|p| self.classes[p].index),
         };
 
+        // (The fields whose types use the class's members.)
+        let mut own: Vec<String> = Vec::new();
         // Parameter properties.
         for (i, p) in decl.ctor.iter().flat_map(|c| &c.params).enumerate() {
             let Some((access, readonly)) = p.property else {
@@ -724,14 +726,20 @@ impl Checker<'_> {
                 .map(|p| p.param.clone())
                 .collect();
             let param = std::slice::from_ref(&p.param);
-            let ty = self.waiting_params(decl, |c| match &p.param {
-                ast::Param {
-                    ty: None,
-                    default: Some(d),
-                    ..
-                } if c.waits(d, &before) => vec![Ty::Error],
-                _ => c.param_types(param),
-            })[0];
+            let ty = self.field_type_unless_own(idx, |c| {
+                c.waiting_params(decl, |c| match &p.param {
+                    ast::Param {
+                        ty: None,
+                        default: Some(d),
+                        ..
+                    } if c.waits(d, &before) => vec![Ty::Error],
+                    _ => c.param_types(param),
+                })[0]
+            });
+            let ty = ty.unwrap_or_else(|| {
+                own.push(p.param.name.name.clone());
+                Ty::Error
+            });
             add_field(
                 self,
                 FieldInfo {
@@ -759,14 +767,14 @@ impl Checker<'_> {
         // `check_field_initializers`).
         for f in decl.fields.iter().filter(|f| !f.is_static) {
             let ty = match &f.ty {
-                Some(t) => {
-                    let t = self.resolve_type(t);
-                    if f.optional {
-                        Ty::union([t, Ty::Undefined])
-                    } else {
-                        t
+                Some(t) => match self.field_type_unless_own(idx, |c| c.resolve_type(t)) {
+                    Some(t) if f.optional => Ty::union([t, Ty::Undefined]),
+                    Some(t) => t,
+                    None => {
+                        own.push(f.name.name.clone());
+                        Ty::Error
                     }
-                }
+                },
                 None if f.init.is_some() => Ty::Error, // inferred below
                 // (What the constructor gives it, as TypeScript's `any`.)
                 None => Ty::Any,
@@ -791,6 +799,18 @@ impl Checker<'_> {
 
         self.classes[idx].fields = fields.clone();
         self.classes[idx].state = ResolveState::Fields;
+        for name in own {
+            let ty = self.own_field_type(idx, &name);
+            let Some(i) = fields.iter().position(|f| f.name == name) else {
+                continue;
+            };
+            // (An inherited one, declared again with this type.)
+            match fields[i].owner == idx {
+                true => fields[i].ty = ty,
+                false => fields[i].narrowed = (ty != Ty::Error).then_some(ty),
+            }
+            self.classes[idx].fields[i] = fields[i].clone();
+        }
 
         // Constructor signature.
         let ctor_params: Vec<Ty> = match &decl.ctor {
@@ -1617,6 +1637,9 @@ impl Checker<'_> {
         let Some(p) = self.classes[idx].parent else {
             return;
         };
+        if self.classes[idx].state == ResolveState::InProgress {
+            return; // It has none yet.
+        }
         let types: Vec<_> = (self.classes[p].fields.iter())
             .map(|f| (f.ty, f.narrowed))
             .collect();
@@ -1650,16 +1673,13 @@ impl Checker<'_> {
             if let Some(init) = init.and_then(|d| d.init.as_ref()) {
                 let env = self.classes[owner].type_args.clone();
                 let ns = self.class_ns(owner);
-                let mut ctx = self.method_ctx(Some(owner), Some(owner), RetMode::Known(Ty::Void));
-                let (t, d) = self.speculate(|c| {
-                    c.with_ns(ns, |c| {
-                        c.with_type_env(&env, |c| {
-                            let e = c.check_expr(&mut ctx, init, None);
-                            c.storable(e).ty
-                        })
-                    })
+                let value = self.with_ns(ns, |c| {
+                    c.with_type_env(&env, |c| c.early_value(owner, init))
                 });
-                ty = if d.has_errors() { Ty::Any } else { t };
+                ty = value.unwrap_or(Ty::Any);
+            } else if owner == idx && self.classes[idx].state == ResolveState::Fields {
+                // (Its type uses the class's members: that is this one.)
+                ty = self.early_member(idx, &name).unwrap_or(Ty::Any);
             }
             out.push((name, ty));
         }
