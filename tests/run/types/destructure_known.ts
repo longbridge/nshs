@@ -53,3 +53,11 @@ function j(o: { a?: number; b?: number }) {
   return go() + (rest.b ?? 0);
 }
 console.log(j({ a: 1, b: 2 }), j({}));
+// But not for a copy of the object, whose properties may be written.
+const opts: { size?: number; done?: () => void } = {};
+opts.size = 1;
+opts.done = () => {};
+const copy = { ...opts, more: 1 };
+copy.size = undefined;
+copy.done = undefined;
+console.log(copy, Object.keys(opts));

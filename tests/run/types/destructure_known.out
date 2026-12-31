@@ -5,3 +5,4 @@ console.log: none
 console.log: X
 console.log: 6 0
 console.log: 4 0
+console.log: { size: undefined, done: undefined, more: 1 } [ 'size', 'done' ]

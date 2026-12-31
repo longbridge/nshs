@@ -227,9 +227,35 @@ fn as_type(value: ast::Expr, ty: Ty) -> ast::Expr {
 type Properties = Vec<(ast::Ident, ast::Expr)>;
 
 impl Checker<'_> {
-    /// A new temporary holding `value` (declared in the current scope);
-    /// returns a reference to it and its type.
+    /// A new temporary holding `value`, taken apart by a pattern: what is
+    /// known of its properties holds for the temporary's (`o.p ??= 1; const
+    /// { p } = o`).
     fn pattern_temp(
+        &mut self,
+        ctx: &mut FnCtx,
+        value: &ast::Expr,
+        ty: Option<&ast::TypeExpr>,
+        out: &mut Vec<hir::Stmt>,
+    ) -> (ast::Expr, Ty) {
+        let known = match ty {
+            None => self.known_within(ctx, value),
+            Some(_) => Vec::new(),
+        };
+        let (temp, ty) = self.object_temp(ctx, value, ty, out);
+        if let (false, ast::ExprKind::Ident(name)) = (known.is_empty(), &temp.kind) {
+            if let Some(Binding::Local { id, .. }) = self.lookup(ctx, &name.name) {
+                let paths = known.into_iter();
+                let paths = paths.map(|(p, t)| (NKey::Field(Base::Local(id), p), t));
+                ctx.narrow.extend(paths);
+            }
+        }
+        (temp, ty)
+    }
+
+    /// A new temporary holding `value` (declared in the current scope), its
+    /// properties of the types they are declared with; returns a reference to
+    /// it and its type.
+    fn object_temp(
         &mut self,
         ctx: &mut FnCtx,
         value: &ast::Expr,
@@ -246,10 +272,6 @@ impl Checker<'_> {
         if let (None, Some(t)) = (ty, self.constant_union(ctx, value)) {
             return (value.clone(), t);
         }
-        let known = match ty {
-            None => self.known_within(ctx, value),
-            Some(_) => Vec::new(),
-        };
         self.temps += 1;
         let name = format!("#tmp{}", self.temps);
         let span = value.span;
@@ -264,13 +286,7 @@ impl Checker<'_> {
         );
         self.check_stmt(ctx, &decl, out);
         let ty = match self.lookup(ctx, &name) {
-            Some(Binding::Local { id, .. }) => {
-                // (`o.p ??= 1; const { p } = o`.)
-                let paths = known.into_iter();
-                let paths = paths.map(|(p, t)| (NKey::Field(Base::Local(id), p), t));
-                ctx.narrow.extend(paths);
-                ctx.locals[id.0 as usize].ty
-            }
+            Some(Binding::Local { id, .. }) => ctx.locals[id.0 as usize].ty,
             _ => Ty::Error,
         };
         (name_expr(&name, span), ty)
@@ -1598,7 +1614,7 @@ impl Checker<'_> {
                     EvalEntry::SpreadParts(parts, spreads)
                 }
                 ast::ObjEntry::Spread(v) => {
-                    let (src, ty) = self.pattern_temp(ctx, v, None, &mut before);
+                    let (src, ty) = self.object_temp(ctx, v, None, &mut before);
                     if ty == Ty::Error {
                         return error_expr(span);
                     }
@@ -2039,7 +2055,9 @@ impl Checker<'_> {
                     let ty = e.ty;
                     (self.bind_temp(ctx, e, out), ty)
                 }
-                None => self.pattern_temp(ctx, value, None, out),
+                // (Properties of their declared types: those of the new
+                // object may be written.)
+                None => self.object_temp(ctx, value, None, out),
             };
             // Each property of the value's type (of any member of a union;
             // `undefined` / `null` spread nothing), read when the value has
@@ -2087,7 +2105,7 @@ impl Checker<'_> {
                 );
                 if !made && !props[i + 1..].iter().all(|(_, x)| changes_nothing(x)) {
                     let copy = prelude_call("__asRecord", vec![src], value.span);
-                    src = self.pattern_temp(ctx, &copy, None, out).0;
+                    src = self.object_temp(ctx, &copy, None, out).0;
                 }
             }
             if objs.iter().any(|&m| unknown(m))
