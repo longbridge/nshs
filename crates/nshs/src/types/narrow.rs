@@ -823,6 +823,29 @@ impl Checker<'_> {
         }
     }
 
+    /// What is known here of the properties of `object`, by their paths in
+    /// it.
+    pub(crate) fn known_within(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+    ) -> Vec<(Vec<String>, Ty)> {
+        let Some((base, path, _)) = self.path_base(ctx, object) else {
+            return Vec::new();
+        };
+        let within = |(key, ty): (&NKey, &Ty)| match key {
+            NKey::Field(b, p) if *b == base && p.len() > path.len() => {
+                Some((p.strip_prefix(&path[..])?.to_vec(), *ty))
+            }
+            _ => None,
+        };
+        // (What was found out here is newer.)
+        let inherited = ctx.inherited.iter().filter_map(within);
+        inherited
+            .chain(ctx.narrow.iter().filter_map(within))
+            .collect()
+    }
+
     /// The path of `object`, whose property or element is read, and its
     /// type.
     fn path_base(

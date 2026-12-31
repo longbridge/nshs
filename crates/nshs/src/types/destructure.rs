@@ -22,6 +22,7 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, seq},
+        narrow::{Base, NKey},
         Binding, Checker, FnCtx,
     },
 };
@@ -245,6 +246,10 @@ impl Checker<'_> {
         if let (None, Some(t)) = (ty, self.constant_union(ctx, value)) {
             return (value.clone(), t);
         }
+        let known = match ty {
+            None => self.known_within(ctx, value),
+            Some(_) => Vec::new(),
+        };
         self.temps += 1;
         let name = format!("#tmp{}", self.temps);
         let span = value.span;
@@ -259,7 +264,13 @@ impl Checker<'_> {
         );
         self.check_stmt(ctx, &decl, out);
         let ty = match self.lookup(ctx, &name) {
-            Some(Binding::Local { id, .. }) => ctx.locals[id.0 as usize].ty,
+            Some(Binding::Local { id, .. }) => {
+                // (`o.p ??= 1; const { p } = o`.)
+                let paths = known.into_iter();
+                let paths = paths.map(|(p, t)| (NKey::Field(Base::Local(id), p), t));
+                ctx.narrow.extend(paths);
+                ctx.locals[id.0 as usize].ty
+            }
             _ => Ty::Error,
         };
         (name_expr(&name, span), ty)
@@ -942,7 +953,7 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         mode: Mode,
         props: &[(ast::Ident, ast::PatElem)],
-    ) -> Vec<(ast::Ident, crate::types::narrow::NKey)> {
+    ) -> Vec<(ast::Ident, NKey)> {
         let Mode::Declare(kind) = mode else {
             return Vec::new();
         };
