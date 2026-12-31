@@ -3,7 +3,7 @@
 
 use super::{
     members::{named_field, named_getter, FUNCTION_MEMBERS, OBJECT_MEMBERS},
-    narrow::{impossible, widen},
+    narrow::Narrowed,
     solve::straight,
     types::{boxed, fits, inner_cast},
     Cell, Flow, Origin, Set,
@@ -173,7 +173,8 @@ impl Flow<'_> {
             return Resolved { changes, cuts };
         };
         let mut vars = self.vars[i as usize].clone();
-        let narrowed = self.narrowed.get(&i).cloned();
+        let known = self.known.get(&i).cloned().unwrap_or_default();
+        let mut narrowed = Narrowed::default();
         let once = |v: Var| {
             let defs = f.blocks.iter().flat_map(|b| &b.insts);
             defs.filter(|i| i.def() == Some(v)).count() == 1
@@ -185,13 +186,10 @@ impl Flow<'_> {
                 cuts.push((b as u32, 0));
                 continue;
             }
-            let says = narrowed.as_ref().map_or(&[][..], |n| &n[b]);
-            let whole = self.narrow(&mut vars, says);
-            if impossible(&vars, says) {
+            let Some(whole) = self.enter_block(&mut vars, &known, b, &mut narrowed) else {
                 cuts.push((b as u32, 0));
-                widen(&mut vars, whole);
                 continue;
-            }
+            };
             for (k, inst) in block.insts.iter().enumerate() {
                 if let Some(before) = self.ends(f, &vars, inst) {
                     cuts.push((b as u32, k as u32 + u32::from(!before)));
@@ -228,7 +226,7 @@ impl Flow<'_> {
                     break;
                 }
             }
-            widen(&mut vars, whole);
+            self.leave_block(&mut vars, whole);
         }
         Resolved { changes, cuts }
     }

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::{
     members::{named_field, named_getter},
-    narrow::{impossible, narrowings, type_test, widen, Narrow},
+    narrow::{narrowings, type_test, Narrowed},
     types::boxed,
     Cell, Flow, Origin, Set, Sets, Source,
 };
@@ -40,21 +40,22 @@ impl<'p> Flow<'p> {
                 self.define(&mut vars, caught, s);
             }
         }
-        let narrowed = match self.narrowed.get(&f) {
+        let known = match self.known.get(&f) {
             Some(n) => n.clone(),
             None => {
                 let n = Rc::new(narrowings(func, &self.tests));
-                self.narrowed.insert(f, n.clone());
+                self.known.insert(f, n.clone());
                 n
             }
         };
+        let mut narrowed = Narrowed::default();
         // (Not taken: `f` may call itself.)
         let mut live = self.live[f as usize].clone().expect("called");
         loop {
             let mut changed = false;
             let mut back = false;
             let mut next_box = self.first_box[f as usize];
-            for (i, (b, says)) in func.blocks.iter().zip(narrowed.iter()).enumerate() {
+            for (i, b) in func.blocks.iter().enumerate() {
                 if !live[i] {
                     next_box += boxes(&b.insts);
                     continue;
@@ -66,12 +67,11 @@ impl<'p> Flow<'p> {
                 if let Some((handler, _)) = b.handler {
                     leads(handler);
                 }
-                let whole = self.narrow(&mut vars, says);
-                if impossible(&vars, says) {
+                let whole = self.enter_block(&mut vars, &known, i, &mut narrowed);
+                let Some(whole) = whole else {
                     next_box += boxes(&b.insts);
-                    widen(&mut vars, whole);
                     continue;
-                }
+                };
                 let mut ends = false;
                 for (k, inst) in b.insts.iter().enumerate() {
                     if self.ends(func, &vars, inst).is_some() {
@@ -110,7 +110,7 @@ impl<'p> Flow<'p> {
                     }
                     _ => {}
                 }
-                widen(&mut vars, whole);
+                self.leave_block(&mut vars, whole);
                 if !self.losing.is_empty() || self.reseen {
                     self.settle_lost();
                 }
@@ -187,23 +187,8 @@ impl<'p> Flow<'p> {
         }
     }
 
-    /// Leaves in `vars` what can be there in a block, where type tests say
-    /// `says`; what was there, for [`widen`] after it.
-    pub(super) fn narrow(&mut self, vars: &mut [Set], says: &[Narrow]) -> Vec<(Var, Set)> {
-        let mut whole = Vec::new();
-        for n in says {
-            let s = vars[n.var.0 as usize];
-            let left = self.passing(s, n.test, n.passes);
-            if left != s {
-                whole.push((n.var, s));
-                vars[n.var.0 as usize] = left;
-            }
-        }
-        whole
-    }
-
     /// The origins of `s` whose values may pass `test` (or fail it).
-    fn passing(&mut self, s: Set, test: TypeTest, passes: bool) -> Set {
+    pub(super) fn passing(&mut self, s: Set, test: TypeTest, passes: bool) -> Set {
         if s == Sets::EMPTY || s == Sets::FULL {
             return s;
         }

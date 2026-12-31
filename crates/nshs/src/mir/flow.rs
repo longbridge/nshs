@@ -35,7 +35,8 @@
 //! block from when a branch goes to it ([`Flow::live`]). `null` and
 //! `undefined` are in no set, so a variable nothing gets to holds one of
 //! them: what follows the check that it does not is cut, and so is what
-//! runs only when it passes a type test ([`Flow::ends`], [`impossible`]).
+//! runs only when it passes a type test ([`Flow::ends`],
+//! [`Flow::enter_block`]).
 
 mod members;
 mod narrow;
@@ -50,7 +51,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use self::{
     members::{member_names, Families},
-    narrow::{tests, Narrow},
+    narrow::{tests, Narrowings},
     resolve::{same_called, same_code, New},
     sets::{Set, Sets},
     solve::{boxes, gets, reads_ahead},
@@ -162,8 +163,8 @@ struct Place {
 struct Flow<'p> {
     prog: &'p Program,
     types: Types<'p>,
-    /// By function (once needed), what the type tests before each block say.
-    narrowed: HashMap<u32, Rc<Vec<Vec<Narrow>>>>,
+    /// By function (once needed), what type tests say in its blocks.
+    known: HashMap<u32, Rc<Narrowings>>,
     /// The origins of a set that pass (or fail) a test.
     passing: HashMap<(Set, TypeTest, bool), Set>,
     /// The origins of a set that a place of a type (of [`Program::casts`])
@@ -286,7 +287,7 @@ impl<'p> Flow<'p> {
         let mut flow = Self {
             prog,
             types: Types::new(prog),
-            narrowed: HashMap::default(),
+            known: HashMap::default(),
             passing: HashMap::default(),
             held: HashMap::default(),
             stored: HashMap::default(),
