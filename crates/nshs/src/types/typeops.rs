@@ -344,6 +344,17 @@ impl Checker<'_> {
         Some(Self::value_type(params, ret, rest).0)
     }
 
+    /// Whether `keys` is `keyof T`, or a part of it (`keyof T & string`), where
+    /// `T` is `any`.
+    fn is_key_of_any(&mut self, keys: &ast::TypeExpr) -> bool {
+        match keys {
+            ast::TypeExpr::KeyOf(of, _) => self.resolve_type(of) == Ty::Any,
+            ast::TypeExpr::Intersection(parts, _) => parts.iter().any(|p| self.is_key_of_any(p)),
+            _ => false,
+        }
+    }
+
+    /// Whether `name` is a generic method of the objects of class type `ty`.
     fn has_generic_method(&self, ty: Ty, name: &str) -> bool {
         let class = self.class_index(ty).map(|c| &self.classes[c]);
         class.is_some_and(|c| {
@@ -988,8 +999,7 @@ impl Checker<'_> {
                 if let (ast::TypeExpr::KeyOf(inner, _), None) = (&**keys, as_name) {
                     let t = self.resolve_type(inner);
                     source = Some(t);
-                    // (An `any` has any key.)
-                    if t == Ty::array(Ty::Never) || t == Ty::Error || t == Ty::Any {
+                    if t == Ty::array(Ty::Never) || t == Ty::Error {
                         return t;
                     }
                     if t.elem().is_some() {
@@ -1010,16 +1020,25 @@ impl Checker<'_> {
                     // (`[K in string]`, `[K in `on${string}`]`: an index
                     // signature.)
                     let k = self.resolve_type(keys);
+                    // (An `any` has any key, and so any name made of one.)
+                    let of_any = self.is_key_of_any(keys);
                     let named = |m: &Ty| {
                         *m == Ty::Str
                             || m.is_numeric()
                             || m.literals().is_some()
                             || self.is_symbol(*m)
                     };
-                    if as_name.is_none() && k.members().iter().all(named) {
+                    if (as_name.is_none() || of_any) && k.members().iter().all(named) {
                         let env = vec![(param.name.clone(), k)];
-                        let v = self.with_type_env(&env, |this| this.resolve_type(value));
+                        let resolve =
+                            |c: &mut Self| c.with_type_env(&env, |c| c.resolve_type(value));
+                        let v = match of_any {
+                            true => self.speculate(resolve).0,
+                            false => resolve(self),
+                        };
                         return match v {
+                            // (A recursive one, as `DeepPartial<any>`.)
+                            Ty::Error if of_any => Ty::Any,
                             Ty::Error => v,
                             _ if *optional == Some(false) => Ty::dict(v.non_null()),
                             _ if *optional == Some(true) => Ty::dict(Ty::union([v, Ty::Undefined])),
@@ -2197,6 +2216,9 @@ impl Checker<'_> {
                     return Some(e);
                 }
                 let t = self.resolve_type(&args[0]);
+                if t == Ty::Any {
+                    return Some(of_any(&name.name));
+                }
                 // (A function with properties: its function, the hidden
                 // `#call` member.)
                 let sig = t.signature().or_else(|| {
@@ -2230,8 +2252,10 @@ impl Checker<'_> {
                     return Some(Ty::Error);
                 }
                 let t = self.resolve_type(&args[0]);
-                if t == Ty::Error {
-                    return Some(Ty::Error);
+                match t {
+                    Ty::Error => return Some(Ty::Error),
+                    Ty::Any => return Some(of_any(&name.name)),
+                    _ => {}
                 }
                 match self.ctor_sig_of(t) {
                     Some(c) if name.name == "InstanceType" => c.ret,
@@ -2522,5 +2546,14 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
         | ast::TypeExpr::TypeOf(_)
         | ast::TypeExpr::TypeOfGeneric { .. }
         | ast::TypeExpr::Internal(..) => {}
+    }
+}
+
+/// What the utility type `name` of functions and classes gives of `any`, as in
+/// TypeScript: any arguments, or any result.
+fn of_any(name: &str) -> Ty {
+    match name {
+        "Parameters" | "ConstructorParameters" => Ty::array(Ty::Unknown),
+        _ => Ty::Any,
     }
 }

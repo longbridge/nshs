@@ -1,0 +1,9 @@
+console.log: foo 1
+console.log: plain 2
+console.log: 1
+console.log: n [ 'a', 'onPick' ]
+console.log: 1
+console.log: m [ 'a', 'onPick' ]
+console.log: 1
+console.log: k [ 'a', 'onPick' ]
+console.log: 1
