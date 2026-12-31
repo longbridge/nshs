@@ -498,6 +498,8 @@ pub type NativeFn = unsafe extern "C" fn(*mut VmCtx, *const u64) -> u64;
 pub struct Compiled {
     pub func: u32,
     pub entry: NativeFn,
+    /// Size of the code at `entry` in bytes.
+    pub entry_len: usize,
     /// The code with the function's own calling convention.
     pub direct: *const u8,
     /// The signature code of `direct` (0: not callable directly).
@@ -567,6 +569,10 @@ struct Code {
     src_locs: Vec<(u32, u32)>,
 }
 
+/// In place of the index of a function's code: its trampoline
+/// ([`Compiled::entry`]).
+const TRAMPOLINE: u32 = u32::MAX;
+
 /// A native frame ([`NativeCode::walk_frames`]).
 #[derive(Debug, Clone, Copy)]
 pub struct NativeFrame {
@@ -584,7 +590,8 @@ pub struct NativeCode {
     entries: Zeroed<Cell<Option<NativeFn>>>,
     direct: Zeroed<Cell<[usize; 2]>>,
     codes: RefCell<Vec<Code>>,
-    /// Address ranges of `codes`: `(start, end, index)`, sorted by address.
+    /// Address ranges of `codes`: `(start, end, index)`, sorted by address;
+    /// those of the functions' entries with [`TRAMPOLINE`] as the index.
     ranges: RefCell<Vec<(usize, usize, u32)>>,
     /// The code entered at loops, by function and MIR block (`None`: it
     /// is not compiled yet, or could not be).
@@ -715,8 +722,14 @@ impl NativeCode {
         let start = c.direct as usize;
         let mut codes = self.codes.borrow_mut();
         let mut ranges = self.ranges.borrow_mut();
-        let at = ranges.partition_point(|r| r.0 < start);
-        ranges.insert(at, (start, start + c.code_len, codes.len() as u32));
+        let entry = c.entry as usize;
+        for (start, len, code) in [
+            (start, c.code_len, codes.len() as u32),
+            (entry, c.entry_len, TRAMPOLINE),
+        ] {
+            let at = ranges.partition_point(|r| r.0 < start);
+            ranges.insert(at, (start, start + len, code));
+        }
         let mut stack_maps = c.stack_maps;
         stack_maps.sort_by_key(|m| m.ret);
         codes.push(Code {
@@ -887,8 +900,10 @@ impl NativeCode {
     }
 
     /// The native frames from frame pointer `fp` outward (innermost first),
-    /// up to the first frame that is not of compiled code (the entry stub
-    /// through which native code was entered).
+    /// up to the first frame that is not of compiled code (the runtime's,
+    /// which entered native code). Not those of trampolines, which hold
+    /// nothing: native code calls a function through its own when it is
+    /// called as another type than it has (its result is not used, say).
     ///
     /// # Safety
     ///
@@ -901,13 +916,15 @@ impl NativeCode {
             // caller's frame pointer and the return address.
             let (next, pc) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
             let Some(code) = self.code_at(pc) else { break };
-            let func = self.codes.borrow()[code as usize].func;
-            f(NativeFrame {
-                func,
-                code,
-                pc,
-                fp: next,
-            });
+            if code != TRAMPOLINE {
+                let func = self.codes.borrow()[code as usize].func;
+                f(NativeFrame {
+                    func,
+                    code,
+                    pc,
+                    fp: next,
+                });
+            }
             fp = next;
         }
     }

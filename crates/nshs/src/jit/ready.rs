@@ -541,6 +541,7 @@ impl Placer {
             // SAFETY: the trampoline was generated with the `NativeFn`
             // signature in the platform calling convention.
             entry: unsafe { std::mem::transmute::<usize, NativeFn>(entry) },
+            entry_len: trampoline.len as usize,
             direct: direct as *const u8,
             sig: f.sig,
             code_len: f.code.len as usize,

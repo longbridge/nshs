@@ -640,6 +640,7 @@ impl Jit {
         rest: bool,
     ) -> Compiled {
         let info = infos.remove(&symbols.direct).expect("its code");
+        let trampoline = infos.remove(&symbols.trampoline).expect("its code");
         let entry = self.module().get_finalized_function(symbols.trampoline);
         let direct = self.module().get_finalized_function(symbols.direct);
         if let Some(places) = &self.places {
@@ -652,6 +653,7 @@ impl Jit {
             // SAFETY: the trampoline was generated with the `NativeFn`
             // signature in the platform calling convention.
             entry: unsafe { std::mem::transmute::<*const u8, NativeFn>(entry) },
+            entry_len: trampoline.len,
             direct,
             sig: match rest {
                 true => 0,

@@ -5,7 +5,9 @@
 //! [args]`
 //!
 //! `--check` only checks it (with the performance notes), `--no-jit`
-//! interprets everything, `--gc-stw` collects without incremental marking,
+//! interprets everything, `--eager` compiles every function before it runs,
+//! `--gc-stw` collects without incremental marking, `--gc-stress` collects
+//! at every safepoint (to find values without a root),
 //! `--native` only makes the native code of every function;
 //! `--time`, `--jit-report` and `--heap-dump` tell about the run.
 
@@ -41,6 +43,12 @@ fn real_main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let mut vm = Vm::with_config(VmConfig {
         jit: !on("--no-jit"),
+        jit_lazy: !on("--eager"),
+        gc_stress: on("--gc-stress"),
+        jit_loop_rounds: match on("--gc-stress") {
+            true => 1,
+            false => VmConfig::default().jit_loop_rounds,
+        },
         gc: nshs::GcConfig {
             incremental: !on("--gc-stw"),
             ..Default::default()

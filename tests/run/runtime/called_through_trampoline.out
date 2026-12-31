@@ -1,0 +1,5 @@
+console.log: 00 0101 012012 00 0101 012012
+console.log: 11 1212 123123 11 1212 123123
+console.log: 22 2323 234234 22 2323 234234
+console.log: 36 9 <0><1><2><0><1><2>
+console.log: too long true
