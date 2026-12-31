@@ -99,12 +99,76 @@ pub(crate) enum StaticMember {
     },
 }
 
+/// The fields of a class, found by their names: some have hundreds (the props
+/// of a component).
+#[derive(Default)]
+pub(crate) struct Fields {
+    list: Vec<FieldInfo>,
+    /// By name, the first of that name, once looked for in many.
+    places: std::cell::OnceCell<HashMap<String, usize>>,
+}
+
+impl Fields {
+    fn place(&self, name: &str) -> Option<usize> {
+        if self.list.len() <= 8 {
+            return self.list.iter().position(|f| f.name == name);
+        }
+        let places = self.places.get_or_init(|| {
+            let mut places = HashMap::default();
+            for (i, f) in self.list.iter().enumerate() {
+                places.entry(f.name.clone()).or_insert(i);
+            }
+            places
+        });
+        places.get(name).copied()
+    }
+}
+
+impl FromIterator<FieldInfo> for Fields {
+    fn from_iter<I: IntoIterator<Item = FieldInfo>>(fields: I) -> Self {
+        fields.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl From<Vec<FieldInfo>> for Fields {
+    fn from(list: Vec<FieldInfo>) -> Self {
+        Self {
+            list,
+            ..Self::default()
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = &'a FieldInfo;
+    type IntoIter = std::slice::Iter<'a, FieldInfo>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl std::ops::Deref for Fields {
+    type Target = Vec<FieldInfo>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Fields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.places.take();
+        &mut self.list
+    }
+}
+
 pub(crate) struct ClassInfo {
     pub name: String,
     pub ty: Ty,
     pub item: usize,
     pub parent: Option<usize>,
-    pub fields: Vec<FieldInfo>,
+    pub fields: Fields,
     pub methods: Vec<MethodInfo>,
     pub vtable: Vec<FuncId>,
     pub statics: HashMap<String, StaticMember>,
@@ -161,7 +225,8 @@ impl MethodInfo {
 
 impl ClassInfo {
     pub fn field(&self, name: &str) -> Option<(usize, &FieldInfo)> {
-        self.fields.iter().enumerate().find(|(_, f)| f.name == name)
+        let i = self.fields.place(name)?;
+        Some((i, &self.fields[i]))
     }
 
     pub fn method(&self, name: &str) -> Option<&MethodInfo> {
@@ -202,7 +267,7 @@ impl Checker<'_> {
             ty: Ty::new_class(shown),
             item,
             parent: None,
-            fields: Vec::new(),
+            fields: Fields::default(),
             methods: Vec::new(),
             vtable: Vec::new(),
             statics: HashMap::default(),
@@ -816,7 +881,7 @@ impl Checker<'_> {
             );
         }
 
-        self.classes[idx].fields = fields.clone();
+        self.classes[idx].fields = fields.clone().into();
         self.classes[idx].state = ResolveState::Fields;
         for name in own {
             let ty = self.own_field_type(idx, &name);
@@ -915,7 +980,7 @@ impl Checker<'_> {
         let operators = self.class_operators(idx, decl, &methods);
         let c = &mut self.classes[idx];
         c.operators = operators;
-        c.fields = fields;
+        c.fields = fields.into();
         c.methods = methods;
         c.vtable = vtable;
         c.ctor = ctor;

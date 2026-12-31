@@ -659,6 +659,19 @@ impl Checker<'_> {
         crate::diagnostics::timing::add("interfaces: opened", opened_started.elapsed());
     }
 
+    /// The classes that hold function values for the property `n` of type `t`
+    /// of an interface, if it is read by an adapter.
+    fn holders(&self, n: &str, t: Ty) -> Option<Vec<u32>> {
+        let holds = |&c: &usize| {
+            let held = self.classes[c].field(n).map(|(_, f)| f.ty);
+            held.is_some_and(|h| self.fn_field_fits(h, t))
+        };
+        self.read_by_adapter(t).then(|| {
+            let classes = self.classes_with_field(n).into_iter();
+            classes.filter(holds).map(|c| c as u32).collect()
+        })
+    }
+
     /// Makes the interfaces and itables, for the methods `called`; `state`
     /// is that of the program. (Those made for an earlier one are made
     /// again: their functions are kept.)
@@ -692,7 +705,14 @@ impl Checker<'_> {
         // most of the program.
         let mut left_out: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
         let mut itables_of: Vec<Range<usize>> = Vec::new();
+        // By name and type of a property, see `Self::holders`; of so many
+        // classes.
+        let mut holders: HashMap<(String, Ty), Option<Vec<u32>>> = HashMap::default();
+        let mut held_by = self.classes.len();
         for (k, ty) in used.iter().enumerate() {
+            if std::mem::replace(&mut held_by, self.classes.len()) != self.classes.len() {
+                holders.clear();
+            }
             let first_itable = itables.len();
             let members = prof("interfaces: members", || {
                 self.members_of(*ty).unwrap_or_default()
@@ -701,35 +721,21 @@ impl Checker<'_> {
                 .iface_index(*ty)
                 .map(|i| self.ifaces[i].generic_instances.clone())
                 .unwrap_or_default();
-            // (Function-typed fields: the classes that hold such values.)
-            let holders = |this: &Self, n: &str, t: Ty| -> Option<Vec<u32>> {
-                this.read_by_adapter(t).then(|| {
-                    this.classes_with_field(n)
-                        .into_iter()
-                        .filter(|&c| {
-                            this.classes[c]
-                                .field(n)
-                                .map(|(_, f)| f.ty)
-                                .is_some_and(|h| this.fn_field_fits(h, t))
-                        })
-                        .map(|c| c as u32)
-                        .collect()
-                })
-            };
             // (By member: the classes holding its function values.)
             type Holders = Vec<Option<Vec<u32>>>;
             let (field_classes, getter_classes): (Holders, Holders) =
                 prof("interfaces: holders", || {
+                    let mut of = |n: &str, t: Ty| {
+                        let key = (n.to_string(), t);
+                        let found = holders.entry(key).or_insert_with(|| self.holders(n, t));
+                        found.clone()
+                    };
+                    let fields = members.fields.iter();
+                    let methods = members.methods.iter();
                     (
-                        members
-                            .fields
-                            .iter()
-                            .map(|(n, t, _)| holders(self, n, *t))
-                            .collect(),
-                        members
-                            .methods
-                            .iter()
-                            .map(|(n, _, r)| n.getter_of().and_then(|p| holders(self, p, *r)))
+                        fields.map(|(n, t, _)| of(n, *t)).collect(),
+                        methods
+                            .map(|(n, _, r)| n.getter_of().and_then(|p| of(p, *r)))
                             .collect(),
                     )
                 });

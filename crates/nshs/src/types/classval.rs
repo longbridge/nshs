@@ -829,7 +829,7 @@ impl Checker<'_> {
             ty: comp_ty,
             item: usize::MAX,
             parent: None,
-            fields: held.fields,
+            fields: held.fields.into(),
             methods,
             vtable,
             statics: crate::diagnostics::map::HashMap::default(),

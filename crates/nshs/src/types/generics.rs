@@ -2696,7 +2696,7 @@ impl Checker<'_> {
             name: shown_name(name),
             item: self.classes[template].item,
             parent: None,
-            fields: Vec::new(),
+            fields: Default::default(),
             methods: Vec::new(),
             vtable: Vec::new(),
             statics: HashMap::default(),

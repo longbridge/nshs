@@ -365,7 +365,7 @@ impl Checker<'_> {
             base.vtable.clone(),
         );
         let c = &mut self.classes[class];
-        (c.parent, c.fields, c.vtable) = (Some(of), fields, vtable);
+        (c.parent, c.fields, c.vtable) = (Some(of), fields.into(), vtable);
         (c.methods, c.generic_methods) = (methods, generic);
         // (Those that code of a base class calls too, which has them in
         // other slots when their signatures are others.)

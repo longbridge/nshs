@@ -259,7 +259,7 @@ impl Checker<'_> {
         if self.classes[class].ctor != func {
             return;
         }
-        for f in &mut self.classes[class].fields {
+        for f in self.classes[class].fields.iter_mut() {
             if let Some(i) = f.param.filter(|_| f.set_by == class) {
                 if f.ty == Ty::Error {
                     f.ty = inside[i];
