@@ -181,7 +181,7 @@ mod tests {
                 crate::mem::code_written(at, code.len());
                 region::protect(at, page, Protection::READ_EXECUTE).unwrap();
                 let f: extern "C" fn() -> u32 = std::mem::transmute(at);
-                (f(), std::thread::spawn(f).join().unwrap())
+                (f(), std::thread::spawn(move || f()).join().unwrap())
             };
             assert_eq!((here, there), (u32::from(n), u32::from(n)));
         }
