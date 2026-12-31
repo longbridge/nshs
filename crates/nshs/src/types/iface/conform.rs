@@ -557,6 +557,45 @@ impl Checker<'_> {
         fits
     }
 
+    /// Which of the properties `have` does not fit the index signature of
+    /// `want` (those it does not declare are of its type), if one does not.
+    fn index_mismatch(&mut self, have: Vec<(String, Ty)>, want: &Members) -> Option<String> {
+        let value = want.index?;
+        let declared =
+            |n: &str| want.property(n).is_some() || want.methods.iter().any(|m| m.0 == n);
+        for (name, t) in have {
+            let pair = (t, value);
+            if declared(&name) || self.index_fits_assumed.contains(&pair) {
+                continue;
+            }
+            self.index_fits_assumed.push(pair);
+            let fits = self.can_coerce_to(t, value);
+            self.index_fits_assumed.pop();
+            if !fits {
+                return Some(format!(
+                    "property `{name}` has type `{t}`, but `{value}` is required by the index signature"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Why `class` does not match the index signature of `want`, if it does
+    /// not.
+    fn class_index_mismatch(&mut self, class: usize, want: &Members) -> Option<String> {
+        let value = want.index.filter(|v| !v.is_dynamic())?;
+        let info = &self.classes[class];
+        if self.is_prelude_class(class) {
+            let alone = want.fields.is_empty() && want.methods.is_empty();
+            return (alone && info.index.is_none())
+                .then(|| format!("an index signature of type `{value}` is missing"));
+        }
+        let public = |f: &&crate::types::class::FieldInfo| !f.name.contains('#');
+        let fields = info.fields.iter().filter(public);
+        let have = fields.map(|f| (f.name.clone(), f.seen_ty())).collect();
+        self.index_mismatch(have, want)
+    }
+
     fn members_mismatch(&mut self, have: &Members, want: &Members) -> Option<String> {
         if let Some(wc) = &want.ctor {
             let Some(hc) = &have.ctor else {
@@ -594,21 +633,10 @@ impl Checker<'_> {
                 None => return Some(format!("property `{name}` is missing")),
             }
         }
-        // (The other properties are those of the index signature.)
-        if let Some(value) = want.index {
-            let declared =
-                |n: &str| want.property(n).is_some() || want.methods.iter().any(|m| m.0 == n);
-            let others = (have.fields.iter())
-                .filter(|f| !declared(&f.0))
-                .map(|f| (f.0.as_str(), f.1))
-                .chain(have.index.map(|t| ("[key: string]", t)));
-            for (name, t) in others {
-                if !self.can_coerce_to(t, value) {
-                    return Some(format!(
-                        "property `{name}` has type `{t}`, but `{value}` is required by the index signature"
-                    ));
-                }
-            }
+        let others = have.fields.iter().map(|f| (f.0.clone(), f.1));
+        let others = others.chain(have.index.map(|t| ("[key: string]".to_string(), t)));
+        if let Some(why) = self.index_mismatch(others.collect(), want) {
+            return Some(why);
         }
         for (i, (name, params, ret)) in want.methods.iter().enumerate() {
             let k = have.methods.iter().position(|m| &m.0 == name);
@@ -778,6 +806,7 @@ impl Checker<'_> {
         }
         if let Some(class) = self.class_index(from) {
             let mismatch = self.class_mismatch(class, &want);
+            let mismatch = mismatch.or_else(|| self.class_index_mismatch(class, &want));
             if self.absent_ok
                 && mismatch.is_none()
                 && (!self.classes[class].anonymous || self.adapts_fn_field(class, &want))
@@ -879,6 +908,9 @@ impl Checker<'_> {
         }
         if members.ctor.is_some() {
             return Some(Some(format!("`{from}` is not a constructor")));
+        }
+        if members.index.is_some() && members.fields.is_empty() && members.methods.is_empty() {
+            return Some(Some("an index signature is missing".into()));
         }
         if let Some((name, _, _)) = members.fields.first() {
             return Some(Some(format!(

@@ -588,7 +588,8 @@ impl Checker<'_> {
     pub(crate) fn is_empty_object(&mut self, ty: Ty) -> bool {
         ty.is_structural()
             && ty.dict_value().is_none()
-            && (self.members_of(ty)).is_some_and(|m| m.fields.is_empty() && m.methods.is_empty())
+            && (self.members_of(ty))
+                .is_some_and(|m| m.fields.is_empty() && m.methods.is_empty() && m.index.is_none())
     }
 
     /// Whether every value of `ty` is an object, array or function: a value

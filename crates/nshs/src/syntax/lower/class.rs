@@ -55,16 +55,26 @@ pub(super) fn class_binding<'a, 'b>(
         .then_some((&**id, &**c))
 }
 
+/// Finds the uses of a name.
+struct Mentions<'n>(&'n str, bool);
+
+impl<'a> Visit<'a> for Mentions<'_> {
+    fn visit_identifier_reference(&mut self, id: &o::IdentifierReference<'a>) {
+        self.1 |= id.name == self.0;
+    }
+}
+
 /// Whether the body of `c` uses `name`.
 fn mentions(c: &o::Class<'_>, name: &str) -> bool {
-    struct Mentions<'n>(&'n str, bool);
-    impl<'a> Visit<'a> for Mentions<'_> {
-        fn visit_identifier_reference(&mut self, id: &o::IdentifierReference<'a>) {
-            self.1 |= id.name == self.0;
-        }
-    }
     let mut found = Mentions(name, false);
     found.visit_class_body(&c.body);
+    found.1
+}
+
+/// Whether type `t` uses `name`.
+fn type_mentions(t: &o::TSType<'_>, name: &str) -> bool {
+    let mut found = Mentions(name, false);
+    found.visit_ts_type(t);
     found.1
 }
 
@@ -87,13 +97,20 @@ struct ClassMembers {
 
 impl Lowerer {
     /// An interface; one with only an index signature (`interface D {
-    /// [k: string]: T }`) is the type alias `type D = Record<string, T>`.
+    /// [k: string]: T }`) is the type alias `type D = Record<string, T>`
+    /// (but one whose `T` uses `D`, which an alias cannot).
     pub(super) fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<Item> {
         let type_params = self.type_params(d.type_parameters.as_deref())?;
         if let ([o::TSSignature::TSIndexSignature(sig)], true) =
+        let recursive = |sig: &o::TSIndexSignature<'_>| {
+            type_mentions(&sig.type_annotation.type_annotation, &d.id.name)
+        };
             (d.body.body.as_slice(), d.extends.is_empty())
         {
             let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
+            if recursive(sig) {
+                return self.object_interface(d, type_params);
+            }
             let value = self.type_expr(&sig.type_annotation.type_annotation)?;
             let span = self.span(d.span);
             return Some(Item::TypeAlias {
@@ -149,6 +166,15 @@ impl Lowerer {
             });
         }
         let mut extends = Vec::new();
+        self.object_interface(d, type_params)
+    }
+
+    /// Interface `d` as one.
+    fn object_interface(
+        &mut self,
+        d: &o::TSInterfaceDeclaration<'_>,
+        type_params: Vec<TypeParam>,
+    ) -> Option<Item> {
         for h in &d.extends {
             match &h.type_name {
                 o::TSTypeName::IdentifierReference(r) => {
@@ -219,7 +245,16 @@ impl Lowerer {
 
     pub(super) fn type_alias(&mut self, d: &o::TSTypeAliasDeclaration<'_>) -> Option<Item> {
         let type_params = self.type_params(d.type_parameters.as_deref())?;
-        let ty = self.type_expr(&d.type_annotation)?;
+        // (`type D = { [k: string]: D }`: as an interface is.)
+        let ty = match &d.type_annotation {
+            o::TSType::TSTypeLiteral(l)
+                if matches!(l.members.as_slice(), [o::TSSignature::TSIndexSignature(_)])
+                    && type_mentions(&d.type_annotation, &d.id.name) =>
+            {
+                TypeExpr::Object(self.member_sigs(&l.members)?, self.span(l.span))
+            }
+            ty => self.type_expr(ty)?,
+        };
         Some(Item::TypeAlias {
             name: self.ident(d.id.name.as_str(), d.id.span),
             type_params,

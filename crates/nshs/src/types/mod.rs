@@ -587,6 +587,10 @@ struct Checker<'a> {
     note_layouts: NoteLayouts,
     /// The pairs of types `open_fit` is checking (assumed to fit inside).
     open_fit_assumed: Vec<(Ty, Ty)>,
+    /// The pairs of a property's type and the index signature's it must fit
+    /// that `members_mismatch` is checking (assumed to fit inside: `{ [k:
+    /// string]: Tree }` for `Tree`).
+    index_fits_assumed: Vec<(Ty, Ty)>,
     /// The constants an object literal constant (by its declaration's
     /// place) spreads (`{ ...base, nodes: … }`), by name.
     literal_spreads: HashMap<Span, Vec<String>>,
@@ -1322,6 +1326,7 @@ impl<'a> Checker<'a> {
             layout_hints: HashMap::default(),
             note_layouts: NoteLayouts::ByName,
             open_fit_assumed: Vec::new(),
+            index_fits_assumed: Vec::new(),
             literal_spreads: HashMap::default(),
             found_layouts: Vec::new(),
             literal_globals: HashMap::default(),

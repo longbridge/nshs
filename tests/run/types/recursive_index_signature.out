@@ -1,0 +1,11 @@
+console.log: { a: { b: {} } } {} [ 'b' ]
+console.log: true {} {"a":{"b":{}},"z":{"q":{"b":{}}}}
+console.log: { a: { b: {} } }
+console.log: 3 4
+console.log: a s
+console.log: o r
+console.log: 2 1 { a: 1, c: [ { b: 2 } ] }
+console.log: [ 'a' ]
+console.log: {} [ { l: {} } ] { k: { l: {} } }
+console.log: { a: 1, b: { c: 2 } } { a: 1, b: { c: 2 }, z: 3 }
+console.log: undefined {}
