@@ -355,7 +355,7 @@ impl Checker<'_> {
         // (`const d = c ? "up" : "down"` has type `"up" | "down"`.)
         let keep = self.literal_ctx;
         let (t, f) = self.cond_facts(ctx, c);
-        let cond = self.check_cond(ctx, c);
+        let cond = self.converting(false, |this| this.check_cond(ctx, c));
         let saved = ctx.narrow.clone();
         // An empty array in one branch (`wide ? xs.map(f) : []`): an array
         // of the other branch's type, as TypeScript's `never[]` joins it.

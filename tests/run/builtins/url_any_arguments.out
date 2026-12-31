@@ -1,0 +1,11 @@
+4 true [ '4' ] false
+3=4&3=true&k=null
+a=1 q=1&r=null z=true 5= true u=1
+a=1&b=2 a=1&2=false a=1&b=t m=1
+http://a/x http://q/3
+a=3&b=k a=3&b=k a=true a=1&2=false
+a=3&b=x a=1&b=t
+[ [ 'a', 1 ], [ 2, false ] ] { a: 3, b: 'k' } { a: true } a=1&b=null
+http://a:3/true#null
+{ '3': 'true', k: 'null' } { '3': 'true', k: 'null' } [ [ '3', '4' ], [ '3', 'true' ], [ 'k', 'null' ] ] Map(2) { '3' => 'true', 'k' => 'null' }
+TypeError

@@ -36,6 +36,9 @@ pub struct IfaceId(pub u32);
 #[derive(Debug, Clone)]
 pub struct Iface {
     pub ty: Ty,
+    /// For an iterable type: that of the arrays that are of it, as an `any`
+    /// used as one is checked.
+    pub array: Option<Ty>,
     pub fields: Vec<Field>,
     pub methods: Vec<String>,
     /// By method: its parameter types (without `this`), its return type and

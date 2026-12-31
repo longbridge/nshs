@@ -121,6 +121,11 @@ impl Tables {
         *self.fn_types.entry(t).or_insert(next)
     }
 
+    /// The index [`Self::array_type`] gave array type `arr`, if it has one.
+    pub(crate) fn known_array_type(&self, arr: Ty) -> Option<u32> {
+        self.array_index.get(&arr.elem()?).copied()
+    }
+
     /// The index of array type `arr` in [`Program::array_types`] (a
     /// `readonly` array has the type of the array it views).
     pub(crate) fn array_type(&mut self, arr: Ty) -> u32 {

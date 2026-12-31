@@ -1575,16 +1575,19 @@ impl Checker<'_> {
             ));
         }
         let has_rest = members.rest_methods.contains(&method.name);
+        let converts = self.iface_converts(obj.ty, &method.name, span);
         let iface = self.iface_id(obj.ty);
         let mut all = vec![obj];
-        if has_rest && !params.is_empty() {
-            let fixed = params.len() - 1;
-            let split = args.len().min(fixed);
-            all.extend(self.check_args(ctx, &method.name, &params[..fixed], &args[..split], span));
-            all.push(self.rest_array(ctx, &args[split..], params[fixed], span));
-        } else {
-            all.extend(self.check_args(ctx, &method.name, &params, args, span));
-        }
+        self.converting(converts, |c| {
+            if has_rest && !params.is_empty() {
+                let fixed = params.len() - 1;
+                let split = args.len().min(fixed);
+                all.extend(c.check_args(ctx, &method.name, &params[..fixed], &args[..split], span));
+                all.push(c.rest_array(ctx, &args[split..], params[fixed], span));
+            } else {
+                all.extend(c.check_args(ctx, &method.name, &params, args, span));
+            }
+        });
         Some(mk(
             ExprKind::CallIface {
                 iface,
@@ -1709,9 +1712,13 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let overloads: Vec<Overload> = sigs.iter().map(Overload::of).collect();
-        let last = match self.match_overload(ctx, &overloads, args, false) {
+        let converts = self.iface_converts(obj.ty, name, span);
+        let matched = self.converting(converts, |c| c.match_overload(ctx, &overloads, args, false));
+        let last = match matched {
             Ok(m) => {
-                let all = self.dispatch_args(ctx, obj, (params, has_rest), args, &m, span);
+                let all = self.converting(converts, |c| {
+                    c.dispatch_args(ctx, obj, (params, has_rest), args, &m, span)
+                });
                 let call = mk(
                     ExprKind::CallIface {
                         iface,

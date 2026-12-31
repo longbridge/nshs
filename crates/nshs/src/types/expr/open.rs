@@ -12,7 +12,8 @@ use crate::{
     types::{
         hir_build::{error_expr, mk},
         iface::conform::fn_like,
-        Checker,
+        namespace::PRELUDE_NS,
+        ArrayTuples, Checker,
     },
 };
 
@@ -121,6 +122,7 @@ impl Checker<'_> {
                 if !self.opened_ifaces.contains(&m) {
                     self.opened_ifaces.push(m);
                 }
+                self.arrays_as(m, seen);
                 let members = self.members_of(m).unwrap_or_default();
                 for f in &members.fields {
                     self.open_dynamic_target(f.1, seen);
@@ -138,6 +140,32 @@ impl Checker<'_> {
                 }
             }
         }
+    }
+
+    /// An `any` for iterable type `t` may be an array, whose elements are
+    /// then checked (see `hir::Iface::array`), or a string. (The prelude
+    /// has looked for both before, see `__anyElems`.)
+    fn arrays_as(&mut self, t: Ty, seen: &mut Vec<Ty>) {
+        let prelude = self.ns.split('.').next() == Some(PRELUDE_NS);
+        let unknown = self.probing == 0 && !prelude;
+        let Some(elem) = self.iterable_elem(t).filter(|_| unknown) else {
+            return;
+        };
+        let array = Ty::array(elem);
+        if elem.is_dynamic() || self.castable(array) {
+            self.open_dynamic_target(elem, seen);
+            self.register_cast_target(array);
+            self.opened_impls.insert((array, t));
+        }
+        // (And one of numbers or booleans alone, which are stored so.)
+        let of = |m: Ty| elem.is_dynamic() || elem.has_member(m);
+        let more = [
+            (Ty::Str, Ty::Str),
+            (Ty::F64, Ty::array(Ty::F64)),
+            (Ty::Bool, Ty::array(Ty::Bool)),
+        ];
+        let more = more.into_iter().filter(|m| of(m.0)).map(|m| (m.1, t));
+        self.opened_impls.extend(more);
     }
 
     /// Opens the parameters of the functions a value of type `t` holds,
@@ -400,6 +428,16 @@ impl Checker<'_> {
             x.ty = target;
             return x;
         }
+        // An array or a tuple as one of elements that are some of its own
+        // (`pairs as [string, string][]` of `[string, string | File][]`):
+        // the same one, its elements checked.
+        if self.elements_narrow(from, target) {
+            if self.has_object_tuples(from, 3) || self.has_object_tuples(target, 3) {
+                self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
+            }
+            let any = self.coerce(x, Ty::Any);
+            return self.cast_dynamic(any, target);
+        }
         let mut diag = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("cannot convert `{from}` to `{target}` with `as`"),
@@ -417,6 +455,39 @@ impl Checker<'_> {
         }
         self.diags.push(diag);
         error_expr(span)
+    }
+
+    /// The types of the elements of an array or a tuple (which may be `null`
+    /// or `undefined`).
+    pub(super) fn elements(&self, t: Ty) -> Option<Vec<Ty>> {
+        let t = t.non_null();
+        t.tuple_fields().or_else(|| t.elem().map(|e| vec![e]))
+    }
+
+    /// Whether `from` and `target` are arrays or tuples (or may be `null` or
+    /// `undefined`) and values of elements of the one may be of those of the
+    /// other, checked at run time.
+    fn elements_narrow(&self, from: Ty, target: Ty) -> bool {
+        let (f, t) = (from.non_null(), target.non_null());
+        let (Some(have), Some(want)) = (self.elements(f), self.elements(t)) else {
+            return false;
+        };
+        if from.is_readonly_array() && !target.is_readonly_array() || !self.castable(target) {
+            return false;
+        }
+        if f.elem().is_none() && t.elem().is_none() && have.len() != want.len() {
+            return false;
+        }
+        let overlap = |f: Ty, t: Ty| {
+            f.is_dynamic()
+                || (t.members().iter()).any(|t| {
+                    let of = |f: &Ty| f == t || t.lit_within(*f) || f.lit_within(*t);
+                    f.members().iter().any(of)
+                })
+                || self.elements_narrow(f, t)
+        };
+        let n = have.len().max(want.len());
+        (0..n).all(|i| overlap(have[i % have.len()], want[i % want.len()]))
     }
 
     /// `x`, of an object type, as object type `target` of narrower

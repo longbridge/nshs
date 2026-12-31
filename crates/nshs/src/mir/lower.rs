@@ -135,7 +135,9 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         .map(|t| type_desc(t, &mut tables))
         .collect();
     let itables = part("lower: untyped array rows", || {
-        untyped_array_rows(itables, classes.len() as u32, &tables.array_types)
+        let array_type = |i: &hir::Iface| tables.known_array_type(i.array?);
+        let own: Vec<Option<u32>> = prog.ifaces.iter().map(array_type).collect();
+        untyped_array_rows(itables, classes.len() as u32, &tables.array_types, &own)
     });
     part("lower: array checks", || tables.array_checks(prog));
     tables.array_keys(prog);

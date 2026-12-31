@@ -612,3 +612,152 @@ line(t("bar.save") + "; " + t("bar.at", given) + "; " + given.extra!.n);
         [r#"bar.save undefined; bar.at {"locale":"en","extra":{"n":2}}; 2"#]
     );
 }
+
+/// The functions of a global file the host registers convert an `any`, as
+/// those of its modules do.
+#[test]
+fn a_global_file_of_the_host_converts_an_any() {
+    let (mut vm, lines) = logging();
+    let globals = r#"
+class Tag {
+  private kept: string;
+  constructor(name: string, readonly size: number = 0) { this.kept = typeof name + name; }
+  get name(): string { return this.kept; }
+  set name(to: string) { this.kept = typeof to + to; }
+  join(names: string[]): string { return names.map((n) => typeof n + n).join(); }
+}
+function label(of: string): string { return typeof of + of; }
+"#;
+    vm.register_ts_module("globals", globals).unwrap();
+    vm.set_project(Project {
+        global_files: vec!["globals".into()],
+        ..Default::default()
+    });
+    let main = r#"
+import { line } from "native:log";
+const o: any = JSON.parse('{"n":3,"names":["x",1]}');
+const tag = new Tag(o.n, "5" as any);
+line(`${tag.name} ${typeof tag.size} ${tag.join(o.names)} ${label(o.n)}`);
+tag.name = o.n;
+line(tag.name);
+"#;
+    vm.load("main.ts", main).unwrap();
+    assert_eq!(
+        *lines.borrow(),
+        ["string3 number stringx,string1 string3", "string3"]
+    );
+}
+
+/// The functions of a module the host declares convert an `any` given for a
+/// text, a number or a condition, as those of the language do; a function
+/// of the program does not.
+#[test]
+fn a_module_of_the_host_converts_an_any() {
+    let (mut vm, lines) = logging();
+    let web = r#"
+export type Init = Bag | Record<string, string> | Iterable<[string, string]>;
+export interface Options { tag?: string; size?: number; on?: boolean }
+export interface Named { rename(to: string, times?: number): string }
+
+const kind = (x: unknown): string => typeof x;
+
+export class Bag {
+  items: [string, string][] = [];
+  title: string = "";
+  constructor(init?: Init, name: string = "none") {
+    this.title = name;
+    if (init === undefined) return;
+    if (init instanceof Bag) {
+      this.items = init.items;
+    } else if (Symbol.iterator in init) {
+      for (const [k, v] of init as Iterable<[string, string]>) this.items.push([k, v]);
+    } else {
+      const record = init as Record<string, string>;
+      for (const k of Object.keys(record)) this.items.push([k, record[k]]);
+    }
+  }
+  put(name: string, value: string | null, last?: string): string {
+    return `${kind(name)} ${kind(value)} ${kind(last)}`;
+  }
+  scale(by: number, on: boolean): string {
+    return `${kind(by)} ${by} ${on}`;
+  }
+  get label(): string { return this.title; }
+  set label(to: string) { this.title = `${kind(to)} ${to}`; }
+  rename(to: string, times?: number): string {
+    return `${kind(to)} ${kind(times)}`;
+  }
+  static of(names: string[]): string { return names.map((n) => kind(n) + n).join(); }
+  keep<T>(value: T, name: string): string { return `${kind(value)} ${kind(name)}`; }
+}
+export function send(to: string, options: Options = {}): string {
+  return `${kind(to)} ${kind(options.tag)} ${kind(options.size)}`;
+}
+export function open(path: string): string;
+export function open(path: string, body: string | Bag): string;
+export function open(path: string, body?: string | Bag): string {
+  return `${kind(path)} ${body instanceof Bag ? "bag" : kind(body)}`;
+}
+export function named(): Named { return new Bag(undefined, "bag"); }
+export function values(...texts: string[]): string { return texts.map(kind).join(); }
+export function each(f: (name: string) => string, name: string): string { return f(name); }
+"#;
+    vm.register_ts_module("web", web).unwrap();
+    let main = r#"
+import { line } from "native:log";
+import { Bag, each, named, open, send, values } from "web";
+const o: any = JSON.parse(
+  '{"n":3,"on":true,"z":null,"pairs":[["a",1],[2,"b"]],"record":{"a":1,"b":null},"names":["x",1]}',
+);
+const bag = (init: any): string => {
+  const items = new Bag(init).items;
+  return items.map(([k, v]) => `${typeof k} ${k} ${typeof v} ${v}`).join("|");
+};
+line(bag(o.pairs));
+line(bag(o.record));
+line(bag(new Map<any, any>([[1, 2]])));
+line(bag(new Bag({ k: "v" })));
+line(bag(undefined));
+line(new Bag({ a: o.n }, o.n).items[0][1] + new Bag([["b", o.on]]).items[0][1]);
+line(new Bag(o.record, o.on).title + new Bag(undefined, o.missing).title);
+const b = new Bag();
+line(b.put(o.n, o.z, o.missing) + "; " + b.put(o.on, o.n, o.n));
+line(b.scale("4" as any, o.n) + "; " + b.scale(o.on, o.z));
+b.label = o.n;
+line(b.label);
+const i = named();
+line(i.rename(o.n, "2" as any) + "; " + i.rename(o.on));
+line(Bag.of(o.names) + b.keep(o.n, o.n));
+line(send(o.n, { tag: o.n, size: "5" as any }));
+line(open(o.n) + "; " + open(o.n, o.n) + "; " + open("a", b as any));
+line(values(o.n, ...o.names, "a"));
+line(each((name) => typeof name + typeof o.n, o.n));
+const own = (text: string): string => text;
+try {
+  line(own(o.n));
+} catch (e) {
+  line(String(e));
+}
+"#;
+    vm.load("main.ts", main).unwrap();
+    let expected = [
+        "string a string 1|string 2 string b",
+        "string a string 1|string b string null",
+        "string 1 string 2",
+        "string k string v",
+        "",
+        "3true",
+        "truenone",
+        "string object undefined; string string string",
+        "number 4 true; number 1 false",
+        "string 3",
+        "string number; string undefined",
+        "stringx,string1number string",
+        "string string number",
+        "string undefined; string string; string bag",
+        "string,string,string,string",
+        "stringnumber",
+        "TypeError: cannot convert a number to `string`",
+    ];
+    assert_eq!(*lines.borrow(), expected);
+}

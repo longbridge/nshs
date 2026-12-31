@@ -546,6 +546,16 @@ impl Checker<'_> {
             if matches!(a.kind, ast::ExprKind::Spread(_)) {
                 return None;
             }
+            // (An `any` that is converted is given to the implementation as
+            // it is: which of the overloads it is for, it says itself.)
+            if self.converts_any {
+                let ty = self.speculate(|c| c.check_expr(ctx, a, None).ty).0;
+                if ty == Ty::Any {
+                    self.note_any_use(a.span, ty, params[i]);
+                    checked[i] = Some(self.check_expr(ctx, a, None));
+                    continue;
+                }
+            }
             let e = match checked[i].take() {
                 Some(e) => {
                     self.note_any_use(a.span, e.ty, params[i]);
@@ -817,8 +827,11 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let sigs = self.overloads[&id].clone();
-        let prelude = (self.param_decls(id).first()).is_some_and(|p| self.in_prelude(p.span));
-        let last = match self.match_overload(ctx, &sigs, args, prelude) {
+        let decl = self.param_decls(id).first().map(|p| p.span);
+        let prelude = decl.is_some_and(|decl| self.in_prelude(decl));
+        let converts = decl.is_some_and(|decl| self.converts_for(id, decl, span));
+        let matched = self.converting(converts, |c| c.match_overload(ctx, &sigs, args, prelude));
+        let last = match matched {
             Ok(mut m) => {
                 let given = m.given();
                 return self
@@ -930,11 +943,23 @@ impl Checker<'_> {
             self.diags.push(d);
         }
         // (What is generic in the standard library counts on the types of
-        // its signatures.)
-        if !uses.is_empty() && !self.in_prelude(overloads[0].span) {
+        // its signatures; but an `any` for one of several collections it
+        // takes, `Object.fromEntries(x)`: which it is, that says.)
+        let library = self.in_prelude(overloads[0].span);
+        if !library && !uses.is_empty() {
             matched.own = self.own_arguments(ctx, args, &uses, &matched.checked);
             let functions = self.any_functions(ctx, args, &matched.checked);
             matched.own.extend(functions);
+        } else if library && !self.in_prelude(span) && overloads.len() > 1 {
+            for i in uses {
+                let collection = |e: &hir::Expr| self.iterates(e.ty);
+                if matched.checked[i].as_ref().is_some_and(collection) {
+                    let own = self.own_argument(ctx, &args[i], None);
+                    matched
+                        .own
+                        .extend(own.filter(|e| e.ty == Ty::Any).map(|e| (i, e)));
+                }
+            }
         }
         Some(matched)
     }

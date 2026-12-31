@@ -1350,6 +1350,20 @@ impl Checker<'_> {
             )
         };
         for (i, item) in items.iter().enumerate() {
+            // (Arguments that are converted: each, and then put into it.)
+            if self.converts_any {
+                let one = std::slice::from_ref(item);
+                if let Some(more) = self.converted_rest(ctx, one, array_ty) {
+                    stmts.push(self.append(local, more, &items[i + 1..], span));
+                    continue;
+                }
+                if !matches!(item.kind, ast::ExprKind::Spread(_)) {
+                    let value = self.check_expr_coerce(ctx, item, elem_ty);
+                    let value = self.bind_temp(ctx, value, &mut stmts);
+                    self.check_stmt(ctx, &push(value), &mut stmts);
+                    continue;
+                }
+            }
             match &item.kind {
                 ast::ExprKind::Spread(inner) => {
                     // (Checked for an array of the expected elements, as the

@@ -179,6 +179,9 @@ pub(crate) fn parse_with_prelude(
     let mut merged = mods.next().expect("the prelude");
     merged.prelude_parts = prelude_files.len();
     merged.prelude_files = prelude_files;
+    merged.node_files = (loader.virtual_files.iter().copied())
+        .filter(|f| crate::types::is_node_module(&sources.file(*f).name))
+        .collect();
     merged.prelude_files.extend(loader.virtual_files);
     merged.host_globals = loader.host_globals;
     merged.types_only = types_only;

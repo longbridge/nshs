@@ -740,6 +740,9 @@ impl Checker<'_> {
         let saved = std::mem::replace(&mut self.absent_ok, true);
         let out = self.structural_mismatch(from, to);
         self.absent_ok = saved;
+        if out == Some(None) {
+            self.note_iterable_as(from, to);
+        }
         out
     }
 

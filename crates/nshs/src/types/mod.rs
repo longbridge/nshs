@@ -54,6 +54,7 @@ mod thistype;
 mod typeops;
 mod views;
 
+pub(crate) use builtin_args::is_node_module;
 use class::ClassInfo;
 pub use hostsigs::{host_sigs, simple_host_type};
 use iface::IfaceInfo;
@@ -801,6 +802,11 @@ struct Checker<'a> {
     /// The functions converting an `any` value to a type with function
     /// members (see `any_to_callable`), by type (`None`: it does not convert).
     any_casts: HashMap<Ty, Option<FuncId>>,
+    /// The functions converting an `any` value given for one of the type to
+    /// a function of the standard library (see `argument_cast`).
+    argument_casts: HashMap<Ty, FuncId>,
+    /// Whether a type has primitive values in it (see `has_primitives`).
+    primitives_in: HashMap<Ty, bool>,
     /// The number of rest arguments of such versions.
     rest_arity: HashMap<FuncId, usize>,
     /// See `hir::Program::rest_methods`.
@@ -824,9 +830,15 @@ struct Checker<'a> {
     /// interface: the type, the interface and where that happened first
     /// (see `Checker::builtin_mismatch`).
     builtin_impls: Vec<(Ty, Ty, Span)>,
-    /// How many interfaces and conversions `instantiate_builtin_impls` has
-    /// looked at.
-    builtins_seen: (usize, usize),
+    /// How much of the interfaces and conversions there was when
+    /// `instantiate_builtin_impls` last looked at them.
+    builtins_seen: [usize; 5],
+    /// The array types and iterable interfaces an `any` may be of where it
+    /// is used as one (see `arrays_as`), and strings likewise.
+    opened_impls: HashSet<(Ty, Ty)>,
+    /// The iterable types whose values became ones of other interfaces, with
+    /// these: so may what is in `opened_impls`.
+    iterables_as: Vec<(Ty, Ty)>,
     /// Arrays used as arrays of other element types (`Dog[]` as `readonly
     /// Animal[]`): the value keeps its own runtime type, which needs the
     /// itables of the type it is used as.
@@ -1074,9 +1086,9 @@ struct Checker<'a> {
     pub(crate) global_file_ifaces: HashSet<usize>,
     /// Set while `implicit_open` must not apply (see `check_expr_coerce`).
     pub(crate) no_implicit_open: bool,
-    /// Whether an argument of a function of the standard library is checked,
-    /// for a parameter of a primitive type: an `any` is converted to it, as
-    /// in JavaScript (see `builtin_args`).
+    /// Whether an argument of a function of the standard library, or of a
+    /// module of the host, is checked: an `any` is converted to the type of
+    /// the parameter, as in JavaScript (see `builtin_args`).
     pub(crate) converts_any: bool,
     /// Whether the callback checked next takes the groups of a match, which
     /// TypeScript takes for strings all: `undefined` only where that is
@@ -1391,6 +1403,8 @@ impl<'a> Checker<'a> {
             lazy_runs: HashMap::default(),
             rest_specs: HashMap::default(),
             any_casts: HashMap::default(),
+            argument_casts: HashMap::default(),
+            primitives_in: HashMap::default(),
             rest_arity: HashMap::default(),
             rest_methods: Vec::new(),
             closures: Vec::new(),
@@ -1400,7 +1414,9 @@ impl<'a> Checker<'a> {
             proto_methods: HashMap::default(),
             builtin_entries: HashMap::default(),
             builtin_impls: Vec::new(),
-            builtins_seen: (0, 0),
+            builtins_seen: [0; 5],
+            opened_impls: HashSet::default(),
+            iterables_as: Vec::new(),
             array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),

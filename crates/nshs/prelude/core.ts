@@ -82,11 +82,53 @@ function __numberOrMissing(x: any): number | undefined {
   return x === undefined ? undefined : __numberOf(x);
 }
 
-/** An `any` given for a `string` or a value of another type of such a
- * function: the text of a value that is no object. */
-function __textOrOther(x: any): any {
-  const other = x === undefined || typeof x === "function" || (typeof x === "object" && x !== null);
-  return other ? x : `${x}`;
+/** Whether an `any` given to such a function is of one of `kinds`, its
+ * `typeof`s with spaces around them (`null` is one of its own). */
+function __ofKinds(x: any, kinds: string): boolean {
+  return kinds.includes(` ${x === null ? "null" : typeof x} `);
+}
+
+/** Whether an `any` given for an array or an iterable has elements (`text`:
+ * those of a string too). */
+function __iterates(x: any, text: boolean): boolean {
+  if (typeof x === "string") return text;
+  return __isArray(x) || (typeof x === "object" && x !== null && Symbol.iterator in x);
+}
+
+/** An `any` given for an array or an iterable: its elements, each converted
+ * (the same array when they all are what they were). */
+function __argumentItems<T>(x: any, each: (x: any) => T): T[] {
+  const out: T[] = [];
+  let same: boolean = __isArray(x);
+  for (const item of __anyElems(x)) {
+    const converted = each(item);
+    if (!Object.is(converted, item)) same = false;
+    out.push(converted);
+  }
+  return same ? (x as T[]) : out;
+}
+
+/** An `any` given for a tuple of `least` to `most` elements: these. */
+function __argumentTuple(x: any, least: number, most: number): any[] {
+  if (!__iterates(x, false)) throw new TypeError("the value is not iterable");
+  const items = __anyElems(x);
+  if (items.length < least || items.length > most) {
+    throw new TypeError(`${items.length} elements given for a tuple of ${most}`);
+  }
+  return items;
+}
+
+/** An `any` given for a dictionary: the object with its values converted. */
+function __argumentRecord<T>(x: any, each: (x: any) => T): Record<string, T> {
+  const out: Record<string, T> = {};
+  let same = true;
+  for (const key of Object.keys(x)) {
+    const value: any = x[key];
+    const converted = each(value);
+    if (!Object.is(converted, value)) same = false;
+    out[key] = converted;
+  }
+  return same ? (x as Record<string, T>) : out;
 }
 
 /** An `any` given for what a match is replaced by. */

@@ -146,12 +146,9 @@ impl Checker<'_> {
                     return None;
                 }
                 let setter_param = match statics.get(&setter(&property.name)) {
-                    Some(crate::types::class::StaticMember::Method { func, .. }) => self.funcs
-                        [func.0 as usize]
-                        .params
-                        .first()
-                        .copied()
-                        .or(Some(Ty::Error)),
+                    Some(&crate::types::class::StaticMember::Method { func, .. }) => {
+                        Some(self.setter_param(func, span))
+                    }
                     _ => None,
                 };
                 let recv = (**object).clone();
@@ -170,7 +167,8 @@ impl Checker<'_> {
         if matches!(object.kind, ast::ExprKind::Super) {
             let parent = self.super_object(ctx, span)?.0;
             let set = self.classes[parent].method(&setter(&property.name));
-            let param = set.map(|m| self.funcs[m.func.0 as usize].params[0]);
+            let set = set.map(|m| m.func);
+            let param = set.map(|f| self.setter_param(f, span));
             let recv = (**object).clone();
             return Some(self.write_accessor(ctx, recv, property, param, write, stmts, span));
         }
@@ -218,12 +216,13 @@ impl Checker<'_> {
         };
         // `length` of a string (read-only) or an array (shortens it).
         if property.name == "length" && crate::types::proto::is_builtin_impl(ty) {
-            let set_param = (ty != Ty::Str && !ty.is_readonly_array()).then_some(Ty::F64);
+            let set_param = (ty != Ty::Str && !ty.is_readonly_array()).then_some((Ty::F64, false));
             let obj = self.check_expr(ctx, object, None);
             let recv = self.bind_temp(ctx, obj, &mut stmts);
             return Some(self.write_accessor(ctx, recv, property, set_param, write, stmts, span));
         }
         if let Some(members) = self.members_of(ty) {
+            let ty_of = ty;
             let gname = getter(&property.name);
             let sname = setter(&property.name);
             let has_get = members.methods.iter().any(|m| m.0 == gname);
@@ -231,7 +230,8 @@ impl Checker<'_> {
                 .methods
                 .iter()
                 .find(|m| m.0 == sname)
-                .map(|m| m.1.first().copied().unwrap_or(Ty::Error));
+                .map(|m| m.1.first().copied().unwrap_or(Ty::Error))
+                .map(|ty| (ty, self.iface_converts(ty_of, &sname, span)));
             if has_get || set_param.is_some() {
                 let obj = self.check_expr(ctx, object, None);
                 let recv = self.bind_temp(ctx, obj, &mut stmts);
@@ -247,16 +247,21 @@ impl Checker<'_> {
         }
         let set_param = self.classes[class]
             .method(&setter(&property.name))
-            .map(|m| {
-                self.funcs[m.func.0 as usize]
-                    .params
-                    .first()
-                    .copied()
-                    .unwrap_or(Ty::Error)
-            });
+            .map(|m| m.func);
+        let set_param = set_param.map(|f| self.setter_param(f, span));
         let obj = self.check_expr(ctx, object, None);
         let recv = self.bind_temp(ctx, obj, &mut stmts);
         Some(self.write_accessor(ctx, recv, property, set_param, write, stmts, span))
+    }
+
+    /// The type of the parameter of setter `func`, and whether an `any`
+    /// assigned at `span` is converted to it.
+    fn setter_param(&mut self, func: hir::FuncId, span: Span) -> (Ty, bool) {
+        let params = self.funcs[func.0 as usize].params.clone();
+        let decls = self.param_decls(func);
+        let converts = self.converting_params(func, &decls, &params, span);
+        let converts = converts.first().is_some_and(|c| *c);
+        (params.first().copied().unwrap_or(Ty::Error), converts)
     }
 
     /// Calls the setter of `recv.property` (`recv` may be evaluated more
@@ -268,12 +273,12 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         recv: ast::Expr,
         property: &ast::Ident,
-        set_param: Option<Ty>,
+        set_param: Option<(Ty, bool)>,
         write: Write,
         mut stmts: Vec<hir::Stmt>,
         span: Span,
     ) -> hir::Expr {
-        let Some(param) = set_param else {
+        let Some((param, converts)) = set_param else {
             self.readonly(property);
             if let Write::Assign(_, v) = write {
                 self.check_expr(ctx, v, None);
@@ -304,10 +309,10 @@ impl Checker<'_> {
                 (new, (!prefix).then_some(old))
             }
         };
-        let value = self.check_expr_for(ctx, &new, param);
+        let value = self.converting(converts, |c| c.check_expr_for(ctx, &new, param));
         let nullish = [Ty::Null, Ty::Undefined].into_iter();
         let not_given = Ty::union(nullish.filter(|&t| !value.ty.has_member(t)));
-        let mut value = self.coerce_value(ctx, value, param);
+        let mut value = self.converting(converts, |c| c.coerce_value(ctx, value, param));
         // (As it is known to be after the assignment, as in TypeScript.)
         let known = param.without(not_given);
         if known != param && known != Ty::Never {

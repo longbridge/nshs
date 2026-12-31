@@ -198,11 +198,13 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
     // The globals read, and what makes the constants not read yet.
     let mut read: HashSet<u32> = HashSet::default();
     let mut constants: HashMap<u32, Vec<FuncId>> = HashMap::default();
+    // By interface, the methods of the built-in types, whose values any code
+    // may make: reached once some call is of the interface's.
+    let mut builtin: HashMap<u32, Vec<FuncId>> = HashMap::default();
     for (i, t) in prog.itables.iter().enumerate() {
         match itables.get_mut(t.class as usize) {
             Some(list) => list.push(i),
-            // (A built-in type's.)
-            None => work.extend(&t.methods),
+            None => builtin.entry(t.iface).or_default().extend(&t.methods),
         }
     }
     work.push(prog.init);
@@ -276,6 +278,9 @@ fn reached(prog: &Program, roots: &[FuncId], made: &HashSet<u64>) -> (Vec<bool>,
                         work.extend(constants.remove(global).into_iter().flatten());
                     }
                     Inst::Call { func, .. } | Inst::NewClosure { func, .. } => work.push(*func),
+                    Inst::CallIface { iface, .. } => {
+                        work.extend(builtin.remove(iface).into_iter().flatten());
+                    }
                     Inst::NewObject { class, .. } => classes.push(*class as usize),
                     // (An object of any class.)
                     Inst::Intrinsic {

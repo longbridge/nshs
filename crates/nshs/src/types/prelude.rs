@@ -80,7 +80,11 @@ pub(crate) enum PreludeFn {
     NumberOf,
     TextArgument,
     NumberOrMissing,
-    TextOrOther,
+    OfKinds,
+    Iterates,
+    ArgumentItems,
+    ArgumentTuple,
+    ArgumentRecord,
     ReplacementText,
     AllMatched,
     NumberArguments,
@@ -138,7 +142,11 @@ impl PreludeFn {
             Self::NumberOf => "__numberOf",
             Self::TextArgument => "__textArgument",
             Self::NumberOrMissing => "__numberOrMissing",
-            Self::TextOrOther => "__textOrOther",
+            Self::OfKinds => "__ofKinds",
+            Self::Iterates => "__iterates",
+            Self::ArgumentItems => "__argumentItems",
+            Self::ArgumentTuple => "__argumentTuple",
+            Self::ArgumentRecord => "__argumentRecord",
             Self::ReplacementText => "__replacementText",
             Self::AllMatched => "__allMatched",
             Self::NumberArguments => "__numberArguments",
@@ -522,6 +530,14 @@ impl Checker<'_> {
         mk(ExprKind::CallHost { host, args }, ret, span)
     }
 
+    /// Makes the instance of a generic function that calls made once
+    /// everything is checked are of.
+    pub(crate) fn prelude_instance(&mut self, which: PreludeFn, type_args: &[Ty]) {
+        if let Some(Binding::Func(id)) = self.prelude_get(which.symbol()) {
+            self.instantiate_fn(id, type_args.to_vec(), Span::default());
+        }
+    }
+
     pub(crate) fn call_prelude_fn_hir(
         &mut self,
         which: PreludeFn,
@@ -673,7 +689,9 @@ impl Checker<'_> {
             x.ty = target;
             return x;
         }
-        if target.is_dynamic() {
+        // (An element of an array of wider ones: `const xs: (string |
+        // number)[] = Array.from(names)`.)
+        if target.is_dynamic() || self.can_coerce_to(x.ty, target) {
             return self.coerce(x, target);
         }
         self.fail_as(ctx, x, target, "unreachable: types differ", span)

@@ -26,19 +26,25 @@ pub(super) fn mty(ty: Ty) -> Option<MTy> {
 /// Adds to `itables` the rows of arrays without a type (made by the runtime
 /// or the host and not yet given one, see [`Inst::ArrayTag`]): for each
 /// interface and element representation, the implementation of the array
-/// types of that representation when they all share it.
+/// types of that representation when they all share it, or else that of the
+/// type in `own`, by interface: that such an array is checked to be of.
 pub(super) fn untyped_array_rows(
     mut itables: Vec<ITable>,
     n_classes: u32,
     array_types: &[crate::mir::ArrayType],
+    own: &[Option<u32>],
 ) -> Vec<ITable> {
     let first = n_classes + crate::mir::BUILTIN_ROWS;
     let mut rows: HashMap<(u32, u32), Option<usize>> = HashMap::default();
+    let mut owns: Vec<((u32, u32), usize)> = Vec::new();
     for (i, t) in itables.iter().enumerate() {
         let Some(k) = t.class.checked_sub(first) else {
             continue;
         };
         let row = crate::mir::array_row(array_types[k as usize].elem.prim_tag());
+        if own[t.iface as usize] == Some(k) {
+            owns.push(((t.iface, row), i));
+        }
         rows.entry((t.iface, row))
             .and_modify(|e| {
                 if e.is_some_and(|j| itables[j].methods != t.methods) {
@@ -47,6 +53,7 @@ pub(super) fn untyped_array_rows(
             })
             .or_insert(Some(i));
     }
+    rows.extend(owns.into_iter().map(|(at, i)| (at, Some(i))));
     let mut extra: Vec<ITable> = rows
         .into_iter()
         .filter_map(|((iface, row), i)| {

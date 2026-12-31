@@ -650,12 +650,37 @@ impl Checker<'_> {
                     span,
                 );
             }
+            let counts = x.ty.is_dynamic() || x.ty.members().iter().any(|m| m.is_numeric());
             let v = self.bind_temp(ctx, x, &mut stmts);
-            let value = self.check_expr(
-                ctx,
-                &ex(ast::ExprKind::Array(vec![v])),
-                Some(Ty::array(elem)),
-            );
+            let mut array = ex(ast::ExprKind::Array(vec![v.clone()]));
+            // (A number or the element, as it is when it runs.)
+            if counts {
+                let internal = |ty: Ty| ast::TypeExpr::Internal(ty.to_raw(), span);
+                let count = ex(ast::ExprKind::As {
+                    expr: Box::new(v.clone()),
+                    ty: internal(Ty::F64),
+                });
+                array = ex(ast::ExprKind::Cond {
+                    cond: Box::new(ex(ast::ExprKind::Binary {
+                        op: ast::BinaryOp::Eq,
+                        lhs: Box::new(ex(ast::ExprKind::Unary {
+                            op: ast::UnaryOp::TypeOf,
+                            expr: Box::new(v),
+                        })),
+                        rhs: Box::new(ex(ast::ExprKind::Str("number".into()))),
+                    })),
+                    then: Box::new(ex(ast::ExprKind::New {
+                        class: ast::Ident {
+                            name: "Array".into(),
+                            span,
+                        },
+                        type_args: vec![internal(elem)],
+                        args: vec![count],
+                    })),
+                    else_: Box::new(array),
+                });
+            }
+            let value = self.check_expr(ctx, &array, Some(Ty::array(elem)));
             let ty = value.ty;
             return seq(stmts, value, ty, span);
         }

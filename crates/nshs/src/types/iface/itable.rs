@@ -15,7 +15,7 @@ use crate::{
     },
     hir,
     hir::{ExprKind, Ty},
-    types::{class::ResolveState, prof, synth::Params, Checker, FuncSource},
+    types::{class::ResolveState, prelude::PreludeFn, prof, synth::Params, Checker, FuncSource},
 };
 
 /// The names under which values of a type with members `m` have
@@ -164,7 +164,7 @@ struct Itables {
 
 /// How much there is of what the itables are made from, all of which only
 /// grows.
-type State = [usize; 11];
+type State = [usize; 13];
 
 impl CalledMethods {
     fn has(&self, at: (u32, u32)) -> bool {
@@ -218,6 +218,17 @@ impl Checker<'_> {
         }
     }
 
+    /// Records that values of type `from` became ones of interface `to`, if
+    /// `from` is iterable.
+    pub(crate) fn note_iterable_as(&mut self, from: Ty, to: Ty) {
+        if from != to
+            && self.iterable_elem(from).is_some()
+            && !self.iterables_as.contains(&(from, to))
+        {
+            self.iterables_as.push((from, to));
+        }
+    }
+
     /// Records that arrays of type `from` are used as arrays of type `to`
     /// (and so their elements, when arrays, likewise).
     pub(crate) fn note_array_upcast(&mut self, from: Ty, to: Ty) {
@@ -264,6 +275,26 @@ impl Checker<'_> {
                 out.push((from, span));
             }
         }
+        // (Of that interface, and those its values were converted to: to be of
+        // any other, what their methods give would be viewed as its own.)
+        let mut from = vec![iface];
+        let mut k = 0;
+        while k < from.len() {
+            let to = from[k];
+            k += 1;
+            for &(of, _) in self.iterables_as.iter().filter(|p| p.1 == to) {
+                if !from.contains(&of) {
+                    from.push(of);
+                }
+            }
+            let array = self.iterable_elem(to).map(Ty::array);
+            let more = [Ty::array(Ty::F64), Ty::array(Ty::Bool), Ty::Str];
+            for t in array.into_iter().chain(more) {
+                if self.opened_impls.contains(&(t, to)) && out.iter().all(|o| o.0 != t) {
+                    out.push((t, Span::default()));
+                }
+            }
+        }
         out
     }
 
@@ -272,9 +303,30 @@ impl Checker<'_> {
     /// returns whether any new function was created (to be checked).
     pub(crate) fn instantiate_builtin_impls(&mut self) -> bool {
         let before = self.funcs.len();
-        let now = (self.used_ifaces.len(), self.builtin_impls.len());
+        let now = [
+            self.used_ifaces.len(),
+            self.builtin_impls.len(),
+            self.opened_ifaces.len(),
+            self.opened_impls.len(),
+            self.iterables_as.len(),
+        ];
         if std::mem::replace(&mut self.builtins_seen, now) == now {
             return false;
+        }
+        // What makes a generator of the iterator a class gives for an
+        // `Iterable`, called by its entry in the itable, where an `any` is
+        // used as one: which class it is of is not known (another value is
+        // converted where it becomes one).
+        for ty in self.opened_ifaces.clone() {
+            let members = self.members_of(ty).unwrap_or_default();
+            for (_, _, ret) in &members.methods {
+                if let Some((iterated, elem, _)) = self.iterated(*ret) {
+                    self.prelude_instance(iterated, &[elem]);
+                    if iterated == PreludeFn::Iterated {
+                        self.prelude_instance(PreludeFn::IteratedByName, &[elem]);
+                    }
+                }
+            }
         }
         for ty in self.used_ifaces.clone() {
             let Some(members) = self.members_of(ty) else {
@@ -575,6 +627,8 @@ impl Checker<'_> {
             self.any_casts.len(),
             self.builtin_impls.len(),
             self.array_upcasts.len(),
+            self.opened_impls.len(),
+            self.iterables_as.len(),
             called.written.len(),
             views,
             view_entries,
@@ -780,6 +834,7 @@ impl Checker<'_> {
                     .collect(),
                 open: open[k].0,
                 ty: *ty,
+                array: self.iterable_elem(*ty).map(Ty::array),
                 fields: members
                     .fields
                     .iter()

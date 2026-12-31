@@ -478,6 +478,13 @@ impl Checker<'_> {
         if e.ty == target {
             return e;
         }
+        let e = match self.converts_any {
+            true => match self.converted_values(e, target) {
+                Ok(converted) => return converted,
+                Err(e) => e,
+            },
+            false => e,
+        };
         // `any` as `void` / `undefined` (assignable to everything, as in
         // TypeScript): the value dropped (`resolve(v)` of a
         // `Promise<void>`).
@@ -907,6 +914,10 @@ impl Checker<'_> {
         if e.ty.is_dynamic() {
             return self.cast_dynamic(e, target);
         }
+        if self.any_elements_as(e.ty, target) {
+            let any = self.coerce(e, Ty::Any);
+            return self.cast_dynamic(any, target);
+        }
         if target.is_union() || target.is_nullish() {
             // A union whose members are members of `target` or references
             // to subtypes of its reference members (`VS | IS | undefined`
@@ -1238,6 +1249,39 @@ impl Checker<'_> {
         error_expr(e.span)
     }
 
+    /// Whether `from` is an `any[]` (or an array of these; or may be `null`
+    /// as well) used as `target`, a type with arrays, tuples or iterables of
+    /// other elements, as an `any` is: its elements are checked.
+    fn any_elements_as(&self, from: Ty, target: Ty) -> bool {
+        let arrays = from.non_null();
+        let Some(of) = arrays.elem().filter(|_| !arrays.is_union()) else {
+            return false;
+        };
+        let mut found = false;
+        for t in target.members() {
+            // (As it is, or a tuple.)
+            let elem = t.elem().or_else(|| self.iterable_elem(t));
+            if elem.is_some_and(Ty::is_dynamic) {
+                return false;
+            }
+            let changes = t.elem().is_some() && !t.is_readonly_array();
+            if arrays.is_readonly_array() && (changes || t.tuple_fields().is_some()) {
+                return false;
+            }
+            let of_elem = |elem| of == Ty::Any || self.any_elements_as(of, elem);
+            found |= match t.tuple_fields() {
+                Some(elems) => elems.into_iter().all(of_elem),
+                None => elem.is_some_and(of_elem),
+            };
+        }
+        let nullish = from.nullish_part().members().into_iter();
+        found
+            && nullish
+                .filter(|n| n.is_nullish())
+                .all(|n| target.has_member(n))
+            && self.castable(target)
+    }
+
     /// Whether `from`, a union of function types, is used as the function type
     /// `to` (either also nullable), as each of them can be.
     fn functions_as(&mut self, from: Ty, to: Ty) -> bool {
@@ -1508,6 +1552,9 @@ impl Checker<'_> {
                         && self.structural_mismatch(m, t) == Some(None))
             });
             if fits {
+                for &t in targets.iter().filter(|t| t.is_structural()) {
+                    self.note_iterable_as(m, t);
+                }
                 continue;
             }
             if self.no_implicit_open || !m.is_structural() {

@@ -974,7 +974,8 @@ impl Checker<'_> {
                         Some(p) if !p.rest => self.maybe_undefined(ctx, p, t, a, None).unwrap_or(t),
                         _ => t,
                     };
-                    self.check_expr_coerce(ctx, a, t)
+                    let converts = self.converts_declared(te, t, &sig.outer, span);
+                    self.converting(converts, |c| c.check_expr_coerce(ctx, a, t))
                 }
                 Some(te) if !fixed.is_empty() && !mentions_unbound(te, &vars, &fixed) => {
                     let mut env = sig.outer.clone();
@@ -1424,6 +1425,31 @@ impl Checker<'_> {
                         this.unify_te(ret, expected, &vars, &mut from_ret)
                     })
                 });
+                // (Not for one that the arguments give by its default, when
+                // that is no such type: `Array.from(map) as [string,
+                // string][]` of other values.)
+                for (i, p) in sig.type_params.iter().enumerate() {
+                    let given = |c: &mut Self, d| {
+                        let known = |p: &&ast::TypeParam| bindings.contains_key(&p.name.name);
+                        let known: Vec<_> = sig.type_params[..i].iter().filter(known).collect();
+                        let known: Vec<ast::TypeParam> = known.into_iter().cloned().collect();
+                        if !mentions(d, &known) {
+                            return None;
+                        }
+                        let mut env = sig.outer.clone();
+                        env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
+                        Some(c.with_ns(sig.ns.clone(), |c| {
+                            c.with_type_env(&env, |c| c.resolve_type(d))
+                        }))
+                    };
+                    let (Some(&v), Some(d)) = (from_ret.get(&p.name.name), &p.default) else {
+                        continue;
+                    };
+                    let given = given(self, d);
+                    if given.is_some_and(|g| !g.is_dynamic() && !self.can_coerce_to(g, v)) {
+                        from_ret.remove(&p.name.name);
+                    }
+                }
                 for (k, v) in from_ret {
                     // (`JSON.parse(text)` gives `any`: of the type expected
                     // only here.)
@@ -3174,8 +3200,15 @@ impl Checker<'_> {
 
 /// Whether a type expression mentions one of the type parameters `of`.
 pub(crate) fn mentions(te: &ast::TypeExpr, of: &[ast::TypeParam]) -> bool {
-    let vars = of.iter().map(|p| p.name.name.clone()).collect();
-    mentions_unbound(te, &vars, &HashMap::default())
+    mentions_names(te, of.iter().map(|p| &p.name.name))
+}
+
+/// Whether a type expression mentions one of the type parameters `names`.
+pub(crate) fn mentions_names<'n>(
+    te: &ast::TypeExpr,
+    names: impl Iterator<Item = &'n String>,
+) -> bool {
+    mentions_unbound(te, &names.cloned().collect(), &HashMap::default())
 }
 
 /// Whether a type expression mentions a type variable that is not bound.

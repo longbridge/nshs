@@ -201,10 +201,16 @@ fn cast_target_in(
                 name: t.to_string(),
             }
         }
-        t if t.is_structural() => CastTarget::Iface(
-            prog.ifaces.iter().position(|i| i.ty == t)? as u32,
-            t.to_string(),
-        ),
+        t if t.is_structural() => {
+            let i = prog.ifaces.iter().position(|i| i.ty == t)?;
+            let iface = CastTarget::Iface(i as u32, t.to_string());
+            // (An array for an iterable type: its elements are checked.)
+            let array = prog.ifaces[i].array;
+            match array.and_then(|a| cast_target_in(prog, a, seen, casts)) {
+                Some(array) => CastTarget::Union(vec![array, iface]),
+                None => iface,
+            }
+        }
         t if t.elem().is_some() => {
             let e = t.elem().expect("element");
             return nested(prog, t, e, seen, casts, CastTarget::Array);

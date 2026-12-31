@@ -602,9 +602,7 @@ impl Checker<'_> {
         self.settle_default_params(func);
         let params = self.funcs[func.0 as usize].params.clone();
         let decls = self.param_decls(func);
-        let converts =
-            |c: &Self, i: usize| c.converts_argument(decls.get(i).or(decls.last()), span);
-        let converts: Vec<bool> = (0..params.len()).map(|i| converts(self, i)).collect();
+        let converts = self.converting_params(func, &decls, &params, span);
         // (A version for a number of rest arguments has one parameter per
         // argument; see `restspec`.)
         let decls = if decls.len() == params.len() && !self.rest_arity.contains_key(&func) {

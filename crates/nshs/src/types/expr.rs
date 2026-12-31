@@ -22,6 +22,7 @@ use crate::{
     hir::{Const, ExprKind, Lit, Place, Ty},
     syntax::ast,
     types::{
+        builtin_args::gives_operands,
         hir_build::{error_expr, mk, seq},
         narrow::NKey,
         Binding, Checker, FnCtx,
@@ -235,6 +236,10 @@ impl Checker<'_> {
         e: &ast::Expr,
         expected: Option<Ty>,
     ) -> hir::Expr {
+        // (What is computed of an argument is not one.)
+        if self.converts_any && !gives_operands(e) {
+            return self.converting(false, |c| c.check_expr_inner(ctx, e, expected));
+        }
         self.in_loop = ctx.labels.iter().any(|l| l.is_loop);
         if ctx.probing && !ctx.evolving.is_empty() {
             self.evolve(ctx, e);
@@ -765,6 +770,13 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let mut target = self.resolve_type_in(ctx, ty);
+        // (An argument that is converted: from what it is.)
+        if self.converts_any {
+            let of = self.speculate(|c| c.check_expr(ctx, expr, None).ty).0;
+            if of == Ty::Any && target != Ty::Error {
+                return self.check_expr(ctx, expr, None);
+            }
+        }
         if !target.is_dynamic() {
             if let Some(literal) = self.literal_in_cast(ctx, expr) {
                 if let Some(object) = self.literal_cast(ctx, literal, target) {
@@ -806,6 +818,26 @@ impl Checker<'_> {
             }
         } else if let Some(class) = self.constructor_as(ctx, expr, target) {
             class
+        } else if self.elements(target).is_some()
+            && matches!(
+                expr.kind,
+                ast::ExprKind::Array(_) | ast::ExprKind::Call { .. }
+            )
+        {
+            // (An array of other elements, of which some are the target's,
+            // `[...map] as [string, string][]`: likewise.)
+            let (x, diags) = self.speculate(|c| c.check_expr(ctx, expr, Some(target)));
+            let (other, failed) = match diags.has_errors() {
+                true => self.speculate(|c| c.check_expr(ctx, expr, None)),
+                false => (error_expr(span), Default::default()),
+            };
+            if !diags.has_errors() || failed.has_errors() {
+                self.diags.extend(diags);
+                x
+            } else {
+                self.diags.extend(failed);
+                other
+            }
         } else {
             self.check_expr(ctx, expr, Some(target))
         };
@@ -852,7 +884,13 @@ impl Checker<'_> {
             let same = of.is_reference() == elem.is_reference()
                 && (elem.is_reference() || of.repr() == elem.repr());
             if same && elems.iter().all(|&e| fits(e) || e.is_reference()) {
-                return seq(Vec::new(), x, target, span);
+                // (Elements that may be of other types are checked.)
+                let known = elems.iter().all(|&e| self.same_repr_subtype(elem, e));
+                if known || elem.is_prim_elem() || !self.castable(target) {
+                    return seq(Vec::new(), x, target, span);
+                }
+                let any = self.coerce(x, Ty::Any);
+                return self.cast_dynamic(any, target);
             }
         }
         let mut stmts = Vec::new();
@@ -901,7 +939,9 @@ impl Checker<'_> {
         convert: impl FnOnce(&mut Self, hir::Expr) -> hir::Expr,
     ) -> hir::Expr {
         let copies = |t: Ty| matches!(t.kind_ref(), hir::TyKind::Array(e) if !e.is_reference());
-        if x.ty != Ty::Any || !target.members().into_iter().any(copies) {
+        // (An argument is converted for what is called only.)
+        let given = self.converts_any;
+        if x.ty != Ty::Any || given || !target.members().into_iter().any(copies) {
             return convert(self, x);
         }
         let span = x.span;
