@@ -797,6 +797,12 @@ fn existing_module(path: &str, project: &Project) -> Option<String> {
 /// normalized, with `.ts` added when it has no extension.
 fn resolve_path(from: &str, spec: &str) -> String {
     let from = from.replace('\\', "/");
+    // A Windows verbatim path (`\\?\C:\...`, what `fs::canonicalize`
+    // returns) takes no `/` separators; the plain `C:/...` form does.
+    let from = match from.strip_prefix("//?/") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => from,
+    };
     let dir = match from.rfind('/') {
         Some(i) => &from[..i],
         None => "",
@@ -831,4 +837,19 @@ fn resolve_path(from: &str, spec: &str) -> String {
         out.push_str(".ts");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_path;
+
+    #[test]
+    fn imports_from_a_windows_verbatim_path() {
+        assert_eq!(
+            resolve_path(r"\\?\D:\a\tests\run\imports\x.ts", "./modules/lib"),
+            "D:/a/tests/run/imports/modules/lib.ts"
+        );
+        assert_eq!(resolve_path(r"C:\a\b\x.ts", "../c"), "C:/a/c.ts");
+        assert_eq!(resolve_path("/a/b/x.ts", "./c.js"), "/a/b/c.ts");
+    }
 }

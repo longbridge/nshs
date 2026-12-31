@@ -513,7 +513,8 @@ fn prints(name: &str, text: &str, expected: &str) {
     vm.load(name, text)
         .and_then(|()| vm.block_on_idle())
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(*out.borrow(), expected);
+    // (A Windows checkout may have the expected file with `\r\n` endings.)
+    assert_eq!(*out.borrow(), expected.replace("\r\n", "\n"));
 }
 
 #[test]

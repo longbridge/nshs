@@ -9,6 +9,21 @@ use crate::{
     vm::{asyncs, binary, CompiledModule, Diagnostics, Error, LoadTimings, Result, Severity, Vm},
 };
 
+/// `name` without the prefix of a Windows verbatim path (`\\?\C:\...`, what
+/// `fs::canonicalize` returns): the module is named as the loader names the
+/// modules it imports (`C:\...`), so relative and dynamic imports from it
+/// resolve the same way.
+fn plain_path(name: &str) -> String {
+    for prefix in [r"\\?\", "//?/"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return rest.to_owned();
+            }
+        }
+    }
+    name.to_owned()
+}
+
 /// The number of a program a VM runs.
 fn next_module_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -32,7 +47,7 @@ impl Vm {
             ));
         }
         self.validate_extension_requires()?;
-        let file = self.sources.add(name, source.to_owned());
+        let file = self.sources.add(plain_path(name), source.to_owned());
         // P1 notes are only shown by `nshs check --perf-verbose`.
         let without_notes = |mut diags: Diagnostics| {
             diags.retain(|d| !(d.is_perf() && d.severity == Severity::Info));
@@ -279,5 +294,18 @@ impl Vm {
             },
             &[],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_path;
+
+    #[test]
+    fn a_windows_verbatim_root_is_named_as_plain_path() {
+        assert_eq!(plain_path(r"\\?\D:\a\x.ts"), r"D:\a\x.ts");
+        assert_eq!(plain_path("//?/D:/a/x.ts"), "D:/a/x.ts");
+        assert_eq!(plain_path(r"\\?\UNC\server\x.ts"), r"\\?\UNC\server\x.ts");
+        assert_eq!(plain_path("/a/x.ts"), "/a/x.ts");
     }
 }
