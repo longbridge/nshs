@@ -304,7 +304,7 @@ impl Checker<'_> {
         for m in methods {
             let name = m.accessor_of().unwrap_or(&m);
             // (Not those whose keys are symbols, nor the compiler's.)
-            let hidden = name.contains('#') || name.starts_with("fn typeof_property(&mut self");
+            let hidden = name.contains('#') || name.starts_with("@@");
             if !hidden && !names.iter().any(|n| n == name) {
                 names.push(name.to_string());
             }
