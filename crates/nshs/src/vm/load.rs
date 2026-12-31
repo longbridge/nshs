@@ -60,9 +60,12 @@ impl Vm {
                     false => Ok(c),
                 })
                 .map_err(|diags| Error::compile(&self.sources, without_notes(diags)))?;
+        let mir = crate::mir::Packed::new(&compiled.mir);
+        let funcs = compiled.mir.funcs.len();
+        crate::mir::par::discard(compiled.mir, funcs);
         Ok(CompiledModule {
             bytecode: compiled.bytecode.into(),
-            mir: Some(crate::mir::Packed::new(&compiled.mir).into()),
+            mir: Some(mir.into()),
             native: None,
             exports: compiled.exports,
             warnings: without_notes(compiled.warnings),

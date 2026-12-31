@@ -60,6 +60,26 @@ pub fn any_mut<T: Send>(items: &mut [T], work: impl Fn(&mut T) -> bool + Sync) -
     map_mut(items, |_, x| work(x)).contains(&true)
 }
 
+/// Drops `program`, of `len` functions: on another thread when that takes a
+/// while (all of a large program's code takes tens of milliseconds).
+pub fn discard<T: Send + 'static>(program: T, len: usize) {
+    if threads(len) > 1 {
+        let thread = std::thread::Builder::new().name("nshs-discard".into());
+        // (Without a thread, it is dropped here.)
+        let _ = thread.spawn(move || drop(program));
+    }
+}
+
+/// How many threads work on `len` functions.
+fn threads(len: usize) -> usize {
+    if len < MIN_FUNCS || ALONE.get() || cfg!(target_family = "wasm") {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_THREADS)
+}
+
 /// The results of `work` for each of `chunks` (of `len` items in all) in
 /// order.
 fn run<C: Send, R: Send>(
@@ -67,13 +87,7 @@ fn run<C: Send, R: Send>(
     chunks: Vec<C>,
     work: impl Fn(usize, C) -> Vec<R> + Sync,
 ) -> Vec<R> {
-    let threads = if len < MIN_FUNCS || ALONE.get() || cfg!(target_family = "wasm") {
-        1
-    } else {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(MAX_THREADS)
-    };
+    let threads = threads(len);
     if threads == 1 {
         let each = chunks.into_iter().enumerate();
         return each.flat_map(|(at, chunk)| work(at, chunk)).collect();

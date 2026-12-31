@@ -208,6 +208,14 @@ pub fn compile_project(
         .iter()
         .map(|e| crate::mir::FuncId(e.func.0))
         .collect();
+    let export = |e: &crate::hir::Export| {
+        let f = hir.func(e.func);
+        (e.name.clone(), f.param_types().collect::<Vec<Ty>>(), f.ret)
+    };
+    let exports: Vec<_> = hir.exports.iter().map(export).collect();
+    let runs = hir.runs.clone();
+    let funcs = hir.funcs.len();
+    crate::mir::par::discard(hir, funcs);
     let made = project.link.as_ref().map(|link| &link.variables);
     let none = Default::default();
     let made = made.unwrap_or(&none);
@@ -221,7 +229,7 @@ pub fn compile_project(
     };
     if project.link.is_some() {
         let of = |name: &str| {
-            let runs = (hir.runs.iter())
+            let runs = (runs.iter())
                 .filter(|(file, _)| sources.file(*file).name == name)
                 .map(|(_, ran)| ran.0)
                 .collect();
@@ -246,18 +254,12 @@ pub fn compile_project(
             .collect();
     }
     t.lap("bytecode");
-    let exports = hir
-        .exports
-        .iter()
-        .zip(roots)
-        .map(|(e, root)| {
-            let f = hir.func(e.func);
-            ExportInfo {
-                name: e.name.clone(),
-                func: root.0,
-                params: f.param_types().collect(),
-                ret: f.ret,
-            }
+    let exports = (exports.into_iter().zip(roots))
+        .map(|((name, params, ret), root)| ExportInfo {
+            name,
+            func: root.0,
+            params,
+            ret,
         })
         .collect();
     Ok(Compiled {
