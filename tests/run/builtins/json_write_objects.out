@@ -1,0 +1,337 @@
+console.log: A {"a":1}
+console.log: A {
+  "a": 1
+}
+console.log: A {
+--"a": 1
+}
+console.log: B {"b":[1,2.5,0,null,null,1e+21,1e-7,123456789012,0.30000000000000004]}
+console.log: B {
+  "b": [
+    1,
+    2.5,
+    0,
+    null,
+    null,
+    1e+21,
+    1e-7,
+    123456789012,
+    0.30000000000000004
+  ]
+}
+console.log: B {
+--"b": [
+----1,
+----2.5,
+----0,
+----null,
+----null,
+----1e+21,
+----1e-7,
+----123456789012,
+----0.30000000000000004
+--]
+}
+console.log: C {"a":1,"e":"1970-01-01T00:00:00.000Z","f":{},"s":{},"r":{}}
+console.log: C {
+  "a": 1,
+  "e": "1970-01-01T00:00:00.000Z",
+  "f": {},
+  "s": {},
+  "r": {}
+}
+console.log: C {
+--"a": 1,
+--"e": "1970-01-01T00:00:00.000Z",
+--"f": {},
+--"s": {},
+--"r": {}
+}
+console.log: o {"1":"one","2":"two","a b":1,"q\"":2,"nl\n":3,"acc":{"deep":[1]},"n":null,"nested":{"x":[null,null,null,null]}}
+console.log: o {
+  "1": "one",
+  "2": "two",
+  "a b": 1,
+  "q\"": 2,
+  "nl\n": 3,
+  "acc": {
+    "deep": [
+      1
+    ]
+  },
+  "n": null,
+  "nested": {
+    "x": [
+      null,
+      null,
+      null,
+      null
+    ]
+  }
+}
+console.log: o {
+--"1": "one",
+--"2": "two",
+--"a b": 1,
+--"q\"": 2,
+--"nl\n": 3,
+--"acc": {
+----"deep": [
+------1
+----]
+--},
+--"n": null,
+--"nested": {
+----"x": [
+------null,
+------null,
+------null,
+------null
+----]
+--}
+}
+console.log: arr [{"a":1},{"1":"one","2":"two","a b":1,"q\"":2,"nl\n":3,"acc":{"deep":[1]},"n":null,"nested":{"x":[null,null,null,null]}},{"b":[1,2.5,0,null,null,1e+21,1e-7,123456789012,0.30000000000000004]}]
+console.log: arr [
+  {
+    "a": 1
+  },
+  {
+    "1": "one",
+    "2": "two",
+    "a b": 1,
+    "q\"": 2,
+    "nl\n": 3,
+    "acc": {
+      "deep": [
+        1
+      ]
+    },
+    "n": null,
+    "nested": {
+      "x": [
+        null,
+        null,
+        null,
+        null
+      ]
+    }
+  },
+  {
+    "b": [
+      1,
+      2.5,
+      0,
+      null,
+      null,
+      1e+21,
+      1e-7,
+      123456789012,
+      0.30000000000000004
+    ]
+  }
+]
+console.log: arr [
+--{
+----"a": 1
+--},
+--{
+----"1": "one",
+----"2": "two",
+----"a b": 1,
+----"q\"": 2,
+----"nl\n": 3,
+----"acc": {
+------"deep": [
+--------1
+------]
+----},
+----"n": null,
+----"nested": {
+------"x": [
+--------null,
+--------null,
+--------null,
+--------null
+------]
+----}
+--},
+--{
+----"b": [
+------1,
+------2.5,
+------0,
+------null,
+------null,
+------1e+21,
+------1e-7,
+------123456789012,
+------0.30000000000000004
+----]
+--}
+]
+console.log: tuple [1,"a",true]
+console.log: tuple [
+  1,
+  "a",
+  true
+]
+console.log: tuple [
+--1,
+--"a",
+--true
+]
+console.log: typed {"0":1,"1":2}
+console.log: typed {
+  "0": 1,
+  "1": 2
+}
+console.log: typed {
+--"0": 1,
+--"1": 2
+}
+console.log: f64 {"0":1.5,"1":0}
+console.log: f64 {
+  "0": 1.5,
+  "1": 0
+}
+console.log: f64 {
+--"0": 1.5,
+--"1": 0
+}
+console.log: err {}
+console.log: err {}
+console.log: err {}
+console.log: err2 {"name":"N"}
+console.log: err2 {
+  "name": "N"
+}
+console.log: err2 {
+--"name": "N"
+}
+console.log: dyn {"1":2,"a":[1,{"b":"c"}],"":null}
+console.log: dyn {
+  "1": 2,
+  "a": [
+    1,
+    {
+      "b": "c"
+    }
+  ],
+  "": null
+}
+console.log: dyn {
+--"1": 2,
+--"a": [
+----1,
+----{
+------"b": "c"
+----}
+--],
+--"": null
+}
+console.log: dict {"x":1,"y":2}
+console.log: dict {
+  "x": 1,
+  "y": 2
+}
+console.log: dict {
+--"x": 1,
+--"y": 2
+}
+console.log: ext {"5":1,"a":1,"more":{"z":1}}
+console.log: ext {
+  "5": 1,
+  "a": 1,
+  "more": {
+    "z": 1
+  }
+}
+console.log: ext {
+--"5": 1,
+--"a": 1,
+--"more": {
+----"z": 1
+--}
+}
+console.log: del {"a":9}
+console.log: del {
+  "a": 9
+}
+console.log: del {
+--"a": 9
+}
+console.log: spread {"a":5,"z":1}
+console.log: spread {
+  "a": 5,
+  "z": 1
+}
+console.log: spread {
+--"a": 5,
+--"z": 1
+}
+console.log: boxed {"a":true,"b":1.5,"c":"é中 \ud800"}
+console.log: boxed {
+  "a": true,
+  "b": 1.5,
+  "c": "é中 \ud800"
+}
+console.log: boxed {
+--"a": true,
+--"b": 1.5,
+--"c": "é中 \ud800"
+}
+console.log: cls undefined
+console.log: cls undefined
+console.log: cls undefined
+console.log: fn undefined
+console.log: fn undefined
+console.log: fn undefined
+console.log: undef undefined
+console.log: undef undefined
+console.log: undef undefined
+console.log: sym undefined
+console.log: sym undefined
+console.log: sym undefined
+console.log: opt {"b":1}
+console.log: opt {
+  "b": 1
+}
+console.log: opt {
+--"b": 1
+}
+console.log: date ["1970-01-01T00:00:00.000Z",null]
+console.log: date [
+  "1970-01-01T00:00:00.000Z",
+  null
+]
+console.log: date [
+--"1970-01-01T00:00:00.000Z",
+--null
+]
+console.log: mapv {}
+console.log: mapv {}
+console.log: mapv {}
+console.log: {"a":1,"g":5} {
+ "nested": {
+  "x": [
+   null,
+   null,
+   null,
+   null
+  ]
+ },
+ "2": "two"
+}
+console.log: [{"a":2},{"1":"one","2":"two","a b":2,"q\"":3,"nl\n":4,"acc":{"deep":[2]},"n":null,"nested":{"x":[null,null,null,null]}}]
+console.log: TypeError
+console.log: TypeError
+console.log: {"a":{"s":1},"b":[{"s":1},{"s":1}]}
+console.log: [{"a":1},{"a":"called"}]
+console.log: [{"a":1},{"a":{"b":[1,2.5,0,null,null,1e+21,1e-7,123456789012,0.30000000000000004]}},7]
+console.log: [{"x":1},{"y":"t"}]
+console.log: {"g":{"z":[{"g":5,"a":1}],"a":2},"c":3,"b":"c","a":1} [
+  {
+    "b": "c"
+  }
+] {"a":1,"c":3}
+console.log: {"a":5,"x":{"a":1}}

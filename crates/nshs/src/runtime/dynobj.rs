@@ -21,9 +21,11 @@
 //! dynamic object of its own, its *dynamic area* (design doc 11.17; see
 //! [`Heap::ext_area`]).
 
-use std::collections::HashMap;
+use crate::runtime::{ElemLayout, Heap, Raw};
 
-use crate::runtime::{array::PRIM_REF, ElemLayout, Heap, Raw};
+/// A map by the names of properties, which a program may be given (as JSON):
+/// its hash has a random seed.
+type ByName = std::collections::HashMap<String, u32, foldhash::fast::RandomState>;
 
 /// Size of a dynamic object.
 pub(crate) const DYN_SIZE: usize = 16;
@@ -48,7 +50,7 @@ pub enum DynProp {
 #[derive(Debug, Clone, Default)]
 struct Names {
     keys: Vec<String>,
-    index: HashMap<String, u32>,
+    index: ByName,
 }
 
 #[derive(Debug, Default)]
@@ -63,7 +65,12 @@ struct Shape {
     /// Whether a name of its properties is an array index.
     indexed: bool,
     /// Shape after adding a property.
-    next: HashMap<String, u32>,
+    next: ByName,
+    /// The one of `next` that was asked for last (0: none).
+    last: u32,
+    /// Whether the name of its last property is JSON text as it is: ASCII
+    /// without escapes.
+    verbatim: bool,
 }
 
 /// The shapes of a heap's dynamic objects; shape 0 has no properties.
@@ -90,8 +97,9 @@ impl Default for Shapes {
 impl Shapes {
     /// The shape after adding `key` to `from`.
     pub fn add(&mut self, from: u32, key: &str) -> u32 {
-        let shape = &self.list[from as usize];
+        let shape = &mut self.list[from as usize];
         if let Some(&s) = shape.next.get(key) {
+            shape.last = s;
             return s;
         }
         let len = shape.len;
@@ -123,10 +131,41 @@ impl Shapes {
             parent: from,
             plain,
             indexed,
-            next: HashMap::new(),
+            next: ByName::default(),
+            last: 0,
+            verbatim: (key.bytes()).all(|c| (0x20..0x7f).contains(&c) && c != b'"' && c != b'\\'),
         });
-        self.list[from as usize].next.insert(key.to_string(), id);
+        let from = &mut self.list[from as usize];
+        from.next.insert(key.to_string(), id);
+        from.last = id;
         id
+    }
+
+    /// The slot of `key` in `shape`, which becomes the one with it.
+    pub fn slot_or_add(&mut self, shape: &mut u32, key: &str) -> u32 {
+        if let Some(slot) = self.slot(*shape, key) {
+            return slot;
+        }
+        let slot = self.len_of(*shape);
+        *shape = self.add(*shape, key);
+        slot
+    }
+
+    /// The number of slots of `shape`.
+    pub fn len_of(&self, shape: u32) -> u32 {
+        self.list[shape as usize].len
+    }
+
+    /// The shape made of `shape` the last time and the name of the property
+    /// added, if that is JSON text as it is.
+    pub fn predicted(&self, shape: u32) -> Option<(u32, &[u8])> {
+        let last = self.list[shape as usize].last;
+        let next = &self.list[last as usize];
+        if last == 0 || !next.verbatim {
+            return None;
+        }
+        let key = &self.names[next.names as usize].keys[next.len as usize - 1];
+        Some((last, key.as_bytes()))
     }
 
     /// The slot of `key` in `shape`.
@@ -219,16 +258,22 @@ impl Heap {
     /// A dynamic object with `keys` and their `values` (`any` values).
     pub fn alloc_dyn(&mut self, keys: &[&str], values: &[Raw]) -> Raw {
         let shape = keys.iter().fold(0, |s, k| self.shapes.add(s, k));
-        let layout = ElemLayout {
-            size: crate::runtime::REF_SIZE,
-            is_ref: true,
-            prim: PRIM_REF,
-        };
-        let slots = self.alloc_array(layout, values.len() as u32);
+        self.alloc_dyn_of(shape, values)
+    }
+
+    /// An array of references to `values`.
+    pub(crate) fn alloc_refs(&mut self, values: &[Raw]) -> Raw {
+        let array = self.alloc_array(ElemLayout::REFS, values.len() as u32);
         for (i, v) in values.iter().enumerate() {
-            // SAFETY: `slots` was just allocated with this many elements.
-            unsafe { crate::runtime::array_set(slots, i as i64, *v) };
+            // SAFETY: `array` was just allocated with this many elements.
+            unsafe { crate::runtime::array_set(array, i as i64, *v) };
         }
+        array
+    }
+
+    /// A dynamic object of `shape` with the `values` of its slots.
+    pub(crate) fn alloc_dyn_of(&mut self, shape: u32, values: &[Raw]) -> Raw {
+        let slots = self.alloc_refs(values);
         let obj = self.gc.alloc(self.dyn_ty, DYN_SIZE, shape).as_ptr() as Raw;
         // SAFETY: the object has room for the slots reference.
         unsafe { *((obj as *mut u8).add(8) as *mut u64) = slots };

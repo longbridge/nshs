@@ -1208,7 +1208,20 @@ pub struct Class {
 
 /// [`Class::own`]: made from the class, so no part of what it is.
 #[derive(Debug, Clone, Default)]
-pub struct OwnCache(pub std::sync::OnceLock<OwnFields>);
+pub struct OwnCache {
+    pub fields: std::sync::OnceLock<OwnFields>,
+    pub json: std::sync::OnceLock<JsonFields>,
+}
+
+/// How `JSON.stringify` writes the objects of a class.
+#[derive(Debug, Clone)]
+pub struct JsonFields {
+    /// Whether that calls code of the program.
+    pub calls: bool,
+    /// By field, `"name":`, or `None` for one that is no property it writes;
+    /// `None` when it takes more than the fields to tell.
+    pub keys: Option<Vec<Option<Box<str>>>>,
+}
 
 impl PartialEq for OwnCache {
     fn eq(&self, _: &Self) -> bool {
@@ -1233,6 +1246,8 @@ pub struct OwnFields {
     pub others: Vec<u32>,
     /// Whether the name of one is an array index (which go first).
     pub indexed: bool,
+    /// Whether one is for a function that an object may have for a method.
+    pub functions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

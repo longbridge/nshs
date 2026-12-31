@@ -151,30 +151,49 @@ pub(crate) unsafe fn each_own_field<'c>(
     raw: Raw,
     f: &mut dyn FnMut(&'c Field, Raw),
 ) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { each_own_index(heap, class, raw, &mut |i, v| f(&class.fields[i], v)) }
+}
+
+/// [`each_own_field`] by the fields' indices.
+///
+/// # Safety
+///
+/// As for [`each_own_field`].
+pub(crate) unsafe fn each_own_index(
+    heap: &Heap,
+    class: &Class,
+    raw: Raw,
+    f: &mut dyn FnMut(usize, Raw),
+) {
     if class.fields.first().is_some_and(|f| f.0 == BUILTIN_MEMBER) {
         return;
     }
     // (An error's constructor sets its `name` after its fields have their
     // first values.)
     let mut error_name = None;
+    let functions = scan_of(class).functions;
     let mut each = |i: usize, v: Raw| {
         // SAFETY: guaranteed by the caller.
         if i == ADDED || unsafe { is_internal(class, raw, i) } {
             return;
         }
         // (No function of its own: it has that of its class.)
-        if class.fields[i].0.own_method_of().is_some() && is_undefined(class.fields[i].2, v) {
+        if functions
+            && class.fields[i].0.own_method_of().is_some()
+            && is_undefined(class.fields[i].2, v)
+        {
             return;
         }
         match class.internal.get(i) {
             Some(true) => error_name = Some((i, v)),
-            _ => f(&class.fields[i], v),
+            _ => f(i, v),
         }
     };
     // SAFETY: guaranteed by the caller.
     unsafe { each_field(heap, class, raw, &mut each) };
     if let Some((i, v)) = error_name {
-        f(&class.fields[i], v);
+        f(i, v);
     }
 }
 
@@ -227,7 +246,7 @@ pub(crate) unsafe fn with_added<T>(
 /// As for [`each_own_field`].
 unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usize, Raw)) {
     let fields = &class.fields;
-    let scan = class.own.0.get_or_init(|| own_fields_of(class));
+    let scan = scan_of(class);
     // SAFETY: guaranteed by the caller; the offsets are of its class.
     let value = |i: usize| match fields.get(i) {
         Some(f) => unsafe { crate::interp::read::read(raw, f.1, f.2) },
@@ -236,7 +255,7 @@ unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usi
     let defined = |i: usize| !is_undefined(fields[i].2, value(i));
     // SAFETY: guaranteed by the caller.
     let list = unsafe { heap.own_list_and_split(raw) };
-    let mut own: Vec<usize> = Vec::new();
+    let mut own = Indices::default();
     match list {
         None if !scan.indexed => {
             for i in 0..fields.len() {
@@ -244,9 +263,8 @@ unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usi
             }
             return;
         }
-        None => own.extend(0..fields.len()),
+        None => (0..fields.len()).for_each(|i| own.push(i)),
         Some((list, split)) => {
-            own.reserve(split);
             for &entry in &list[..split] {
                 let i = (entry & !OWN_IF_DEFINED) as usize;
                 if entry & OWN_IF_DEFINED == 0 || defined(i) {
@@ -289,8 +307,51 @@ unsafe fn each_field(heap: &Heap, class: &Class, raw: Raw, f: &mut dyn FnMut(usi
     if scan.indexed {
         sort_index_names(&mut own, |&i| fields.get(i).and_then(|f| index_name(&f.0)));
     }
-    for i in own {
+    for &i in own.iter() {
         f(i, value(i));
+    }
+}
+
+/// A list of fields: nearly always few.
+#[derive(Default)]
+struct Indices {
+    few: [usize; 16],
+    len: usize,
+    /// All of them once there are more.
+    many: Vec<usize>,
+}
+
+impl Indices {
+    fn push(&mut self, i: usize) {
+        if let Some(place) = self.few.get_mut(self.len) {
+            *place = i;
+        } else {
+            if self.many.is_empty() {
+                self.many.extend(self.few);
+            }
+            self.many.push(i);
+        }
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for Indices {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        match self.many.is_empty() {
+            true => &self.few[..self.len],
+            false => &self.many,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Indices {
+    fn deref_mut(&mut self) -> &mut [usize] {
+        match self.many.is_empty() {
+            true => &mut self.few[..self.len],
+            false => &mut self.many,
+        }
     }
 }
 
@@ -299,7 +360,11 @@ fn index_name(name: &str) -> Option<u32> {
     property_of(name).and_then(array_index)
 }
 
-/// [`Class::own`] of `class`.
+fn scan_of(class: &Class) -> &OwnFields {
+    class.own.fields.get_or_init(|| own_fields_of(class))
+}
+
+/// [`OwnCache::fields`](crate::bytecode::OwnCache) of `class`.
 fn own_fields_of(class: &Class) -> OwnFields {
     let word = |i: u32| class.fields[i as usize].1 / 8;
     let mut order: Vec<u32> = (0..class.fields.len() as u32).collect();
@@ -313,6 +378,7 @@ fn own_fields_of(class: &Class) -> OwnFields {
         fields: Vec::new(),
         others: Vec::new(),
         indexed: class.fields.iter().any(|f| index_name(&f.0).is_some()),
+        functions: class.fields.iter().any(|f| f.0.own_method_of().is_some()),
     };
     let mut order = order.into_iter().peekable();
     for w in first..first + count {

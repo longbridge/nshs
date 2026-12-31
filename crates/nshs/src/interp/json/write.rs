@@ -1,13 +1,11 @@
 //! `JSON.stringify`.
 
-use std::collections::HashMap;
-
 use crate::{
-    bytecode::Program,
-    diagnostics::names::MemberName,
+    bytecode::{Class, JsonFields, Program},
+    diagnostics::names::{is_symbol, MemberName},
     interp::{
         fields::field,
-        own::property_of,
+        own::{each_own_index, is_undefined, listed_property, property_of},
         read::{own_fields, Own},
     },
     mir::{ClassKind, ElemKind, TypeOfTag},
@@ -74,7 +72,8 @@ fn escaped(c: char, out: &mut String) {
 
 pub(super) fn number(x: f64, out: &mut String) {
     if x.is_finite() {
-        out.push_str(&num::f64_to_string(x));
+        // SAFETY: digits, a sign, a point and an exponent are appended.
+        num::push_f64(unsafe { out.as_mut_vec() }, x);
     } else {
         out.push_str("null");
     }
@@ -111,8 +110,41 @@ struct Writer<'a> {
     /// Whether an object has a `toJSON` method or a getter: what is written
     /// is of no use.
     calls: bool,
-    /// Whether the objects of a class call code of the program so.
-    calling_classes: HashMap<u32, bool>,
+    /// The shape of the dynamic object seen last, without such.
+    quiet: Option<u32>,
+}
+
+/// How the objects of `class` are written.
+fn json_fields(prog: &Program, class: &Class) -> JsonFields {
+    let calling = |name: &str| {
+        property_of(name) == Some(TO_JSON) || name.method_of().is_some_and(|m| m.is_getter())
+    };
+    let calls =
+        class.fields.iter().any(|f| calling(&f.0)) || class.methods.iter().any(|m| m.0 == TO_JSON);
+    let parent = |c: &&Class| Some(&prog.classes[c.parent? as usize]);
+    let special = class.type_of == TypeOfTag::Function
+        || std::iter::successors(Some(class), parent).any(|c| {
+            matches!(
+                c.kind,
+                ClassKind::ClassValue
+                    | ClassKind::Symbol
+                    | ClassKind::BigInt
+                    | ClassKind::Tuple
+                    | ClassKind::TypedArray(_)
+            )
+        });
+    let key = |name: &str| {
+        let name = listed_property(name).filter(|name| !is_symbol(name))?;
+        let mut text = String::new();
+        quote_str(name, &mut text);
+        text.push(':');
+        Some(text.into())
+    };
+    let keys = || class.fields.iter().map(|f| key(&f.0)).collect();
+    JsonFields {
+        calls,
+        keys: (!special).then(keys),
+    }
 }
 
 /// `JSON.stringify(v, allowlist, space)`: a string, `undefined` when there
@@ -170,7 +202,7 @@ pub(crate) unsafe fn stringify(
             allowlist,
             stack: Vec::new(),
             calls: false,
-            calling_classes: HashMap::new(),
+            quiet: None,
         };
         let mut out = String::new();
         let written = w.value(v, 0, &mut out)?;
@@ -201,24 +233,85 @@ impl Writer<'_> {
             let dynamic =
                 |d: Raw| self.heap.dyn_prop(d, TO_JSON).is_some() || self.heap.has_dyn_accessors(d);
             if self.heap.is_dyn(raw) {
-                return dynamic(raw);
+                let shape = Some(crate::runtime::dyn_shape(raw));
+                if self.quiet == shape {
+                    return false;
+                }
+                let calls = dynamic(raw);
+                if !calls {
+                    self.quiet = shape;
+                }
+                return calls;
             }
             let Some(class) = self.prog.class_of_type(t, self.first_class) else {
                 // (A function, which may be given one.)
                 let area = self.heap.ext_area(raw);
                 return area.is_some_and(|d| self.heap.dyn_prop(d, TO_JSON).is_some());
             };
-            let by_class = || {
-                let field = |name: &str| {
-                    property_of(name) == Some(TO_JSON)
-                        || name.method_of().is_some_and(|m| m.is_getter())
-                };
-                class.fields.iter().any(|f| field(&f.0))
-                    || class.methods.iter().any(|m| m.0 == TO_JSON)
-            };
-            *self.calling_classes.entry(t).or_insert_with(by_class)
+            // (Names asked for may be those of accessors of the class.)
+            let accessor = || class.methods.iter().any(|m| m.0.is_getter());
+            self.json_fields(class).calls
+                || (self.allowlist.is_some() && accessor())
                 || self.heap.ext_area(raw).is_some_and(dynamic)
         }
+    }
+
+    fn json_fields<'c>(&self, class: &'c Class) -> &'c JsonFields {
+        (class.own.json).get_or_init(|| json_fields(self.prog, class))
+    }
+
+    /// Writes `raw`, an instance of `class` that is no more than its fields,
+    /// whose names are `keys`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live object of the heap.
+    unsafe fn fields(
+        &mut self,
+        raw: Raw,
+        class: &Class,
+        keys: &[Option<Box<str>>],
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), RuntimeError> {
+        self.enter(raw)?;
+        let heap = self.heap;
+        out.push('{');
+        let mut any = false;
+        let mut done = Ok(());
+        let mut field = |i: usize, v: Raw| {
+            let elem = class.fields[i].2;
+            let Some(key) = keys[i].as_deref().filter(|_| !is_undefined(elem, v)) else {
+                return;
+            };
+            if done.is_err() {
+                return;
+            }
+            let mark = out.len();
+            if any {
+                out.push(',');
+            }
+            self.newline(depth + 1, out);
+            out.push_str(key);
+            if !self.indent.is_empty() {
+                out.push(' ');
+            }
+            // SAFETY: a field of a live object.
+            match unsafe { self.elem(elem, v, depth + 1, out) } {
+                Ok(true) => any = true,
+                Ok(false) => out.truncate(mark),
+                Err(e) => done = Err(e),
+            }
+        };
+        // SAFETY: guaranteed by the caller.
+        unsafe { each_own_index(heap, class, raw, &mut field) };
+        self.stack.pop();
+        done?;
+        if any {
+            self.newline(depth, out);
+        }
+        out.push('}');
+        Ok(())
     }
 
     fn newline(&self, depth: usize, out: &mut String) {
@@ -323,14 +416,22 @@ impl Writer<'_> {
                     if self.calls {
                         return Ok(true);
                     }
+                    let prog = self.prog;
+                    let class = prog.class_of_type(t, self.first_class);
+                    if let (Some(class), None) = (class, &self.allowlist) {
+                        let keys = self.json_fields(class).keys.as_ref();
+                        if let Some(keys) = keys.filter(|_| self.heap.ext_area(raw).is_none()) {
+                            self.fields(raw, class, keys, depth, out)?;
+                            return Ok(true);
+                        }
+                    }
                     // (Nor has a function that has properties a JSON form.)
-                    let class = self.prog.class_of_type(t, self.first_class);
                     if class.is_some_and(|c| c.type_of == TypeOfTag::Function) {
                         return Ok(false);
                     }
                     let start = out.len();
                     let heap = self.heap;
-                    let (prog, first_class) = (self.prog, self.first_class);
+                    let first_class = self.first_class;
                     let mut failed = None;
                     // Written as an object, which is right for nearly all.
                     self.enter(raw)?;

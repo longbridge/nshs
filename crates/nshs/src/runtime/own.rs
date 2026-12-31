@@ -5,10 +5,11 @@
 //! its class's fields in their order has the number of their list in the
 //! free bits of its header.
 
-use std::collections::HashMap;
-
 pub use crate::hir::OWN_IF_DEFINED;
-use crate::runtime::{aux_of, Heap, Raw, EXT_BIT};
+use crate::{
+    diagnostics::map::HashMap,
+    runtime::{aux_of, Heap, Raw, EXT_BIT},
+};
 
 /// In a list of own properties: a property of the object's dynamic area is
 /// there, the next of them in their order (those left over come last).
@@ -39,6 +40,7 @@ pub struct OwnLists {
     more: Vec<Box<[u32]>>,
     /// Their numbers, by a hash of each (made when a list is looked for).
     index: Option<HashMap<u64, u32>>,
+    hasher: foldhash::fast::RandomState,
     /// What is known by the names (a text of the program), the type of the
     /// objects and their list.
     names: HashMap<(Raw, u32, u32), OwnKnown>,
@@ -110,7 +112,7 @@ impl OwnLists {
     /// The number of `list`.
     pub fn number(&mut self, list: &[u32]) -> u32 {
         if self.index.is_none() {
-            let mut index = HashMap::new();
+            let mut index = HashMap::default();
             for n in 1..=self.len() as u32 {
                 if let Err(place) = self.find(&index, self.list(n)) {
                     index.insert(place, n);
@@ -165,8 +167,7 @@ impl OwnLists {
     /// The number of `list` in `index`, or where to put it.
     fn find(&self, index: &HashMap<u64, u32>, list: &[u32]) -> Result<u32, u64> {
         use std::hash::BuildHasher;
-        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
-        let mut place = hasher.hash_one(list);
+        let mut place = self.hasher.hash_one(list);
         while let Some(&n) = index.get(&place) {
             if self.list(n) == list {
                 return Ok(n);

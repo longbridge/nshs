@@ -403,7 +403,7 @@ pub struct Heap {
     pub(crate) mixed_arrays: array_types::MixedArrays,
     /// Of two array types, whether an array of the first holds only what one
     /// of the second may (see `crate::interp::arrays::use_array_as`).
-    pub(crate) array_relations: std::collections::HashMap<(u32, u32), bool>,
+    pub(crate) array_relations: crate::diagnostics::map::HashMap<(u32, u32), bool>,
     /// The type ids of closures (see [`ProgramTypes`]), registered
     /// one after another.
     closure_types: std::ops::Range<u32>,
@@ -413,7 +413,7 @@ pub struct Heap {
     pub classes: Option<Box<dyn ProgramClasses>>,
     /// What hashes of closures are made with, by type: their type unless it
     /// changed ([`Heap::retype`]).
-    fn_seeds: std::collections::HashMap<u32, u32>,
+    fn_seeds: crate::diagnostics::map::HashMap<u32, u32>,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
@@ -425,16 +425,16 @@ pub struct Heap {
     /// holding them (see [`Heap::ext_area`]). An entry whose key was
     /// collected reads as absent (its ephemeron's key is cleared before
     /// the address can be reused) and is pruned later.
-    ext: std::collections::HashMap<Raw, Raw>,
+    ext: crate::diagnostics::map::HashMap<Raw, Raw>,
     /// The size of `ext` after it was last pruned.
     ext_pruned: usize,
     /// The values of declared functions weakly referred to: made anew
     /// wherever the function is read, one of each lives on (see
     /// [`Heap::lasting`]), by type.
-    declared: std::collections::HashMap<u32, Raw>,
+    declared: crate::diagnostics::map::HashMap<u32, Raw>,
     /// As `declared`, those with captures: ephemerons of what they capture
     /// first (by the type and it) and them.
-    bound: std::collections::HashMap<(u32, Raw), Raw>,
+    bound: crate::diagnostics::map::HashMap<(u32, Raw), Raw>,
     /// The type ids of classes (see [`ProgramTypes`]): their objects' `aux`
     /// is free and holds [`EXT_BIT`] and the number of the list of their own
     /// properties (see `own`).
@@ -636,7 +636,7 @@ impl Heap {
             fn_seeds: Default::default(),
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
-            ext: std::collections::HashMap::new(),
+            ext: crate::diagnostics::map::HashMap::default(),
             ext_pruned: 0,
             declared: Default::default(),
             bound: Default::default(),
@@ -926,7 +926,7 @@ impl Heap {
     ) -> R {
         // (Types that are not functions compared by what they are have none.)
         let seed = |heap: &Heap, t| heap.fn_identity(t).map(|e| e.seed);
-        let old: std::collections::HashMap<u32, u32> = (self.closure_types.clone())
+        let old: crate::diagnostics::map::HashMap<u32, u32> = (self.closure_types.clone())
             .filter_map(|t| Some((t, seed(self, t)?)))
             .collect();
         self.keyed.clear();
@@ -939,7 +939,7 @@ impl Heap {
                 objects.push(obj);
             }
         });
-        let mut seeds = std::collections::HashMap::new();
+        let mut seeds = crate::diagnostics::map::HashMap::default();
         for obj in objects {
             // SAFETY: a live object, to which nothing else refers now.
             let header = unsafe { &mut *obj.as_ptr() };

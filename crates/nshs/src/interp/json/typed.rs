@@ -122,11 +122,7 @@ pub(crate) unsafe fn parse_into(
         ));
     }
     let mut t = TypedParser {
-        p: Parser {
-            s: heap.units(s),
-            i: 0,
-            heap,
-        },
+        p: Parser::new(heap.units(s), heap),
         prog,
         first_class,
         path: Vec::new(),
@@ -249,8 +245,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
             }
             TypeDesc::Str => {
                 if c == Some('"') {
-                    let s = self.p.string()?;
-                    Ok(self.p.heap.alloc_built(&s))
+                    self.p.text()
                 } else {
                     self.mismatch(ty)
                 }
@@ -503,7 +498,10 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 // (Its fields start as `undefined`: a missing property reads as
                 // `undefined`, as in JavaScript.)
                 // The object's own properties, in their order.
-                let mut own: Vec<u32> = Vec::with_capacity(fields.len());
+                // (Nearly always all of its fields in theirs: so many so far.)
+                let mut own: Vec<u32> = Vec::new();
+                let mut in_order = Some(0u32);
+                let mut likely = 0;
                 self.p.ws();
                 if self.p.peek() == Some('}') {
                     self.p.i += 1;
@@ -511,10 +509,11 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     loop {
                         self.p.ws();
                         let key = self.p.i;
-                        let found = self.p.key(fields.iter().map(|(n, _)| n.as_str()))?;
+                        let found = self.p.key(fields, likely)?;
                         self.p.eat(':')?;
                         match found {
                             Some(f) => {
+                                likely = f + 1;
                                 let (name, fty) = &fields[f];
                                 // SAFETY: guaranteed by the caller.
                                 let v = unsafe { self.value(*fty) };
@@ -530,8 +529,14 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                 let (_, off, ek, _) = &meta.fields[at];
                                 // SAFETY: the offset is inside the object.
                                 unsafe { write_field(obj, *off, *ek, v) };
-                                if !own.contains(&(at as u32)) {
-                                    own.push(at as u32);
+                                match in_order {
+                                    Some(n) if n == at as u32 => in_order = Some(n + 1),
+                                    _ => {
+                                        own.extend(0..in_order.take().unwrap_or(0));
+                                        if !own.contains(&(at as u32)) {
+                                            own.push(at as u32);
+                                        }
+                                    }
                                 }
                             }
                             // One of the index signature, or one the type
@@ -540,6 +545,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                 let colon = std::mem::replace(&mut self.p.i, key);
                                 let name = self.p.string()?.units().to_string_lossy();
                                 self.p.i = colon;
+                                own.extend(0..in_order.take().unwrap_or(0));
                                 let v = match *others {
                                     Some(ty) => {
                                         // SAFETY: guaranteed by the caller.
@@ -574,6 +580,10 @@ impl<'p> TypedParser<'_, '_, 'p> {
                         }
                     }
                 }
+                if in_order == Some(meta.fields.len() as u32) {
+                    return Ok(obj);
+                }
+                own.extend(0..in_order.take().unwrap_or(0));
                 crate::interp::own::trim_added(&mut own, meta);
                 if !own.iter().copied().eq(0..meta.fields.len() as u32) {
                     // SAFETY: a new object of the class.
