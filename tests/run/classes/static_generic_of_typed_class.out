@@ -1,0 +1,7 @@
+console.log: 5 1 [ 1, 'x' ]
+console.log: D
+console.log: D
+console.log: 3 3
+console.log: D
+console.log: [ 2, 3 ]
+console.log: q true Box { v: 1 } Box { v: 5 }

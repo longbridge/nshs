@@ -1,0 +1,4 @@
+console.log: 3 5 5
+console.log: a51,2,9,7
+console.log: [ 1, 2, 9 ] [ 1, 2, 9, 3 ] 3 [ 'a' ]
+console.log: 4 []

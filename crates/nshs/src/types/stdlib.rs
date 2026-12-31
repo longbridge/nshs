@@ -593,11 +593,18 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let ex = |kind| ast::Expr { kind, span };
+        let spread = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Spread(_));
         let elem = match type_args.first() {
             Some(t) => self.resolve_type(t),
             // (`any`, as in TypeScript; the elements given have theirs.)
             None => match (expected.and_then(|t| t.non_null().elem()), args) {
                 (Some(t), _) => t,
+                // (As many as the array has: its elements' type.)
+                (None, items) if items.iter().any(spread) => {
+                    let literal = ex(ast::ExprKind::Array(items.to_vec()));
+                    let (ty, _) = self.speculate(|c| c.check_expr(ctx, &literal, None).ty);
+                    ty.elem().unwrap_or(Ty::Any)
+                }
                 (None, [] | [_]) => Ty::Any,
                 (None, items) => {
                     let literal = ex(ast::ExprKind::Array(items.to_vec()));
@@ -607,6 +614,9 @@ impl Checker<'_> {
         };
         if elem == Ty::Error {
             return error_expr(span);
+        }
+        if args.iter().any(spread) {
+            return self.new_array_of_spread(ctx, elem, args, span);
         }
         if let [n] = args {
             let mut stmts = Vec::new();
@@ -689,6 +699,75 @@ impl Checker<'_> {
             &ex(ast::ExprKind::Array(args.to_vec())),
             Some(Ty::array(elem)),
         )
+    }
+
+    /// `new Array(...xs)` with elements of type `elem`: the elements, or as
+    /// many as the only one says, a number.
+    fn new_array_of_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        elem: Ty,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let ex = |kind| ast::Expr { kind, span };
+        let array = Ty::array(elem);
+        let list = ex(ast::ExprKind::Array(args.to_vec()));
+        let list = self.check_expr_coerce(ctx, &list, array);
+        if !elem.is_dynamic() && !elem.members().iter().any(|m| m.is_numeric()) {
+            return list;
+        }
+        let mut stmts = Vec::new();
+        let list = self.bind_temp(ctx, list, &mut stmts);
+        let name = |name: &str| ast::Ident {
+            name: name.into(),
+            span,
+        };
+        let internal = |ty: Ty| ast::TypeExpr::Internal(ty.to_raw(), span);
+        let first = ex(ast::ExprKind::Index {
+            object: Box::new(list.clone()),
+            index: Box::new(crate::types::destructure::number(0, span)),
+            optional: false,
+        });
+        let equal = |lhs: ast::Expr, rhs: ast::Expr| {
+            Box::new(ex(ast::ExprKind::Binary {
+                op: ast::BinaryOp::Eq,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            }))
+        };
+        let length = ex(ast::ExprKind::Member {
+            object: Box::new(list.clone()),
+            property: name("length"),
+            optional: false,
+        });
+        let one = equal(length, crate::types::destructure::number(1, span));
+        let kind = ex(ast::ExprKind::Unary {
+            op: ast::UnaryOp::TypeOf,
+            expr: Box::new(first.clone()),
+        });
+        let number = equal(kind, ex(ast::ExprKind::Str("number".into())));
+        let count = ex(ast::ExprKind::As {
+            expr: Box::new(first),
+            ty: internal(Ty::F64),
+        });
+        let sized = ex(ast::ExprKind::New {
+            class: name("Array"),
+            type_args: vec![internal(elem)],
+            args: vec![count],
+        });
+        let value = ex(ast::ExprKind::Cond {
+            cond: Box::new(ex(ast::ExprKind::Logical {
+                op: ast::LogicalOp::And,
+                lhs: one,
+                rhs: number,
+            })),
+            then: Box::new(sized),
+            else_: Box::new(list),
+        });
+        let value = self.check_expr(ctx, &value, Some(array));
+        let ty = value.ty;
+        seq(stmts, value, ty, span)
     }
 
     /// `new Array<T>(n).fill(v)` -> `__Array.newFilled<T>(n, v)` directly in

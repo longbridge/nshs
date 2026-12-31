@@ -1,0 +1,2 @@
+console.log: 14
+console.log: [ null, [ 1, 'k' ] ] [ null, [ 1, true ] ]

@@ -1,6 +1,8 @@
 //! Overload resolution for functions, instance methods, static methods, and
 //! generic functions/methods.
 
+use std::rc::Rc;
+
 use crate::{
     diagnostics::{
         codes,
@@ -28,6 +30,9 @@ pub(crate) struct Overload {
     /// which select the signature for literal arguments.
     pub literals: Vec<Option<Vec<hir::Const>>>,
     pub ret: Ty,
+    /// As written, where one of a nested function's signatures is generic:
+    /// their types are those of each call.
+    pub written: Option<Rc<ast::OverloadSig>>,
 }
 
 impl Overload {
@@ -37,6 +42,7 @@ impl Overload {
             has_rest: sig.has_rest,
             literals: Vec::new(),
             ret: sig.ret,
+            written: None,
         }
     }
 }
@@ -186,6 +192,16 @@ impl Checker<'_> {
 
     /// Resolves non-generic overload signatures in the current `type_env`.
     pub(crate) fn resolve_overloads(&mut self, sigs: &[ast::OverloadSig]) -> Vec<Overload> {
+        if sigs.iter().any(|o| !o.type_params.is_empty()) {
+            let written = |o: &ast::OverloadSig| Overload {
+                params: Vec::new(),
+                has_rest: false,
+                literals: Vec::new(),
+                ret: Ty::Error,
+                written: Some(Rc::new(o.clone())),
+            };
+            return sigs.iter().map(written).collect();
+        }
         sigs.iter()
             .map(|o| {
                 let mut params = self.param_list_types(&o.params);
@@ -203,6 +219,7 @@ impl Checker<'_> {
                         .map(|p| p.ty.as_ref().and_then(typeops::literal_values))
                         .collect(),
                     ret: self.resolve_type(&o.ret),
+                    written: None,
                 }
             })
             .collect()
@@ -878,9 +895,33 @@ impl Checker<'_> {
         callee: hir::Expr,
         sigs: Vec<Overload>,
         name: &str,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let written: Vec<ast::OverloadSig> = (sigs.iter())
+            .filter_map(|o| o.written.as_deref().cloned())
+            .collect();
+        if !written.is_empty() {
+            let ns = self.ns.clone();
+            let matched = self.match_generic_overload(
+                ctx,
+                name,
+                &written,
+                &[],
+                type_args,
+                args,
+                span,
+                None,
+                &ns,
+            );
+            let Some(matched) = matched else {
+                return error_expr(span);
+            };
+            let call = self.call_value(ctx, callee, args, span);
+            let impl_ret = call.ty;
+            return self.convert_overload_ret(call, impl_ret, matched.ret);
+        }
         let last = match self.match_overload(ctx, &sigs, args, false) {
             Ok(m) => {
                 let call = self.call_value(ctx, callee, args, span);

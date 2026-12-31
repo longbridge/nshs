@@ -931,6 +931,16 @@ impl Checker<'_> {
         }
         let fixed = params.len() - usize::from(ty.has_rest());
         for (i, a) in args.iter().enumerate() {
+            // (For the rest parameter, as many as the array has now.)
+            if let (ast::ExprKind::Spread(_), true, Some(&rest)) =
+                (&a.kind, i >= fixed && ty.has_rest(), params.last())
+            {
+                let list = spread_list(a);
+                let list = self.check_expr_coerce(ctx, &list, rest);
+                let list = self.bind_temp(ctx, list, &mut stmts);
+                given.push(spread_of(list));
+                continue;
+            }
             let want = match params.get(i).filter(|_| i < fixed) {
                 Some(&t) => t,
                 None => match params.last().and_then(|t| t.elem()) {
@@ -1049,6 +1059,14 @@ impl Checker<'_> {
                     None => f.clone(),
                 };
                 for (a, evaluated) in rest.iter().zip(args.iter_mut().skip(1)) {
+                    if let ast::ExprKind::Spread(_) = a.kind {
+                        let list = spread_list(a);
+                        let list = self.check_expr_coerce(ctx, &list, Ty::array(Ty::Any));
+                        let list = self.bind_temp(ctx, list, &mut stmts);
+                        evaluated.clone_from(&spread_of(list));
+                        given.push(evaluated.clone());
+                        continue;
+                    }
                     let a = self.check_expr_coerce(ctx, a, Ty::Any);
                     evaluated.clone_from(&self.bind_temp(ctx, a, &mut stmts));
                     given.push(evaluated.clone());
@@ -1565,5 +1583,21 @@ impl Checker<'_> {
         let expected = self.call_expected.filter(|e| e.0 == span).map(|e| e.1);
         let tys = self.proto_value_signature(&sig, recv, expected)?;
         Some((tys, params.last().is_some_and(|p| p.rest)))
+    }
+}
+
+/// `[...xs]` of the spread argument `a`.
+fn spread_list(a: &ast::Expr) -> ast::Expr {
+    ast::Expr {
+        kind: ast::ExprKind::Array(vec![a.clone()]),
+        span: a.span,
+    }
+}
+
+/// `...list`.
+fn spread_of(list: ast::Expr) -> ast::Expr {
+    ast::Expr {
+        span: list.span,
+        kind: ast::ExprKind::Spread(Box::new(list)),
     }
 }

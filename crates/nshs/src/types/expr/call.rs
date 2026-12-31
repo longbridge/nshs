@@ -1109,7 +1109,50 @@ impl Checker<'_> {
                 }
             }
         }
+        // (`const c = C; c.of(x)`: the method of the class it is.)
+        let class = (self.class_typeofs.iter()).find(|(_, &t)| t == obj.ty);
+        if let Some(class) = class.map(|(&c, _)| c) {
+            if self.has_static_generic(class, &method.name) {
+                return Ok(self.static_generic_call(ctx, obj, class, method, type_args, args, span));
+            }
+        }
         Err(obj)
+    }
+
+    /// Calls the generic static method `method` of `obj`, the value of
+    /// `class` or of a class that extends it: found when it runs, with the
+    /// result `class` declares.
+    #[allow(clippy::too_many_arguments)]
+    fn static_generic_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: usize,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let e = |kind| ast::Expr { kind, span };
+        let declared = e(ast::ExprKind::Call {
+            callee: Box::new(e(ast::ExprKind::Member {
+                object: Box::new(e(ast::ExprKind::Ident(self.class_decl(class).name.clone()))),
+                property: method.clone(),
+                optional: false,
+            })),
+            type_args: type_args.to_vec(),
+            args: args.to_vec(),
+            optional: false,
+        });
+        let (value, diags) = self.speculate(|c| c.check_expr(ctx, &declared, None));
+        if diags.has_errors() {
+            self.diags.extend(diags);
+            return error_expr(span);
+        }
+        let obj = self.coerce(obj, Ty::Any);
+        let name = Some(Ok((method.name.as_str(), method.span)));
+        let call = self.any_call(ctx, obj, name, args, span);
+        self.coerce(call, value.ty)
     }
 
     /// Calls `method` of a host class instance `obj`.
@@ -1849,6 +1892,18 @@ impl Checker<'_> {
             _ => None,
         };
         let typed_builtin = intrinsic_fn.is_some_and(|f| f.accepts_type_args());
+        if let ast::ExprKind::Ident(name) = &callee.kind {
+            let sigs = match self.called_binding(ctx, &name.name) {
+                Some(Binding::Local { id, .. }) => ctx.local_overloads.get(&id).cloned(),
+                Some(Binding::Captured(i)) => self.captured_overloads(ctx, i),
+                _ => None,
+            };
+            if let Some(sigs) = sigs {
+                let value = self.ident(ctx, name);
+                return self
+                    .overload_call_value(ctx, value, sigs, &name.name, type_args, args, span);
+            }
+        }
         if let Some(t) = type_args.first().filter(|_| !typed_builtin) {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -1870,16 +1925,6 @@ impl Checker<'_> {
             return self.call_value(ctx, value, args, span);
         };
         match self.called_binding(ctx, &name.name) {
-            Some(Binding::Local { id, .. }) if ctx.local_overloads.contains_key(&id) => {
-                let sigs = ctx.local_overloads[&id].clone();
-                let value = self.ident(ctx, name);
-                self.overload_call_value(ctx, value, sigs, &name.name, args, span)
-            }
-            Some(Binding::Captured(i)) if self.captured_overloads(ctx, i).is_some() => {
-                let sigs = self.captured_overloads(ctx, i).unwrap_or_default();
-                let value = self.ident(ctx, name);
-                self.overload_call_value(ctx, value, sigs, &name.name, args, span)
-            }
             Some(
                 Binding::Local { .. }
                 | Binding::Global { .. }
@@ -1963,7 +2008,7 @@ impl Checker<'_> {
                 let value = self.ident(ctx, name);
                 match function.and_then(|f| f.overloads) {
                     Some(sigs) => {
-                        self.overload_call_value(ctx, value, sigs, &name.name, args, span)
+                        self.overload_call_value(ctx, value, sigs, &name.name, &[], args, span)
                     }
                     None => self.call_value(ctx, value, args, span),
                 }

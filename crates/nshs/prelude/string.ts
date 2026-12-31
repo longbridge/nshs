@@ -62,8 +62,11 @@ namespace String {
    * The raw text of a template literal with `substitutions` in its gaps
    * (used as a tag: ``String.raw`C:\dir\${name}` ``).
    */
-  export function raw(template: TemplateStringsArray, ...substitutions: unknown[]): string {
-    const parts = template.raw;
+  export function raw(
+    template: TemplateStringsArray | { raw: readonly string[] },
+    ...substitutions: unknown[]
+  ): string {
+    const parts: readonly string[] = template.raw;
     let s = "";
     for (let i = 0; i < parts.length; i++) {
       s += parts[i];
@@ -261,7 +264,7 @@ String.prototype.valueOf = function (this: string): string {
  * `Iterable<string>` (`for...of` over a string does not call it).
  */
 String.prototype[Symbol.iterator] = function* (this: string): Generator<string> {
-  ("lasting");
+  ("String Iterator");
   for (const c of this) {
     yield c;
   }

@@ -874,6 +874,11 @@ impl Checker<'_> {
         c.generic_methods.iter().filter(public).cloned().collect()
     }
 
+    /// Whether `name` is one of the [`Self::static_generics`] of `class`.
+    pub(crate) fn has_static_generic(&self, class: usize, name: &str) -> bool {
+        self.static_generics(class).iter().any(|m| m.name == name)
+    }
+
     /// Generic static method `m` of the class `of` names as a value: a
     /// function calling it, of parameters of any type.
     pub(crate) fn generic_static(
