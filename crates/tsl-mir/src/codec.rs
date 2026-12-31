@@ -385,11 +385,30 @@ impl<'de> BinDecoder<'de> {
         Ok(head)
     }
 
+    #[inline]
     fn read_u8(&mut self) -> BinResult<u8> {
-        Ok(self.take(1)?[0])
+        match self.input {
+            [b, rest @ ..] => {
+                self.input = rest;
+                Ok(*b)
+            }
+            [] => self.take(1).map(|b| b[0]),
+        }
     }
 
+    #[inline]
     fn read_varint(&mut self) -> BinResult<u64> {
+        // (Most are below 128.)
+        match self.input {
+            [b @ 0..=0x7f, rest @ ..] => {
+                self.input = rest;
+                Ok(*b as u64)
+            }
+            _ => self.read_long_varint(),
+        }
+    }
+
+    fn read_long_varint(&mut self) -> BinResult<u64> {
         let mut out = 0u64;
         let mut shift = 0u32;
         loop {

@@ -6,36 +6,53 @@
 //! interpreter spends a dispatch on each. Three steps, repeated while they
 //! change something:
 //!
-//! 1. Within a block, a read of `d` after `d = s` (a copy) reads `s` instead,
-//!    as long as neither has been written since.
-//! 2. Copies and constants into variables nothing reads are removed.
+//! 1. Within a block and those only it leads to, a read of `d` after `d = s` (a
+//!    copy) reads `s` instead, as long as neither has been written since.
+//! 2. What only sets a variable nothing reads is removed.
 //! 3. `t = op(...); v = t` where `t` is written and read only there becomes `v
 //!    = op(...)`.
 
 use tsl_diagnostics::map::{HashMap, HashSet};
 
 use crate::{
-    cfg::{def_counts, use_counts},
+    cfg::{def_counts, trees, use_counts},
+    effects::Effects,
     par, Function, Inst, Program, Var,
 };
 
 /// Propagates copies in every function.
 pub fn propagate_copies(prog: &mut Program) {
-    par::map_mut(&mut prog.funcs, |_, f| loop {
+    par::map_mut(&mut prog.funcs, |_, f| propagate(f));
+}
+
+/// [`propagate_copies`] in one.
+pub(crate) fn propagate(f: &mut Function) {
+    loop {
         forward(f);
         let removed = remove_dead(f);
         let coalesced = coalesce(f);
         if !removed && !coalesced {
             break;
         }
-    });
+    }
 }
 
 /// Step 1.
 fn forward(f: &mut Function) {
+    let mut leads = vec![false; f.blocks.len()];
+    let trees = trees(f);
+    trees
+        .iter()
+        .filter_map(|t| t.1)
+        .for_each(|b| leads[b] = true);
+    let mut after: HashMap<usize, HashMap<Var, Var>> = HashMap::default();
     let vars = &f.vars;
-    for block in &mut f.blocks {
-        let mut alias: HashMap<Var, Var> = HashMap::default();
+    for (b, from) in trees {
+        let block = &mut f.blocks[b];
+        // (Those of the block before are kept only where there are any.)
+        let mut alias = from
+            .and_then(|b| after.get(&b).cloned())
+            .unwrap_or_default();
         for inst in &mut block.insts {
             if !alias.is_empty() {
                 inst.uses_mut(|v| {
@@ -59,18 +76,26 @@ fn forward(f: &mut Function) {
                     *v = s;
                 }
             });
+            if leads[b] {
+                after.insert(b, alias);
+            }
         }
     }
 }
 
 /// Step 2.
-fn remove_dead(f: &mut Function) -> bool {
+pub(crate) fn remove_dead(f: &mut Function) -> bool {
     let uses = use_counts(f);
+    let refs: Vec<bool> = f.vars.iter().map(|t| t.is_ref()).collect();
     let mut changed = false;
     for block in &mut f.blocks {
-        changed |= block.retain(|_, inst| match inst {
-            Inst::Copy { dst, src } => dst != src && uses[dst.0 as usize] > 0,
-            Inst::Const { dst, .. } => uses[dst.0 as usize] > 0,
+        changed |= block.retain(|_, inst| match (inst, inst.def()) {
+            (Inst::Copy { dst, src }, _) if dst == src => false,
+            (_, Some(d)) if uses[d.0 as usize] == 0 => {
+                // (What has no other effect: a check is an instruction of
+                // its own.)
+                inst.effects_by(|v| refs[v.0 as usize]) != Effects::default()
+            }
             _ => true,
         });
     }

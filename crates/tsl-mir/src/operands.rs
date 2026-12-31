@@ -61,6 +61,8 @@ macro_rules! def {
             GlobalSet { .. }
             | ArraySet { .. }
             | FieldSet { .. }
+            | FieldsInit { .. }
+            | FieldsCopy { .. }
             | IfaceSet { .. }
             | BoxSet { .. }
             | CaptureSet { .. }
@@ -148,12 +150,17 @@ macro_rules! uses {
                 $f(value);
             }
             FieldGet { object, .. }
+            | FieldsInit { object, .. }
             | InstanceOf { object, .. }
             | IfaceGet { object, .. }
             | DynGet { object, .. } => $f(object),
             FieldSet { object, value, .. } | IfaceSet { object, value, .. } => {
                 $f(object);
                 $f(value);
+            }
+            FieldsCopy { object, src, .. } => {
+                $f(object);
+                $f(src);
             }
             BoxGet { boxed, .. } => $f(boxed),
             BoxSet { boxed, value } => {

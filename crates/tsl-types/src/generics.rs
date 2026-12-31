@@ -2509,7 +2509,11 @@ impl Checker<'_> {
                 (self.classes[c].template == Some(template))
                     .then(|| self.classes[c].type_args.clone())
             });
-            for (name, t) in inst.unwrap_or_default() {
+            let inst = match inst {
+                Some(args) => args,
+                None => self.infer_from_members(template, exp, &vars),
+            };
+            for (name, t) in inst {
                 bindings.entry(name).or_insert(t);
             }
         }
@@ -2540,6 +2544,42 @@ impl Checker<'_> {
             }
         }
         Some(tys)
+    }
+
+    /// The type parameters `vars` of class `template` that make its methods
+    /// those of `expected`, an interface or object type (`const s:
+    /// ReadonlySet<number> = new Set()`).
+    fn infer_from_members(
+        &mut self,
+        template: usize,
+        expected: Ty,
+        vars: &HashSet<String>,
+    ) -> Vec<(String, Ty)> {
+        let types: Vec<Ty> = (expected.members().into_iter())
+            .filter(|t| t.is_structural())
+            .collect();
+        let [ty] = types[..] else {
+            return Vec::new();
+        };
+        let Some(m) = self.members_of(ty) else {
+            return Vec::new();
+        };
+        let decl = self.class_decl(template);
+        let mut found = HashMap::default();
+        self.with_ns(self.class_ns(template), |this| {
+            for method in decl.methods.iter().filter(|m| !m.is_static) {
+                if let Some(ret) = &method.ret {
+                    let sig = ast::MemberSig::Method {
+                        name: method.name.clone(),
+                        type_params: method.type_params.clone(),
+                        params: method.params.clone(),
+                        ret: ret.clone(),
+                    };
+                    this.unify_method_sig(&sig, &m, vars, &mut found);
+                }
+            }
+        });
+        found.into_iter().collect()
     }
 
     /// Infers type parameters `vars` of a class from the arguments of its
@@ -2788,12 +2828,17 @@ impl Checker<'_> {
         }
         let env = self.type_arguments(type_params, &args, &name.name, span)?;
         self.resolving_generic_aliases.push(key);
-        let t = self.at_inst_depth(self.inst_depth + 1, |this| {
-            this.with_ns(decl_ns, |this| {
-                this.with_type_env(&env, |this| this.resolve_type(ty))
+        let (t, waits) = self.noting_waits(|this| {
+            this.at_inst_depth(this.inst_depth + 1, |this| {
+                this.with_ns(decl_ns, |this| {
+                    this.with_type_env(&env, |this| this.resolve_type(ty))
+                })
             })
         });
         self.resolving_generic_aliases.pop();
+        if waits {
+            return Some(t);
+        }
         if let Some(&idx) = self.recursive_aliases.get(&(item, args.clone())) {
             let t = self.ifaces[idx].ty;
             self.alias_instances.insert((item, args), t);

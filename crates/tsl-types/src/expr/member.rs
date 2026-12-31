@@ -183,6 +183,10 @@ impl Checker<'_> {
         }
         {
             {
+                let obj = match obj.ty.is_nullable() {
+                    true => self.assumed(ctx, obj),
+                    false => obj,
+                };
                 if obj.ty.is_nullable() && !obj.ty.is_nullish() {
                     self.diags.push(
                         Diagnostic::error(

@@ -103,6 +103,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let x = self.check_expr_for(ctx, e, target);
         self.note_evolving_use(ctx, &x, target);
+        let x = self.assumed_for(ctx, x, target);
         let x = match self.convert_fresh_array(ctx, e, x, target) {
             Ok(converted) => return converted,
             Err(x) => x,
@@ -221,6 +222,7 @@ impl Checker<'_> {
     /// `x`, an expression of its own, converted to `target`.
     pub(crate) fn coerce_value(&mut self, ctx: &mut FnCtx, x: hir::Expr, target: Ty) -> hir::Expr {
         self.note_evolving_use(ctx, &x, target);
+        let x = self.assumed_for(ctx, x, target);
         self.coerce(x, target)
     }
 
@@ -1206,6 +1208,10 @@ impl Checker<'_> {
     /// Also the interfaces (object types) its elements are used as with
     /// their properties read by name (design doc 11.17), to open.
     pub(crate) fn array_view(&mut self, from: Ty, target: Ty) -> Option<(Ty, Vec<Ty>)> {
+        // (One of `target`'s own is not another of them.)
+        if target.is_union() && target.members().contains(&from) {
+            return None;
+        }
         let elems = match from.kind() {
             TyKind::Object(..) => {
                 from.tuple_array()?;
@@ -1306,7 +1312,9 @@ impl Checker<'_> {
             return true;
         }
         let targets = te.members();
-        if !targets.iter().all(|t| t.is_reference()) {
+        // (Two unions box the same values: numbers and booleans.)
+        let boxed = x.is_union() && te.is_union();
+        if !boxed && !targets.iter().all(|t| t.is_reference()) {
             return false;
         }
         for m in x.members() {

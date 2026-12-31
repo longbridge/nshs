@@ -164,6 +164,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             .iter()
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
+        constants: prog.globals.iter().map(|g| g.constant).collect(),
         global_keys: match prog.type_keys.is_empty() {
             true => Vec::new(),
             false => prog.globals.iter().map(|g| g.key).collect(),
@@ -228,6 +229,8 @@ struct FnBuilder<'a> {
     non_null: Vec<bool>,
     /// Whether the function is a class's constructor.
     ctor: bool,
+    /// Whether it returns a value.
+    returns: bool,
     /// Which locals live in a box (`locals[i]` is then the box).
     boxed: Vec<bool>,
     /// Boxed parameters: (value variable, box variable).
@@ -303,6 +306,7 @@ impl<'a> FnBuilder<'a> {
             tables,
             vars: Vec::new(),
             ctor: f.name.ends_with(".constructor"),
+            returns: mty(f.ret).is_some(),
             blocks: Vec::new(),
             cur: BlockId(0),
             locals: Vec::new(),

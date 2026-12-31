@@ -26,6 +26,10 @@ pub struct Packed {
     class_init: Lists,
     /// By class: the classes whose objects are instances of it.
     pub instances: Lists,
+    /// How many functions closures are made of, and array types there are:
+    /// each has a type id, after those of the classes in this order.
+    pub n_closures: u32,
+    pub n_array_types: u32,
     /// See [`Program::casts`]: those to a primitive.
     pub casts: Vec<Option<PrimKind>>,
     /// The stride of the table of the classes' methods (see
@@ -90,6 +94,8 @@ impl Packed {
             ),
             class_init: Lists::new(init.map(Iterator::collect::<Vec<u32>>)),
             instances: Lists::new(crate::instances(&prog.classes)),
+            n_closures: prog.funcs.iter().filter(|f| f.captures.is_some()).count() as u32,
+            n_array_types: prog.array_types.len() as u32,
             casts: (prog.casts.iter())
                 .map(|c| match c {
                     CastTarget::Prim(k) => Some(*k),

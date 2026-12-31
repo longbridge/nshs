@@ -46,13 +46,14 @@ impl HostCx<'_> {
         self.heap().alloc_dyn(keys, values)
     }
 
-    /// Element `i` of array `array` (an `any` value; 0 past its end).
+    /// Element `i` of an array, a tuple or a typed array (an `any` value; 0
+    /// past its end).
     pub fn any_item(&mut self, array: Raw, i: usize) -> Raw {
         let heap = self.heap();
         // SAFETY: a live value of the call.
         unsafe {
             if heap.kind_of(array) != ValueKind::Array {
-                return 0;
+                return self.any_field(array, &i.to_string()).unwrap_or(0);
             }
             match (array_get(array, i as i64), array_prim(array)) {
                 (None, _) => 0,
@@ -71,7 +72,7 @@ impl HostCx<'_> {
                 ValueKind::Object(t) => env.vm.prog.class_of_type(t, env.vm.first_class),
                 _ => None,
             };
-            let mut keys = reflect::own_keys(env.heap, class, obj);
+            let mut keys = reflect::own_keys(env.heap, &env.vm.prog, class, obj);
             keys.retain(|k| !tsl_diagnostics::names::is_symbol(k));
             keys
         }
@@ -91,14 +92,15 @@ impl HostCx<'_> {
             if !matches!(env.heap.kind_of(obj), ValueKind::Object(_)) {
                 return None;
             }
-            crate::dynamic::dyn_get_field(
-                env.heap,
-                &env.vm.prog,
-                env.vm.first_class,
-                obj,
-                name,
-                u32::MAX,
-            )
+            let (prog, first_class) = (&env.vm.prog, env.vm.first_class);
+            let found =
+                crate::dynamic::dyn_get_field(env.heap, prog, first_class, obj, name, u32::MAX);
+            if found.is_some() || !name.starts_with(|c: char| c.is_ascii_digit()) {
+                return found;
+            }
+            let class = prog.class_of_type(tsl_runtime::type_id_of(obj), first_class)?;
+            let (view, i) = crate::dynamic::view_element(prog, class, obj, name)?;
+            view.get(env.heap, i)
         }
     }
 

@@ -1,6 +1,6 @@
-# ts-lite 与官方 TypeScript 的差异
+# nshs 与官方 TypeScript 的差异
 
-本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
+本文档集中记录 nshs 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
 - **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`）、自研 `tsl-regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`tsl bindgen`/`tslite.json`/`tsl doc`）、H1（裸名标准库 + 默认私有 `native:*`）与 TS 特性 1-3 梯队全部完成，以及 js-compat 第 1、2 步（每种槽都能容纳 `undefined` / `null`、去掉为“类型如实”设的运行时检查）之后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
@@ -46,7 +46,7 @@
 
 ### 3.1 数值
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 数值类型 | 只有 `number`（双精度浮点） | 相同：用户代码只有 `number`，`/`、`%`、溢出、除零与位运算均同 JS。原有的 `i32` / `i64` / `u8` / `f32` / `f64` 类型与同名转换函数（2026-12-22 起）只在前导库与扩展模块内部可用，用户代码中是“找不到类型 / 函数”；编译器可在内部用整数表示可证明为整数的值，不改变结果 |
 | 宿主函数的整数参数 | — | Rust 侧的 `i32` / `i64` / `f32` 在边界上即 `number`（传入时按 `ToInt32` 等截断回绕）；`u8` 仍是字节类型，`u8[]` / `&[u8]` 参数可以直接传数值数组字面量，`number[]` 变量不能传给它 |
@@ -55,7 +55,7 @@
 
 与 JS 相同，字符串是 UTF-16 码元序列：`length`、下标、`s[i]`（长度为 1 的字符串）、`<` / `>` 比较都按码元，可以含孤立代理项；`for (const ch of s)` 按码点迭代。不同之处：
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 字面量中的孤立代理项转义（`"\ud83d"`） | 允许 | 支持（类型为 `string`，不是字面量类型）；作属性名与模块名时报 `TSL0900` |
 | 与对象、数组拼接（`"" + obj`、`` `${xs}` ``、`String(xs)`） | `"[object Object]"`、`"1,2"`，有 `toString()` 的调用它 | 相同（C6a 起）：类型为 `unknown` / `any` / `object` 的值（如 `catch (e)` 的 `e`）在运行时检查是否有 `toString(): string` 并调用（`Error` 得到 `"TypeError: boom"`）；数组按元素的静态类型转换后以 `,` 连接（`null` / `undefined` 为空）。不同：`unknown` 中的数组按运行时表示格式化，其中的对象元素为 `"[object Object]"` |
@@ -63,7 +63,7 @@
 
 ### 3.2a 字符串与数字的方法（标准库 S2）
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | `replace` / `replaceAll` | 支持正则与函数替换 | 相同（C6b 起支持正则与替换函数，替换模式 `$$`、`$&`、`` $` ``、`$'`、`$n`、`$<name>` 与 JS 相同）；替换函数最多 6 个参数、不能用剩余参数，除第一个参数（`string`）外参数类型为 `any`（同 TS） |
 
@@ -71,7 +71,7 @@
 
 引擎为完全自研的 `tsl-regex`（完整 ECMAScript 正则解析 + Thompson NFA / 带记忆化回溯 VM + 字符类/前缀加速，不依赖 JIT，天然适配 iOS 等无 JIT 环境，按 ECMAScript 语义匹配 UTF-16 码元，支持 `dgimsuvy` 标志、命名分组、前后查找、反向引用、Unicode 属性转义 `\p{...}` 与 `v` 集合运算）。
 
-| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+| 场景 | JS / TS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | 匹配结果 `RegExpMatchArray` / `RegExpExecArray` 的元素 | TS 声明为 `string`，未参与匹配的分组运行时为 `undefined` | 相同 |
 | `s.match(/.../g)`（标志在字面量或 `new RegExp(p, "g")` 中写明） | `RegExpMatchArray \| null` | `string[] \| null`（全局匹配的结果只有匹配到的字符串）；写明不带 `g` 时为 `RegExpExecArray \| null`；标志在编译期未知时同 TS |
@@ -82,14 +82,14 @@
 | `match` / `search` / `matchAll` 的字符串参数 | 按正则解释 | 相同 |
 | `toUpperCase` / `toLowerCase` | 默认区域的完整大小写映射 | 相同（Unicode 默认映射，含 `ß` → `SS`、词尾 `ς`） |
 | `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
-| `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），函数显示名字；类值总是 `[class Name]`（不含 `extends` 与静态属性），无原型对象（`Object.groupBy` 的结果等）不带 `[Object: null prototype]` 前缀，错误对象显示 ts-lite 的 `stack`（抛出前为 `Name: message`） |
+| `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），函数显示名字；类值总是 `[class Name]`（不含 `extends` 与静态属性），无原型对象（`Object.groupBy` 的结果等）不带 `[Object: null prototype]` 前缀，错误对象显示 nshs 的 `stack`（抛出前为 `Name: message`） |
 
 ### 3.3 数组
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 写在 `length` 处 | 追加 | 追加（相同） |
-| 写在 `length` 之后 | 产生空洞 | 中间的位置填 `undefined`（按元素的表示），读到的与 JS 相同；但 ts-lite 不区分空洞与 `undefined`：`map` / `forEach` / `filter` 等对这些位置照常调用回调（JS 跳过空洞），`in` 为真。下标达到 2^24 时抛 `RangeError`（JS 引擎在那里改用字典存储） |
+| 写在 `length` 之后 | 产生空洞 | 中间的位置填 `undefined`（按元素的表示），读到的与 JS 相同；但 nshs 不区分空洞与 `undefined`：`map` / `forEach` / `filter` 等对这些位置照常调用回调（JS 跳过空洞），`in` 为真。下标达到 2^24 时抛 `RangeError`（JS 引擎在那里改用字典存储） |
 | 给 `length` 赋值（`xs.length = n`，含经接口） | 变小截断；变大产生空洞 | 变小截断（相同）；变大时新位置为 `undefined`（同上，超过 2^24 抛 `RangeError`）；非法长度 `RangeError: Invalid array length`（相同）。经接口给字符串的 `length` 赋值抛 `TypeError`（同严格模式） |
 | 写入非整数下标（`xs[0.5] = v`） | 成为数组的普通属性 | 抛 `RangeError`（读与 JS 相同，得到 `undefined`）；消息中的下标显示为 `-1` |
 | 最大长度 | 2^32 - 1 | 2^30；超出（`push`、写在 `length` 处、给 `length` 赋值等）抛 `RangeError: Invalid array length` |
@@ -98,7 +98,7 @@
 
 数组方法（标准库 S3）：
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 回调参数比回调类型少 | 任何函数值都允许 | 箭头函数、函数表达式、具名函数与 `const` 函数可以（后两者由编译器包一层适配闭包）；其他表达式（如 `cond ? f : g`）不行 |
 | `concat` 的参数 | 数组或单个值 | 相同（支持混合传入单个 `T`、数组 `T[]` 以及 `T \| T[]` 联合）；前导库按每个实参的静态类型展开（剩余参数推断为元组），只有 `T \| T[]` 联合的实参在运行时判断是否数组 |
@@ -108,13 +108,13 @@
 
 `Map` / `Set` / `WeakRef` / `WeakMap` / `WeakSet`（标准库 S4 + GC 弱引用）：`Map`、`Set`、`WeakRef`、`WeakMap`、`WeakSet` 均是前导库中的类，用户代码不能再声明同名的类；`Map` / `Set` 构造函数接受数组及任意可迭代对象（`Set`、`Map`、`Generator`、`string`、自定义 `[Symbol.iterator]()` 等）；迭代期间删除、添加元素或 `clear()` 的行为与 JS 相同（按条目顺序继续，新加的会访问到）。`WeakRef<T>` / `WeakMap<K, V>` / `WeakSet<T>` 由 GC 原生支持（含 ephemeron 不动点追踪，键与值互引不泄露），目标/键仅接受堆引用对象（传入原始类型或 `null`/`undefined` 抛 `TypeError`）。
 
-`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` 等写在前导库的 `namespace Object` 中，按实参的静态类型实现：字典逐键，字段静态已知的对象逐字段（`for...in` 展开）；`values` 的元素类型为 `O[keyof O]`（属性类型的联合；TypeScript 对非字典对象为 `any[]`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create(null)` 得到字典（按期望的类型），不接受其他原型。
+`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 nshs 的字段顺序（参数属性在前，见 3.5）；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` 等写在前导库的 `namespace Object` 中，按实参的静态类型实现：字典逐键，字段静态已知的对象逐字段（`for...in` 展开）；`values` 的元素类型为 `O[keyof O]`（属性类型的联合；TypeScript 对非字典对象为 `any[]`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create(null)` 得到字典（按期望的类型），不接受其他原型。
 
 `Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的签名与 TypeScript 相同（`T extends readonly unknown[] | []`，数组字面量推断为元组，普通值按已兑现处理），`all` 的结果为 `{ -readonly [P in keyof T]: Awaited<T[P]> }`，`race` / `any` 为 `Awaited<T[number]>`；`allSettled` 为 `{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }`（元组逐位，与 tsc 相同；前导库用值层面的映射表达式实现，不用 `as`）。`allSettled` 的结果是标准可辨识联合 `PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult`（支持按 `r.status === "fulfilled"` 收窄）。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用不支持（`JSON.stringify(date)` 已自动调用 `toJSON()`）；`Intl` 只有 `DateTimeFormat`（`format`、`resolvedOptions`），与 `toLocaleDateString` / `toLocaleTimeString` / `toLocaleString(locales?, options?)` 一样总是按 `en-US` 格式化（忽略 `locales`；支持 `weekday` / `year` / `month` / `day` / `hour` / `minute` / `second` / `hour12` 等常用选项），本地时间即 UTC。
 
 ### 3.4 `null` / `undefined`、比较与真值
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | `==` | 带隐式类型转换 | 除 `null == undefined` 为 true 外与 `===` 相同，不做其他转换 |
 | 联合类型的 `===` | 按值或引用 | 类型相同且值相同才相等（字符串比较内容，对象比较引用） |
@@ -123,7 +123,7 @@
 
 ### 3.4a 字面量类型
 
-| 场景 | TS 的行为 | ts-lite 的行为 |
+| 场景 | TS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 字面量类型 `"a" \| "b"`、`1`、`true` | 只接受这些值；`const` 保留、`let` 拓宽；按 `===` / `switch` 收窄 | 相同（2c 起；运行时表示即 `string` / `number` / `boolean`）；类型显示时值按排序列出（`"down" \| "up"`） |
 | `keyof T` | 键的字面量联合 | 只有属性的对象类型（含泛型实例化后的 `T`）为键的字面量联合；类、接口、有方法的类型等为 `string` |
@@ -131,7 +131,7 @@
 
 ### 3.4b 生成器
 
-| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+| 场景 | JS / TS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | `yield` 表达式的值与 `TNext`（C7c 起支持 `next(v)`） | `Generator<T, TReturn, TNext>` / `AsyncGenerator<...>` 的 `TNext` 缺省为 `any` / `unknown`；恢复时省略 `next()` 实参得到 `undefined` | `TNext` 缺省为 `undefined`（未写出 `TNext` 时 `yield` 类型为 `undefined`，`const x: number = yield 1` 编译报错）；省略实参同样得到 `undefined` |
 | `Generator`、`AsyncGenerator`、`IteratorResult` | 内置类型；`IteratorResult<T, TReturn = any>` | 前导库中的类、接口与类型别名（`IteratorYieldResult` / `IteratorReturnResult` 的可辨识联合）；用户代码不能再声明同名的类型；`IteratorResult` 的 `TReturn` 缺省为 `undefined` |
@@ -139,7 +139,7 @@
 
 ### 3.4c 异步
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | `tsl run` 的命令行 | `node [options] script [args]`：脚本之后的参数都属于脚本 | 相同：选项写在文件之前（`--` 结束选项），文件之后的参数原样进入 `process.argv`；未知选项报错。`process.exit(code)` 与 Node 一样不可捕获（`catch` / `finally` 都不执行）；程序正常结束时以 `process.exitCode` 退出（POSIX 下退出码按 8 位截断） |
 | 事件循环 | 宿主（浏览器 / Node）自动运行微任务、定时器与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::block_on_idle`（自建 tokio 运行时）/ 在 tokio 运行时中 `await vm.run_until_idle()` 驱动异步宿主函数与定时器（`tsl run` 会这样做）；不驱动时定时器不会触发 |
@@ -157,7 +157,7 @@
 
 ### 3.4d bigint 与 symbol
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | `bigint` 的性能 | 引擎内置 | 前导库中的 TS 实现（10^7 进制），大数除法较慢 |
 | 联合类型中的 `bigint` 比较 | 按值 | `bigint \| null` 等联合中的 `===` 按引用比较（两边都是 `bigint` 时按值） |
@@ -167,7 +167,7 @@
 
 ### 3.4e 二进制数据（`ArrayBuffer`、`DataView`、类型化数组）
 
-| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+| 场景 | JS / TS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | 可变长度的 `ArrayBuffer`（`resize`、`maxByteLength`） | 支持 | 不支持（编译错误）；`SharedArrayBuffer` 与 `Atomics` 支持（一个程序只有一个线程，`Atomics.wait` 抛 `TypeError`）；`transfer` / `transferToFixedLength` / `detached` 支持 |
 | `ArrayBuffer` 的最大长度 | 由引擎决定（V8 约 2^53 - 1 内的可分配值） | 2^31 - 1 字节，更大为 `RangeError: Invalid array buffer length` |
@@ -183,7 +183,7 @@
 
 ### 3.5 类与对象
 
-| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+| 场景 | JS / TS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | 字段初始化的顺序 | 取决于 `useDefineForClassFields`；ES2022 语义下字段初始化器先于参数属性 | 参数属性先于字段初始化器（与 `useDefineForClassFields: false` 相同）；派生类在 `super(...)` 之后执行 |
 | 把方法取出当值（`const set = obj.set`、`then(signal.set)`） | 得到未绑定的函数，调用时 `this` 为 `undefined` | 得到绑定了 `obj` 的函数（相当于 `obj.set.bind(obj)`；`obj` 只求值一次）；接口方法与类方法相同；方法值的 `call` / `bind` 照给出的 `this` 执行 |
@@ -203,7 +203,7 @@
 
 ### 3.6 函数与闭包
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 函数体内的函数声明 | 提升到作用域开头，可以先调用后声明 | 同样提升（C5a 起）；引用了同一块中 `let` / `const` / 类声明的函数提升到第一个引用它的语句之前（它引用的这些声明都在该语句之前时；其捕获的变量在创建闭包时必须已存在），否则留在原处：在它之前的闭包可以引用它，但在声明执行前调用时它是 `undefined`，抛 `TypeError`（`f is not a function`；JS 中为所引用变量的 `ReferenceError`） |
 | 闭包引用同一块中后声明的 `const` / `let` | 允许（`const run = () => shell(); const shell = ...`），声明执行前调用抛 `ReferenceError` | 同样允许：变量在引用处之前按其声明的类型（注解，或探查初始化式得到）先行声明，在声明处赋值；声明执行前读到 `undefined`（JS 中抛 `ReferenceError`）。类型在引用处推断不出（初始化式用到更后面才声明且无法同样先行声明的名字）时报错 |
@@ -216,7 +216,7 @@
 
 ### 3.6a `any`、`unknown` 与其他
 
-| 场景 | TS / JS 的行为 | ts-lite 的行为 |
+| 场景 | TS / JS 的行为 | nshs 的行为 |
 |------|----------------|----------------|
 | `globalThis`（C6a 起） | 全局对象 | `globalThis.x` 即模块中可见的同名全局名字（含 `let` / `const` 与 prelude 的函数、类，TS 中它们不是 `globalThis` 的属性），被局部变量遮蔽时报错；程序加的属性（`declare global { var x }`、`(globalThis as any).x = …`）存于一个对象；`typeof globalThis` 为 `"object"` |
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象；复制到别的对象后调用（`{ ...o }.m()`）、经 `o.m.call(other)` 调用时是接收者。不同：方法取出后单独调用（`const f = o.m; f()`）时 `this` 仍是原对象（JS 中为 `undefined`） |
@@ -247,14 +247,14 @@
 
 ### 3.7 异常
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
+| 场景 | JS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
-| 运行时错误 | 各引擎自己的错误类型与消息 | 读取或调用 `null` / `undefined` 的消息同 V8（`Cannot read properties of undefined (reading 'x')`、`f is not a function`）；其余（如数组越界写 `index 5 is out of range for an array of length 2`）由 ts-lite 定义 |
+| 运行时错误 | 各引擎自己的错误类型与消息 | 读取或调用 `null` / `undefined` 的消息同 V8（`Cannot read properties of undefined (reading 'x')`、`f is not a function`）；其余（如数组越界写 `index 5 is out of range for an array of length 2`）由 nshs 定义 |
 | `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名 (文件名:行号:列号)`（文件名不含目录；模块顶层显示为 `<module>`）；第一次抛出时才填写（JS 在创建时），没有抛出过的错误的 `stack` 为空，要取当前调用栈可写 `try { throw new Error() } catch (e) { e.stack }` |
 | `new Error(msg, { cause })`（ES2022） | 只有传了 `cause` 才有该属性 | `cause` 字段总在，未传时为 `undefined`；`console.log` 打印为 `Error: msg {` / `  [cause]: …` / `}`（同 node，未抛出的错误没有调用栈） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`tsl` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
 | 模块顶层在声明前使用 `let` 变量 | 运行时 `ReferenceError`（TDZ） | 编译错误 |
-| 函数在模块顶层的 `let` / `const` 声明执行之前读取它 | `ReferenceError`（TDZ） | 得到 `undefined`（尚无 TDZ 检查） |
+| 函数在模块顶层的 `let` / `const` 声明执行之前读取它 | `ReferenceError`（TDZ） | 得到 `undefined`；值在编译期已知的 `const`（字符串除外）得到它的值（尚无 TDZ 检查） |
 
 ### 3.8 标准库中没有的部分
 
@@ -264,14 +264,14 @@
 
 ### 4.1 比 TS 更严格 🔒
 
-| 场景 | TS | ts-lite |
+| 场景 | TS | nshs |
 |------|----|---------|
 | 类的兼容性 | 结构化：形状相同的两个类互相兼容，对象字面量可以赋给类类型 | **名义**：只有子类可以赋给父类；对象字面量不能赋给类类型 |
 | 结构化兼容时属性的类型 | 允许子类型（如属性类型是子类） | 必须**完全相同** |
 | 对象赋给可选属性更多或更宽的接口 / 对象类型（`const o = { width: 1 }; open(o)`，`width?: number \| null`） | 结构化兼容 | 兼容，与 TS 相同（不给警告）：对象缺少的可选属性、以及类型只是可选属性类型一部分的属性（`number` 当 `number \| null \| undefined`，`"small"` 当 `"small" \| "big" \| undefined`），经接口在运行时按名字读写（对象的动态区，design.md 11.17；缺少时读到 `undefined`，写入放进动态区）。经接口给这类字段写入它的类型放不下的值（`"small"` 字段写 `"big"`）抛 `TypeError`（JS 照常写入）。数组元素仍走下文的 P2005 规则 |
 | 函数类型的兼容性 | 参数双变/逆变、返回值协变，可以少写参数 | 可以少写参数（包装为接受全部参数的函数）；参数可以是期望参数的同表示超类型（`(e: Error & { code?: string }) => void` 当作 `(e: Error) => void`），返回值可以是同表示子类型，期望返回 `void` 时任意；期望参数为 `any` 时可以是任意类型（包装为在运行时检查实参的函数，不符抛 `TypeError`）；其余须完全相同 |
 | 数组下标的类型 | 任意 `number` | 读取同 JS（非整数下标得到 `undefined`）；写入须为非负整数，否则抛 `RangeError`（见 3.3） |
-| 递归函数 | 可以推断返回类型 | 同样推断（C5a 起，第一遍把递归调用当作 `never`，由其他 `return` 得出类型）；每个 `return` 都是递归调用时须写出返回类型 （tsc 对在自身返回表达式中引用自己的函数报 TS7023，ts-lite 照样推断；`const f = (…) => …` 在嵌套回调中调用自己同样适用） |
+| 递归函数 | 可以推断返回类型 | 同样推断（C5a 起，第一遍把递归调用当作 `never`，由其他 `return` 得出类型）；每个 `return` 都是递归调用时须写出返回类型 （tsc 对在自身返回表达式中引用自己的函数报 TS7023，nshs 照样推断；`const f = (…) => …` 在嵌套回调中调用自己同样适用） |
 | 引用自身的类型别名 | 支持（对象类型、联合、数组等） | 对象类型的别名（`type Tree = { kids: Tree[] }`）按同名接口处理，结构兼容性不变；联合别名（`type Json = string \| … \| Json[] \| { [k: string]: Json }`、`type List = null \| { tail: List }`）是递归类型，错误信息中写作别名名字，上下文类型、收窄、泛型推断与 `JSON.parse<Json>` 均同 TS。别名本身是数组（`type A = A[]`、`type R<T> = readonly (T | R<T>)[]`）也支持。尚不支持：别名本身是函数或元组（`type F = (x: number) => F \| null`）、以不同类型参数引用自身的泛型别名（`type T<A> = A \| T<A[]>`，TSL2023；以相同参数引用自身的 `type Tree<T> = T \| Tree<T>[]` 支持，按实例各是一个递归类型，写作 `Tree<number>`）；`type A = string \| A` 同 TS 报错。与其他类型合成新联合时展开成员（`Json \| undefined` 显示为成员列表） |
 | 没有写入的空数组（`const a = [];` 之后没有 `push` 等） | 只在读取它的值时报错（`a.length` 可以） | 总是报错，需写出类型；推断返回类型时 `return []` 按其他 `return` 的类型定型（同 tsc 的 `never[]` 被吸收），只有 `return []` 时报错 |
 | `unknown` 转为接口或对象类型（C7a 起；含 `U[]`、`U \| null`、元组等含有它们的类型，赋值、传参、`as` 都算） | 允许（用 `as`） | 编译错误：装箱的值没有固定布局，不复制就无法成为结构体。JSON 用 `JSON.parse<U>(s)` 或写在期望 `U` 的位置；类实例用 `instanceof` 收窄后使用 |
@@ -279,7 +279,7 @@
 
 ### 4.2 比 TS 更宽松 🔓
 
-| 场景 | TS | ts-lite |
+| 场景 | TS | nshs |
 |------|----|---------|
 | 省略参数 | 只能省略 `x?: T` 参数 | 末尾任何可空类型（`T \| null`、`T \| undefined`）的参数都可以省略，省略时为 `undefined` |
 | 字段初始化 | 开启 `strictPropertyInitialization` 时，类型为 `T \| null` 的字段也要初始化 | 可空类型的字段不要求初始化（默认 `undefined`） |
@@ -316,7 +316,7 @@
 - `Error(...)`、`TypeError(...)` 等、`Array(n)`、`RegExp(...)` 不带 `new` 与带 `new` 相同，`Date()` 得到字符串。`catch (e: any)` / `catch (e: unknown)` 的注解照用，值仍总是 `Error`。
 - `Object.prototype` 有 `hasOwnProperty`、`propertyIsEnumerable`、`isPrototypeOf`、`valueOf` 与 `toString`，可以当作值，经 `call` / `apply` 使用；`hasOwnProperty` 判断自有可枚举属性（声明的字段与动态区），`toString` 得到 `[object Array]` 等，按自定义的 `Symbol.toStringTag` 得到 `[object Tag]`（同 JS）。`Object.getPrototypeOf(Derived)` 不是 `Base`，`Derived.prototype instanceof Base` 为 `false`。
 - 导入失败（找不到模块或导出）只报一次，导入的名字作为错误类型，之后的使用（含作为类型、`new`、回调参数与解构）不再报错（同 tsc 把它们当 `any`）。
-- 对象类型联合的剩余解构（`const { tag, ...rest } = el`）与 `for...in`（含前导库的 `Object.keys` / `values` / `entries`）按值实际属于的成员进行：有判别字段时按它（`el.tag === "path"`），否则在运行时检查值属于哪个成员的对象类型（属性多的成员先查，`{ a; b }` 不会被当作 `{ a }`）。结果是各成员剩余部分的联合（同 tsc）。JS 复制对象实际的自有属性，ts-lite 只取所选成员声明的属性（与单个对象类型的剩余解构相同）。`O[keyof O]` 在 `O` 为对象类型联合时是所有成员全部属性类型的联合（tsc 的 `keyof` 只取共有键；`Object.values` / `entries` 的结果与 tsc 的 `{ [k: string]: T }` 重载推断出的相同）。
+- 对象类型联合的剩余解构（`const { tag, ...rest } = el`）与 `for...in`（含前导库的 `Object.keys` / `values` / `entries`）按值实际属于的成员进行：有判别字段时按它（`el.tag === "path"`），否则在运行时检查值属于哪个成员的对象类型（属性多的成员先查，`{ a; b }` 不会被当作 `{ a }`）。结果是各成员剩余部分的联合（同 tsc）。JS 复制对象实际的自有属性，nshs 只取所选成员声明的属性（与单个对象类型的剩余解构相同）。`O[keyof O]` 在 `O` 为对象类型联合时是所有成员全部属性类型的联合（tsc 的 `keyof` 只取共有键；`Object.values` / `entries` 的结果与 tsc 的 `{ [k: string]: T }` 重载推断出的相同）。
 - 元组实参对应数组形参（`readonly T[]`、`Array<T>`）时，`T` 推断为元素类型的联合（同 tsc：`each(["a", "b"] as const)` 中 `T` 为 `"a" | "b"`）。元素表示相同的数组或元组的联合（`["a", "b"] | ["c", "d"]`）可调用不修改数组的方法，按元素联合的只读数组处理（同 tsc）。
 - 函数参数逆变（同 tsc）：参数为对象类型的函数可用作参数类型属性更多的函数（`(e: { size: number }) => void` 用作 `(e: ScrollEvent) => void`，也包括可能为 `undefined` 的函数），是同一个函数；需要按开放接口读属性时（如嵌套对象属性类型不完全相同）给出 P2005 性能警告。参数类型的表示不同（`(a: string | number) => void` 用作 `(a: string) => void`）时仍报错。
 - 期望类型是含元组成员的联合时（`[number, number] | undefined`、可辨识联合中某成员的属性），数组字面量按该元组构造；有多个同长度的元组成员时（`["stock", "In stock"] | ["sale", "On sale"]`）取第一个能匹配的（同 tsc）。元素表示相同、按数组存储的元组的联合可以下标读取，已知下标处的类型为各成员该位置元素的联合（同 tsc）。
@@ -333,7 +333,7 @@
 - 数组字面量（含其中展开的数组）的期望类型是只有一个数组成员的联合时（`style={[a, ...(Array.isArray(s) ? s : [s])]}`，`StyleProp` 为 `T | RecursiveArray<T> | ...`），按该数组成员检查。
 
 - `Iterable<T>`：前导库接口 `{ [Symbol.iterator](): Generator<T> }`（TS 返回 `Iterator<T>`）；数组、字符串、元组、`Map` / `Set`、生成器与带 `[Symbol.iterator]` 的类都满足它（作泛型约束、`extends` 与 `infer`）。既可作泛型约束（`<I extends Iterable<T>>`，按实际类型单态化，零开销），也可作普通类型（参数、字段、返回值、函数类型、数组元素；经接口动态分派，`for...of` 走生成器）。字符串与数组是接口值：按前导库给它们原型的方法（`X.prototype.m = ...`，含 `[Symbol.iterator]`）结构匹配接口，转换不分配；接口值为字符串时 `typeof` 为 `"string"`、`===` 比较内容，同 JS。`length` 可经接口读写（如 `{ length: number }`）；每种数组类型各有一张接口表（`Dog[]` 与 `Cat[]` 可用作同一接口，各用各的 `join`；`readonly T[]` 与 `T[]` 共用）。与 TS 不同：`number` / `boolean` 不是接口值；编译器直接实现的数组方法（如 `push`）不参与匹配。条件类型中数组按元素判断（`number[] extends readonly unknown[]` 为真）。
-- `ReadonlyArray<T>` 是 `readonly T[]` 的别名（TS 中是接口），类型 `Array<T>` 即 `T[]`（同名的用户类型优先）；不加成员、只继承 `Array<T>` 的接口（`interface ArrayElement extends Array<Element> {}`，递归数组类型的写法）即 `T[]` 的别名。`any[K]` 为 `any`（同 tsc）。泛型调用中由实参推断为 `null` / `undefined` 或字面量的类型参数，在期望类型更宽时取期望类型（`Promise.resolve(null)` 用于 `Promise<T | null>`；TS 推断为 `Promise<null>`，再靠协变赋值，结果相同）。`readonly T[]` 是独立的类型（运行时与数组相同）：下标写入、`length` 赋值与会修改数组的方法（`push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`）报错，`T[]` 可赋给它，反之不行（同 TS）。**数组的协变**：同 TS，`Dog[]` 可赋给 `Animal[]`（元素为同表示的超类型：基类、接口/对象类型、联合、`unknown` / `object`），是同一个数组。TS 在此不严密（之后可经 `Animal[]` 放进一只 `Cat`，再按 `Dog` 读出）；ts-lite 的数组记得自己的真实类型，经别的类型写入（下标赋值、`push`、`splice`、`unshift`、`fill` 等）时检查值是否属于真实元素类型（元组逐位置），不属于则抛 `TypeError`（如 ``cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``），TS 中则静默写入。字符串字面量数组同样可当作更宽的字符串数组（`"tabular-nums"[]` 当作 `("tabular-nums" | "small-caps")[]` 或 `string[]`），经宽类型写入不在字面量内的字符串时抛 `TypeError`（``cannot store "x" in a `"tabular-nums"[]` (used as `string[]`)``）。只有元素类型可能有更窄的真实类型（基类、接口/对象类型、联合、`unknown` / `object`、字符串）的写入处才检查，真实类型相同或是普通数组时只多一次整数比较（JIT 内联）；数值、布尔、叶子类数组的写入不检查。表示不同的元素（`number[]` 当 `(string | number)[]`：联合中的数值装箱）仍报错；`string[]` 当 `(string | number)[]` 可以（字符串在联合中按原样存放）。泛型调用中回调返回的类型参数在推断时参考期望类型：`const xs: Animal[] = dogs.map((d) => d)` 推断 `U` 为 `Animal`（TS 推断为 `Dog`，再靠数组协变赋值），结果相同。前导库数组方法中不修改数组的都收 `readonly T[]`，回调的第三个参数为 `readonly T[]`（TS 对可变数组为 `T[]`）。`ReadonlyMap<K, V>` / `ReadonlySet<T>` 是前导库接口，`Map` / `Set` 按结构满足；迭代方法返回 `Generator`（TS 为 `MapIterator` 等），`forEach` 回调的第三个参数是 `Map` / `Set`（TS 为 `ReadonlyMap` / `ReadonlySet`：接口方法须与类的方法签名一致）。接口值可以 `for...of`、展开与 `Array.from`（经 `[Symbol.iterator]()` 或 `next()`）。`Set` 补上 `entries()`。`any[]` 与 `unknown[]` 互相可用（同一个数组）。联合中引用类型的值按原样存放（数值、布尔装箱），因此对象数组也可当作含 `false` / `null` 等成员的联合的数组（`MenuItem[]` 当 `readonly (MenuItem | false | null)[]`）；同 TS 的数组协变，经宽类型写入不属于真实元素类型的值抛 `TypeError`。
+- `ReadonlyArray<T>` 是 `readonly T[]` 的别名（TS 中是接口），类型 `Array<T>` 即 `T[]`（同名的用户类型优先）；不加成员、只继承 `Array<T>` 的接口（`interface ArrayElement extends Array<Element> {}`，递归数组类型的写法）即 `T[]` 的别名。`any[K]` 为 `any`（同 tsc）。泛型调用中由实参推断为 `null` / `undefined` 或字面量的类型参数，在期望类型更宽时取期望类型（`Promise.resolve(null)` 用于 `Promise<T | null>`；TS 推断为 `Promise<null>`，再靠协变赋值，结果相同）。`readonly T[]` 是独立的类型（运行时与数组相同）：下标写入、`length` 赋值与会修改数组的方法（`push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`）报错，`T[]` 可赋给它，反之不行（同 TS）。**数组的协变**：同 TS，`Dog[]` 可赋给 `Animal[]`（元素为同表示的超类型：基类、接口/对象类型、联合、`unknown` / `object`），是同一个数组。TS 在此不严密（之后可经 `Animal[]` 放进一只 `Cat`，再按 `Dog` 读出）；nshs 的数组记得自己的真实类型，经别的类型写入（下标赋值、`push`、`splice`、`unshift`、`fill` 等）时检查值是否属于真实元素类型（元组逐位置），不属于则抛 `TypeError`（如 ``cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``），TS 中则静默写入。字符串字面量数组同样可当作更宽的字符串数组（`"tabular-nums"[]` 当作 `("tabular-nums" | "small-caps")[]` 或 `string[]`），经宽类型写入不在字面量内的字符串时抛 `TypeError`（``cannot store "x" in a `"tabular-nums"[]` (used as `string[]`)``）。只有元素类型可能有更窄的真实类型（基类、接口/对象类型、联合、`unknown` / `object`、字符串）的写入处才检查，真实类型相同或是普通数组时只多一次整数比较（JIT 内联）；数值、布尔、叶子类数组的写入不检查。表示不同的元素（`number[]` 当 `(string | number)[]`：联合中的数值装箱）仍报错；`string[]` 当 `(string | number)[]` 可以（字符串在联合中按原样存放）。泛型调用中回调返回的类型参数在推断时参考期望类型：`const xs: Animal[] = dogs.map((d) => d)` 推断 `U` 为 `Animal`（TS 推断为 `Dog`，再靠数组协变赋值），结果相同。前导库数组方法中不修改数组的都收 `readonly T[]`，回调的第三个参数为 `readonly T[]`（TS 对可变数组为 `T[]`）。`ReadonlyMap<K, V>` / `ReadonlySet<T>` 是前导库接口，`Map` / `Set` 按结构满足；迭代方法返回 `Generator`（TS 为 `MapIterator` 等），`forEach` 回调的第三个参数是 `Map` / `Set`（TS 为 `ReadonlyMap` / `ReadonlySet`：接口方法须与类的方法签名一致）。接口值可以 `for...of`、展开与 `Array.from`（经 `[Symbol.iterator]()` 或 `next()`）。`Set` 补上 `entries()`。`any[]` 与 `unknown[]` 互相可用（同一个数组）。联合中引用类型的值按原样存放（数值、布尔装箱），因此对象数组也可当作含 `false` / `null` 等成员的联合的数组（`MenuItem[]` 当 `readonly (MenuItem | false | null)[]`）；同 TS 的数组协变，经宽类型写入不属于真实元素类型的值抛 `TypeError`。
 - `Iterator<T, TReturn, TNext>` / `IterableIterator` / `AsyncIterator` / `AsyncIterableIterator` / `AsyncIterable<T>` 是前导库接口；`TReturn` / `TNext` 的缺省值与 `Generator` 相同（`void` / `undefined`，TS 为 `any`），内建类型的 `[Symbol.iterator]()` / `[Symbol.asyncIterator]()` 返回 `Generator` / `AsyncGenerator`（TS 为 `Iterator` 等）；自己写的 `[Symbol.iterator](): Iterator<T>`（`{ next() }` 对象）可用于 `for...of`、展开与解构，提前退出时调用 `return`（同 JS）。`AsyncIterable<T>` 与 `Iterable<T>` 一样按迭代协议匹配（作约束、`extends` 与 `infer`）。数组的 `keys()` / `values()` / `entries()` 返回 `Generator`（TS 为 `ArrayIterator`）。类方法的参数可以比所实现接口的方法少（与 TS 相同，如 `next(): IteratorResult<T>` 实现 `Iterator<T>`）。
 - `object` 类型（非原始值：对象、数组、函数，不含 `null` / `undefined`、`bigint`、`symbol`）：表示与 `unknown` 相同，读成员前须先收窄（`instanceof` 等）；`Array.isArray(x: object)` 把 `x` 收窄为 `any[]`（同 TS）。作约束 `T extends object` 与条件类型 `T extends object ? … : …` 同 TS。`NoInfer<T>` 同 TS。
 - `Array.from` / `of` / `isArray` 写在前导库中：`from(src, f?)` 接受任意可迭代值或类数组 `{ length: n }`（后者传给 `f` 的值为 `undefined`）；结果的元素类型由 `f` 或源的元素类型决定（类数组且无 `f` 时为 `undefined[]`，TS 为 `unknown[]`）。
@@ -346,7 +346,7 @@
 
 ## 5. 工具与环境
 
-- 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
+- 不使用 tsc 与 Node.js；类型检查、诊断由 nshs 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
 - `tsl check` / `run` / `build` / `bindgen` 的 `--tsconfig` 读 tsconfig 的 `extends`、`files`、`compilerOptions.baseUrl` / `paths` / `jsxImportSource` / `skipLibCheck`，其余选项忽略（按 `--strict` 处理）。`skipLibCheck` 只作用于 `tsl check`（不报告声明文件里的错误）；`tsl run` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - `any` 与对象的动态区走动态路径（design.md 11.17），每处给出 `TSL-P2xxx` 警告；反射用 `reflect` 模块。字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。
@@ -354,7 +354,7 @@
 
 ## 6. 编译到 JavaScript（`tsl build --target js`）
 
-类型检查与原生相同，运行时语义则是 JS 引擎的语义：输出是擦除类型后的源码。下面这些在原生上由 ts-lite 保证，在 JS 输出中没有：
+类型检查与原生相同，运行时语义则是 JS 引擎的语义：输出是擦除类型后的源码。下面这些在原生上由 nshs 保证，在 JS 输出中没有：
 
 | 原生 | JS 输出 |
 |------|---------|
@@ -364,6 +364,6 @@
 | 数组下标越界抛 `RangeError`；数组没有空洞 | 读到 `undefined`；可以有空洞 |
 | `obj.method` 作为值读取时绑定 `this` | 不绑定（与 JS 相同） |
 | 字典的 `in` 只看自己的键 | 也看 `Object.prototype` 的成员 |
-| 错误消息、栈与 `console.log` 的格式由 ts-lite 决定 | 引擎自己的文字 |
+| 错误消息、栈与 `console.log` 的格式由 nshs 决定 | 引擎自己的文字 |
 
 不能表达的写法在编译时报错并指出位置。JSX 默认原样保留，给框架的编译器处理。

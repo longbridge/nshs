@@ -88,7 +88,9 @@ fn front(
             .collect(),
         shapes: link.shapes.clone(),
     });
-    let (hir, type_diags) = tsl_types::check_linked(&module, hosts, link.as_ref());
+    let mut all = hosts.to_vec();
+    all.extend(hosts::primitives());
+    let (hir, type_diags) = tsl_types::check_linked(&module, &all, link.as_ref());
     t.lap("check");
     diags.extend(type_diags);
     apply_allows(sources, &mut diags);
@@ -144,13 +146,13 @@ pub fn check_project(
     hosts: &[HostSig],
     project: &Project,
 ) -> Diagnostics {
-    // The built-in host functions, unless the caller gives them.
     let mut all = hosts.to_vec();
-    for b in builtin_hosts() {
-        if !(all.iter()).any(|h| h.module == b.module && h.name == b.name) {
-            all.push(b);
-        }
-    }
+    // (Unless the caller gives them.)
+    all.extend(
+        builtin_hosts()
+            .into_iter()
+            .filter(|b| !(hosts.iter()).any(|h| h.module == b.module && h.name == b.name)),
+    );
     let mut diags = match front(sources, file, &all, project, &mut Timings::new()) {
         Ok(checked) => checked.diags,
         Err(diags) => return diags,
@@ -191,13 +193,18 @@ pub fn compile_project(
         return Err(diags);
     }
     let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
+    // (The primitives, added in `front`, are never called.)
+    mir.hosts.truncate(hosts.len());
     t.lap("lower");
     let mut roots: Vec<tsl_mir::FuncId> = hir
         .exports
         .iter()
         .map(|e| tsl_mir::FuncId(e.func.0))
         .collect();
-    optimize::optimize(&mut mir, &mut roots, &mut t);
+    let made = project.link.as_ref().map(|link| &link.variables);
+    let none = Default::default();
+    let made = made.unwrap_or(&none);
+    optimize::optimize(&mut mir, &mut roots, made, &mut t);
     let mut bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {

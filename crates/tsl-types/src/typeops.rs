@@ -801,19 +801,16 @@ impl Checker<'_> {
                     Ty::Error
                 }
                 Some(b @ Binding::Namespace(_)) => self.namespace_type(b, name),
-                // (A function declared after the one whose signature is
-                // being declared: resolved once all are, see `late_sigs`.)
-                None if self.typeof_waits.is_some()
-                    && self.module.items.iter().any(
-                        |it| matches!(it, ast::Item::Function(f) if f.name.name == name.name),
-                    ) =>
-                {
-                    self.typeof_later = true;
-                    Ty::Error
-                }
                 other => {
                     if let Some(t) = self.typeof_property(&name.name, other.is_none()) {
                         return t;
+                    }
+                    // (A function declared after the one whose signature is
+                    // being declared, maybe of another module: resolved once
+                    // all are, see `late_sigs`.)
+                    if other.is_none() && self.typeof_waits.is_some() {
+                        self.typeof_later = true;
+                        return Ty::Error;
                     }
                     self.error(
                         codes::NOT_IMPLEMENTED,

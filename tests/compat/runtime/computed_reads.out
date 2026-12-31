@@ -1,0 +1,7 @@
+x=1 y=2 sum=3 | a=1 b=two d=2 name=me | x=5 y=2 sum=7 extra=extra | z=1 | length=3 1=2 | length=4 1=e | length=1 | 
+199
+undefined 9
+1 10
+undefined function
+1 -1 1.5 NaN 1 -Infinity
+1.00 -0.00 3 100000000000000000000.000 123.5 0.0000001000

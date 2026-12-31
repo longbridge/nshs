@@ -164,6 +164,9 @@ impl<'a> Checker<'a> {
                     if *kind == ast::LetKind::Var {
                         self.var_globals.insert(id);
                     }
+                    if *kind == ast::LetKind::Const {
+                        self.constants.insert(id);
+                    }
                     if *kind == ast::LetKind::Const
                         && ty.is_none()
                         && init.as_ref().and_then(object_literal_init).is_some()

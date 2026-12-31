@@ -110,6 +110,54 @@ fn deep_recursion_reports_range_error() {
     }
 }
 
+/// The interpreter's instructions go on with the next by tail calls: they must
+/// be jumps, or each takes some of the stack.
+#[test]
+fn long_loops_keep_the_stack() {
+    let run = || {
+        let mut vm = Vm::with_config(ts_lite::VmConfig {
+            jit: false,
+            ..ts_lite::VmConfig::default()
+        });
+        vm.load(
+            "loop.ts",
+            r#"
+class Item {
+  next: Item | null = null;
+  on = false;
+  constructor(public n: number, public name: string) {}
+  get twice(): number { return this.n * 2; }
+}
+interface Named { name: string }
+let total = 0;
+function add(n: number): number { total += n; return total; }
+export function run(rounds: number): string {
+  const list: Item[] = [], names: Named[] = [];
+  const later = (k: number): number => add(k) % 7;
+  for (let i = 0; i < rounds; i++) {
+    const item = new Item(i, i % 2 === 0 ? "even" : "odd");
+    const last = list[i % 10];
+    if (list.length < 10) { list.push(item); names.push(item); } else list[i % 10] = item;
+    if (last !== undefined && last.name === item.name) { item.on = !last.on; item.next = null; }
+    const any: string | Item = i % 3 === 0 ? item.name : item;
+    if (any instanceof Item) total -= any.twice & 3; else total += any.length;
+    total += later(names[i % 5 % names.length].name.length) + Math.max(i / 2, 1);
+    const made = [i, i + 1].map((v) => v + 1);
+    if (made[1] !== i + 2) return "wrong";
+  }
+  return `${list.length} ${list[3].name} ${list[4].on} ${total}`;
+}
+"#,
+        )
+        .unwrap();
+        let run = vm.get_func::<(f64,), String>("run").unwrap();
+        run.call(&mut vm, (200_000.0,)).unwrap()
+    };
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    let said = small.spawn(run).unwrap().join().unwrap();
+    assert_eq!(said, "10 odd true 10000699997.5");
+}
+
 #[test]
 fn deep_recursion_with_references_reports_range_error() {
     // Native frames keep references on the shadow stack; running out of it
@@ -143,6 +191,7 @@ fn garbage_is_collected_and_memory_stays_bounded() {
         gc: ts_lite::GcConfig {
             gc_percent: 100,
             min_heap: 256 << 10,
+            start_heap: 0,
             burst_heap: 0,
             incremental: true,
             memory_limit: 0,
@@ -378,6 +427,180 @@ const once: number = add(1, 2);
     }
     assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 4);
     assert_eq!(native(&vm), ["add", "sum"]);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn calls_are_counted_anew_once_a_program_has_started() {
+    let mut vm = Vm::with_config(ts_lite::VmConfig {
+        jit_tier_calls: 100,
+        jit_background: false,
+        ..ts_lite::VmConfig::default()
+    });
+    let src = "export function next(n: number): number { return n + 1; }";
+    vm.load("started.ts", src).unwrap();
+    let next = vm.get_func::<(i32,), i32>("next").unwrap();
+    let call = |vm: &mut Vm, times: i32| {
+        for i in 0..times {
+            assert_eq!(next.call(vm, (i,)).unwrap(), i + 1);
+        }
+        vm.function_tiers().0.len()
+    };
+    assert_eq!(call(&mut vm, 50), 0);
+    vm.compile_after(5, 5);
+    assert_eq!(call(&mut vm, 5), 0);
+    assert_eq!(call(&mut vm, 1), 1);
+}
+
+/// Native code made ahead of time is written with the program, and used after
+/// few calls; without it nothing changes.
+#[cfg(feature = "jit")]
+#[test]
+fn native_code_is_made_ahead_of_time() {
+    let src = r#"
+function twice(n: number): number { return n * 2; }
+export function next(n: number): number { return twice(n) + (n % 3) ** 2; }
+export function fail(n: number): number { if (n > 0) throw new Error("no " + n); return 0; }"#;
+    let config = ts_lite::VmConfig {
+        jit_tier_calls: 1000,
+        jit_ready_calls: 3,
+        ..ts_lite::VmConfig::default()
+    };
+    let mut maker = Vm::with_config(config);
+    let mut module = maker.compile("ahead.ts", src).unwrap();
+    let without = module.to_bytes().unwrap();
+    maker.make_native(&mut module, usize::MAX, &|_| 0).unwrap();
+    let with = module.to_bytes().unwrap();
+    assert!(with.len() > without.len());
+    // (It is the same each time.)
+    maker.make_native(&mut module, usize::MAX, &|_| 0).unwrap();
+    assert!(with == module.to_bytes().unwrap());
+
+    let run = |bytes: &[u8], config: ts_lite::VmConfig| {
+        let mut vm = Vm::with_config(config);
+        vm.load_bytes(bytes).unwrap();
+        let next = vm.get_func::<(f64,), f64>("next").unwrap();
+        let fail = vm.get_func::<(f64,), f64>("fail").unwrap();
+        for i in 0..3 {
+            let n = f64::from(i);
+            assert_eq!(next.call(&mut vm, (n,)).unwrap(), n * 2.0 + n * n);
+            assert_eq!(fail.call(&mut vm, (0.0,)).unwrap(), 0.0);
+        }
+        assert_eq!(vm.function_tiers().0.len(), 0);
+        assert_eq!(next.call(&mut vm, (4.0,)).unwrap(), 9.0);
+        let error = fail.call(&mut vm, (4.0,)).unwrap_err().to_string();
+        assert!(
+            error.contains("no 4") && error.contains("ahead.ts:4:"),
+            "{error}"
+        );
+        let native = vm.function_tiers().0.into_iter();
+        native.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let native = run(&with, config);
+    assert!(native.iter().any(|f| f.contains("next")), "{native:?}");
+    assert!(native.iter().any(|f| f.contains("fail")), "{native:?}");
+    assert_eq!(run(&without, config).len(), 0);
+    // Made without checks for interrupts, it is of no use with them.
+    let interruptible = ts_lite::VmConfig {
+        interruptible: true,
+        ..config
+    };
+    assert_eq!(run(&with, interruptible).len(), 0);
+}
+
+/// Once a program has started, a function with a loop uses the native code
+/// made ahead of time at its first call: that may be a long one.
+#[cfg(feature = "jit")]
+#[test]
+fn loops_run_at_once_in_code_made_ahead_of_time() {
+    let src = r#"
+export function next(n: number): number { return n + 1; }
+export function sum(n: number): number {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += i;
+  return s;
+}"#;
+    let config = ts_lite::VmConfig {
+        jit_tier_calls: 1000,
+        jit_ready_calls: 1000,
+        ..ts_lite::VmConfig::default()
+    };
+    let mut maker = Vm::with_config(config);
+    let mut module = maker.compile("loops.ts", src).unwrap();
+    maker.make_native(&mut module, usize::MAX, &|_| 0).unwrap();
+    let mut vm = Vm::with_config(config);
+    vm.load_bytes(&module.to_bytes().unwrap()).unwrap();
+    let next = vm.get_func::<(f64,), f64>("next").unwrap();
+    let sum = vm.get_func::<(f64,), f64>("sum").unwrap();
+    let call = |vm: &mut Vm| {
+        assert_eq!(next.call(vm, (4.0,)).unwrap(), 5.0);
+        assert_eq!(sum.call(vm, (4.0,)).unwrap(), 6.0);
+        vm.function_tiers().0.len()
+    };
+    assert_eq!(call(&mut vm), 0);
+    vm.compile_after(1000, 2);
+    assert_eq!(call(&mut vm), 1);
+    assert_eq!(call(&mut vm), 1);
+    assert_eq!(call(&mut vm), 2);
+}
+
+/// What asked to be compiled while the program started is forgotten once it
+/// has, and compiled when that takes longer than expected.
+#[cfg(feature = "jit")]
+#[test]
+fn nothing_is_compiled_while_a_program_starts() {
+    let src = r#"
+export function next(n: number): number { return n + 1; }
+export function sum(n: number): number {
+  let s = 0;
+  for (let i = 0; i < n; i++) s = (s + i) % 1000;
+  return s;
+}
+"#;
+    let start = |hold| {
+        let mut vm = Vm::with_config(ts_lite::VmConfig {
+            jit_tier_calls: 10,
+            jit_loop_rounds: 100,
+            jit_hold: hold,
+            ..ts_lite::VmConfig::default()
+        });
+        vm.load("held.ts", src).unwrap();
+        vm
+    };
+    let run = |vm: &mut Vm, times: i32| {
+        let next = vm.get_func::<(i32,), i32>("next").unwrap();
+        for i in 0..times {
+            assert_eq!(next.call(vm, (i,)).unwrap(), i + 1);
+        }
+        let sum = vm.get_func::<(i32,), i32>("sum").unwrap();
+        assert_eq!(sum.call(vm, (1000,)).unwrap(), 500);
+    };
+    let wait = |vm: &mut Vm, functions: usize| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while vm.function_tiers().0.len() < functions {
+            assert!(std::time::Instant::now() < until, "not compiled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            run(vm, 1);
+        }
+    };
+
+    let mut vm = start(std::time::Duration::from_secs(1000));
+    run(&mut vm, 100);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    run(&mut vm, 100);
+    assert_eq!(vm.native_functions(), 0);
+    vm.compile_after(5, 5);
+    run(&mut vm, 5);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!vm.function_tiers().0.contains(&"next"));
+    run(&mut vm, 10);
+    wait(&mut vm, 2);
+
+    // (It takes long to start: nobody says that it has.)
+    let mut vm = start(std::time::Duration::from_millis(20));
+    run(&mut vm, 100);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    wait(&mut vm, 2);
 }
 
 #[cfg(feature = "jit")]

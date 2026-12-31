@@ -1,5 +1,5 @@
-//! Host elements (`View`, `Text`, …), made in place, and the static ones
-//! packed into templates.
+//! Host elements (`View`, `Text`, …), made in place: their static parts by
+//! a template, the rest by statements on the nodes they are about.
 
 use tsl_syntax::{ast::*, jsx_text};
 
@@ -33,7 +33,21 @@ fn packable(name: &str) -> bool {
                 | "canDrop"
                 | "selectionMenu"
                 | "panActivation"
+                | "contentStyle"
+                | "contentClass"
+                | "contextMenu"
+                | "headerLeftItems"
+                | "headerRightItems"
         )
+}
+
+/// Whether what prop `name` sets are other props: those before it, and not
+/// those after it, are set again.
+fn sets_props(name: &str) -> bool {
+    matches!(
+        name,
+        "ios" | "android" | "macos" | "windows" | "linux" | "web" | "desktop"
+    )
 }
 
 /// `onPress`, `onChange`: an event handler prop.
@@ -41,23 +55,146 @@ fn is_event(name: &str) -> bool {
     name.len() > 2 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase()
 }
 
+/// What one template makes ([`Compiler::host`]): an element with its constant
+/// props, and the views and texts written in it.
+struct Skeleton {
+    /// The variable of its root.
+    root: String,
+    /// `[tag, props, ...children]`.
+    desc: String,
+    /// Its nodes so far. They are numbered in this order, the root 0.
+    nodes: usize,
+    /// How many props the description has.
+    props: usize,
+    /// Those of the nodes that have a variable, but the root.
+    named: Vec<usize>,
+    /// The constants among the props, to be checked against their types.
+    constants: Vec<String>,
+}
+
+impl Skeleton {
+    /// `code` with, for each `«n»`, how many nodes from node `n` on are
+    /// before the next with a variable: they live as long as it does.
+    fn with_counts(&self, mut code: String) -> String {
+        for (i, &n) in self.named.iter().enumerate() {
+            let next = self.named.get(i + 1).copied().unwrap_or(self.nodes);
+            code = code.replace(&format!("«{n}»"), &(next - n).to_string());
+        }
+        code
+    }
+}
+
+/// A child of a host element.
+enum Child {
+    /// One of the skeleton's.
+    Part {
+        node: usize,
+        var: String,
+        tag: &'static str,
+        /// What is done with it, and in it.
+        body: String,
+    },
+    /// An element with a skeleton of its own: its variable, and what makes
+    /// it.
+    Element(String, String),
+    /// A value to insert.
+    Dynamic(String),
+}
+
+impl Child {
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_))
+    }
+}
+
 impl Compiler<'_> {
     /// A host element: its statements go to `body`; returns its variable.
     pub(super) fn host(
         &mut self,
         el: JsxElement,
-        core: &str,
+        core: &'static str,
         g: &mut Gen,
         body: &mut String,
     ) -> String {
-        let v = self.var();
+        let (root, made, rest) = self.host_parts(el, core, g);
+        body.push_str(&format!("const {root} = {made};{rest}"));
+        root
+    }
+
+    /// A host element as an expression.
+    pub(super) fn host_value(&mut self, el: JsxElement, core: &'static str, g: &mut Gen) -> String {
+        let (root, made, rest) = self.host_parts(el, core, g);
+        if rest.is_empty() {
+            return made;
+        }
+        format!("(() => {{ const {root} = {made};{rest}return {root}; }})()")
+    }
+
+    /// A host element: its variable, what makes it with the static parts
+    /// in it, and the statements that do the rest.
+    fn host_parts(
+        &mut self,
+        el: JsxElement,
+        core: &'static str,
+        g: &mut Gen,
+    ) -> (String, String, String) {
+        let root = self.var();
+        let mut s = Skeleton {
+            root: root.clone(),
+            desc: String::new(),
+            nodes: 0,
+            props: 0,
+            named: Vec::new(),
+            constants: Vec::new(),
+        };
+        let mut rest = String::new();
+        self.host_node(el, core, &root, &mut s, g, &mut rest);
+        s.named.sort_unstable();
+        rest = s.with_counts(rest);
+        if !rest.is_empty() && !s.constants.is_empty() {
+            // (Only for their errors.)
+            rest.push_str(&format!("if (false) {{ {} }}", s.constants.join(" ")));
+        }
+        let made = if s.nodes + s.props < 2 {
+            let element = self.use_helper("element");
+            format!("{element}({})", quote(core))
+        } else {
+            let first = s.named.first().map(|n| format!(", {n}"));
+            let template = self.template(s.desc);
+            let clone = self.use_helper("clone");
+            format!("{clone}({template}{})", first.unwrap_or_default())
+        };
+        (root, made, rest)
+    }
+
+    /// The template of description `desc`, one for all that are the same.
+    fn template(&mut self, desc: String) -> String {
+        let next = self.templates.len();
+        let index = *self.template_ids.entry(desc.clone()).or_insert(next);
+        if index == next {
+            self.templates.push(desc);
+        }
+        self.use_helper("template");
+        format!("{HOLE}t{index}")
+    }
+
+    /// Element `el`, the next node of `s`: what `s` does not make of it goes
+    /// to `body`, as statements on `v`.
+    fn host_node(
+        &mut self,
+        el: JsxElement,
+        core: &'static str,
+        v: &str,
+        s: &mut Skeleton,
+        g: &mut Gen,
+        body: &mut String,
+    ) {
+        s.nodes += 1;
         let outer = self.host_props.take();
         self.host_props = match &el.name {
             Some(JsxName::Ident(i)) => Some(format!("Parameters<typeof {}>[0]", i.name)),
             _ => None,
         };
-        let element = self.use_helper("element");
-        body.push_str(&format!("const {v} = {element}({});", quote(core)));
         let has_children = el.children.iter().any(|c| match c {
             JsxChild::Text { raw, .. } => jsx_text(raw).is_some(),
             _ => true,
@@ -70,6 +207,11 @@ impl Compiler<'_> {
                 _ => None,
             })
             .collect();
+        // (The skeleton's props are set first.)
+        let any_order = (names.iter().enumerate()).all(|(i, name)| {
+            (name.as_ref()).is_some_and(|n| !sets_props(n) && !names[..i].contains(name))
+        });
+        let mut props = Vec::new();
         for (i, attr) in el.attrs.into_iter().enumerate() {
             match attr {
                 JsxAttr::Named {
@@ -84,18 +226,32 @@ impl Compiler<'_> {
                     if name == "children" && has_children {
                         continue;
                     }
+                    if any_order && packable(&name) {
+                        let written = match &value {
+                            None => Some("true".to_owned()),
+                            Some(e) => constant(e),
+                        };
+                        if let Some(written) = written {
+                            props.push(format!("{}: {written}", key(&name)));
+                            if let Some(e) = value {
+                                let hole = self.checked(&name, g.hole(e));
+                                s.constants.push(format!("{hole};"));
+                            }
+                            continue;
+                        }
+                    }
                     match value {
-                        None => body.push_str(&self.prop(&v, &name, "true")),
+                        None => body.push_str(&self.prop(v, &name, "true")),
                         Some(Expr {
                             kind: ExprKind::JsxElement(child),
                             ..
                         }) if !braces => {
                             let value = self.element(*child, g);
-                            body.push_str(&self.prop(&v, &name, &value));
+                            body.push_str(&self.prop(v, &name, &value));
                         }
                         Some(e) => {
                             let e = self.expression(e);
-                            self.host_attr(&v, &name, e, g, body);
+                            self.host_attr(v, &name, e, g, body);
                         }
                     }
                 }
@@ -126,12 +282,18 @@ impl Compiler<'_> {
             }
         }
         self.host_props = outer;
-        let shows_text = core == "text";
-        if !shows_text {
+        s.props += props.len();
+        s.desc.push_str(&format!("[{}, ", quote(core)));
+        if props.is_empty() {
+            s.desc.push_str("null");
+        } else {
+            s.desc.push_str(&format!("{{ {} }}", props.join(", ")));
+        }
+        if core != "text" {
             self.check_unshown_text(core, &el.children);
         }
-        self.host_children(&v, el.children, shows_text, g, body);
-        v
+        self.host_children(v, el.children, core, s, g, body);
+        s.desc.push(']');
     }
 
     /// Text written in a host element other than `<Text>` is never shown:
@@ -242,10 +404,8 @@ impl Compiler<'_> {
             is_dynamic(&e)
         };
         let made = if makes_object(&e) { ", true" } else { "" };
-        let mut hole = g.hole(e);
-        if let Some(props) = &self.host_props {
-            hole = format!("({hole} satisfies {props}[{}])", quote(name));
-        }
+        let hole = g.hole(e);
+        let hole = self.checked(name, hole);
         if dynamic {
             let bind = self.use_helper("bindProp");
             let name = quote(name);
@@ -255,30 +415,40 @@ impl Compiler<'_> {
         }
     }
 
-    /// A host element's children: static ones made and appended in order,
-    /// runs of dynamic ones inserted before the next static one.
+    /// `hole`, a value of prop `name`, checked against the prop's type.
+    fn checked(&self, name: &str, hole: String) -> String {
+        match &self.host_props {
+            Some(props) => format!("({hole} satisfies {props}[{}])", quote(name)),
+            None => hole,
+        }
+    }
+
+    /// The children of `v`, a `core` element of `s`: the views and texts
+    /// are `s`'s too, other elements are put between them, and runs of
+    /// dynamic ones inserted before the next static one.
     fn host_children(
         &mut self,
         v: &str,
         children: Vec<JsxChild>,
-        shows_text: bool,
+        core: &str,
+        s: &mut Skeleton,
         g: &mut Gen,
         body: &mut String,
     ) {
-        enum Item {
-            Static(String),
-            Dynamic(String),
-        }
         let mut items = Vec::new();
         for child in children {
             match child {
                 JsxChild::Text { raw, .. } => {
                     if let Some(text) = jsx_text(&raw) {
-                        if shows_text || !is_spacing(&text) {
-                            let tv = self.var();
-                            let make = self.use_helper("text");
-                            body.push_str(&format!("const {tv} = {make}({});", quote(&text)));
-                            items.push(Item::Static(tv));
+                        if core == "text" || !is_spacing(&text) {
+                            s.desc.push_str(&format!(", {}", quote(&text)));
+                            s.nodes += 1;
+                            items.push(Child::Part {
+                                node: s.nodes - 1,
+                                var: self.var(),
+                                tag: "#text",
+                                body: String::new(),
+                            });
                         }
                     }
                 }
@@ -288,159 +458,111 @@ impl Compiler<'_> {
                 }) => {
                     let el = *el;
                     let Some(name) = &el.name else {
-                        items.push(Item::Dynamic(self.fragment(el.children, g)));
+                        items.push(Child::Dynamic(self.fragment(el.children, g)));
                         continue;
                     };
                     match self.tag(name) {
-                        Some(Tag::Host(core)) => {
-                            let cv = match self.static_template(&el) {
-                                Some(instance) => {
-                                    let cv = self.var();
-                                    body.push_str(&format!("const {cv} = {instance};"));
-                                    cv
-                                }
-                                None => self.host(el, core, g, body),
-                            };
-                            items.push(Item::Static(cv));
+                        // (What a scroll view shows may be in another view:
+                        // `contentStyle`.)
+                        Some(Tag::Host(tag @ ("view" | "text"))) if core != "scroll" => {
+                            s.desc.push_str(", ");
+                            let (node, var) = (s.nodes, self.var());
+                            let mut body = String::new();
+                            self.host_node(el, tag, &var, s, g, &mut body);
+                            items.push(Child::Part {
+                                node,
+                                var,
+                                tag,
+                                body,
+                            });
+                        }
+                        Some(Tag::Host(tag)) => {
+                            let mut made = String::new();
+                            let var = self.host(el, tag, g, &mut made);
+                            items.push(Child::Element(var, made));
                         }
                         Some(tag @ (Tag::Named | Tag::List)) => {
-                            items.push(Item::Dynamic(self.component(el, &tag, g)));
+                            items.push(Child::Dynamic(self.component(el, &tag, g)));
                         }
-                        Some(Tag::If) => items.push(Item::Dynamic(self.if_(el, g))),
-                        Some(Tag::Each) => items.push(Item::Dynamic(self.each(el, g))),
+                        Some(Tag::If) => items.push(Child::Dynamic(self.if_(el, g))),
+                        Some(Tag::Each) => items.push(Child::Dynamic(self.each(el, g))),
                         None => {}
                     }
                 }
                 JsxChild::Expr(e) | JsxChild::Element(e) => {
                     let e = self.expression(e);
-                    items.push(Item::Dynamic(self.value(e, g, Mode::Value)));
+                    items.push(Child::Dynamic(self.value(e, g, Mode::Value)));
                 }
                 JsxChild::Spread(e) => {
                     self.error("spread children are not supported", e.span);
                 }
             }
         }
-        let append = items
-            .iter()
-            .any(|i| matches!(i, Item::Static(_)))
-            .then(|| self.use_helper("append"));
-        for item in &items {
-            if let (Item::Static(cv), Some(append)) = (item, &append) {
-                body.push_str(&format!("{append}({v}, {cv});"));
+        // The parts something is done with, or put before, and the elements,
+        // as they were written: a prop of one may read the `ref` of another.
+        for (i, item) in items.iter().enumerate() {
+            let (node, var, tag, own) = match item {
+                Child::Part {
+                    node,
+                    var,
+                    tag,
+                    body,
+                } => (node, var, tag, body),
+                Child::Element(_, made) => {
+                    body.push_str(made);
+                    continue;
+                }
+                Child::Dynamic(_) => continue,
+            };
+            let put_before = i > 0 && !matches!(items[i - 1], Child::Part { .. });
+            if own.is_empty() && !put_before {
+                continue;
             }
+            s.named.push(*node);
+            let part = self.use_helper("part");
+            let (root, tag) = (&s.root, quote(tag));
+            body.push_str(&format!(
+                "const {var} = {part}({root}, {node}, «{node}», {v}, {tag});{own}"
+            ));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Child::Element(element, _) = item else {
+                continue;
+            };
+            let part = items[i + 1..].iter().find_map(|n| match n {
+                Child::Part { var, .. } => Some(var),
+                _ => None,
+            });
+            let place = match part {
+                Some(part) => {
+                    let insert = self.use_helper("insert");
+                    format!("{insert}({v}, {element}, {part});")
+                }
+                None => {
+                    let append = self.use_helper("append");
+                    format!("{append}({v}, {element});")
+                }
+            };
+            body.push_str(&place);
         }
         let mut run: Vec<&str> = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            if let Item::Dynamic(value) = item {
-                run.push(value);
-                let next_static = items[i + 1..].iter().find_map(|n| match n {
-                    Item::Static(cv) => Some(cv.as_str()),
-                    Item::Dynamic(_) => None,
-                });
-                let run_ends = !matches!(items.get(i + 1), Some(Item::Dynamic(_)));
-                if run_ends {
-                    let value = one_or_array(&run);
-                    let insert = self.use_helper("insert");
-                    match next_static {
-                        Some(marker) => {
-                            body.push_str(&format!("{insert}({v}, {value}, {marker});"))
-                        }
-                        None => body.push_str(&format!("{insert}({v}, {value});")),
-                    }
-                    run.clear();
-                }
-            }
-        }
-    }
-
-    /// An instance of `el`'s template when it is a static subtree worth one.
-    pub(super) fn static_template(&mut self, el: &JsxElement) -> Option<String> {
-        let (desc, weight) = self.static_desc(el, 0)?;
-        if weight < 2 {
-            return None;
-        }
-        let next = self.templates.len();
-        let index = *self.template_ids.entry(desc.clone()).or_insert(next);
-        if index == next {
-            self.templates.push(desc);
-        }
-        self.use_helper("template");
-        let clone = self.use_helper("clone");
-        Some(format!("{clone}({HOLE}t{index})"))
-    }
-
-    /// `el`'s description when it is a static subtree, `[tag, props,
-    /// ...children]`, and its weight; `None` otherwise.
-    fn static_desc(&self, el: &JsxElement, depth: u32) -> Option<(String, usize)> {
-        if depth > 64 {
-            return None;
-        }
-        let core = self.static_host(el.name.as_ref()?)?;
-        let mut weight = 1;
-        let mut props = Vec::new();
-        let mut names: Vec<&str> = Vec::new();
-        for attr in &el.attrs {
-            let JsxAttr::Named { name, value, .. } = attr else {
-                return None;
+            let Child::Dynamic(value) = item else {
+                continue;
             };
-            let name = name.name.as_str();
-            if name.contains(':') || !packable(name) || names.contains(&name) {
-                return None;
+            run.push(value);
+            if items.get(i + 1).is_some_and(Child::is_dynamic) {
+                continue;
             }
-            names.push(name);
-            let value = match value {
-                None => "true".to_owned(),
-                Some(e) => constant(e)?,
-            };
-            props.push(format!("{}: {value}", key(name)));
-            weight += 1;
-        }
-        let mut desc = format!("[{}, ", quote(core));
-        if props.is_empty() {
-            desc.push_str("null");
-        } else {
-            desc.push_str(&format!("{{ {} }}", props.join(", ")));
-        }
-        let shows_text = core == "text";
-        for child in &el.children {
-            match child {
-                JsxChild::Text { raw, .. } => match jsx_text(raw) {
-                    None => {}
-                    Some(text) if !shows_text && is_spacing(&text) => {}
-                    Some(text) if shows_text => {
-                        desc.push_str(", ");
-                        desc.push_str(&quote(&text));
-                        weight += 1;
-                    }
-                    Some(_) => return None,
-                },
-                JsxChild::Element(Expr {
-                    kind: ExprKind::JsxElement(child),
-                    ..
-                }) => {
-                    let (child, w) = self.static_desc(child, depth + 1)?;
-                    desc.push_str(", ");
-                    desc.push_str(&child);
-                    weight += w;
+            let value = one_or_array(&run);
+            run.clear();
+            let insert = self.use_helper("insert");
+            body.push_str(&match items.get(i + 1) {
+                Some(Child::Part { var, .. } | Child::Element(var, _)) => {
+                    format!("{insert}({v}, {value}, {var});")
                 }
-                _ => return None,
-            }
-        }
-        desc.push(']');
-        Some((desc, weight))
-    }
-
-    /// The core tag of a primitive a template packs (a view or a text).
-    fn static_host(&self, name: &JsxName) -> Option<&'static str> {
-        let JsxName::Ident(i) = name else {
-            return None;
-        };
-        if self.binding(&i.name) != Some(true) {
-            return None;
-        }
-        match self.primitives.get(&i.name) {
-            Some(Compiled::Host(core @ ("view" | "text"))) => Some(core),
-            _ => None,
+                _ => format!("{insert}({v}, {value});"),
+            });
         }
     }
 }

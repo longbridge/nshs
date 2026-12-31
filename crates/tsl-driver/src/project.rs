@@ -50,6 +50,10 @@ pub struct Linking {
     pub modules: Vec<(String, u32)>,
     /// The order of the fields of its object literal classes, by class key.
     pub shapes: tsl_diagnostics::map::HashMap<u64, Vec<String>>,
+    /// The keys of its variables, without those of the constants it does not
+    /// make: a program going on from it makes these, whether it reads them
+    /// or not, for their values are there.
+    pub variables: tsl_diagnostics::map::HashSet<u64>,
     /// What the modules a module imports are, by the name they resolve to:
     /// those of `versions` for the modules in it, else `current`.
     pub current: Versions,
@@ -76,6 +80,9 @@ impl Linking {
                 .map(|m| (m.name.clone(), m.number))
                 .collect(),
             shapes,
+            variables: (running.global_keys.iter().copied())
+                .filter(|k| *k != 0)
+                .collect(),
             ..Self::default()
         }
     }

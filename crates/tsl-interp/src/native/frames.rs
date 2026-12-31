@@ -6,24 +6,24 @@ use tsl_runtime::native::{pending, NativeCode, VmCtx};
 
 use super::{env, safepoint};
 use crate::{
-    enter::{outer_names, Unwind},
-    errors::{fill_stack, has_stack, make_error},
+    enter::{outer_frames, Unwind},
+    errors::{fill_stack, has_stack, make_error, Trace},
 };
 
-/// Formatted frames (`func (file:line)`) from the innermost native frame on
-/// the frame stack down to the bottom of the call stack. When `top_loc != 0`,
+/// The frames from the innermost native frame on the frame stack down to the
+/// bottom of the call stack. When `top_loc != 0`,
 /// it overrides the source location of the innermost walked native frame (used
 /// by `tsl_catch` landing pads).
 ///
 /// # Safety
 ///
 /// As for [`env`].
-unsafe fn chain_names(ctx: *mut VmCtx, top_loc: u32, out: &mut Vec<String>) {
+unsafe fn chain_frames(ctx: *mut VmCtx, top_loc: u32, out: &mut Trace) {
     unsafe {
         let fbase = push_native_frames_with_loc(ctx, top_loc);
         let e = env(ctx);
         let prog: &Program = &e.vm.prog;
-        outer_names(prog, ctx, Some((*ctx).fstack_top), Some(&e.seg), out);
+        outer_frames(prog, ctx, Some((*ctx).fstack_top), Some(&e.seg), out);
         (*ctx).fstack_top = fbase;
     }
 }
@@ -47,7 +47,8 @@ unsafe fn push_native_frames_with_loc(ctx: *mut VmCtx, top_loc: u32) -> u32 {
         let top = c.fstack_top;
         if let Some(native) = env(ctx).vm.native.as_ref() {
             let c = &*ctx;
-            let mut frames = Vec::new();
+            // (Innermost first, and turned round then.)
+            let mut end = top;
             let mut exit = c.exit_fp;
             let mut k = c.segs_top as usize;
             let mut is_top = true;
@@ -59,7 +60,11 @@ unsafe fn push_native_frames_with_loc(ctx: *mut VmCtx, top_loc: u32) -> u32 {
                         native.loc_at(&frame)
                     };
                     is_top = false;
-                    frames.push(tsl_runtime::native::pack_frame(frame.func, loc));
+                    if end < c.fstack_cap {
+                        *c.fstack.add(end as usize) =
+                            tsl_runtime::native::pack_frame(frame.func, loc);
+                        end += 1;
+                    }
                 });
                 if k == 0 {
                     break;
@@ -71,12 +76,9 @@ unsafe fn push_native_frames_with_loc(ctx: *mut VmCtx, top_loc: u32) -> u32 {
                 }
             }
             let c = &mut *ctx;
-            for entry in frames.into_iter().rev() {
-                if c.fstack_top < c.fstack_cap {
-                    *c.fstack.add(c.fstack_top as usize) = entry;
-                    c.fstack_top += 1;
-                }
-            }
+            let new = (end - top) as usize;
+            std::slice::from_raw_parts_mut(c.fstack.add(top as usize), new).reverse();
+            c.fstack_top = end;
         }
         top
     }
@@ -122,15 +124,14 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
         // The frames that returned because of the error, then the rest of
         // the call stack.
         let trace = std::slice::from_raw_parts((*ctx).trace, (*ctx).trace_len as usize);
-        let mut names: Vec<String> = trace
-            .iter()
-            .flat_map(|&entry| {
-                let (f, packed_loc) = tsl_runtime::native::unpack_frame(entry);
-                prog.frames(f, tsl_bytecode::SourceLoc::from_bits(packed_loc))
+        let mut frames: Trace = (trace.iter())
+            .map(|&entry| {
+                let (f, loc) = tsl_runtime::native::unpack_frame(entry);
+                (f, tsl_bytecode::SourceLoc::from_bits(loc))
             })
             .collect();
-        chain_names(ctx, loc, &mut names);
-        fill_stack(env(ctx).heap, info, obj, &names);
+        chain_frames(ctx, loc, &mut frames);
+        fill_stack(env(ctx).heap, info, obj, &e.vm.traces.text(prog, &frames));
         (*ctx).trace_len = 0;
         safepoint(ctx, obj)
     }
@@ -138,12 +139,12 @@ pub(super) unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
 
 pub(super) unsafe extern "C" fn throw(ctx: *mut VmCtx, obj: u64) {
     unsafe {
-        let prog = &env(ctx).vm.prog;
-        let info = prog.errors.as_ref().expect("error classes");
+        let vm = env(ctx).vm;
+        let info = vm.prog.errors.as_ref().expect("error classes");
         if !has_stack(info, obj) {
-            let mut names = Vec::new();
-            chain_names(ctx, 0, &mut names);
-            fill_stack(env(ctx).heap, info, obj, &names);
+            let mut frames = Trace::new();
+            chain_frames(ctx, 0, &mut frames);
+            fill_stack(env(ctx).heap, info, obj, &vm.traces.text(&vm.prog, &frames));
             safepoint(ctx, obj);
         }
         env(ctx).thrown = obj;

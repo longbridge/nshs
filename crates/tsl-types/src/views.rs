@@ -301,7 +301,8 @@ impl Checker<'_> {
         let args = |c: usize| self.classes[c].type_args.iter().map(|a| a.1);
         let pairs: Vec<(Ty, Ty)> = args(from).zip(args(to)).collect();
         let fits = pairs.into_iter().all(|(a, b)| self.arg_views(a, b))
-            && (self.in_prelude(self.class_decl(to).name.span) || self.fields_view(from, to));
+            && ((self.declared_class(to)).is_some_and(|d| self.in_prelude(d.name.span))
+                || self.fields_view(from, to));
         self.views.fits.insert((from, to), fits);
         fits
     }

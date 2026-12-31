@@ -101,9 +101,35 @@ export function list(props: any): any {
 export function template(desc: any): any {
   return desc;
 }
-export function clone(desc: any): Node {
-  const n = new Node("#text");
-  n.props.push("template:" + JSON.stringify(desc));
+function build(d: any, all: Node[]): Node {
+  if (typeof d === "string") {
+    const t = text(d);
+    all.push(t);
+    return t;
+  }
+  const n = new Node(d[0]);
+  all.push(n);
+  const props: any = d[1];
+  if (props !== null) for (const k in props) prop(n, k, props[k]);
+  for (let i = 2; i < d.length; i++) n.kids.push(build(d[i], all));
+  return n;
+}
+/** The nodes of what the last `clone`s made, by their roots. */
+const made: Map<Node, Node[]> = new Map<Node, Node[]>();
+/** (Its root is shown as `~tag`, followed by how many nodes it keeps.) */
+export function clone(desc: any, count?: number): Node {
+  const all: Node[] = [];
+  const n = build(desc, all);
+  n.tag = "~" + n.tag + (count === undefined ? all.length : count);
+  made.set(n, all);
+  return n;
+}
+export function part(root: Node, node: number, count: number, parent: Node, tag: string): Node {
+  const all = made.get(root)!;
+  const n = all[node];
+  if (n.tag !== tag || !parent.kids.includes(n)) throw new Error("not the part");
+  for (let i = node; i < node + count; i++) if (i >= all.length) throw new Error("too many");
+  if (tag !== "#text") n.tag = "'" + n.tag + count;
   return n;
 }
 export function metaUrl(path: string): string {

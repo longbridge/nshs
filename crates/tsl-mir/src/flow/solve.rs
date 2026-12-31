@@ -712,6 +712,8 @@ impl<'p> Flow<'p> {
             | Inst::GlobalSet { .. }
             | Inst::FieldGet { .. }
             | Inst::FieldSet { .. }
+            | Inst::FieldsInit { .. }
+            | Inst::FieldsCopy { .. }
             | Inst::ArrayGet { .. }
             | Inst::ArrayPop { .. }
             | Inst::ArraySet { .. }

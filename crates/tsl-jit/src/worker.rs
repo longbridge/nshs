@@ -3,53 +3,20 @@
 //! something to compile.
 
 use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
-        Arc, Mutex, PoisonError, Weak,
+        Mutex, PoisonError,
     },
     thread,
     time::Duration,
-};
-
-use cranelift_codegen::isa::TargetIsa;
-
-use crate::{
-    generate::{generate, Body, Code},
-    JitError,
 };
 
 /// How long the thread waits for more before it ends (and gives back the
 /// memory it worked with).
 const IDLE: Duration = Duration::from_secs(2);
 
-/// The code of a job's functions.
-pub(crate) type Made = Result<Vec<Code>, JitError>;
-
-struct Job {
-    isa: Arc<dyn TargetIsa>,
-    bodies: Vec<Body>,
-    to: Sender<Made>,
-    /// Gone when nobody waits for the code any more.
-    wanted: Weak<()>,
-}
-
-impl Job {
-    fn run(self) {
-        if self.wanted.strong_count() == 0 {
-            return;
-        }
-        let Self {
-            isa, bodies, to, ..
-        } = self;
-        let make = || bodies.into_iter().map(|b| generate(&*isa, b)).collect();
-        // (Whoever waits must hear of a failure: code made later may call
-        // the functions.)
-        let made = catch_unwind(AssertUnwindSafe(make))
-            .unwrap_or_else(|_| Err(JitError("the code generator panicked".into())));
-        let _ = to.send(made);
-    }
-}
+/// Something to do there (which does not panic).
+type Job = Box<dyn FnOnce() + Send>;
 
 /// Where the thread takes its jobs from, while there is one.
 static JOBS: Mutex<Option<Sender<Job>>> = Mutex::new(None);
@@ -61,7 +28,7 @@ fn jobs() -> std::sync::MutexGuard<'static, Option<Sender<Job>>> {
 fn work(from: Receiver<Job>) {
     loop {
         match from.recv_timeout(IDLE) {
-            Ok(job) => job.run(),
+            Ok(job) => job(),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
                 // (Jobs are sent under the lock: none can come between.)
@@ -69,7 +36,7 @@ fn work(from: Receiver<Job>) {
                 match from.try_recv() {
                     Ok(job) => {
                         drop(jobs);
-                        job.run();
+                        job();
                     }
                     Err(_) => {
                         *jobs = None;
@@ -84,7 +51,8 @@ fn work(from: Receiver<Job>) {
     }
 }
 
-fn send(job: Job) {
+/// Has `job` done, after those given before.
+pub(crate) fn run(job: Job) {
     let mut jobs = jobs();
     let job = match &*jobs {
         Some(thread) => match thread.send(job) {
@@ -101,39 +69,6 @@ fn send(job: Job) {
             *jobs = Some(to);
         }
         // Without threads: now.
-        Err(_) => job.run(),
-    }
-}
-
-/// The jobs of one program, answered in the order they are given.
-pub(crate) struct Worker {
-    to: Sender<Made>,
-    from: Receiver<Made>,
-    alive: Arc<()>,
-}
-
-impl Worker {
-    pub fn new() -> Self {
-        let (to, from) = channel();
-        Self {
-            to,
-            from,
-            alive: Arc::new(()),
-        }
-    }
-
-    /// Has the code of `bodies` made.
-    pub fn make(&self, isa: &Arc<dyn TargetIsa>, bodies: Vec<Body>) {
-        send(Job {
-            isa: isa.clone(),
-            bodies,
-            to: self.to.clone(),
-            wanted: Arc::downgrade(&self.alive),
-        });
-    }
-
-    /// The code of the next job, if it is done.
-    pub fn made(&self) -> Option<Made> {
-        self.from.try_recv().ok()
+        Err(_) => job(),
     }
 }

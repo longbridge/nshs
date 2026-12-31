@@ -64,6 +64,7 @@ impl Vm {
         Ok(CompiledModule {
             bytecode: compiled.bytecode.into(),
             mir: Some(tsl_mir::Packed::new(&compiled.mir).into()),
+            native: None,
             exports: compiled.exports,
             warnings: without_notes(compiled.warnings),
             host_sig_hash: binary::host_sig_hash(&self.host_sigs),

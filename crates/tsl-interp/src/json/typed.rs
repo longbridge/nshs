@@ -404,12 +404,8 @@ impl<'p> TypedParser<'_, '_, 'p> {
             {
                 self.p.i += 1;
                 let meta = &self.prog.classes[*class as usize];
-                let obj = self
-                    .p
-                    .heap
-                    .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
-                // SAFETY: a new object of the class.
-                unsafe { crate::machine::init_fields(obj, &meta.init) };
+                let obj =
+                    crate::machine::alloc_new(self.p.heap, self.prog, self.first_class, *class);
                 self.p.ws();
                 if self.p.peek() == Some(']') {
                     self.p.i += 1;
@@ -458,14 +454,10 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 self.p.i += 1;
                 let meta = &self.prog.classes[*class as usize];
-                let obj = self
-                    .p
-                    .heap
-                    .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
-                // SAFETY: a new object of the class. (Its fields start as
-                // `undefined`: a missing property reads as `undefined`, as
-                // in JavaScript.)
-                unsafe { crate::machine::init_fields(obj, &meta.init) };
+                let obj =
+                    crate::machine::alloc_new(self.p.heap, self.prog, self.first_class, *class);
+                // (Its fields start as `undefined`: a missing property reads as
+                // `undefined`, as in JavaScript.)
                 // The object's own properties, in their order.
                 let mut own: Vec<u32> = Vec::with_capacity(fields.len());
                 self.p.ws();

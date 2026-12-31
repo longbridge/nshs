@@ -110,6 +110,13 @@ function checkRange(offset: number, size: number, len: number): void {
   }
 }
 
+/** A `RangeError` with Node.js' `code` (internal, shared with `crypto`). */
+export function _rangeError(message: string, code: string): RangeError {
+  const e: any = new RangeError(message);
+  e.code = code;
+  return e;
+}
+
 /**
  * Fixed-length mutable sequence of raw bytes with Node.js-compatible encoding,
  * searching, comparison, and endianness-aware typed numeric read/write methods.
@@ -223,6 +230,11 @@ export class Buffer extends Uint8Array {
     if (value instanceof ArrayBuffer) {
       // A view of the same memory.
       const off = typeof encodingOrOffset === "number" ? encodingOrOffset : 0;
+      const rest = value.byteLength - off;
+      if (rest < 0) throw _rangeError('"offset" is outside of buffer bounds', "ERR_BUFFER_OUT_OF_BOUNDS");
+      if (length !== undefined && length > rest) {
+        throw _rangeError('"length" is outside of buffer bounds', "ERR_BUFFER_OUT_OF_BOUNDS");
+      }
       return new Buffer(value, off, length);
     }
     if (value instanceof Uint8Array) {
@@ -261,13 +273,14 @@ export class Buffer extends Uint8Array {
    */
   static alloc(
     size: number,
-    fill?: string | Buffer | number,
+    fill?: string | Uint8Array | number,
     encoding?: string
   ): Buffer {
     const n = Math.trunc(size);
     if (n < 0) {
-      throw new RangeError(
-        `The value of "size" is out of range. Received ${size}`
+      throw _rangeError(
+        `The value of "size" is out of range. Received ${size}`,
+        "ERR_OUT_OF_RANGE"
       );
     }
     const bytes: u8[] = [];
@@ -479,8 +492,9 @@ export class Buffer extends Uint8Array {
   toString(encoding?: string, start?: number, end?: number): string {
     const enc = encoding !== undefined ? encoding : "utf8";
     const len = f64(this.__len);
-    const s = start !== undefined ? clampIndex(start, len) : 0;
-    const e = end !== undefined ? clampIndex(end, len) : len;
+    // (From the start: a negative index does not count from the end here.)
+    const s = start !== undefined ? clampIndex(Math.max(start, 0), len) : 0;
+    const e = end !== undefined ? clampIndex(Math.max(end, 0), len) : len;
     if (s >= e) return "";
     return _core.bytesRangeToStr(
       this.__bytes,

@@ -357,6 +357,20 @@ pub enum Inst {
         elem: ElemKind,
         class: u32,
     },
+    /// Writes constants to fields of `object`, which was just made and which
+    /// nothing else has seen: by offset ([`crate::gather_first_values`]).
+    FieldsInit {
+        object: Var,
+        fields: Vec<(u32, ElemKind, Const)>,
+    },
+    /// Gives `object`, which was just made and which nothing else has seen,
+    /// the bytes of `src` at the same places: the fields in `ranges` (start
+    /// and end; [`crate::copy_objects`]).
+    FieldsCopy {
+        object: Var,
+        src: Var,
+        ranges: Vec<(u32, u32)>,
+    },
     /// Calls virtual-method `slot` of the class of `args[0]`.
     CallVirtual {
         dst: Option<Var>,

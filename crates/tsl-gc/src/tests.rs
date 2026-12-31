@@ -4,6 +4,7 @@ fn test_heap() -> (Heap, TypeId, TypeId) {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 0,
+        start_heap: 0,
         burst_heap: 0,
         incremental: true,
         memory_limit: 0,
@@ -62,6 +63,65 @@ fn pointers_inside_objects_are_traced() {
 }
 
 #[test]
+fn the_first_collection_waits_for_a_program_that_starts() {
+    let mut heap = Heap::new(Config {
+        min_heap: 1 << 20,
+        start_heap: 3 << 20,
+        burst_heap: 0,
+        ..Config::default()
+    });
+    let leaf = heap.register_type(Trace::Leaf);
+    let fill = |heap: &mut Heap| {
+        while !heap.should_collect() {
+            heap.alloc(leaf, 1024, 0);
+        }
+        let size = heap.stats().bytes_in_use;
+        heap.collect(|_| {});
+        size >> 20
+    };
+    assert_eq!(fill(&mut heap), 3);
+    assert_eq!(fill(&mut heap), 1);
+}
+
+#[test]
+fn an_idle_program_collects_before_it_has_to() {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 1 << 20,
+        start_heap: 0,
+        burst_heap: 0,
+        incremental: true,
+        memory_limit: 0,
+        verify: false,
+    });
+    let node = heap.register_type(Trace::Fields(vec![8].into_boxed_slice()));
+    let keep = heap.alloc(node, 16, 0);
+    let roots = |m: &mut Marker<'_>| unsafe { m.mark(raw(keep)) };
+    // Nothing worth doing, until the next collection is near.
+    assert!(!heap.idle_step(roots));
+    while heap.stats().bytes_in_use < 900 << 10 {
+        let next = heap.alloc(node, 16, 0);
+        set_field(next, 8, 0);
+    }
+    assert!(!heap.should_collect());
+    let mut steps = 0;
+    while heap.idle_step(roots) {
+        steps += 1;
+        assert!(steps < 100, "it comes to an end");
+    }
+    assert!(steps > 0);
+    assert!(!heap.is_marking());
+    assert_eq!(heap.stats().bytes_in_use, 16);
+    // What it let go of, although there is a lot of room.
+    let other = heap.alloc(node, 16, 0);
+    set_field(other, 8, 0);
+    assert!(!heap.idle_step(roots));
+    heap.collect_soon();
+    while heap.idle_step(roots) {}
+    assert_eq!(heap.stats().bytes_in_use, 16);
+}
+
+#[test]
 fn cycles_are_collected() {
     let (mut heap, _, node) = test_heap();
     let a = heap.alloc(node, 16, 0);
@@ -112,6 +172,7 @@ fn threshold_follows_gc_percent() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 1024,
+        start_heap: 0,
         burst_heap: 0,
         incremental: true,
         memory_limit: 0,
@@ -176,6 +237,7 @@ fn finalizers_run_for_unreachable_objects_and_on_drop() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 0,
+        start_heap: 0,
         burst_heap: 0,
         incremental: true,
         memory_limit: 0,
@@ -201,6 +263,7 @@ fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 1 << 20,
+        start_heap: 0,
         burst_heap: 0,
         incremental: true,
         memory_limit: 0,
@@ -257,6 +320,7 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 256 << 10,
+        start_heap: 0,
         burst_heap: 0,
         incremental: true,
         memory_limit: 0,
@@ -325,6 +389,7 @@ fn sticky_mark_minor_gc_and_remembered_set() {
     let mut heap = Heap::new(Config {
         gc_percent: 100,
         min_heap: 4096,
+        start_heap: 0,
         burst_heap: 0,
         incremental: true,
         memory_limit: 0,
@@ -429,6 +494,7 @@ fn types_registered_together_are_traced_by_their_layouts() {
 fn the_first_heap_grows_in_a_burst() {
     let config = Config {
         min_heap: 256 << 10,
+        start_heap: 0,
         ..Config::default()
     };
     let mut heap = Heap::new(config);

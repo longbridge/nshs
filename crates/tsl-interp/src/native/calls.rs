@@ -121,14 +121,15 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
         let c = &mut *ctx;
         let globals = std::slice::from_raw_parts_mut(c.globals, e.vm.prog.globals.len());
         let entered_at = c.fstack_top;
-        let mut regs = Vec::new();
+        let vm = e.vm;
+        let mut stack = vm.take_stack();
         let state = State {
-            vm: e.vm,
+            vm,
             heap: &mut *e.heap,
             globals,
             data: &mut *e.data,
             limits: &mut *e.limits,
-            regs: &mut regs,
+            stack: &mut stack,
             ctx,
             outer: Some(&e.seg),
             entered_at: Some(entered_at),
@@ -147,6 +148,7 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
             c.stack_limit = saved_limit;
             r
         });
+        vm.keep_stack(stack);
         leave_interpreter(ctx);
         (*ctx).fstack_top = fbase;
         match result {

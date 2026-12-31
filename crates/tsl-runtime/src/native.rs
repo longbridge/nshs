@@ -275,7 +275,7 @@ pub mod pending {
 }
 
 /// A parameter or result type of a runtime helper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arg {
     /// 64 bits: the context, references, raw values, `i64`.
     Ptr,
@@ -474,6 +474,9 @@ pub mod type_test {
 #[derive(Debug, Clone)]
 pub struct HelperTable(pub Vec<*const u8>);
 
+// SAFETY: the addresses of functions, which are there for any thread.
+unsafe impl Send for HelperTable {}
+
 impl HelperTable {
     pub fn get(&self, h: Helper) -> *const u8 {
         self.0[h as usize]
@@ -513,6 +516,13 @@ pub struct StackMap {
 
 /// Generates native code on demand: at once, or while the program goes on.
 pub trait Compiler {
+    /// Whether `func` was compiled ahead of time: [`Compiler::compile`] only
+    /// puts it in place.
+    fn is_ready(&mut self, func: u32) -> bool;
+
+    /// Whether that is so and `func` has loops: one call may be long.
+    fn is_ready_loop(&mut self, func: u32) -> bool;
+
     /// Has `func` compiled (and the functions it calls directly that are not
     /// compiled yet).
     fn compile(&mut self, func: u32);
@@ -520,6 +530,11 @@ pub trait Compiler {
     /// Has the rest of `func` compiled from the start of its MIR block
     /// `block`, a function of the variables `live` ([`tsl_mir::osr`]).
     fn compile_from(&mut self, func: u32, block: u32, live: &[u32]);
+
+    /// Forgets the requests it has not begun with because the program was
+    /// starting, and gives them: functions, or a function's rest from a
+    /// block. No more are held back after it.
+    fn forget_held(&mut self) -> Vec<(u32, Option<u32>)>;
 
     /// The answers there are since the last call: one for each request.
     fn finished(&mut self) -> Vec<Finished>;
@@ -576,14 +591,28 @@ pub struct NativeCode {
     tried: Zeroed<Cell<bool>>,
     /// Requests to the compiler without an answer.
     waiting: Cell<u32>,
+    /// How often something was called that waits for one
+    /// ([`NativeCode::ask`]).
+    asked: Cell<u32>,
     /// Calls from interpreted code or the host so far, and how many such
     /// calls a function waits before it is compiled (tiered compilation;
     /// 0: on the first call).
     calls: Zeroed<Cell<u32>>,
-    tier: u32,
+    tier: Cell<u32>,
+    /// After how many calls what is compiled already is used
+    /// ([`Compiler::is_ready`]; `u32::MAX`: there is nothing).
+    ready_calls: Cell<u32>,
+    /// Whether it is used at the first call of a function that has loops
+    /// ([`Compiler::is_ready_loop`]): what the interpreter is in the middle of
+    /// could only go on in code that has to be compiled.
+    ready_loops: Cell<bool>,
     /// Also owns the executable memory.
     compiler: RefCell<Box<dyn Compiler>>,
 }
+
+/// How many calls of what waits for its code there are for each time the
+/// compiler is asked whether it is done ([`NativeCode::ask`]).
+const ASK_EVERY: u32 = 16;
 
 impl NativeCode {
     /// Native code for `n` functions with the `ready` ones already
@@ -599,6 +628,7 @@ impl NativeCode {
         lazy: bool,
         tier: u32,
         hot: u32,
+        ready_calls: Option<u32>,
     ) -> Self {
         let code = Self {
             entries: Zeroed::new(n),
@@ -610,8 +640,11 @@ impl NativeCode {
             hot,
             tried: Zeroed::new(n),
             waiting: Cell::new(0),
+            asked: Cell::new(0),
             calls: Zeroed::new(n),
-            tier,
+            tier: Cell::new(tier),
+            ready_calls: Cell::new(ready_calls.unwrap_or(u32::MAX)),
+            ready_loops: Cell::new(false),
             compiler: RefCell::new(compiler),
         };
         if !lazy {
@@ -649,6 +682,16 @@ impl NativeCode {
                 self.loops.borrow_mut().insert((func, block), entry);
                 self.record(code);
             }
+        }
+    }
+
+    /// [`NativeCode::take_finished`] for a call of what waits for its code:
+    /// not each time, as a program that starts makes thousands of them.
+    fn ask(&self) {
+        let now = self.asks_next();
+        self.asked.set(self.asked.get().wrapping_add(1));
+        if now {
+            self.take_finished();
         }
     }
 
@@ -703,7 +746,7 @@ impl NativeCode {
         }
         let known = || self.loops.borrow().get(&(func, block)).copied();
         match known() {
-            Some(None) if self.waiting.get() > 0 => self.take_finished(),
+            Some(None) if self.waiting.get() > 0 => self.ask(),
             Some(entry) => return entry,
             None => {
                 // (The next call compiles all of it.)
@@ -732,27 +775,93 @@ impl NativeCode {
         if !self.tried[i].replace(true) {
             self.request(|c| c.compile(func));
         } else if self.waiting.get() > 0 {
-            self.take_finished();
+            self.ask();
         }
         self.entries[i].get()
     }
 
+    /// Counts the calls that [`NativeCode::entry_tiered`] waits for anew,
+    /// up to `tier`, or `ready_calls` for what is compiled already (none, if
+    /// it has loops). Those not begun with yet ([`Compiler::forget_held`]) are
+    /// not compiled before either.
+    pub fn count_anew(&self, tier: u32, ready_calls: u32) {
+        self.tier.set(tier);
+        if self.ready_calls.get() != u32::MAX {
+            self.ready_calls.set(ready_calls);
+            self.ready_loops.set(true);
+        }
+        let held = (self.compiler.try_borrow_mut()).map_or(Vec::new(), |mut c| c.forget_held());
+        for (func, block) in held {
+            let i = func as usize;
+            self.waiting.set(self.waiting.get() - 1);
+            match block {
+                Some(block) => {
+                    self.loops.borrow_mut().remove(&(func, block));
+                    self.rounds[i].set(0);
+                }
+                None => self.tried[i].set(false),
+            }
+            self.calls[i].set(0);
+        }
+        // (`u32::MAX`: to be compiled at the next call. What is 0 stays
+        // memory that was never touched.)
+        for calls in self.calls.iter() {
+            if !matches!(calls.get(), 0 | u32::MAX) {
+                calls.set(0);
+            }
+        }
+    }
+
     /// The entry of `func` for a call from interpreted code or the host
-    /// (tiered compilation): a function is compiled only once it has been
-    /// called this way `tier` times; until then it is interpreted.
-    /// Calls from native code use [`NativeCode::entry`] (compiled on the
-    /// first call).
+    /// (tiered compilation), and from native code to what is not compiled: a
+    /// function is compiled only once it has been called this way `tier`
+    /// times; until then it is interpreted.
     pub fn entry_tiered(&self, func: u32) -> Option<NativeFn> {
         let i = func as usize;
         if let Some(e) = self.entries.get(i)?.get() {
             return Some(e);
         }
-        let calls = self.calls[i].get().saturating_add(1);
-        self.calls[i].set(calls);
-        if calls <= self.tier {
-            return None;
+        let before = self.calls[i].get();
+        self.calls[i].set(before.saturating_add(1));
+        let is = |ready: fn(&mut dyn Compiler, u32) -> bool| {
+            let compiler = self.compiler.try_borrow_mut();
+            compiler.is_ok_and(|mut c| ready(&mut **c, func))
+        };
+        let compiled = before >= self.tier.get()
+            || before == self.ready_calls.get() && is(|c, func| c.is_ready(func))
+            || before == 0 && self.ready_loops.get() && is(|c, func| c.is_ready_loop(func));
+        compiled.then(|| self.entry(func)).flatten()
+    }
+
+    /// Whether [`NativeCode::entry_tiered`] has nothing to do for a call of
+    /// `func` but to count it ([`NativeCode::count_call`]).
+    #[inline]
+    pub fn interprets(&self, func: u32) -> bool {
+        let i = func as usize;
+        self.entries[i].get().is_none()
+            && match self.calls[i].get() {
+                0 if self.ready_loops.get() => false,
+                calls if calls == self.ready_calls.get() => false,
+                calls if calls < self.tier.get() => true,
+                _ => self.tried[i].get() && !self.asks_next(),
+            }
+    }
+
+    /// Whether the next call of what waits for its code asks for it.
+    #[inline]
+    fn asks_next(&self) -> bool {
+        self.waiting.get() > 0 && self.asked.get() % ASK_EVERY == ASK_EVERY - 1
+    }
+
+    /// Counts a call of `func`, which the interpreter runs.
+    #[inline]
+    pub fn count_call(&self, func: u32) {
+        let calls = &self.calls[func as usize];
+        if calls.get() < self.tier.get() {
+            calls.set(calls.get() + 1);
+        } else {
+            self.asked.set(self.asked.get().wrapping_add(1));
         }
-        self.entry(func)
     }
 
     /// The entry points as an array of `NativeFn` or 0, indexed by function

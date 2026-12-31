@@ -1,6 +1,6 @@
 //! Between the interpreter, native code and the host.
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use native::Env;
 use tsl_bytecode::Program;
@@ -10,7 +10,7 @@ use tsl_runtime::{
 };
 
 use super::{
-    errors::{fill_stack, make_error},
+    errors::{fill_stack, make_error, Trace, TraceTexts},
     host::{HostData, HostFn, SharedPins},
     limits::Limits,
     native,
@@ -48,6 +48,39 @@ pub(crate) struct Loaded {
     /// Natively compiled functions, if any.
     pub native: Option<NativeCode>,
     pub gc_stress: bool,
+    /// Of the errors made so far.
+    pub traces: TraceTexts,
+    /// What runs that ended worked with, for those to come.
+    pub spare: RefCell<Vec<Stack>>,
+}
+
+/// The registers and suspended frames of a run of the interpreter.
+#[derive(Default)]
+pub(crate) struct Stack {
+    pub regs: Vec<Raw>,
+    pub frames: Vec<Frame>,
+}
+
+impl Loaded {
+    /// A stack for a run: that of one before, if there is one, as starting
+    /// one from a callback is too frequent to allocate each time.
+    pub fn take_stack(&self) -> Stack {
+        self.spare.borrow_mut().pop().unwrap_or_default()
+    }
+
+    /// Keeps `stack` for another run, unless it became large or there are
+    /// enough.
+    pub fn keep_stack(&self, mut stack: Stack) {
+        const MOST: usize = 16;
+        const LARGE: usize = 1024;
+        let mut spare = self.spare.borrow_mut();
+        if spare.len() < MOST && stack.regs.capacity() <= LARGE && stack.frames.capacity() <= LARGE
+        {
+            // (One that ends with an error leaves them.)
+            stack.frames.clear();
+            spare.push(stack);
+        }
+    }
 }
 
 /// The interpreter frames of one run (a segment of the call stack) and the
@@ -73,7 +106,7 @@ pub(crate) struct State<'a> {
     pub globals: &'a mut [Raw],
     pub data: &'a mut HostData,
     pub limits: &'a mut Limits,
-    pub regs: &'a mut Vec<Raw>,
+    pub stack: &'a mut Stack,
     pub ctx: *mut VmCtx,
     /// The segments below this run, when native code called it.
     pub outer: Option<&'a Outer<'a>>,
@@ -178,15 +211,14 @@ pub(crate) fn call_entry(
     result
 }
 
-/// Appends the formatted frames (`func (file:line)`) below a run (innermost
-/// first): native frames recorded on the frame stack and the interpreter
-/// segments.
-pub(crate) fn outer_names(
+/// Appends the frames below a run (innermost first): native frames recorded
+/// on the frame stack and the interpreter segments.
+pub(crate) fn outer_frames(
     prog: &Program,
     ctx: *const VmCtx,
     entered_at: Option<u32>,
     outer: Option<&Outer<'_>>,
-    out: &mut Vec<String>,
+    out: &mut Trace,
 ) {
     let (mut at, mut seg) = (entered_at, outer);
     while let (Some(end), Some(s)) = (at, seg) {
@@ -194,15 +226,15 @@ pub(crate) fn outer_names(
         let fstack = unsafe { std::slice::from_raw_parts((*ctx).fstack, end as usize) };
         for &entry in fstack[s.fbase as usize..].iter().rev() {
             let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-            prog.push_frames(f, tsl_bytecode::SourceLoc::from_bits(loc), out);
+            out.push((f, tsl_bytecode::SourceLoc::from_bits(loc)));
         }
         if let Some((c, _, pc)) = s.cur {
             let loc = prog.infos[c as usize].loc_at(pc.saturating_sub(1) as u32);
-            prog.push_frames(c, loc, out);
+            out.push((c, loc));
         }
         for f in s.frames.iter().rev() {
             let loc = prog.infos[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32);
-            prog.push_frames(f.func, loc, out);
+            out.push((f.func, loc));
         }
         at = s.entered_at;
         seg = s.parent;
@@ -226,7 +258,7 @@ pub(crate) fn run_safepoint(
     let native_refs = unsafe { native::frames::native_roots(ctx, vm.native.as_ref()) };
     let pins = vm.pins.lock().expect("pins");
     let extra: [&[Raw]; 2] = [&native_refs, pins.slots()];
-    collect(vm, heap, globals, seg, &extra, vm.gc_stress);
+    collect(vm, heap, globals, seg, &extra, Collect::at_safepoint(vm));
     // SAFETY: `ctx` is the machine's context.
     limits.after_gc(heap, unsafe { &mut *ctx });
 }
@@ -254,17 +286,22 @@ pub(crate) fn invoke_native(
     };
     // The frames of the stack trace below the native ones.
     let (prog, seg) = (&vm.prog, &env.seg);
+    let mut trace = Trace::new();
     let callers = seg.frames.iter().rev().map(|f| (f.func, f.pc));
     for (f, pc) in seg.cur.map(|(f, _, pc)| (f, pc)).into_iter().chain(callers) {
         let loc = prog.infos[f as usize].loc_at(pc.saturating_sub(1) as u32);
+        trace.push((f, loc));
+    }
+    outer_frames(prog, ctx, seg.entered_at, seg.parent, &mut trace);
+    for (f, loc) in trace {
         prog.push_frames(f, loc, &mut err.stack);
     }
-    outer_names(prog, ctx, seg.entered_at, seg.parent, &mut err.stack);
     let Some(info) = prog.errors.as_ref().filter(|_| !err.is_uncatchable()) else {
         return Err(Unwind::Error(err));
     };
     let exc = make_error(env.heap, prog, vm.first_class, info, &err);
-    fill_stack(env.heap, info, exc, &err.stack);
+    let frames: String = (err.stack.iter()).flat_map(|f| ["\n    at ", f]).collect();
+    fill_stack(env.heap, info, exc, &frames);
     Err(Unwind::Thrown(exc))
 }
 
@@ -306,18 +343,37 @@ pub(crate) fn in_env<R>(
     r
 }
 
+/// How much [`collect`] does.
+pub(crate) enum Collect {
+    /// A complete collection.
+    All,
+    /// A step of incremental collection, at a safepoint.
+    Step,
+    /// A step of the collection that will be due soon, while nothing runs.
+    Idle,
+}
+
+impl Collect {
+    /// What a safepoint does.
+    pub(crate) fn at_safepoint(vm: &Loaded) -> Collect {
+        match vm.gc_stress {
+            true => Collect::All,
+            false => Collect::Step,
+        }
+    }
+}
+
 /// Collects garbage. The roots are the constants, the globals, the
 /// interpreter segments (`seg` and the ones below it) and `extra`.
-/// With `full`, collects completely (`gc_stress`); otherwise does a step
-/// of incremental collection.
+/// Returns whether there was anything to do ([`Collect::Idle`]).
 pub(crate) fn collect(
     vm: &Loaded,
     heap: &mut Heap,
     globals: &[Raw],
     seg: &Outer<'_>,
     extra: &[&[Raw]],
-    full: bool,
-) {
+    how: Collect,
+) -> bool {
     let roots = |m: &mut tsl_runtime::Marker<'_>| {
         for &s in &vm.strings {
             // SAFETY: marked values are live objects or below `MIN_ADDRESS`.
@@ -352,9 +408,10 @@ pub(crate) fn collect(
             }
         }
     };
-    if full {
-        heap.collect(roots)
-    } else {
-        heap.step(roots)
+    match how {
+        Collect::All => heap.collect(roots),
+        Collect::Step => heap.step(roots),
+        Collect::Idle => return heap.idle_step(roots),
     }
+    true
 }

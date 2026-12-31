@@ -72,7 +72,7 @@ const root: Node = <View id="a" flag count={n} label={String(n)} onPress={() => 
 </View>;
 console.log(dump(root));
 "#,
-        r#"<view id="a" flag=true count=0 label=bound:"0" onPress=fn:1><text>"hi "{0}</text></view>"#,
+        r#"<~view1 id="a" flag=true count=0 label=bound:"0" onPress=fn:1><'text2>"hi "{0}</'text2></~view1>"#,
     );
 }
 
@@ -107,7 +107,7 @@ console.log(dump(c));
 const v: Node = <View><Card title="y" n={1} /><Text>z</Text></View>;
 console.log(dump(v));
 "#,
-        "<card x:2></card>\n<view><card y:1></card>template:[\"text\",null,\"z\"]</view>",
+        "<card x:2></card>\n<~view1><card y:1></card><'text2>\"z\"</'text2></~view1>",
     );
 }
 
@@ -125,19 +125,59 @@ const v: Node = <View>
 console.log(dump(v));
 "#,
         // (One insert for the run of three; `undefined` shows as nothing.)
-        "<view>{[[<text>{\"a\"}</text>, <text>{\"b\"}</text>], template:[\"text\",null,\"yes\"], ]}</view>",
+        "<view>{[[<text>{\"a\"}</text>, <text>{\"b\"}</text>], <~text2>\"yes\"</~text2>, ]}</view>",
     );
 }
 
 #[test]
-fn static_subtrees_become_templates() {
+fn static_parts_are_made_by_templates() {
     check(
         r#"
 const v: Node = <View><View style={{ flex: 1 }}><Text>hi</Text></View></View>;
 console.log(dump(v));
 "#,
-        r#"template:["view",null,["view",{"style":{"flex":1}},["text",null,"hi"]]]"#,
+        r#"<~view4><view style={"flex":1}><text>"hi"</text></view></~view4>"#,
     );
+    // Those something is done with are parts, and what is not static goes
+    // between them where it is written.
+    check(
+        r#"
+import { Input } from "nsh/base";
+let n = 1;
+const more = { id: "s" };
+const v: Node = <View>
+  <Text>a</Text>
+  {n}
+  <View id="b"><Text>b {n} c</Text><Text>d</Text></View>
+  <Input testID="i" />
+  <Input testID="j" />
+  <Text>e</Text>
+  <View><View><Text>f</Text></View></View>
+  <Text id="g" {...more}>g</Text>
+  <Input testID="k" />
+</View>;
+console.log(dump(v));
+"#,
+        concat!(
+            r#"<~view3><text>"a"</text>{1}<'view1 id="b"><'text2>"b "{1}" c"</'text2><text>"d"</text></'view1>"#,
+            r#"<~input1 testID="i"></~input1><~input1 testID="j"></~input1>"#,
+            r#"<'text6>"e"</'text6><view><view><text>"f"</text></view></view>"#,
+            r#"<'text2 id="g" spread:{"id":"s"}>"g"</'text2><~input1 testID="k"></~input1></~view3>"#
+        ),
+    );
+}
+
+#[test]
+fn constant_props_next_to_changing_ones_have_their_types() {
+    let e = error(
+        r#"import { Input } from "nsh/base";
+let q = "x";
+console.log(typeof (<Input testID={q}
+  value={3} />));
+"#,
+    );
+    assert!(e.contains("no property `value`"), "{e}");
+    assert!(e.contains("app.tsx:5:"), "{e}");
 }
 
 /// A variable gets the node, a parameter's function is called with it.
@@ -152,7 +192,25 @@ stop("b");
 stop("c", (n) => console.log("got", dump(n)));
 console.log("kept", dump(kept));
 "#,
-        "got <view id=\"c\"></view>\nkept <view id=\"a\"></view>",
+        "got <view id=\"c\"></view>\nkept <~view1 id=\"a\"></~view1>",
+    );
+}
+
+#[test]
+fn props_see_the_refs_written_before_them() {
+    check(
+        r#"
+import { Input } from "nsh/base";
+let first: Node | undefined;
+let second: Node | undefined;
+const v: Node = <View>
+  <View ref={first} />
+  <Input ref={second} testID={first === undefined ? "too early" : "after"} />
+  <View id={second === undefined ? "too early" : "after"} />
+</View>;
+console.log(dump(v));
+"#,
+        r#"<~view1><'view1></'view1><input testID="after"></input><'view1 id="after"></'view1></~view1>"#,
     );
 }
 
@@ -231,7 +289,7 @@ console.log(dump(slot), made);
 const flow: any = <If when={false} else={<Icon n={3} />}>x</If>;
 console.log(dump(flow), made);
 "#,
-        "<view><view id=bound:\"1\"></view></view> <view>{fn:<view id=bound:\"1\"></view>}</view>\n\
+        "<~view1><'view1 id=bound:\"1\"></'view1></~view1> <view>{fn:<view id=bound:\"1\"></view>}</view>\n\
          <slot><icon></icon><icon></icon></slot> 2\n\
          <icon></icon> 3",
     );

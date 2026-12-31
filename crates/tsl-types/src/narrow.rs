@@ -41,6 +41,10 @@ pub(crate) enum NKey {
     /// type is unused). Unlike facts, these survive a merge if either
     /// branch has them.
     Unassigned(crate::evolve::Slot),
+    /// A variable closures assign: what it was given last. It may have
+    /// changed by any call, so it is read as declared, and where only this
+    /// type will do as this, checked.
+    Assumed(LocalId),
 }
 
 /// The object of a narrowed field path.
@@ -361,6 +365,30 @@ impl Checker<'_> {
         self.narrow_expr(e, to)
     }
 
+    /// `e` where a value of its type will not do, if it is a variable last
+    /// given one that may (see [`NKey::Assumed`]).
+    pub(crate) fn assumed(&mut self, ctx: &FnCtx, e: hir::Expr) -> hir::Expr {
+        let ExprKind::Load(Place::Local(l)) = e.kind else {
+            return e;
+        };
+        match ctx.narrow.get(&NKey::Assumed(l)) {
+            Some(&t) if e.ty == ctx.locals[l.0 as usize].ty => self.narrow_checked(e, t),
+            _ => e,
+        }
+    }
+
+    /// `e` as it is where it converts to `target`, or [`Checker::assumed`].
+    pub(crate) fn assumed_for(&mut self, ctx: &FnCtx, e: hir::Expr, target: Ty) -> hir::Expr {
+        let ExprKind::Load(Place::Local(l)) = e.kind else {
+            return e;
+        };
+        let assumed = ctx.narrow.contains_key(&NKey::Assumed(l));
+        if assumed && !self.can_coerce_to(e.ty, target) {
+            return self.assumed(ctx, e);
+        }
+        e
+    }
+
     /// A clear error for using a nullable or union value where one of its
     /// members is expected.
     pub(crate) fn union_mismatch(&mut self, e: &hir::Expr, target: Ty) {
@@ -450,7 +478,7 @@ impl Checker<'_> {
     pub(crate) fn forget_local(&self, ctx: &mut FnCtx, l: LocalId) {
         let element = element_of_local(l);
         ctx.narrow.retain(|k, _| match k {
-            NKey::Local(x) => *x != l,
+            NKey::Local(x) | NKey::Assumed(x) => *x != l,
             NKey::Field(b, path) => *b != Base::Local(l) && !path.contains(&element),
             NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
         });
@@ -696,7 +724,7 @@ impl Checker<'_> {
                 (NKey::Global(g), ty) => (Base::Global(g), Vec::new(), ty),
                 (NKey::Capture(i), ty) => (Base::Capture(i), Vec::new(), ty),
                 (NKey::Field(b, p), ty) => (b, p, ty),
-                (NKey::Unassigned(_), _) => return None,
+                (NKey::Unassigned(_) | NKey::Assumed(_), _) => return None,
             },
         })
     }
@@ -1238,50 +1266,10 @@ impl Checker<'_> {
                 // `const ok = x !== null && ...; if (ok)`: the facts of the
                 // condition `ok` holds, for the `const` locals it narrows (as
                 // TypeScript's aliased conditions, up to 5 deep).
-                let mut aliased = (Vec::new(), Vec::new());
-                if let E::Ident(id) = &cond.kind {
-                    if let Some(Binding::Local {
-                        id: l,
-                        mutable: false,
-                    }) = self.lookup(ctx, &id.name)
-                    {
-                        if let Some(init) = ctx.cond_aliases.get(&l).cloned() {
-                            if self.alias_depth < 5 {
-                                self.alias_depth += 1;
-                                let (t, f) = self.cond_facts(ctx, &init);
-                                self.alias_depth -= 1;
-                                // (`const` locals, and others the function
-                                // never assigns: parameters.)
-                                let stable = |facts: Facts, ctx: &FnCtx| -> Facts {
-                                    facts
-                                        .into_iter()
-                                        .filter(|(k, _)| match k {
-                                            NKey::Local(x) => ctx.scopes.iter().any(|s| {
-                                                s.iter().any(|(n, b)| match b {
-                                                    Binding::Local { id, mutable } if id == x => {
-                                                        !mutable
-                                                            || ctx
-                                                                .assigned_names
-                                                                .as_ref()
-                                                                .is_some_and(|a| {
-                                                                    !a.contains(n)
-                                                                        && !ctx
-                                                                            .closure_assigned
-                                                                            .contains(n)
-                                                                })
-                                                    }
-                                                    _ => false,
-                                                })
-                                            }),
-                                            _ => false,
-                                        })
-                                        .collect()
-                                };
-                                aliased = (stable(t, ctx), stable(f, ctx));
-                            }
-                        }
-                    }
-                }
+                let aliased = match &cond.kind {
+                    E::Ident(id) => self.aliased_facts(ctx, &id.name),
+                    _ => Default::default(),
+                };
                 let (mut t, mut f) = self.cond_facts_path(ctx, cond);
                 t.extend(aliased.0);
                 f.extend(aliased.1);
@@ -1289,6 +1277,52 @@ impl Checker<'_> {
             }
             _ => (Vec::new(), Vec::new()),
         }
+    }
+
+    /// What holds when `const` variable `name` is truthy and falsy as its
+    /// initializer is, a condition: facts of variables nothing assigns.
+    fn aliased_facts(&mut self, ctx: &mut FnCtx, name: &str) -> (Facts, Facts) {
+        let level = self.outer.len();
+        // (The function it is a local of, by its depth.)
+        let (depth, alias, cond) = match self.resolve_name(ctx, name) {
+            Some(Binding::Local { id, mutable: false }) => {
+                (level, id, ctx.cond_aliases.get(&id).cloned())
+            }
+            Some(Binding::Captured(i)) => match self.captured_local(ctx, i) {
+                Some((depth, id)) => (depth, id, self.outer[depth].cond_aliases.get(&id).cloned()),
+                None => return Default::default(),
+            },
+            _ => return Default::default(),
+        };
+        let Some(cond) = cond.filter(|_| self.alias_depth < 5) else {
+            return Default::default();
+        };
+        self.alias_depth += 1;
+        let (t, f) = self.cond_facts(ctx, &cond);
+        self.alias_depth -= 1;
+        // (Of the variables the condition was of, not of others of their
+        // names declared since.)
+        let stable = |k: &NKey| match k {
+            NKey::Local(x) if depth == level && x.0 < alias.0 => {
+                let of = |(n, b): (&String, &Binding)| match b {
+                    Binding::Local { id, mutable } if id == x => {
+                        // (Parameters among them.)
+                        let assigned = |names: &HashSet<String>| names.contains(n);
+                        !mutable
+                            || !assigned(&ctx.closure_assigned)
+                                && ctx.assigned_names.as_ref().is_some_and(|a| !assigned(a))
+                    }
+                    _ => false,
+                };
+                ctx.scopes.iter().any(|s| s.iter().any(of))
+            }
+            // (Not boxed: never assigned.)
+            NKey::Capture(i) if !ctx.captures[*i as usize].boxed => (self.captured_local(ctx, *i))
+                .is_some_and(|(d, x)| d < depth || d == depth && x.0 < alias.0),
+            _ => false,
+        };
+        let keep = |facts: Facts| facts.into_iter().filter(|(k, _)| stable(k)).collect();
+        (keep(t), keep(f))
     }
 
     /// The facts of testing a path (`if (x)`, `if (x.done)`).
@@ -1375,9 +1409,11 @@ impl Checker<'_> {
         if ty.elem().is_some() && prop == "@@iterator" {
             return PropPresence::Always;
         }
+        // (`any` and `unknown` do not tell an optional property.)
+        let optional = |t: Ty| t.has_member(Ty::Undefined) || t.is_dynamic();
         if let Some((_, extra)) = ty.ext_parts() {
             if let Some((_, t)) = extra.iter().find(|f| f.0 == prop) {
-                return if t.has_member(Ty::Undefined) {
+                return if optional(*t) {
                     PropPresence::Maybe
                 } else {
                     PropPresence::Always
@@ -1404,7 +1440,6 @@ impl Checker<'_> {
         }
         if let Some(m) = self.members_of(ty) {
             let (g, s) = (getter(prop), setter(prop));
-            let optional = |t: Ty| t.has_member(Ty::Undefined);
             if m.methods.iter().any(|f| f.0 == g && optional(f.2)) {
                 return PropPresence::Maybe;
             }
@@ -1635,13 +1670,13 @@ impl Checker<'_> {
                         span,
                     };
                     let declares = |c: &Self, k: usize| {
-                        let methods = &c.class_decl(k).methods;
                         let typed = |m: &ast::MethodDecl| {
                             m.name.name == property.name
                                 && !m.type_params.is_empty()
                                 && matches!(&m.ret, Some(ast::TypeExpr::Predicate { .. }))
                         };
-                        methods.iter().any(typed)
+                        c.declared_class(k)
+                            .is_some_and(|d| d.methods.iter().any(typed))
                     };
                     if declares(self, c) {
                         let (x, _) = self.speculate(|c| c.check_expr(ctx, &call, None));

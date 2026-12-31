@@ -1,15 +1,15 @@
 # nsh integration
 
-How nsh runs on ts-lite, what differs from nsh on QuickJS, and what is left.
+How nsh runs on nshs, what differs from nsh on QuickJS, and what is left.
 Remove an entry when it no longer holds.
 
 ## Where things are
 
-- ts-lite side: `main`, and `crates/nsh-jsx`, nsh's JSX compiler as a ts-lite
+- nshs side: `main`, and `crates/nsh-jsx`, nsh's JSX compiler as an nshs
   syntax transform.
 - nsh side: branch `tsl-integration` (worktree `.worktree/tsl-integration`):
   - `crates/nsh-tsl`: the runtime. TypeScript in `runtime/`, Rust in `src/`;
-    `src/lib.rs` compiles the app with ts-lite and `NshJsx` and turns what the
+    `src/lib.rs` compiles the app with nshs and `NshJsx` and turns what the
     runtime asks for into `nsh_core::Op`s.
   - `crates/nsh-intl`: ICU4X's `Intl`, shared by both VMs.
   - `crates/nsh-engine`: features `js-core` (QuickJS) and `tsl`; with both,
@@ -17,17 +17,17 @@ Remove an entry when it no longer holds.
 - Tests:
   - `cargo test -p nsh-tsl`: the runtime alone, and nsh's examples.
   - `NSH_TEST_VM=tsl cargo test -p nsh-engine --features tsl --test engine`:
-    nsh's own engine tests on ts-lite (without the variable, on QuickJS).
+    nsh's own engine tests on nshs (without the variable, on QuickJS).
   - `cargo test -p nsh-engine --no-default-features --features tsl --test tsl`:
-    an engine with ts-lite only.
+    an engine with nshs only.
   - `nsh test --vm tsl` in `examples/gallery`: the gallery's tests.
 
-## Status (2026-12-28)
+## Status (2026-12-30)
 
 | Checked | Result |
 | --- | --- |
-| nsh's engine tests | 615 of 615 on either VM |
-| The gallery's tests (`nsh test --vm tsl`) | 597 of 597; its coverage is QuickJS's (84.1%) |
+| nsh's engine tests | 654 of 654 on either VM |
+| The gallery's tests (`nsh test --vm tsl`) | 674 of 684; the other 10, of the chat page, change a prototype at run time (TSL1010) |
 | nsh's compatibility scripts | the 18 apps |
 | `examples/*` | all start; `extra`'s tests (Rust crates of its own) pass |
 | Counter's test on macOS, GPUI, the terminal, an iOS simulator, an Android emulator | pass |
@@ -35,18 +35,18 @@ Remove an entry when it no longer holds.
 
 The commands take `--vm tsl`, for what they do on QuickJS:
 
-| Command | ts-lite |
+| Command | nshs |
 | --- | --- |
 | `nsh run`, `nsh dev` | every target, with hot updates that keep the app's state, extensions (`--extension`), and apps with Rust crates of their own |
-| `nsh test` | the test files and the apps they open are on ts-lite; every target, `--trace`, `--coverage`, `--attach` |
+| `nsh test` | the test files and the apps they open are on nshs; every target, `--trace`, `--coverage`, `--attach` |
 | `nsh package` | macOS, Windows, Linux, iOS, Android, the terminal; the compiled program in place of the bytecode |
 | `nsh publish` | extensions and updates of an app sent over the air |
-| `--target web` | type-checked by ts-lite, then JavaScript for the browser's engine |
+| `--target web` | type-checked by nshs, then JavaScript for the browser's engine |
 
-What differs is ts-lite's language: [ts-differences.md](ts-differences.md).
+What differs is nshs's language: [ts-differences.md](ts-differences.md).
 
 Linux (Ubuntu, arm64, in a VM): the engine's 643 tests and the gallery's 597
-pass on ts-lite.
+pass on nshs.
 
 The browser: the gallery's package is the same with and without `--vm tsl`,
 byte for byte (what runs there is the browser's engine). Of its 597 tests
@@ -55,9 +55,9 @@ well: steps nsh does not have in a browser (`audio()`, `dragAndHold`,
 `clock.pause`, `platform`), and a few that fail now and then on either VM.
 
 Not checked: Windows beyond its types (`cargo check`). On iOS there is no
-JIT: ts-lite interprets.
+JIT: nshs interprets.
 
-Not supported: a package that ships only JavaScript. ts-lite compiles
+Not supported: a package that ships only JavaScript. nshs compiles
 TypeScript, so what an app imports must have its `.ts` / `.tsx` sources.
 
 ## Compile time (the gallery)
@@ -71,7 +71,7 @@ The gallery (`examples/gallery`, ~240 files with the runtime) once took
 | Later starts: read the compiled module | 0.09 s | 0.07 s |
 | Top level | 0.09 s | 0.09 s |
 
-(ts-lite is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
+(nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
 on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see
 "Performance against QuickJS", which takes 0.5 s.) A change to a source
 compiles everything again.
@@ -100,9 +100,9 @@ What made 7 s into 3.3 s:
 
 What made 163.6 s into 7 s:
 
-- **ts-lite and Cranelift are optimized in nsh's debug builds**
+- **nshs and Cranelift are optimized in nsh's debug builds**
   (`[profile.dev.package.*]` in nsh's `Cargo.toml`, as QuickJS is): most of
-  it, 163.6 s to 28 s alone. A new ts-lite crate needs its entry there.
+  it, 163.6 s to 28 s alone. A new nshs crate needs its entry there.
 - **One check instead of two**: a program of more than 2,000 items
   (`LARGE_MODULE`; the gallery has 5,723) is checked again for literal
   layouts only when constants do not convert without them, and the
@@ -190,7 +190,7 @@ Debt:
 - `itable_index` and the rows' offsets are classes × interfaces (~37 MB
   each for the gallery).
 
-### Absent optional properties (ts-lite `da0d8ce`, `76303d1`)
+### Absent optional properties (nshs `da0d8ce`, `76303d1`)
 
 Objects lacking an interface's optional properties (or holding them in a narrower representation:
 `number` for `number | null | undefined`, literals, nested objects that
@@ -229,100 +229,113 @@ by name and adapted, like the function properties of open interfaces
 
 ## Performance against QuickJS (macOS)
 
-Measured 2026-12-28 on an Apple M4: release `nsh-macos-host` (LTO), once with
-`js` and once with `tsl`, in turns, in a background window. Both load what was
-built beforehand, as a released app does: QuickJS bytecode (`nsh build
---release`), ts-lite a package (`--bundle x.nshc`). Medians. Every script
+Measured 2026-12-30 on an Apple M4: release `nsh-macos-host` (LTO), once with
+`js` and once with `tsl`, in turns, `--headless`, while everything else on the
+machine used less than 2.2 of its 10 cores. Both load what was built
+beforehand, as a released app does: QuickJS bytecode (`nsh build --release`),
+nshs a package with native code (`--bundle x.nshc`). Medians. Every script
 workload printed the same results on both.
 
-Start and memory (the footprint: what the process has written to; pages of the
-package, mapped from its file, are not in it):
+The aim: UI work no slower than on QuickJS (most of it is the core's, the same
+on both), computation, scenes with much script and memory clearly ahead.
 
-| | QuickJS | ts-lite |
+Launch, from the start of the engine to the first frame (20 pairs; the
+difference is the median of the pairs' and its 95% interval):
+
+| | QuickJS | nshs | Difference |
+| --- | --- | --- | --- |
+| Counter | 6.97 ms | 6.95 ms | -0.04 (-0.21 to +0.06) |
+| Tasks | 7.07 ms | 6.97 ms | 0.00 (-0.17 to +0.32) |
+| Hopper | 10.38 ms | 10.15 ms | -0.25 (-0.52 to -0.03) |
+| Gallery | 45.4 ms | 43.2 ms | -2.6 (-3.2 to -2.0) |
+
+(The trace's `eval` is not comparable: nshs's has the making of the VM in
+it, QuickJS's has not.)
+
+Memory: the footprint, what the process has written to, and the resident
+memory, which has the pages it only read too (of the package, mapped from its
+file):
+
+| | QuickJS | nshs |
 | --- | --- | --- |
-| Counter, launch to first frame | 70 ms | 69 ms |
-| Tasks | 70 ms | 71 ms |
-| Hopper | 71 ms | 79 ms |
-| Gallery | 108 ms | 116 ms |
-| Counter, footprint | 19 MB | 20 MB |
-| Tasks | 20 MB | 21 MB |
-| Hopper | 57 MB | 60 MB |
-| Gallery (Stocks) | 101 MB | 102 MB |
-| 200,000 objects held | 92 MB | 52 MB |
-| then released | 31 MB | 25 MB |
-| 3,000 rows shown | 124 MB | 81 MB |
-| then removed | 91 MB | 58 MB |
-| Host binary | 61 MB | 78 MB |
+| Memory app, started | 13 / 66 MB | 13 / 68 MB |
+| 200,000 objects held | 86 / 140 MB | 43 / 99 MB |
+| then released | 19 / 92 MB | 15 / 71 MB |
+| 3,000 rows shown | 115 / 210 MB | 85 / 166 MB |
+| then removed | 81 / 194 MB | 54 / 153 MB |
+| 1,000 rows replaced 60 times | 319 / 693 MB | 251 / 666 MB |
+| Host binary | 63 MB | 81 MB |
 
-(The screen was locked: hopper stood still. The memory of the last four rows
-is of programs compiled in the same process. Before the work described in
-`docs/design.md` 4.12, 2026-12-27: counter 31 MB, tasks 35, hopper 79,
-gallery 337 where QuickJS had 184, 200,000 objects 78, then released 78.)
+The footprint of an app over its first 40 seconds (it changes all the time, so
+one reading says little):
 
-ts-lite from sources, in development: from its cache counter 86 ms, tasks
-82 ms, hopper 96 ms, gallery 147 ms; the first start, which compiles, 341, 429,
-580 and 4,766 ms.
+| | QuickJS | nshs |
+| --- | --- | --- |
+| Counter, mean | 13.3 MB | 13.6 MB |
+| Hopper, mean | 52 MB | 52 MB |
+| Gallery, mean / highest | 79.8 / 90.6 MB | 72.7 / 84.7 MB |
+| Gallery after 1, 2, 3, 5, 8 s | 60, 65, 67, 70, 74 MB | 63, 71, 63, 72, 76 MB |
 
-What is left in small apps: the heap of the collector has pages of its own
-(350 KB for the 140 KB a counter holds), and an object of a type with many
-optional properties has room for all of them (a style: 1,280 bytes).
+What starting took is given back after 2 seconds at the latest
+(`IDLE_GC_LONGEST_STARTING` in nsh-engine). Resident memory stays higher in
+apps that hold little: 2 MB in counter, in the gallery 11 MB of its package.
+
+nshs from sources, in development (measured 2026-12-28, launch of the
+process included): from its cache counter 86 ms, tasks 82 ms, hopper 96 ms,
+gallery 147 ms; the first start, which compiles, 341, 429, 580 and 4,766 ms.
 
 Engine time of one update of a list (`<Each>`, a row is a view with two
-texts):
+texts). These vary a lot from run to run; the lowest and highest are given:
 
-| | QuickJS | ts-lite |
+| | QuickJS | nshs |
 | --- | --- | --- |
-| Create 1,000 rows | 37.0 ms | 42.1 ms |
-| Change a text in every row | 6.3 ms | 5.9 ms |
-| Select a row (every row reads the signal) | 8.6 ms | 8.8 ms |
-| Swap two rows | 2.7 ms | 3.4 ms |
-| Append 100 rows | 12.2 ms | 13.7 ms |
-| Remove all rows | 17.6 ms | 3.6 ms |
+| Create 1,000 rows | 45.7 ms (40-56) | 49.2 ms (40-58) |
+| Change a text in every row | 9.4 ms (7.4-10.2) | 9.0 ms (6.9-9.8) |
+| Select a row (every row reads the signal) | 8.4 ms (4.6-12) | 6.9 ms (3.2-9.1) |
+| Swap two rows | 2.7 ms (1.1-3.5) | 2.5 ms (0.9-4.6) |
+| Append 100 rows | 10.9 ms (6.8-17) | 11.6 ms (7.6-16) |
+| Remove all rows | 19.8 ms (14-28) | 2.8 ms (1.2-4.3) |
 
 (Removed nodes are let go of when the garbage collector finds them, so some of
-the work of a removal is part of the next creation: both together take 54.6
-and 45.6 ms.)
+the work of a removal is part of the next creation.)
 
 Script and whole engine turn per frame, 240 frames each (animations: 15
 starts):
 
-| | QuickJS script p50 | ts-lite | QuickJS turn p50 / p95 | ts-lite |
+| | QuickJS script p50 | nshs | QuickJS turn p50 / p95 | nshs |
 | --- | --- | --- | --- | --- |
-| Canvas redrawn | 0.36 ms | 0.27 ms | 0.40 / 0.48 ms | 0.32 / 0.83 ms |
-| Scrolled `<Each>` | 0.12 ms | 0.20 ms | 0.96 / 1.29 ms | 1.11 / 2.19 ms |
-| Board of changing numbers | 0.66 ms | 0.70 ms | 3.19 / 4.12 ms | 3.15 / 4.23 ms |
-| Search as typed | 5.00 ms | 4.61 ms | 5.70 / 8.34 ms | 5.64 / 8.11 ms |
-| Streamed Markdown | 0.04 ms | 0.13 ms | 0.91 / 1.88 ms | 1.02 / 2.08 ms |
-| `<List>` of 100,000, scrolled | 0.03 ms | 0.02 ms | 0.95 / 1.32 ms | 1.00 / 1.47 ms |
-| `<List>` of 100,000, jumping | 0.02 ms | 0.02 ms | 4.65 / 6.60 ms | 4.62 / 6.50 ms |
-| Starting 200 animations | 0.69 ms | 0.74 ms | 0.88 / 0.96 ms | 0.94 / 1.19 ms |
+| Canvas redrawn | 0.17 ms | 0.07 ms | 0.18 / 0.22 ms | 0.08 / 0.12 ms |
+| Scrolled `<Each>` | 0.01 ms | 0.01 ms | 0.14 / 0.25 ms | 0.12 / 0.23 ms |
+| Board of changing numbers | 0.10 ms | 0.06 ms | 0.64 / 0.92 ms | 0.61 / 0.89 ms |
+| Search as typed | 1.34 ms | 0.80 ms | 1.67 / 1.96 ms | 1.15 / 1.40 ms |
+| Streamed Markdown | 0.01 ms | 0.01 ms | 0.15 / 0.34 ms | 0.15 / 0.38 ms |
+| `<List>` of 100,000, scrolled | 0.00 ms | 0.00 ms | 0.14 / 0.35 ms | 0.14 / 0.26 ms |
+| `<List>` of 100,000, jumping | 0.00 ms | 0.00 ms | 2.33 / 4.39 ms | 2.39 / 4.33 ms |
+| Starting 200 animations | 0.11 ms | 0.09 ms | 0.15 / 0.18 ms | 0.12 / 0.16 ms |
 
-(ts-lite's higher p95 of canvas, scrolling and animations: steps of the
-garbage collector.)
+Script alone, the first call and the median of the calls:
 
-Script alone (median of 9 calls):
-
-| | QuickJS | ts-lite |
-| --- | --- | --- |
-| `fib(30)` | 55.5 ms | 4.1 ms |
-| Methods and fields of objects | 28.5 ms | 0.60 ms |
-| Loops over a matrix | 66.8 ms | 5.4 ms |
-| Array `map` / `filter` / `reduce` / `sort` | 25.5 ms | 6.0 ms |
-| Allocating trees | 14.0 ms | 0.86 ms |
-| Closures | 16.4 ms | 2.3 ms |
-| `Map` with string keys | 11.1 ms | 3.0 ms |
-| String concatenation | 11.1 ms | 2.6 ms |
-| Splitting and joining text | 10.6 ms | 6.3 ms |
-| Sorting objects | 8.5 ms | 3.0 ms |
-| Grouping | 8.4 ms | 3.7 ms |
-| Immutable updates (spread) | 4.9 ms | 1.8 ms |
-| `JSON.stringify` and `parse` | 4.0 ms | 1.6 ms |
-| `RegExp.exec` | 4.2 ms | 1.9 ms |
-| Generators | 3.2 ms | 0.53 ms |
-| `await` | 5.2 ms | 0.27 ms |
-| Errors thrown and caught | 1.2 ms | 2.4 ms |
-| 1,000 computeds of one signal, 200 writes | 16.4 ms | 9.6 ms |
-| A chain of 200 computeds, 1,000 writes | 10.4 ms | 10.8 ms |
+| | QuickJS first | nshs | QuickJS median | nshs |
+| --- | --- | --- | --- | --- |
+| `fib(30)` | 81.8 ms | 11.6 ms | 50.2 ms | 5.95 ms |
+| Methods and fields of objects | 28.1 ms | 0.59 ms | 27.3 ms | 0.55 ms |
+| Loops over a matrix | 65.6 ms | 5.56 ms | 61 ms | 4.72 ms |
+| Array `map` / `filter` / `reduce` / `sort` | 24.6 ms | 7.4 ms | 24.6 ms | 5.05 ms |
+| Allocating trees | 14 ms | 0.98 ms | 13.5 ms | 0.91 ms |
+| Closures | 16.5 ms | 4.01 ms | 15.3 ms | 3.66 ms |
+| `Map` with string keys | 11.2 ms | 4.21 ms | 10.7 ms | 3.29 ms |
+| String concatenation | 10.6 ms | 3.4 ms | 10.8 ms | 2.98 ms |
+| Splitting and joining text | 11.1 ms | 8.86 ms | 9.93 ms | 6.05 ms |
+| Sorting objects | 11.2 ms | 5.77 ms | 8 ms | 4.33 ms |
+| Grouping | 10.4 ms | 3.17 ms | 8.3 ms | 2.97 ms |
+| Immutable updates (spread) | 14 ms | 3.8 ms | 6.07 ms | 1.23 ms |
+| `JSON.stringify` and `parse` | 4.21 ms | 2.05 ms | 3.75 ms | 1.94 ms |
+| `RegExp.exec` | 4.29 ms | 4.14 ms | 4.08 ms | 2.88 ms |
+| Generators | 3.7 ms | 0.62 ms | 3.3 ms | 0.57 ms |
+| `await` | 5.79 ms | 0.45 ms | 5.08 ms | 0.37 ms |
+| Errors thrown and caught | 1.29 ms | 0.90 ms | 1.21 ms | 0.90 ms |
+| 1,000 computeds of one signal, 200 writes | 27.3 ms | 15.5 ms | 15.6 ms | 8.5 ms |
+| A chain of 200 computeds, 1,000 writes | 10.2 ms | 8.97 ms | 10.2 ms | 7.97 ms |
 
 What changed besides the compile time:
 
@@ -338,7 +351,7 @@ What changed besides the compile time:
 - **Loops go on in native code** while they run (OSR, `tsl-mir/src/osr.rs`),
   so a long loop of a function called once is not interpreted to its end.
 
-- **What can be decided at compile time is** (ts-lite, `docs/design.md` 3.4,
+- **What can be decided at compile time is** (nshs, `docs/design.md` 3.4,
   M4.2): a whole-program analysis of which values reach where
   (`tsl-mir/src/flow.rs`) turns 50,169 operations of the gallery into field
   accesses, direct calls, constants and copies. Calls of interface methods
@@ -380,16 +393,16 @@ and what the hot paths did dynamically was cached.
 
 Debt: the first start from sources compiles (4.8 s for the gallery, most of it
 type checking; a package needs none); a component's props (`setRustProp`) and
-calls' arguments still cross as JSON; throwing an `Error` takes twice as long.
+calls' arguments still cross as JSON.
 
 Not measured: debug builds of the QuickJS host, other gallery pages, Windows,
 mobile.
 
 ## Build and packaging
 
-- **Git dependency.** `crates/nsh-tsl/Cargo.toml` names ts-lite, nsh-jsx and
+- **Git dependency.** `crates/nsh-tsl/Cargo.toml` names `ts-lite`, `nsh-jsx` and
   three `tsl-std-*` crates by one commit of `main`. For a newer
-  ts-lite: push it, then change the five `rev`s and run `cargo metadata` for
+  nshs: push it, then change the five `rev`s and run `cargo metadata` for
   `Cargo.lock`. To try unpushed changes, build nsh with a patch file, which
   is not committed (`cargo --config <file> …`, but `cargo clippy --config
   <file> …`: clippy drops one given before it). It changes `Cargo.lock`:
@@ -406,11 +419,19 @@ mobile.
 
 - **From sources** (`nsh run`), the app is compiled on the engine's thread at
   its first start and the compiled program is kept in the user's cache.
+- **Native code in packages.** A release has the machine code of its functions
+  (`Vm::make_native`, up to 8 MB; `nsh_tsl::NATIVE_BYTES`), those of nsh's
+  runtime and nshs's library first where there is no room for all. The app
+  uses it once it has started: a function's code is put in place at its third
+  call, with nothing to compile. A small app's package grows from 3.0 to
+  6.5 MB, the gallery's from 71.6 to 82.6 MB. It is for the processor and the
+  build of nshs that made it; elsewhere, and where it cannot be made (a
+  warning says so), functions are compiled as in development.
 - **A macOS package** holds the compiled program in place of QuickJS's
   bytecode (`nsh_tsl::Package`). Its runner needs the entitlement
   `com.apple.security.cs.allow-unsigned-executable-memory` for the JIT under
   the hardened runtime: macOS kills it without. The program is not
-  compressed (74 MB for the gallery).
+  compressed (83 MB for the gallery).
 
 ## Runtime: how it is made
 
@@ -442,7 +463,7 @@ mobile.
 - **Only an `Error` can be thrown or reject a promise**: an abort reason that
   is none becomes an `AbortError`.
 
-## What the port met in ts-lite
+## What the port met in nshs
 
 What was missing has been added; [ts-differences.md](ts-differences.md) has
 what differs. Left, in nsh's terms:
@@ -466,7 +487,7 @@ what differs. Left, in nsh's terms:
   bound AST, or expose binder results to transforms.
 
 - **Generated getters keep the narrowing around them**: the transform
-  lists the spans of its code in `Module::narrowing_fns`, and ts-lite
+  lists the spans of its code in `Module::narrowing_fns`, and nshs
   carries the enclosing narrowed property paths (`p.icon`) into those
   closures, as tsc reads the source without them. Variables were already
   captured with their narrowed types.
@@ -475,10 +496,10 @@ what differs. Left, in nsh's terms:
 - **Outermost JSX is typed `JSX.Element`** (`NshJsx::jsx_types`: `(… as
   JSX.Element)` and a type import of `nsh:types`), as tsc types JSX; the
   `<If>` function-child lowering is typed `any`. Typing it exposed an
-  exponential check in ts-lite (a generic call's expected type lost its
+  exponential check in nshs (a generic call's expected type lost its
   `null` / `undefined`, so a lambda returning a nullable `Element` failed
   its contextual check and was checked three times per nesting level);
-  fixed in ts-lite.
+  fixed in nshs.
 - **`ref={(el) => …}` is wrapped as `(… satisfies Props["ref"])`** so the
   lambda's parameter is typed from the element's ref type; `ref={props.x}`
   (forwarded refs) lowers to an IIFE whose parameters are typed `any`.

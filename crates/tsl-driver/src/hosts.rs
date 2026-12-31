@@ -57,15 +57,12 @@ fn prim(module: &str, name: &str, params: Vec<Ty>, ret: Ty, prim: Prim) -> HostS
 }
 
 /// Host functions every VM provides, registered first (compiled programs
-/// refer to host functions by their position). The VM implements the first
-/// two, the timers of `setTimeout` / `setInterval` (`prelude/timers.ts`):
+/// refer to host functions by their position): the timers of `setTimeout` /
+/// `setInterval` (`prelude/timers.ts`):
 ///
 /// - `__timerStart(ms, id, f)`: calls `f(undefined)` after `ms` milliseconds
 ///   (from the host's event loop);
 /// - `__timerCancel(id)`: cancels the timers started with `id`.
-///
-/// The others are compiled to a primitive ([`HostSig::prim`]) wherever they
-/// are called.
 pub fn builtin_hosts() -> Vec<HostSig> {
     let timer = |name: &str, params: Vec<Ty>| HostSig {
         module: None,
@@ -77,10 +74,17 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         prim: None,
     };
     let callback = Ty::func(vec![Ty::Undefined], Ty::Void);
-    let mut hosts = vec![
+    vec![
         timer("__timerStart", vec![Ty::F64, Ty::F64, callback]),
         timer("__timerCancel", vec![Ty::F64]),
-    ];
+    ]
+}
+
+/// The functions that are compiled to a primitive ([`HostSig::prim`])
+/// wherever they are called, which the compiler adds to the host functions: a
+/// program that runs has none of them.
+pub(crate) fn primitives() -> Vec<HostSig> {
+    let mut hosts = Vec::new();
     hosts.extend(MathOp::ALL.iter().map(|&op| {
         let (name, arity) = math_host(op);
         prim(
@@ -199,6 +203,7 @@ fn prelude_prims() -> Vec<HostSig> {
         // `Object.defineProperty` and friends.
         "native:object" {
             "define"(UNKNOWN, STR, UNKNOWN, UNKNOWN, UNKNOWN, I32) -> BOOL, I::AnyDefine;
+            "accessor"(UNKNOWN, STR) -> UNKNOWN, I::AnyAccessor;
             "deleteProperty"(UNKNOWN, STR) -> BOOL, I::AnyDelete;
             "hasOwn"(UNKNOWN, STR) -> BOOL, I::AnyHasOwn;
             "symbolNames"(UNKNOWN) -> Ty::array(STR), I::AnySymbols;
@@ -312,5 +317,27 @@ pub fn math_host(op: tsl_hir::MathOp) -> (&'static str, usize) {
         Hypot => ("hypot", 2),
         Fround => ("fround", 1),
         Random => ("random", 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A result that is an object is kept alive by who gets it: native code
+    /// asks `Intrinsic::returns_ref`, which must agree with the declarations.
+    #[test]
+    fn results_that_are_objects_are_known() {
+        let mut wrong = Vec::new();
+        for sig in prelude_prims() {
+            let Some(Prim::Intrinsic(op)) = sig.prim else {
+                continue;
+            };
+            // (Of the type it is given.)
+            if op != I::JsonParse && op.returns_ref() != sig.ret.is_reference() {
+                wrong.push((sig.name, op));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

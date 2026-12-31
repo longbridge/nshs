@@ -19,7 +19,22 @@
  */
 
 import * as _crypto from "native:crypto";
-import { Buffer, _bytesOf } from "buffer";
+import { Buffer, _bytesOf, _rangeError } from "buffer";
+
+/** The digests known to exist. */
+const digests: Set<string> = new Set<string>();
+/** Throws unless `algorithm` is a digest's name. */
+function checkDigest(algorithm: string): void {
+  if (digests.has(algorithm)) return;
+  try {
+    _crypto.hash(algorithm, [], -1);
+  } catch {
+    const e: any = new TypeError(`Invalid digest: ${algorithm}`);
+    e.code = "ERR_CRYPTO_INVALID_DIGEST";
+    throw e;
+  }
+  digests.add(algorithm);
+}
 
 /** RSA padding and PSS salt-length constants exposed on {@link constants}. */
 export interface CryptoConstants {
@@ -494,6 +509,7 @@ export class Hash {
    * @param options - Optional XOF output length configuration.
    */
   constructor(algorithm: string, options?: HashOptions) {
+    checkDigest(algorithm);
     this._alg = algorithm;
     this._chunks = [];
     this._finalized = false;
@@ -599,6 +615,7 @@ export class Hmac {
    * @param key - Shared secret key bytes, string, or {@link KeyObject}.
    */
   constructor(algorithm: string, key: BinaryLike | KeyObject) {
+    checkDigest(algorithm);
     this._alg = algorithm;
     this._key = toBytes(key, "utf8");
     this._chunks = [];
@@ -1887,11 +1904,17 @@ export function randomBytes(size: number): Buffer {
 export function randomFillSync<T extends ArrayBufferView>(buffer: T, offset?: number, size?: number): T {
   const at = offset !== undefined ? Math.trunc(offset) : 0;
   if (!(at >= 0 && at <= buffer.byteLength)) {
-    throw new RangeError('The value of "offset" is out of range');
+    throw _rangeError(
+      `The value of "offset" is out of range. It must be >= 0 && <= ${buffer.byteLength}. Received ${offset}`,
+      "ERR_OUT_OF_RANGE",
+    );
   }
   const count = size !== undefined ? Math.trunc(size) : buffer.byteLength - at;
   if (!(count >= 0 && at + count <= buffer.byteLength)) {
-    throw new RangeError('The value of "size + offset" is out of range');
+    throw _rangeError(
+      `The value of "size + offset" is out of range. It must be <= ${buffer.byteLength}. Received ${at + count}`,
+      "ERR_OUT_OF_RANGE",
+    );
   }
   const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset + at, count);
   const random = _crypto.randomBytes(f64(count));
@@ -1980,7 +2003,14 @@ export function randomUUID(): string {
  */
 export function randomInt(min: number, max?: number): number {
   if (max === undefined) {
-    return _crypto.randomInt(0, min);
+    max = min;
+    min = 0;
+  }
+  if (max <= min) {
+    throw _rangeError(
+      `The value of "max" is out of range. It must be greater than the value of "min" (${min}). Received ${max}`,
+      "ERR_OUT_OF_RANGE",
+    );
   }
   return _crypto.randomInt(min, max);
 }

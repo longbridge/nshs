@@ -26,4 +26,9 @@ export declare function merge<P extends object, R>(c: (props: P) => R, ...parts:
 export declare function ref(target: unknown, node: unknown, name?: string): boolean;
 export { List as list } from "nsh";
 export declare function template(desc: unknown): unknown;
-export declare function clone(template: unknown): ViewRef;
+/** Makes what `template` describes. The first `count` of its nodes (all,
+ * without) live as long as the root; the others are [`part`]s. */
+export declare function clone(template: unknown, count?: number): ViewRef;
+/** Node `node` of what `clone` made as `root`, in `parent`: a `tag`. It has
+ * the `count` nodes from it on live as long as it does. */
+export declare function part(root: ViewRef, node: number, count: number, parent: ViewRef, tag: string): ViewRef;

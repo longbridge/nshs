@@ -3,7 +3,7 @@
 //! `Object.defineProperty`, `delete` on `any` values, `console.log`, ….
 
 use tsl_bytecode::{Class, Program};
-use tsl_diagnostics::names::{getter, is_symbol};
+use tsl_diagnostics::names::{getter, is_symbol, setter, MemberName};
 use tsl_mir::{ClassKind, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_move, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap,
@@ -17,6 +17,7 @@ use crate::{
     inspect::Inspector,
     json,
     own::{each_own_field, has_own_field, property_of, Field},
+    views::View,
 };
 
 /// Whether the elements of array `arr` may take each other's places: it is
@@ -65,7 +66,7 @@ pub(crate) unsafe fn program_intrinsic(
                 Ok(inspector.deep_equal(a[0], a[1], strict) as u64)
             }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
-                let mut keys = own_keys(heap, class_of(heap, a[0]), a[0]);
+                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0]);
                 let symbols = op == Intrinsic::AnySymbols;
                 keys.retain(|k| is_symbol(k) == symbols);
                 Ok(string_array(heap, keys))
@@ -85,11 +86,14 @@ pub(crate) unsafe fn program_intrinsic(
             }
             Intrinsic::AnyHas => {
                 let class = class_of(heap, a[0]);
-                let own = has_own(heap, class, a[0], a[1]);
+                let own = has_own(heap, prog, class, a[0], a[1]);
                 Ok(u64::from(own || class.is_some_and(|c| has_method(c, a[1]))))
             }
-            Intrinsic::AnyHasOwn => Ok(has_own(heap, class_of(heap, a[0]), a[0], a[1]) as u64),
+            Intrinsic::AnyHasOwn => {
+                Ok(has_own(heap, prog, class_of(heap, a[0]), a[0], a[1]) as u64)
+            }
             Intrinsic::AnyDefine => define(heap, class_of(heap, a[0]), a),
+            Intrinsic::AnyAccessor => Ok(accessor(heap, class_of(heap, a[0]), a[0], a[1])),
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
                 let alike = elems_alike(heap, prog, array);
@@ -192,7 +196,12 @@ unsafe fn dict_keys(heap: &mut Heap, dict: Raw) -> Vec<String> {
 /// # Safety
 ///
 /// `raw` must be 0 or a live object of `heap`.
-pub(crate) unsafe fn own_keys(heap: &mut Heap, class: Option<&Class>, raw: Raw) -> Vec<String> {
+pub(crate) unsafe fn own_keys(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+) -> Vec<String> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         match heap.kind_of(raw) {
@@ -208,11 +217,16 @@ pub(crate) unsafe fn own_keys(heap: &mut Heap, class: Option<&Class>, raw: Raw) 
         }
         let mut keys: Vec<String> = Vec::new();
         if let Some(class) = class {
-            each_own_field(heap, class, raw, &mut |(field, ..), _| {
-                // (A property may have both a getter and a setter.)
-                let name = property_of(field).filter(|n| !keys.iter().any(|k| k == n));
-                keys.extend(name.map(str::to_string));
-            });
+            // (The fields of a built-in class are none.)
+            match View::of(prog, class, raw) {
+                Some(view) => keys.extend((0..view.len).map(|i| i.to_string())),
+                None if matches!(class.kind, ClassKind::ArrayBuffer | ClassKind::DataView) => {}
+                None => each_own_field(heap, class, raw, &mut |(field, ..), _| {
+                    // (A property may have both a getter and a setter.)
+                    let name = property_of(field).filter(|n| !keys.iter().any(|k| k == n));
+                    keys.extend(name.map(str::to_string));
+                }),
+            }
             // (Then the properties of its dynamic area, design doc 11.17.)
             if let Some(d) = heap.ext_area(raw) {
                 let declared = keys.len();
@@ -245,7 +259,13 @@ unsafe fn has_method(class: &Class, key: Raw) -> bool {
 /// # Safety
 ///
 /// As for [`own_keys`]; `key` must be a live string.
-unsafe fn has_own(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -> bool {
+unsafe fn has_own(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+    key: Raw,
+) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let name = str_ref(key);
@@ -270,6 +290,9 @@ unsafe fn has_own(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) ->
         let Some(class) = class else {
             return false;
         };
+        if let Some((view, i)) = crate::dynamic::view_element(prog, class, raw, name) {
+            return i < view.len;
+        }
         let is_own = |(i, f): (usize, &Field)| {
             property_of(&f.0) == Some(name) && has_own_field(heap, class, raw, i)
         };
@@ -278,6 +301,57 @@ unsafe fn has_own(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) ->
             || heap
                 .ext_area(raw)
                 .is_some_and(|d| heap.dyn_prop(d, name).is_some())
+    }
+}
+
+/// The getter and the setter of `raw`'s own property `key`, in a new array
+/// (`null`: one that is no value of its own, an object literal's), or
+/// `undefined` when it has neither.
+///
+/// # Safety
+///
+/// As for [`has_own`].
+unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -> Raw {
+    // SAFETY: guaranteed by the caller; `pair` was just allocated with this
+    // length, and allocating it moves nothing.
+    unsafe {
+        let name = str_ref(key).into_owned();
+        let area = match heap.kind_of(raw) {
+            ValueKind::Object(_) if heap.is_dyn(raw) => Some(raw),
+            ValueKind::Object(_) if heap.is_dict(raw) => None,
+            ValueKind::Object(_) | ValueKind::Array => heap.ext_area(raw),
+            _ => None,
+        };
+        let (get, set) = match area.map(|d| (d, heap.dyn_prop(d, &name))) {
+            Some((d, Some(DynProp::Accessor { get, set }))) => {
+                let slots = dyn_slots(d);
+                let value = |slot: Option<u32>| {
+                    let v = slot.and_then(|i| array_get(slots, i64::from(i)));
+                    v.filter(|&v| v != NULL).unwrap_or(UNDEFINED)
+                };
+                (value(get), value(set))
+            }
+            _ => {
+                let Some(class) = class else {
+                    return UNDEFINED;
+                };
+                let has = |of: String| {
+                    let is = |f: &Field| f.0.method_of().is_some_and(|m| *m == of);
+                    let field = class.fields.iter().position(is);
+                    field.is_some_and(|i| has_own_field(heap, class, raw, i))
+                };
+                let (get, set) = (has(getter(&name)), has(setter(&name)));
+                if !get && !set {
+                    return UNDEFINED;
+                }
+                let of = |has: bool| if has { NULL } else { UNDEFINED };
+                (of(get), of(set))
+            }
+        };
+        let pair = heap.alloc_array(tsl_runtime::ElemLayout::REFS, 2);
+        tsl_runtime::array_set(pair, 0, get);
+        tsl_runtime::array_set(pair, 1, set);
+        pair
     }
 }
 

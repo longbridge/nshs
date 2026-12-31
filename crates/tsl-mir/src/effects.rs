@@ -82,7 +82,7 @@ impl Inst {
     }
 
     /// The effects, given which variables hold references.
-    fn effects_by(&self, is_ref: impl Fn(Var) -> bool) -> Effects {
+    pub(crate) fn effects_by(&self, is_ref: impl Fn(Var) -> bool) -> Effects {
         match self {
             Inst::Const { .. }
             | Inst::Copy { .. }
@@ -97,6 +97,8 @@ impl Inst {
             | Inst::ArrayTag { .. }
             | Inst::ArrayLen { .. }
             | Inst::FieldSet { .. }
+            | Inst::FieldsInit { .. }
+            | Inst::FieldsCopy { .. }
             | Inst::BoxGet { .. }
             | Inst::BoxSet { .. }
             | Inst::CaptureGet { .. }
@@ -219,6 +221,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyHas
         | I::AnyHasOwn
         | I::AnyDefine
+        | I::AnyAccessor
         | I::AnyDelete
         | I::ClassNames
         | I::ReflectDeepEqual => CALL,

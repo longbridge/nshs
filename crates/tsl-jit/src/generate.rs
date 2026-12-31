@@ -2,9 +2,13 @@
 //! that compiling takes, and what needs neither the program nor the module,
 //! so that it can happen on a thread of its own ([`crate::worker`]).
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use cranelift_codegen::{control::ControlPlane, ir, isa::TargetIsa, CompiledCode, Context};
-use cranelift_module::{FuncId, ModuleReloc};
-use tsl_runtime::native::StackMap;
+use cranelift_module::{FuncId, ModuleReloc, ModuleRelocTarget};
+use tsl_diagnostics::map::HashMap;
+use tsl_mir::MTy;
+use tsl_runtime::native::{Arg, StackMap};
 
 use crate::JitError;
 
@@ -14,9 +18,68 @@ pub(crate) struct Body {
     pub func: ir::Function,
     /// For messages.
     pub name: String,
+    /// It is the first adapter of its kind.
+    pub adapter: Option<Adapter>,
+}
+
+/// A function that does nothing but call another, its `callee`: the code of
+/// all of a kind is the same but for whom it calls.
+pub(crate) struct Adapter {
+    pub kind: AdapterKind,
+    pub callee: FuncId,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum AdapterKind {
+    /// Of functions with these parameters and this result.
+    Trampoline(Vec<MTy>, Option<MTy>),
+    /// Of helpers with these.
+    ExitStub(&'static [Arg], Option<Arg>),
+}
+
+/// What there is to make.
+pub(crate) enum Job {
+    Generate(Box<Body>),
+    /// The adapter `id`, of a kind that one was generated of before.
+    Copy(FuncId, Adapter),
+}
+
+/// The adapters generated so far, by kind, with whom they call.
+#[derive(Clone, Default)]
+pub(crate) struct Adapters(Arc<Mutex<HashMap<AdapterKind, (FuncId, Code)>>>);
+
+impl Adapters {
+    /// Makes the code of `job`.
+    pub fn make(&self, isa: &dyn TargetIsa, job: Job) -> Result<Code, JitError> {
+        let mut made = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match job {
+            Job::Generate(mut body) => {
+                let adapter = body.adapter.take();
+                let code = generate(isa, *body)?;
+                if let Some(Adapter { kind, callee }) = adapter {
+                    made.insert(kind, (callee, code.clone()));
+                }
+                Ok(code)
+            }
+            Job::Copy(id, Adapter { kind, callee }) => {
+                let (other, code) =
+                    (made.get(&kind)).ok_or_else(|| JitError("an adapter is missing".into()))?;
+                let mut code = Code { id, ..code.clone() };
+                for reloc in &mut code.relocs {
+                    if matches!(reloc.name, ModuleRelocTarget::User { namespace: 0, index }
+                        if index == other.as_u32())
+                    {
+                        reloc.name = callee.into();
+                    }
+                }
+                Ok(code)
+            }
+        }
+    }
 }
 
 /// The machine code of a [`Body`], to be put in place by the module.
+#[derive(Clone)]
 pub(crate) struct Code {
     pub id: FuncId,
     pub align: u64,
@@ -26,7 +89,7 @@ pub(crate) struct Code {
 }
 
 /// What the runtime has to know of a function's code.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CodeInfo {
     pub len: usize,
     pub stack_maps: Vec<StackMap>,
@@ -36,7 +99,7 @@ pub(crate) struct CodeInfo {
 
 /// Makes the code of `body`.
 pub(crate) fn generate(isa: &dyn TargetIsa, body: Body) -> Result<Code, JitError> {
-    let Body { id, func, name } = body;
+    let Body { id, func, name, .. } = body;
     if std::env::var_os("TSL_JIT_DUMP").is_some() {
         eprintln!("; {name}\n{}", func.display());
     }

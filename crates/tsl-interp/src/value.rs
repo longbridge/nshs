@@ -1,8 +1,6 @@
 //! Values whose type is known at run time only.
 
 use tsl_bytecode::{ConvOp, PrimKind, Program, TypeTest};
-use tsl_diagnostics::names::CALL_MEMBER;
-use tsl_mir::ClassKind;
 use tsl_runtime::{
     array_get, array_len, aux_of, is_nullish, num, str_eq, str_len, str_ref, type_id_of, Heap, Raw,
     ValueKind,
@@ -52,18 +50,7 @@ pub(crate) fn typeof_tag(
         ValueKind::Object(t) if is_closure_type(closures, t) => "function",
         ValueKind::Object(t) if t >= first_class => {
             let class = prog.class_of_type(t, first_class);
-            match class.map(|c| c.kind) {
-                Some(ClassKind::ClassValue | ClassKind::Function) => "function",
-                // The prelude's classes for the `bigint` and `symbol`
-                // primitives.
-                Some(ClassKind::BigInt) => "bigint",
-                Some(ClassKind::Symbol) => "symbol",
-                // A function with properties (its function is `#call`).
-                _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == CALL_MEMBER)) => {
-                    "function"
-                }
-                _ => "object",
-            }
+            class.map_or("object", |c| c.type_of.name())
         }
         ValueKind::Null | ValueKind::Array | ValueKind::Object(_) => "object",
     }
@@ -87,24 +74,8 @@ pub(crate) fn instance_of(
     if t < first_class || t >= first_class + n_classes {
         return false;
     }
-    let target_name = &prog.classes[class as usize].name;
-    let target_is_generic_base = !target_name.contains('<');
-    let mut c = Some(t - first_class);
-    while let Some(k) = c {
-        if k == class {
-            return true;
-        }
-        if target_is_generic_base {
-            let kname = &prog.classes[k as usize].name;
-            if let Some((base, _)) = kname.split_once('<') {
-                if *target_name == base {
-                    return true;
-                }
-            }
-        }
-        c = prog.classes[k as usize].parent;
-    }
-    false
+    let k = t - first_class;
+    k == class || prog.instances[class as usize].binary_search(&k).is_ok()
 }
 
 /// `===` on union values.

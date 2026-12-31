@@ -3,7 +3,7 @@
 //! 6.3, 6.4).
 
 use tsl_interp::SharedPins;
-use tsl_runtime::{Heap, Raw};
+use tsl_runtime::{Heap, Raw, UNDEFINED};
 
 use crate::{Args, HostCx, HostError, HostRef, Result, Ret, TsValue, Type, Vm};
 
@@ -131,6 +131,68 @@ impl<T: GcRef> Drop for Root<T> {
     fn drop(&mut self) {
         if let Ok(mut pins) = self.pins.lock() {
             pins.unpin(self.slot);
+        }
+    }
+}
+
+/// Keeps a VM object alive as long as another one, its owner, lives, or
+/// until dropped: a [`Root`] that does not keep the owner. For what Rust
+/// holds on behalf of an object of the program (the callback in a view's
+/// property), which may itself refer to the owner: with a `Root`, that cycle
+/// would never be collected.
+pub struct RootOf<T: GcRef> {
+    /// The pinned entry of the value under the owner, as in a `WeakMap`.
+    entry: Root<Entry>,
+    _t: std::marker::PhantomData<*const T>,
+}
+
+/// An ephemeron of the heap.
+struct Entry(Raw);
+
+impl TsValue for Entry {
+    fn ts_type() -> Type {
+        unreachable!("an ephemeron is no value of a program")
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        self.0
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        Self(raw)
+    }
+}
+
+impl GcRef for Entry {
+    fn raw(&self) -> Raw {
+        self.0
+    }
+}
+
+impl<T: GcRef> RootOf<T> {
+    /// Keeps `value` for `owner`, during a host call. Fails when `owner` is
+    /// no object.
+    pub fn new<O: GcRef>(
+        cx: &mut HostCx<'_>,
+        owner: &O,
+        value: &T,
+    ) -> std::result::Result<Self, HostError> {
+        // SAFETY: both are live values of the VM, as every `GcRef` is.
+        let entry = unsafe { cx.heap().alloc_ephemeron(owner.raw(), value.raw()) }
+            .map_err(|e| HostError::type_error(e.message))?;
+        Ok(Self {
+            entry: Root::new(cx, &Entry(entry)),
+            _t: std::marker::PhantomData,
+        })
+    }
+
+    /// The value; `None` once the owner was collected.
+    pub fn get(&self) -> Option<T> {
+        let entry = self.entry.get().0;
+        // SAFETY: the entry is pinned, so it is live.
+        unsafe {
+            (Heap::ephemeron_key(entry) != UNDEFINED)
+                .then(|| T::from_raw(Heap::ephemeron_val(entry)))
         }
     }
 }

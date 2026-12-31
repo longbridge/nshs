@@ -1283,6 +1283,7 @@ mod tests {
             itables: Vec::new(),
             array_types: Vec::new(),
             globals: Vec::new(),
+            constants: Vec::new(),
             global_keys: Vec::new(),
             strings: Vec::new(),
             init: FuncId(0),

@@ -5,20 +5,20 @@
 //! over from the old.
 //!
 //! The transform makes top-level components (functions with a capitalized
-//! name whose body contains JSX) hot: `Counter` becomes a function that
-//! renders the component registered last as this module's `Counter`, in every
-//! version of the module. The signature registered with it changes when the
-//! component's own code, or the module's code outside components, changes:
-//! what it rendered is rendered again then. Top-level `context()` calls keep
-//! their identity across versions, `const`s made by `signal()` and
-//! `createNavStack()` what they hold while their initializer's code is the
-//! same. A function passed to a top-level `mount()` is a component too
-//! (named `mount#<n>`), so that the mounted tree is kept.
+//! name and JSX, but those that only return functions) hot: `Counter` becomes a
+//! function that renders the component registered last as this module's
+//! `Counter`, in every version of the module. The signature registered with it
+//! changes when the component's own code, or the module's code outside
+//! components, changes: what it rendered is rendered again then. Top-level
+//! `context()` calls keep their identity across versions, `const`s made by
+//! `signal()` and `createNavStack()` what they hold while their initializer's
+//! code is the same. A function passed to a top-level `mount()` is a component
+//! too (named `mount#<n>`), so that the mounted tree is kept.
 //!
 //! Types alone (`interface`s and `type`s) that a new version declares as the
 //! old one did are the old one's: values of them pass between the two.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tsl_diagnostics::{FileId, Span};
 use tsl_syntax::{ast::*, visit, visit::VisitMut};
@@ -77,11 +77,104 @@ impl VisitMut for HasJsx {
     }
 }
 
-fn block_has_jsx(b: &Block) -> bool {
-    let mut v = HasJsx::default();
-    // (A copy: there is no visitor that only reads.)
-    v.visit_block(&mut b.clone());
-    v.0
+/// What a function's own body has, not what the functions in it have: JSX,
+/// and what it returns.
+#[derive(Default)]
+struct OwnBody {
+    jsx: bool,
+    returns: Vec<Expr>,
+    /// It returns nothing somewhere.
+    empty: bool,
+    /// The names it declares, and whether each holds a function for good.
+    names: HashMap<String, bool>,
+}
+
+impl OwnBody {
+    fn declare(&mut self, name: &str, function: bool) {
+        let only = self.names.entry(plain(name).to_owned()).or_insert(function);
+        *only &= function;
+    }
+
+    fn param(&mut self, p: &Param) {
+        self.declare(&p.name.name, false);
+        if let Some(pattern) = &p.pattern {
+            self.visit_pattern(&mut pattern.clone());
+        }
+    }
+
+    /// Whether `e` is a function, by itself or by a name this declares.
+    fn is_function(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Lambda(_) => true,
+            ExprKind::Ident(i) => self.names.get(plain(&i.name)) == Some(&true),
+            ExprKind::As { expr, .. } => self.is_function(expr),
+            ExprKind::Cond { then, else_, .. } => self.is_function(then) && self.is_function(else_),
+            _ => false,
+        }
+    }
+
+    /// Whether it makes components rather than being one: it only returns
+    /// functions, and has no JSX of its own.
+    fn is_factory(&self) -> bool {
+        !self.jsx
+            && !self.empty
+            && !self.returns.is_empty()
+            && self.returns.iter().all(|e| self.is_function(e))
+    }
+}
+
+impl VisitMut for OwnBody {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        match e.kind {
+            ExprKind::JsxElement(_) | ExprKind::Jsx(..) => self.jsx = true,
+            _ => visit::walk_expr(self, e),
+        }
+    }
+
+    fn visit_lambda(&mut self, _: &mut Lambda) {}
+
+    fn visit_pattern(&mut self, p: &mut Pattern) {
+        p.each_name(&mut |name| self.declare(&name.name, false));
+        visit::walk_pattern(self, p);
+    }
+
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::Function(f) => return self.declare(&f.name.name, true),
+            StmtKind::Let {
+                kind, name, init, ..
+            } => {
+                let function = *kind == LetKind::Const
+                    && matches!(init, Some(e) if matches!(e.kind, ExprKind::Lambda(_)));
+                self.declare(&name.name, function);
+            }
+            StmtKind::Return(Some(e)) => self.returns.push(e.clone()),
+            StmtKind::Return(None) => self.empty = true,
+            _ => {}
+        }
+        visit::walk_stmt(self, s);
+    }
+}
+
+/// Whether a function of these parameters and body is a component: it has
+/// JSX, and is not one that makes components (`Speaker("Mio")`).
+fn renders(params: &[Param], body: &LambdaBody) -> bool {
+    let mut any = HasJsx::default();
+    let mut own = OwnBody::default();
+    params.iter().for_each(|p| own.param(p));
+    // (Copies: there is no visitor that only reads.)
+    match body {
+        LambdaBody::Expr(e) => {
+            any.visit_expr(&mut e.clone());
+            own.visit_expr(&mut e.clone());
+            own.returns.push((**e).clone());
+        }
+        LambdaBody::Block(b) => {
+            any.visit_block(&mut b.clone());
+            own.visit_block(&mut b.clone());
+        }
+    }
+    any.0 && !own.is_factory()
 }
 
 fn has_jsx(e: &Expr) -> bool {
@@ -156,7 +249,7 @@ fn target(item: &Item, mounts: &mut usize) -> Option<Target> {
                 && !f.is_async
                 && !f.generator
                 && component_params(&f.params)
-                && block_has_jsx(&f.body);
+                && renders(&f.params, &LambdaBody::Block(f.body.clone()));
             hot.then(|| Target::Function {
                 name: name.to_owned(),
                 span: f.span,
@@ -175,7 +268,7 @@ fn target(item: &Item, mounts: &mut usize) -> Option<Target> {
                         && !l.is_async
                         && !l.is_generator
                         && component_params(&l.params)
-                        && has_jsx(init);
+                        && renders(&l.params, &l.body);
                     return hot.then_some(Target::Arrow { name, span: s.span });
                 }
                 match callee(init)? {

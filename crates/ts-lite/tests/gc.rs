@@ -121,6 +121,7 @@ fn incremental_marking_keeps_mutated_objects() {
             gc: ts_lite::GcConfig {
                 gc_percent: 25,
                 min_heap: 32 << 10,
+                start_heap: 0,
                 burst_heap: 0,
                 incremental,
                 memory_limit: 0,
@@ -171,6 +172,7 @@ export function run(): number {
             gc: ts_lite::GcConfig {
                 gc_percent: 100,
                 min_heap: 4 << 20,
+                start_heap: 0,
                 burst_heap: 0,
                 incremental: true,
                 memory_limit,
@@ -280,6 +282,7 @@ export function keepCircle(): number {
         gc: ts_lite::GcConfig {
             gc_percent: 100,
             min_heap: 64 << 10,
+            start_heap: 0,
             burst_heap: 0,
             incremental: true,
             memory_limit: 0,
@@ -486,6 +489,7 @@ export function run(): number {
             gc: ts_lite::GcConfig {
                 gc_percent: 50,
                 min_heap: 16 << 10,
+                start_heap: 0,
                 burst_heap: 0,
                 incremental: true,
                 memory_limit: 0,
@@ -536,6 +540,7 @@ export function unionLoop(n: number): number {
             gc: ts_lite::GcConfig {
                 gc_percent: 100,
                 min_heap: 64 << 10,
+                start_heap: 0,
                 burst_heap: 0,
                 incremental: true,
                 memory_limit: 0,
@@ -616,4 +621,52 @@ export function reverseAndBreak(): string {
             "5040302010|2|8589934590"
         );
     }
+}
+
+/// `RootOf` keeps a value while its owner lives, a value that refers to the
+/// owner too, and lets go of it when dropped.
+#[test]
+fn a_root_of_an_object_goes_with_it() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use ts_lite::{AnyValue, HostCx, HostModule, RootOf};
+
+    let held: Rc<RefCell<Vec<RootOf<AnyValue>>>> = Rc::default();
+    let hold = held.clone();
+    let mut vm = Vm::new();
+    vm.register_module(HostModule::new("host:views").func(
+        "keep",
+        move |cx: &mut HostCx, owner: AnyValue, f: AnyValue| {
+            let root = RootOf::new(cx, &owner, &f).unwrap();
+            hold.borrow_mut().push(root);
+        },
+    ))
+    .unwrap();
+    vm.load(
+        "views.ts",
+        r#"
+import { keep } from "host:views";
+class View { constructor(public name: string) {} }
+let shown: View | null = null;
+export function show(name: string): void {
+  const view = new View(name);
+  keep(view, (): string => view.name);
+  shown = view;
+}
+export function close(): void { shown = null; }
+"#,
+    )
+    .unwrap();
+    let show = vm.get_func::<(String,), ()>("show").unwrap();
+    let close = vm.get_func::<(), ()>("close").unwrap();
+    show.call(&mut vm, ("a".to_owned(),)).unwrap();
+    show.call(&mut vm, ("b".to_owned(),)).unwrap();
+    vm.collect_gc();
+    let alive = || -> Vec<bool> { held.borrow().iter().map(|r| r.get().is_some()).collect() };
+    assert_eq!(alive(), [false, true]);
+    close.call(&mut vm, ()).unwrap();
+    vm.collect_gc();
+    assert_eq!(alive(), [false, false]);
+    held.borrow_mut().clear();
+    vm.collect_gc();
 }

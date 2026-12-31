@@ -14,6 +14,7 @@ cranelift-module.workspace = true
 cranelift-native.workspace = true
 anyhow.workspace = true
 region.workspace = true
+serde.workspace = true
 tsl-mem.workspace = true
 tsl-mir.workspace = true
 tsl-gc.workspace = true

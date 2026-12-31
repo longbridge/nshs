@@ -252,7 +252,23 @@ namespace Object {
       return undefined;
     }
     const from: any = o;
-    return { value: from[key], writable: true, enumerable: true, configurable: true };
+    const functions: any = __objectAccessor(o, __propertyName(key));
+    if (functions === undefined) {
+      return { value: from[key], writable: true, enumerable: true, configurable: true };
+    }
+    // (`null`: an accessor of an object literal, which is no value.)
+    const get: any = functions[0];
+    const set: any = functions[1];
+    return {
+      get: get === null ? (): any => from[key] : get,
+      set: set === null
+        ? (v: any): void => {
+          from[key] = v;
+        }
+        : set,
+      enumerable: true,
+      configurable: true,
+    };
   }
 
   /** What the own properties of `o` are, by name. */
