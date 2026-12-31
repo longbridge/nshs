@@ -142,7 +142,7 @@ std-crypto = [
 ]
 
 [dependencies]
-nshs-macros = { version = "0.0.1", path = "../nshs-macros" }
+nshs-macros = { version = "0.0.2", path = "../nshs-macros" }
 
 # ----- `vm` -----
 base64 = { version = "0.22", optional = true }
