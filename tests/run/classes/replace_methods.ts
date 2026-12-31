@@ -1,5 +1,6 @@
-// Methods cannot be replaced or deleted at run time: calls were compiled for
-// the ones declared, so it is an error rather than a call of the old one.
+// Methods of an object cannot be replaced or deleted at run time: calls were
+// compiled for the ones declared, so it is an error rather than a call of the
+// old one. (Those of a prototype that the program names can be.)
 class A {
   n = 1;
   f(): number { return this.n; }

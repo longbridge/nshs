@@ -363,8 +363,10 @@ impl Checker<'_> {
                 return None;
             }
             let undefined = mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span);
-            let value = self.coerce(undefined, ret);
-            return Some(vec![hir::Stmt::Expr(call), hir::Stmt::Return(Some(value))]);
+            // (`object` is dynamic, and has no `undefined`.)
+            let (value, d) = self.speculate(|c| c.coerce(undefined, ret));
+            return (!d.has_errors())
+                .then(|| vec![hir::Stmt::Expr(call), hir::Stmt::Return(Some(value))]);
         }
         let (value, d) = self.speculate(|c| c.convert_result(call, ret));
         (!d.has_errors() && value.ty == ret).then(|| return_call(value, ret))

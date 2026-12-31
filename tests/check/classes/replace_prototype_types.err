@@ -1,0 +1,19 @@
+error[NSHS2001]: expected `((number) => number) | undefined`, found `(string) => number`
+ --> replace_prototype_types.ts:7:19
+  |
+7 | A.prototype.one = (x: string) => 1;
+  |                   ^^^^^^^^^^^^^^^^
+
+error[NSHS2001]: expected `number`, found `string`
+ --> replace_prototype_types.ts:8:40
+  |
+8 | A.prototype.one = function () { return "a"; };
+  |                                        ^^^
+
+error[NSHS2010]: type `A` has no property `missing`
+ --> replace_prototype_types.ts:9:46
+  |
+9 | A.prototype.one = function (x) { return this.missing; };
+  |                                              ^^^^^^^
+
+warning[NSHS-P2003]: `any` value checked and converted to `(number) => number` at run time

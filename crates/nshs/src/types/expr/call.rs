@@ -11,7 +11,7 @@ use crate::{
         hir_build::{error_expr, mk, seq},
         narrow::NKey,
         overriding::MethodRef,
-        ArrayTuples, Binding, Checker, FnCtx,
+        Binding, Checker, FnCtx,
     },
 };
 
@@ -369,7 +369,6 @@ impl Checker<'_> {
             return self.method_call_on(ctx, obj, method, type_args, args, span);
         }
         if mutates {
-            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
             let (name, ty) = (&method.name, obj.ty);
             let message = format!("`{name}` changes `{ty}`, which is not stored as an array");
             let error = Diagnostic::error(codes::TYPE_MISMATCH, message).with_span(method.span);

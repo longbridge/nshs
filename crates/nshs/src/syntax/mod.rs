@@ -278,7 +278,7 @@ mod tests {
             codes_of("function f(a: number) { return arguments; }"),
             vec![codes::ARGUMENTS]
         );
-        assert_eq!(codes_of("A.prototype.m = 1;"), vec![codes::PROTOTYPE]);
+        assert_eq!(codes_of("a.b.prototype.m = 1;"), vec![codes::PROTOTYPE]);
         assert_eq!(
             codes_of("Object.setPrototypeOf(a, b);"),
             vec![codes::PROTOTYPE]

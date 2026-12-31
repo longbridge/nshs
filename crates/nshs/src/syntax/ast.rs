@@ -552,6 +552,25 @@ pub const COUNTER: &str = "__nsh_hit";
 /// they are called on, for an inherited method).
 pub const STATIC_THIS: &str = "#static this";
 
+/// The built-in constructors whose prototypes the prelude gives methods
+/// (`Object`'s: all values have them, see `object_proto_call`). Those of a
+/// class are found after its own (`Checker::class_proto_call`): only
+/// programs using them have them.
+pub(crate) const PROTO_CLASSES: [&str; 12] = [
+    "String",
+    "Number",
+    "Boolean",
+    "Array",
+    "Object",
+    "Set",
+    "Generator",
+    "Map",
+    "WeakMap",
+    "Uint8Array",
+    "DataView",
+    "__bigint",
+];
+
 /// The name of the class a member is of (`#p in o`: whether `o` is one).
 pub const ENCLOSING_CLASS: &str = "#enclosing class";
 

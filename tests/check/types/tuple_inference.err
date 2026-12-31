@@ -25,5 +25,3 @@ error[NSHS2001]: expected `[number, number]`, found `[number, string]`
    |                             ^^^^^^^^^^^^
    |
    = note: property `1` has type `string`, but `number` is required
-
-warning[NSHS-P2003]: `any` value checked and converted to `number | string` at run time

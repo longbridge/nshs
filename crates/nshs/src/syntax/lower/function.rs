@@ -887,10 +887,10 @@ impl Lowerer {
             return self.generic_fn_value(f);
         }
         let of_object = std::mem::take(&mut self.of_object);
-        let any = std::mem::take(&mut self.any_this) && f.this_param.is_none();
-        let this = match any {
-            true => Some(super::class::named("any", span)),
-            false => self.this_param(f)?.and_then(|p| p.ty),
+        let given = self.given_this.take().filter(|_| f.this_param.is_none());
+        let this = match given {
+            Some(this) => Some(this),
+            None => self.this_param(f)?.and_then(|p| p.ty),
         };
         let params = self.params(&f.params)?;
         let mut ret = match &f.return_type {

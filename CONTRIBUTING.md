@@ -162,3 +162,15 @@ python benchmarks/run_mem.py   # memory
 ```
 
 Give the machine and the medians, and say what became slower, too.
+
+## Releasing
+
+`nshs` and `nshs-macros` are published to crates.io together, with one version:
+
+1. Set the version in the root `Cargo.toml` and in the `nshs-macros` dependency of `crates/nshs/Cargo.toml`, run
+   `cargo check` to update `Cargo.lock`, and merge the change to `main`.
+2. Tag that commit with `v` and the version, and push the tag: `git tag v0.0.2 && git push origin v0.0.2`.
+
+[release.yml](.github/workflows/release.yml) runs the checks of CI, compares the tag with the version, and publishes.
+If it fails halfway, run the failed jobs again: crates that are already published are left out. A published version
+cannot be replaced or deleted, only yanked.

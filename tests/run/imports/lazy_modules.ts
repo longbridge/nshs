@@ -14,4 +14,6 @@ for (let i = 0; i < 2; i++) {
   try { await import("./modules/lazy_bad"); } catch (e) { log("failed " + (e as Error).message); }
 }
 if (shared < 0) { await import("./modules/lazy_never"); }
+const { double, only } = await import("./modules/lazy_functions");
+log("functions " + double(4) + " " + (await only()).last());
 log("end");

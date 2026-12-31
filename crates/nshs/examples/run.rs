@@ -5,7 +5,8 @@
 //! [args]`
 //!
 //! `--check` only checks it (with the performance notes), `--no-jit`
-//! interprets everything, `--gc-stw` collects without incremental marking;
+//! interprets everything, `--gc-stw` collects without incremental marking,
+//! `--native` only makes the native code of every function;
 //! `--time`, `--jit-report` and `--heap-dump` tell about the run.
 
 use std::{io::Write, process::ExitCode, time::Instant};
@@ -76,6 +77,11 @@ fn real_main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             true => ExitCode::FAILURE,
             false => ExitCode::SUCCESS,
         });
+    }
+    if on("--native") {
+        let mut module = vm.compile(&path, &source)?;
+        vm.make_native(&mut module, usize::MAX, &|_| 0)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let mut idle = Default::default();
     let result = vm.load(&path, &source).and_then(|()| {

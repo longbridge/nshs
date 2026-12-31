@@ -510,7 +510,21 @@ impl Lowerer {
             target.kind,
             ExprKind::Member { .. } | ExprKind::Index { .. }
         );
-        self.any_this = of_member && matches!(a.right, o::Expression::FunctionExpression(_));
+        // (A method for the objects of a class has these as its `this`.)
+        let of_class = match &target.kind {
+            ExprKind::Member { object, .. } => match &object.kind {
+                ExprKind::Member {
+                    object, property, ..
+                } if property.name == "prototype" => match &object.kind {
+                    ExprKind::Ident(class) => &class.name,
+                    _ => "any",
+                },
+                _ => "any",
+            },
+            _ => "any",
+        };
+        let is_function = of_member && matches!(a.right, o::Expression::FunctionExpression(_));
+        self.given_this = is_function.then(|| super::class::named(of_class, span));
         let value = self.boxed(&a.right)?;
         let asserted = matches!(a.left, o::AssignmentTarget::TSNonNullExpression(_));
         let (op, value) = match op {
@@ -717,7 +731,9 @@ impl Lowerer {
             self.class_name = self.static_property_key(key).map(|k| k.name);
         }
         self.of_object = matches!(value, o::Expression::FunctionExpression(_));
-        self.any_this = self.of_object && self.describes;
+        let any = self.of_object && self.describes;
+        let span = self.span(value.span());
+        self.given_this = any.then(|| super::class::named("any", span));
         self.expr(value)
     }
 
@@ -725,7 +741,8 @@ impl Lowerer {
     fn method_with_this(&mut self, f: &o::Function<'_>) -> Option<Expr> {
         let span = self.span(f.span);
         self.of_object = true;
-        self.any_this = self.describes;
+        let any = self.describes;
+        self.given_this = any.then(|| super::class::named("any", span));
         let kind = self.lower_function_expr(f, span)?;
         Some(Expr { kind, span })
     }
@@ -1129,7 +1146,9 @@ impl Lowerer {
     pub(super) fn member_target(&mut self, m: &o::StaticMemberExpression<'_>) -> Option<Expr> {
         let modifies_prototype = m.property.name.as_str() == "__proto__"
             || matches!(&m.object, o::Expression::StaticMemberExpression(inner)
-                if inner.property.name.as_str() == "prototype");
+                if inner.property.name.as_str() == "prototype"
+                    && !matches!(&inner.object, o::Expression::Identifier(c)
+                        if !PROTO_CLASSES.contains(&c.name.as_str())));
         if modifies_prototype {
             self.prototype(m.span);
             return None;

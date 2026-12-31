@@ -13,7 +13,11 @@ Remove an entry when it no longer holds.
     an nshs syntax transform.
   - `crates/nsh-intl`: ICU4X's `Intl`, shared by both VMs.
   - `crates/nsh-engine`: features `js-core` (QuickJS) and `nshs`; with both,
-    `Script` is an enum and a bundle says which VM runs it.
+    `Script` is an enum and a bundle says which VM runs it. The commands and
+    the development hosts always have both; a packaged app has the runner of
+    its engine alone.
+  - nsh takes nshs from crates.io, or from a commit of `main` while what it
+    needs is not published (`nshs` in the root `Cargo.toml`).
 - Tests:
   - `cargo test -p nsh-nshs`: the runtime alone, and nsh's examples.
   - `NSH_TEST_VM=nshs cargo test -p nsh-engine --features nshs --test engine`:
@@ -27,7 +31,7 @@ Remove an entry when it no longer holds.
 | Checked | Result |
 | --- | --- |
 | nsh's engine tests | 654 of 654 on either VM |
-| The gallery's tests (`nsh test --nshs`) | 674 of 684; the other 10, of the chat page, change a prototype at run time (NSHS1010) |
+| The gallery's tests (`nsh test --nshs`, 2026-12-31) | 684 of 684, as on QuickJS |
 | nsh's compatibility scripts | the 18 apps |
 | `examples/*` | all start; `extra`'s tests (Rust crates of its own) pass |
 | Counter's test on macOS, GPUI, the terminal, an iOS simulator, an Android emulator | pass |
@@ -75,6 +79,13 @@ The gallery (`examples/gallery`, ~240 files with the runtime) once took
 | First start: compile | 4.0 s | 3.7 s |
 | Later starts: read the compiled module | 0.09 s | 0.07 s |
 | Top level | 0.09 s | 0.09 s |
+
+**This is no longer so** (2026-12-31): the gallery with the runtime has 9,907
+items (5,723 then), and a debug build of nsh takes 21 s for the first
+compile. It took 37 s before tuples were all
+arrays (which ended the second check) and instances of generic classes no code
+uses as one another were used by the names of their members (`types/views.rs`).
+What is left is spread over all phases.
 
 (nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
 on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see

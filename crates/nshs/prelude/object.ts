@@ -535,16 +535,11 @@ namespace Object {
   export function fromEntries(entries: any): any;
   export function fromEntries<V>(entries: any): Record<string, V> {
     const out: Record<string, V> = {};
-    if (entries instanceof Map) {
-      for (const e of entries) {
-        out[e[0]] = e[1];
-      }
-    } else {
-      const list: any = entries;
-      for (const e of list) {
-        const name: any = e[0];
-        out[name] = e[1] as V;
-      }
+    // (A map is not looked for: every map of the program would be made to
+    // be used as a `Map<any, any>`.)
+    for (const e of entries) {
+      const name: any = e[0];
+      out[name] = e[1] as V;
     }
     return out;
   }

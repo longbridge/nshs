@@ -515,6 +515,13 @@ impl<'a> Checker<'a> {
             }
             start = end;
         }
+        // (Those that only declare functions and types run nothing.)
+        let mut idle: Vec<FuncId> = self.lazy_runs.values().copied().collect();
+        idle.retain(|f| self.funcs[f.0 as usize].hir.is_none());
+        idle.sort_unstable_by_key(|f| f.0);
+        for func in idle {
+            self.init_lazy_module(ctx, func, n..n);
+        }
         parts.sort_by_key(|(place, _)| *place);
         body.extend(parts.into_iter().flat_map(|(_, code)| code));
     }

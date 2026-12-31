@@ -10,7 +10,7 @@
 use crate::{
     diagnostics::{codes, names::MemberName, Span},
     hir::{self as hir, ExprKind, FuncId, Ty},
-    syntax::ast,
+    syntax::ast::{self, PROTO_CLASSES},
     types::{
         destructure::name_expr,
         generics::GenericSig,
@@ -19,25 +19,6 @@ use crate::{
         Binding, Checker, FnCtx, FuncSource, RetMode,
     },
 };
-
-/// The built-in constructors whose prototypes can be given methods
-/// (`Object`'s: all values have them, see `object_proto_call`). Those of a
-/// class are found after its own ([`Checker::class_proto_call`]): only
-/// programs using them have them.
-pub(crate) const PROTO_CLASSES: [&str; 12] = [
-    "String",
-    "Number",
-    "Boolean",
-    "Array",
-    "Object",
-    "Set",
-    "Generator",
-    "Map",
-    "WeakMap",
-    "Uint8Array",
-    "DataView",
-    "__bigint",
-];
 
 /// The methods of arrays and strings that the compiler knows, the others being
 /// the prelude's.

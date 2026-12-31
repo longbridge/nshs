@@ -1,0 +1,11 @@
+console.log: Error: no
+    at A.f (replaced_method_trace.ts:4:43)
+    at <lambda> (replaced_method_trace.ts:6:11)
+    at <lambda> (replaced_method_trace.ts:7:39)
+    at A.f (replaced_method_trace.ts:4:3)
+    at <module> (replaced_method_trace.ts:8:7)
+console.log: f
+console.log: Error: own
+    at B.g (replaced_method_trace.ts:10:29)
+    at B.g (replaced_method_trace.ts:10:11)
+    at <module> (replaced_method_trace.ts:13:7)

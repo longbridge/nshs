@@ -230,6 +230,20 @@ pub(crate) fn parse_with_prelude(
     merged.is_module = is_module;
     crate::driver::mixins::expand(&mut merged);
     crate::driver::statics::expand(&mut merged);
+    for span in crate::driver::prototypes::expand(&mut merged) {
+        diags.push(
+            Diagnostic::error(
+                codes::PROTOTYPE,
+                "only a method that a class declares can be replaced in its prototype",
+            )
+            .with_span(span)
+            .with_help(
+                "use inheritance or composition, or declare the behavior as a field of function \
+                 type; the methods of a generic class, and generic and overloaded ones, cannot be \
+                 replaced",
+            ),
+        );
+    }
     for span in merged.unknown_bases.drain(..) {
         diags.push(
             Diagnostic::error(

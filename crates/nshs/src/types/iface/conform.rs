@@ -11,7 +11,7 @@ use crate::{
     hir,
     hir::{ExprKind, Ty},
     syntax::ast,
-    types::{class::MethodInfo, prof, signature::Signature, ArrayTuples, Binding, Checker},
+    types::{class::MethodInfo, prof, signature::Signature, Binding, Checker},
 };
 
 /// Whether an interface field of type `t` may be missing from a class
@@ -757,7 +757,6 @@ impl Checker<'_> {
             && tuples
             && from.tuple_array().is_some() != to.tuple_array().is_some()
         {
-            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
             return Some(Some("their elements are stored in different ways".into()));
         }
         mismatch

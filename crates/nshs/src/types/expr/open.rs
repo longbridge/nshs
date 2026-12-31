@@ -13,7 +13,7 @@ use crate::{
         hir_build::{error_expr, mk},
         iface::conform::fn_like,
         namespace::PRELUDE_NS,
-        ArrayTuples, Checker,
+        Checker,
     },
 };
 
@@ -432,9 +432,6 @@ impl Checker<'_> {
         // (`pairs as [string, string][]` of `[string, string | File][]`):
         // the same one, its elements checked.
         if self.elements_narrow(from, target) {
-            if self.has_object_tuples(from, 3) || self.has_object_tuples(target, 3) {
-                self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
-            }
             let any = self.coerce(x, Ty::Any);
             return self.cast_dynamic(any, target);
         }

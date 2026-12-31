@@ -8,7 +8,7 @@ use crate::{
     syntax::ast,
     types::{
         hir_build::{error_expr, mk, possible, seq},
-        ArrayTuples, Checker, FnCtx,
+        Checker, FnCtx,
     },
 };
 
@@ -1115,9 +1115,6 @@ impl Checker<'_> {
         if e.ty.signature().is_some_and(|(_, r)| r == Ty::Error) {
             return error_expr(e.span);
         }
-        if self.has_object_tuples(e.ty, 3) || self.has_object_tuples(target, 3) {
-            self.array_tuples = self.array_tuples.max(ArrayTuples::Mismatched);
-        }
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("expected `{target}`, found `{}`", e.ty),
@@ -1332,34 +1329,6 @@ impl Checker<'_> {
             }
             _ => false,
         }
-    }
-
-    /// Whether there are tuples stored as objects in values of `ty` (as its
-    /// type, looked into `depth` deep, says).
-    pub(crate) fn has_object_tuples(&self, ty: Ty, depth: u32) -> bool {
-        ty.members().into_iter().any(|m| {
-            if m.tuple_fields().is_some() && m.tuple_array().is_none() {
-                return true;
-            }
-            let Some(depth) = depth.checked_sub(1) else {
-                return false;
-            };
-            let has = |t: Ty| self.has_object_tuples(t, depth);
-            if let Some((params, ret)) = m.signature() {
-                return params.into_iter().any(has) || has(ret);
-            }
-            if let Some(t) = m.elem().or(m.dict_value()) {
-                return has(t);
-            }
-            match m.kind_ref() {
-                TyKind::Object(fields, _) => fields.iter().any(|f| has(f.1)),
-                TyKind::Class(_) => (self.class_index(m))
-                    .is_some_and(|c| self.classes[c].type_args.iter().any(|a| has(a.1))),
-                TyKind::Interface(_) => (self.iface_index(m))
-                    .is_some_and(|i| self.ifaces[i].type_args.iter().any(|a| has(a.1))),
-                _ => false,
-            }
-        })
     }
 
     /// Whether tuples of type `from` are used as those of `to`, both stored

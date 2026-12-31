@@ -706,7 +706,7 @@ impl<'a> Checker<'a> {
         let it = match it.ty {
             Ty::Any => {
                 let elems = crate::types::prelude::PreludeFn::AnyAsyncElems;
-                self.call_prelude_fn_hir(elems, &[], vec![it], iterable.span)
+                self.call_prelude_fn_hir(elems, &[Ty::Any], vec![it], iterable.span)
             }
             _ => it,
         };
