@@ -1156,6 +1156,10 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
+        let of = self.classes[class].field(&property.name).map(|f| f.1);
+        if of.is_some_and(|f| f.ty == Ty::Error) {
+            self.settle_fields(class);
+        }
         if let Some((fi, f)) = self.classes[class].field(&property.name) {
             let (ty, access, owner) = (f.ty, f.access, f.owner);
             let narrowed = f.narrowed.filter(|&t| t != ty);

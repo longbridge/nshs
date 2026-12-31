@@ -10,11 +10,15 @@
 //! passes the array of a single spread argument as it is.
 
 use crate::{
-    diagnostics::{codes, Diagnostic, Span},
+    diagnostics::{codes, map::HashMap, Diagnostic, Span},
     hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty},
-    syntax::ast,
+    syntax::{
+        ast,
+        visit::{walk_expr, VisitMut},
+    },
     types::{
         hir_build::{error_expr, mk},
+        late::{names_of, uses},
         prelude::PreludeFn,
         Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
     },
@@ -53,13 +57,97 @@ impl Given {
     }
 }
 
-/// Whether parameter `i` has a default value AND is followed by a required
-/// parameter (so callers trigger its default by passing `undefined`).
-pub(crate) fn has_required_after(params: &[ast::Param], i: usize) -> bool {
-    params[i].default.is_some()
-        && params[i + 1..]
-            .iter()
-            .any(|q| q.default.is_none() && !q.optional && !q.rest)
+/// Which of `params` have default values that the function itself computes,
+/// its callers passing `undefined`: those followed by a required parameter,
+/// those of functions that use parameters (which the body may assign), and
+/// those after such a parameter or a destructured one, whose variables only
+/// the function has (the parts are evaluated in order).
+pub(crate) fn inner_defaults(params: &[ast::Param]) -> Vec<bool> {
+    let mut after = false;
+    let inner = |(i, p): (usize, &ast::Param)| {
+        let inner = p.default.as_ref().is_some_and(|d| {
+            let required = |q: &ast::Param| q.default.is_none() && !q.optional && !q.rest;
+            params[i + 1..].iter().any(required)
+                || after && !is_plain(d)
+                || has_function(d) && uses(d, &names_of(&params[..i]))
+        });
+        after |= inner || p.pattern.is_some();
+        inner
+    };
+    params.iter().enumerate().map(inner).collect()
+}
+
+/// What the type of parameter `p`, without a type annotation, is inferred
+/// from: its default value and, when that is an object literal, the default
+/// values of the properties taken from it (`{ a = 1 } = {}`).
+pub(crate) fn inferred_from(p: &ast::Param) -> Vec<&ast::Expr> {
+    fn parts<'a>(pattern: &'a ast::Pattern, out: &mut Vec<&'a ast::Expr>) {
+        if let ast::Pattern::Object { props, .. } = pattern {
+            for (_, part) in props {
+                out.extend(&part.default);
+                parts(&part.pattern, out);
+            }
+        }
+    }
+    let mut out: Vec<&ast::Expr> = Vec::new();
+    if let (None, Some(d)) = (&p.ty, &p.default) {
+        out.push(d);
+        if let (Some(pattern), ast::ExprKind::Object(_)) = (&p.pattern, &d.kind) {
+            parts(pattern, &mut out);
+        }
+    }
+    out
+}
+
+/// The default values in the patterns of `params`.
+fn pattern_defaults(params: &[ast::Param]) -> Vec<&ast::Expr> {
+    fn parts<'a>(pattern: &'a ast::Pattern, out: &mut Vec<&'a ast::Expr>) {
+        let (elems, rest): (Vec<&ast::PatElem>, _) = match pattern {
+            ast::Pattern::Target(_) => return,
+            ast::Pattern::Array { elems, rest, .. } => (elems.iter().flatten().collect(), rest),
+            ast::Pattern::Object { props, rest, .. } => {
+                (props.iter().map(|(_, part)| part).collect(), rest)
+            }
+        };
+        for part in elems {
+            out.extend(&part.default);
+            parts(&part.pattern, out);
+        }
+        if let Some(rest) = rest {
+            parts(rest, out);
+        }
+    }
+    let mut out = Vec::new();
+    for pattern in params.iter().filter_map(|p| p.pattern.as_ref()) {
+        parts(pattern, &mut out);
+    }
+    out
+}
+
+/// What the default values of a closure's parameters may use of the function
+/// around it, beside its variables (see `Checker::typeof_locals`).
+#[derive(Default)]
+pub(crate) struct Scope {
+    /// The class of `this`.
+    pub this: Option<usize>,
+    /// The generic functions declared in it.
+    functions: HashMap<String, FuncId>,
+    /// The values of its constants that are literals.
+    consts: HashMap<String, hir::Const>,
+}
+
+/// Whether there is a function in `e`.
+fn has_function(e: &ast::Expr) -> bool {
+    struct Find(bool);
+    impl VisitMut for Find {
+        fn visit_expr(&mut self, e: &mut ast::Expr) {
+            self.0 |= matches!(e.kind, ast::ExprKind::Lambda(_));
+            walk_expr(self, e);
+        }
+    }
+    let mut find = Find(false);
+    find.visit_expr(&mut e.clone());
+    find.0
 }
 
 /// Whether `e` can be checked twice without effects on the program (a
@@ -99,7 +187,7 @@ pub(crate) fn simple_operand(e: &ast::Expr) -> bool {
 }
 
 /// Whether `e` names nothing: made of literals.
-fn is_plain(e: &ast::Expr) -> bool {
+pub(crate) fn is_plain(e: &ast::Expr) -> bool {
     match &e.kind {
         ast::ExprKind::Number { .. }
         | ast::ExprKind::Str(_)
@@ -120,6 +208,10 @@ impl Checker<'_> {
     /// the parameters before it).
     pub(crate) fn param_list_types(&mut self, params: &[ast::Param]) -> Vec<Ty> {
         let mut tys = Vec::new();
+        // (What they are in the function, where a default value has replaced
+        // `undefined`.)
+        let mut inside = Vec::new();
+        let inner = inner_defaults(params);
         for (i, p) in params.iter().enumerate() {
             let ty = match &p.ty {
                 Some(t) => {
@@ -142,9 +234,10 @@ impl Checker<'_> {
                     }
                     ty
                 }
-                None => self.declared_param_type(p, &params[..i], &tys, None),
+                None => self.declared_param_type(p, &params[..i], &inside, None),
             };
-            let ty = if has_required_after(params, i) && ty != Ty::Error {
+            inside.push(ty);
+            let ty = if inner[i] && ty != Ty::Error {
                 Ty::union([ty, Ty::Undefined])
             } else {
                 ty
@@ -168,17 +261,47 @@ impl Checker<'_> {
             self.implicit_any(p);
             return Ty::Error;
         };
-        // (Until the variables around a local class are known.)
-        if this_class.is_none() && self.waits_for_captures(d) {
+        // (Until the classes, and the variables around a local one, are
+        // known.)
+        let from = inferred_from(p);
+        if this_class.is_none() && from.iter().any(|d| self.waits(d, before)) {
             return Ty::Error;
         }
         // (While functions are declared, what it names may not be yet:
         // later, see `late_sigs`.)
-        if self.typeof_waits.is_some() && !is_plain(d) {
+        if self.typeof_waits.is_some() && !from.iter().all(|d| is_plain(d)) {
             self.typeof_later = true;
             return Ty::Error;
         }
         let mut ctx = self.method_ctx(this_class, this_class, RetMode::Known(Ty::Void));
+        ctx.boxed_names = crate::types::closure::boxed_names(std::slice::from_ref(p), &[]);
+        // (Those of the function around a closure, for the parameters before
+        // this one as well.)
+        let inner = pattern_defaults(before);
+        let used = |name: &String| {
+            let mut values = from.iter().chain(&inner);
+            values.any(|d| uses(d, std::slice::from_ref(name)))
+        };
+        let around: Vec<(String, Ty)> = (self.typeof_locals.iter())
+            .filter(|(name, _)| used(name))
+            .map(|(name, &t)| (name.clone(), t))
+            .collect();
+        for (name, t) in around {
+            let id = ctx.add_local(&name, t);
+            if let Some(c) = self.default_scope.consts.get(&name) {
+                ctx.const_locals.insert(id, c.clone());
+            }
+            let name = ast::Ident { name, span: p.span };
+            self.declare_local(&mut ctx, &name, Binding::Local { id, mutable: true });
+        }
+        let functions: Vec<(String, FuncId)> = (self.default_scope.functions.iter())
+            .filter(|(name, _)| used(name))
+            .map(|(name, &f)| (name.clone(), f))
+            .collect();
+        for (name, f) in functions {
+            let name = ast::Ident { name, span: p.span };
+            self.declare_local(&mut ctx, &name, Binding::Func(f));
+        }
         for (q, &t) in before.iter().zip(tys) {
             let local = ctx.add_local(&q.name.name, t);
             self.declare_local(
@@ -189,11 +312,21 @@ impl Checker<'_> {
                     mutable: true,
                 },
             );
+            if q.pattern.is_some() {
+                let q = std::slice::from_ref(q);
+                self.speculate(|c| c.param_patterns(&mut ctx, q, &mut Vec::new()));
+            }
         }
         let outer = std::mem::replace(&mut self.param_default, true);
-        let (e, diags) = self.speculate(|c| c.check_expr(&mut ctx, d, None));
+        let (ty, diags) = self.speculate(|c| {
+            let ty = c.check_expr(&mut ctx, d, None).ty;
+            match (&p.pattern, &d.kind) {
+                (Some(pattern), ast::ExprKind::Object(_)) => c.taken_from(&mut ctx, pattern, ty),
+                _ => ty,
+            }
+        });
         self.param_default = outer;
-        if diags.has_errors() || e.ty == Ty::Error {
+        if diags.has_errors() || ty == Ty::Error {
             self.diags.push(
                 Diagnostic::error(
                     codes::IMPLICIT_ANY,
@@ -204,7 +337,69 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
-        e.ty
+        ty
+    }
+
+    /// What default values may use of the function being checked (or one
+    /// around it), for a closure in it.
+    pub(crate) fn default_scope_of(&self, ctx: &FnCtx) -> Scope {
+        let mut scope = Scope {
+            this: ctx.this_class,
+            ..Scope::default()
+        };
+        for c in self.outer.iter().chain([ctx]) {
+            for (name, b) in c.scopes.iter().flatten() {
+                scope.functions.remove(name);
+                scope.consts.remove(name);
+                match b {
+                    Binding::Func(f) => {
+                        scope.functions.insert(name.clone(), *f);
+                    }
+                    Binding::Local { id, .. } => {
+                        if let Some(value) = c.const_locals.get(id) {
+                            scope.consts.insert(name.clone(), value.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        scope
+    }
+
+    /// The type `ty` of an object literal that `pattern` takes apart, with
+    /// the properties that only the pattern has, by its default values.
+    fn taken_from(&mut self, ctx: &mut FnCtx, pattern: &ast::Pattern, ty: Ty) -> Ty {
+        let ast::Pattern::Object { props, .. } = pattern else {
+            return ty;
+        };
+        let hir::TyKind::Object(mut fields, _) = ty.kind() else {
+            return ty;
+        };
+        for (key, part) in props {
+            let given = fields.iter().position(|f| f.0 == key.name);
+            let of = match (given, &part.default) {
+                (Some(i), _) => fields[i].1,
+                (None, Some(d)) => {
+                    let e = self.check_expr(ctx, d, None);
+                    self.storable(e).ty
+                }
+                (None, None) => continue,
+            };
+            let of = self.taken_from(ctx, &part.pattern, of);
+            // (Those after it may use it.)
+            if let ast::Pattern::Target(target) = &part.pattern {
+                if let ast::ExprKind::Ident(name) = &target.kind {
+                    let id = ctx.add_local(&name.name, of);
+                    self.declare_local(ctx, name, Binding::Local { id, mutable: true });
+                }
+            }
+            match given {
+                Some(i) => fields[i].1 = of,
+                None => fields.push((key.name.clone(), Ty::union([of, Ty::Undefined]))),
+            }
+        }
+        Ty::object(fields)
     }
 
     /// The declared parameters of a function (empty if it has none in the
@@ -404,6 +599,7 @@ impl Checker<'_> {
         checked: Vec<Option<hir::Expr>>,
         span: Span,
     ) -> (FuncId, Vec<hir::Expr>) {
+        self.settle_default_params(func);
         let params = self.funcs[func.0 as usize].params.clone();
         let decls = self.param_decls(func);
         let converts =
@@ -746,11 +942,18 @@ impl Checker<'_> {
         id
     }
 
-    /// What parameter `param` of type `ty` is when no argument is given.
-    fn default_value(&mut self, ctx: &mut FnCtx, param: &ast::Param, ty: Ty) -> hir::Expr {
+    /// What to pass for parameter `param` of type `ty` when no argument is
+    /// given: `undefined` where the function computes the value (`inner`).
+    fn default_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        param: &ast::Param,
+        ty: Ty,
+        inner: bool,
+    ) -> hir::Expr {
         match &param.default {
-            Some(default) => self.check_expr_coerce(ctx, default, ty),
-            None => mk(ExprKind::Const(hir::Const::Undefined), ty, param.span),
+            Some(default) if !inner => self.check_expr_coerce(ctx, default, ty),
+            _ => mk(ExprKind::Const(hir::Const::Undefined), ty, param.span),
         }
     }
 
@@ -771,6 +974,8 @@ impl Checker<'_> {
         );
         let tys = self.funcs[target.0 as usize].params.clone();
         let decls = self.param_decls(from);
+        let inner = inner_defaults(&self.param_decls(target));
+        let inner = |i: usize| inner.get(i) == Some(&true);
         let rest = decls.last().is_some_and(|p| p.rest);
         let fixed = if rest { tys.len() - 1 } else { tys.len() };
         let mut ctx = self.method_ctx(this_class, class_scope, RetMode::Known(ret));
@@ -827,7 +1032,7 @@ impl Checker<'_> {
             let span = decls[i].span;
             let load = mk(ExprKind::Load(Place::Local(raw)), raw_ty, span);
             let test = self.null_compare(load.clone(), hir::TypeTest::Undefined, true, span);
-            let default = self.default_value(&mut ctx, &decls[i], tys[i]);
+            let default = self.default_value(&mut ctx, &decls[i], tys[i], inner(i));
             let value = self.narrow_expr(load, tys[i]);
             let init = mk(
                 ExprKind::Cond {
@@ -843,7 +1048,7 @@ impl Checker<'_> {
             values[i] = local;
         }
         for i in given.count..fixed {
-            let init = self.default_value(&mut ctx, &decls[i], tys[i]);
+            let init = self.default_value(&mut ctx, &decls[i], tys[i], inner(i));
             let local = declare(self, &mut ctx, &decls[i], tys[i]);
             body.push(hir::Stmt::Let { local, init });
             values.push(local);

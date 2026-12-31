@@ -688,7 +688,10 @@ impl Checker<'_> {
                 if read.ty == Ty::Error {
                     return None;
                 }
-                let declared = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
+                let known = self.globals[global.0 as usize].ty;
+                // (Or found on demand, see `global_type_on_demand`.)
+                let known = known.or_else(|| self.on_demand_types.get(&global).copied());
+                let declared = known.unwrap_or(Ty::Error);
                 Some((Place::Global(global), declared))
             }
             Some(

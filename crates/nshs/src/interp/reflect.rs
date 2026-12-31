@@ -364,8 +364,10 @@ unsafe fn are_own(
 unsafe fn has_method(class: &Class, key: Raw) -> bool {
     // SAFETY: guaranteed by the caller.
     let name = unsafe { str_ref(key) };
-    let getter = getter(&name);
-    (class.methods.iter()).any(|(m, _)| *m == *name || *m == getter)
+    let (getter, setter) = (getter(&name), setter(&name));
+    (class.methods.iter()).any(|(m, _)| *m == *name || *m == getter || *m == setter)
+        // (An object literal has its functions as properties of its own.)
+        && !(class.fields.iter()).any(|f| property_of(&f.0) == Some(&*name))
 }
 
 /// Whether `raw` itself has property `key`.

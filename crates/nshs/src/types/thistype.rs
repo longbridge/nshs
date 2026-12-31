@@ -44,7 +44,7 @@ impl Checker<'_> {
     }
 
     /// The class whose method `m` gives `this`: the one declaring it.
-    fn gives_this(&self, m: &MethodInfo) -> bool {
+    pub(crate) fn gives_this(&self, m: &MethodInfo) -> bool {
         let FuncSource::Method { class, method } = self.funcs[m.func.0 as usize].source else {
             return false;
         };

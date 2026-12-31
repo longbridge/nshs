@@ -227,7 +227,21 @@ impl Checker<'_> {
 
     /// The object types of union `t` an object literal with the properties
     /// `props` fits by its property names and discriminants.
+    /// (One said to be of its type with `as` may lack some.)
     pub(crate) fn literal_fits(&mut self, t: Ty, props: &[(ast::Ident, ast::Expr)]) -> Vec<Ty> {
+        let found = self.literal_fits_with(t, props, false);
+        match found.is_empty() && self.casting_literal {
+            true => self.literal_fits_with(t, props, true),
+            false => found,
+        }
+    }
+
+    fn literal_fits_with(
+        &mut self,
+        t: Ty,
+        props: &[(ast::Ident, ast::Expr)],
+        may_lack: bool,
+    ) -> Vec<Ty> {
         let mut found = Vec::new();
         for m in t.members() {
             if !m.is_structural() || m.tuple_fields().is_some() {
@@ -239,8 +253,8 @@ impl Checker<'_> {
             // (`get x() {}` gives a property `x`, as `x: 1` does.)
             let property = |k: &str| k.accessor_of().map(str::to_string);
             let given = |name: &str| {
-                (props.iter())
-                    .any(|(k, _)| k.name == name || property(&k.name).as_deref() == Some(name))
+                let mut names = props.iter().map(|(k, _)| &k.name);
+                may_lack || names.any(|k| k == name || property(k).as_deref() == Some(name))
             };
             let fits = props.iter().all(|(k, _)| {
                 let of = property(&k.name).unwrap_or_default();
@@ -755,6 +769,18 @@ impl Checker<'_> {
         self.build_closure("<iterator>", params, f, return_call(result, ret))
     }
 
+    /// `v`, the property of type `ty` of an object literal said to be of a
+    /// class type with `as`: it may be `null` or `undefined` all the same
+    /// (`{ ...options } as Response`), as what a field holds may.
+    fn partial_value(&mut self, ctx: &mut FnCtx, v: &ast::Expr, ty: Ty) -> hir::Expr {
+        if !ty.holds_missing() || ty.is_dynamic() {
+            return self.check_expr_coerce(ctx, v, ty);
+        }
+        let any = Ty::union([ty, Ty::Null, Ty::Undefined]);
+        let e = self.check_expr_coerce(ctx, v, any);
+        self.narrow_expr(e, ty)
+    }
+
     /// `v`, the property of an object literal that is the generic method
     /// `sig` of its type: a generic function, or one with the types of `v`
     /// from there.
@@ -1030,6 +1056,7 @@ impl Checker<'_> {
                     })
                     .collect();
                 let mut values = Vec::new();
+                let partial = self.casting_literal && self.partial_views.contains(&t);
                 // (Properties an index signature covers: more fields of the
                 // object, read by name, see `Checker::index_read`.)
                 let index = members.index;
@@ -1040,10 +1067,23 @@ impl Checker<'_> {
                     match all_fields.iter().find(|f| f.0 == name.name) {
                         Some((_, ty)) => {
                             let ty = *ty;
-                            values.push((name.name.clone(), self.check_expr_coerce(ctx, v, ty)));
+                            let e = match partial {
+                                true => self.partial_value(ctx, v, ty),
+                                false => self.check_expr_coerce(ctx, v, ty),
+                            };
+                            values.push((name.name.clone(), e));
                         }
                         None if method.is_some() => {
-                            let e = self.method_value(ctx, &name.name, v, method.expect("method"));
+                            let ty = method.expect("method");
+                            let e = match partial {
+                                true if !name.name.starts_with("@@") => {
+                                    self.partial_value(ctx, v, ty)
+                                }
+                                _ => self.method_value(ctx, &name.name, v, ty),
+                            };
+                            if matches!(v.kind, ast::ExprKind::IfDefined(_)) {
+                                if_defined.push(hidden.clone());
+                            }
                             values.push((hidden, e));
                         }
                         None if generic_member(&members, &name.name).is_some() => {
@@ -1057,6 +1097,12 @@ impl Checker<'_> {
                             extra.push((name.name.clone(), e.ty));
                             values.push((name.name.clone(), e));
                         }
+                        None if partial => {
+                            let e = self.check_expr(ctx, v, None);
+                            let e = self.storable(e);
+                            extra.push((name.name.clone(), e.ty));
+                            values.push((name.name.clone(), e));
+                        }
                         None => {
                             self.error(
                                 codes::NO_PROPERTY,
@@ -1067,8 +1113,9 @@ impl Checker<'_> {
                         }
                     }
                 }
+                let lacks = |name: &str| !partial && !props.iter().any(|(n, _)| n.name == name);
                 for (name, fty) in &all_fields {
-                    if !props.iter().any(|(n, _)| &n.name == name) {
+                    if lacks(name) {
                         if fty.is_nullable() {
                             // An omitted optional property reads as
                             // `undefined`.
@@ -1083,6 +1130,13 @@ impl Checker<'_> {
                             ));
                             continue;
                         }
+                        // (Said to be of the type, with others in it, see
+                        // `Checker::literals_in_cast`: it reads the same.)
+                        if self.casting_literal && fty.holds_missing() {
+                            if_defined.push(name.clone());
+                            values.push((name.clone(), self.missing_value(*fty, span)));
+                            continue;
+                        }
                         self.error(
                             codes::NO_PROPERTY,
                             format!("property `{name}` is missing in an object of type `{t}`"),
@@ -1091,7 +1145,7 @@ impl Checker<'_> {
                     }
                 }
                 for (name, ..) in &members.generic {
-                    if !props.iter().any(|(n, _)| &n.name == name) {
+                    if lacks(name) {
                         self.error(
                             codes::NO_PROPERTY,
                             format!("method `{name}` is missing in an object of type `{t}`"),
@@ -1100,7 +1154,12 @@ impl Checker<'_> {
                     }
                 }
                 for (name, _, _) in &plain_methods {
-                    if !props.iter().any(|(n, _)| &n.name == name) {
+                    let hidden = method_field(name);
+                    let method = method_fields.iter().find(|m| m.0 == hidden);
+                    if let Some((_, ty)) = method.filter(|_| self.casting_literal && lacks(name)) {
+                        if_defined.push(hidden.clone());
+                        values.push((hidden, self.missing_value(*ty, span)));
+                    } else if lacks(name) {
                         self.error(
                             codes::NO_PROPERTY,
                             format!("method `{name}` is missing in an object of type `{t}`"),

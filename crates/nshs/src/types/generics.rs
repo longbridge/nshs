@@ -241,6 +241,8 @@ impl Checker<'_> {
             || bound == Ty::Error
             || t.widens_to(bound)
             || self.upcasts_to(t, bound)
+            // (An interface that extends the class.)
+            || self.extends_class(t, bound)
             || self.structural_mismatch(t, bound) == Some(None)
             || self.function_extends(t, bound)
     }

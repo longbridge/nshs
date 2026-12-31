@@ -36,6 +36,8 @@ pub(crate) struct OuterVar {
     ty: Ty,
     /// See [`ClassCapture::by_function`].
     boxed: bool,
+    /// See [`ClassCapture::widens`].
+    widens: bool,
     function: LocalFunction,
 }
 
@@ -60,6 +62,8 @@ pub(crate) struct ClassCapture {
     pub set_field: Option<u32>,
     pub set_global: Option<GlobalId>,
     pub elem_ty: Ty,
+    /// Whether its literal type widens where no literal type is expected.
+    pub widens: bool,
     pub function: LocalFunction,
 }
 
@@ -104,6 +108,7 @@ impl Checker<'_> {
             if !decl.captures.is_empty() {
                 self.bind_captures(class, &vars);
                 self.settle_captures(class);
+                self.check_class_implements(class);
             }
             return;
         }
@@ -153,10 +158,18 @@ impl Checker<'_> {
                     }
                     _ => return None,
                 };
+                let read = ast::Expr {
+                    kind: ast::ExprKind::Ident(ast::Ident {
+                        name: name.clone(),
+                        span: Span::default(),
+                    }),
+                    span: Span::default(),
+                };
                 Some(OuterVar {
                     name: name.clone(),
                     ty,
                     boxed,
+                    widens: self.fresh_literal(ctx, &read),
                     function,
                 })
             })
@@ -309,6 +322,7 @@ impl Checker<'_> {
                 set_field,
                 set_global,
                 elem_ty: ty,
+                widens: var.widens,
                 function: var.function.clone(),
             });
         }
@@ -317,8 +331,12 @@ impl Checker<'_> {
 
     /// Checks what of `class` may use its captured variables.
     fn settle_captures(&mut self, class: usize) {
+        // (A default value may use a field: they are inferred by then.)
+        self.fields_inferred.remove(&class);
         self.settle_defaults(Some(class));
-        self.check_class_initializers(class);
+        if self.fields_inferred.insert(class) {
+            self.check_class_initializers(class);
+        }
         self.refresh_subclass_fields(class);
         self.settle_setters(Some(class));
     }
@@ -494,6 +512,15 @@ impl Checker<'_> {
         self.class_captures
             .get(&f.owner)
             .is_some_and(|caps| caps.iter().any(|c| c.field as usize == fi))
+    }
+
+    /// Whether variable `name` around the local class whose code is being
+    /// checked has a literal type that widens; `None` if it is none of that.
+    pub(crate) fn widens_around_class(&self, ctx: &FnCtx, name: &str) -> Option<bool> {
+        let (fi, f) = self.classes[ctx.this_class?].field(&captured_field(name))?;
+        let mut captures = self.class_captures.get(&f.owner)?.iter();
+        let capture = captures.find(|c| c.field as usize == fi)?;
+        Some(capture.widens)
     }
 
     /// The object of a local class whose hidden field `field` holds a captured

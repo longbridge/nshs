@@ -21,10 +21,10 @@ use crate::{
         Diagnostic, Span,
     },
     hir,
-    hir::{ExprKind, FuncId, Place, Ty, TyKind},
+    hir::{ExprKind, Place, Ty, TyKind},
     syntax::ast,
     types::{
-        class::ResolveState,
+        class::{MethodInfo, ResolveState},
         hir_build::{error_expr, mk},
         overload::{Matched, MethodSig, Overload},
         prof,
@@ -1163,7 +1163,7 @@ impl Checker<'_> {
                     if let Some(c) = self.class_index(ty) {
                         self.ifaces[idx].class_base.get_or_insert(c);
                     }
-                    let Some(bm) = self
+                    let Some(mut bm) = self
                         .members_of(ty)
                         .map(|m| (*m).clone())
                         .or_else(|| self.class_members(ty))
@@ -1175,6 +1175,7 @@ impl Checker<'_> {
                         );
                         continue;
                     };
+                    bm.seen_from(ty, self.ifaces[idx].ty);
                     members.inherit(bm);
                 }
             }
@@ -1247,24 +1248,112 @@ impl Checker<'_> {
         let c = self.class_index(ty)?;
         self.resolve_class(c);
         let mut m = Members::default();
-        for f in &self.classes[c].fields {
-            if f.access == ast::Access::Public {
-                m.fields.push((f.name.clone(), f.ty, f.readonly));
+        let class = &self.classes[c];
+        let later = !self.declared || !self.captures_known(c);
+        let waits = later
+            && (class.state != ResolveState::Done
+                || class.fields.iter().any(|f| f.ty == Ty::Error));
+        // (The types of initializers are known once all is declared.)
+        self.typeof_later |= waits;
+        let early = if waits {
+            self.early_fields(c)
+        } else {
+            Vec::new()
+        };
+        for (i, f) in self.classes[c].fields.iter().enumerate() {
+            if f.access == ast::Access::Public && !f.name.is_captured() {
+                let ty = early.get(i).map_or(f.ty, |e| e.1);
+                m.fields.push((f.name.clone(), ty, f.readonly));
             }
         }
-        let methods: Vec<(String, FuncId)> = self.classes[c]
+        let methods: Vec<MethodInfo> = self.classes[c]
             .methods
             .iter()
             .filter(|x| x.access == ast::Access::Public)
-            .map(|x| (x.name.clone(), x.func))
+            .cloned()
             .collect();
-        for (name, f) in methods {
-            let info = &self.funcs[f.0 as usize];
-            if let Some(r) = info.ret {
-                m.methods.push((name, info.params.clone(), r));
+        for x in methods {
+            let i = x.func.0 as usize;
+            // (What it returns is inferred.)
+            if self.funcs[i].ret.is_none() && later {
+                self.typeof_later = true;
+                continue;
             }
+            let ret = self.method_ret(x.func, Span::default());
+            self.settle_default_params(x.func);
+            let mut params = self.funcs[i].params.clone();
+            // (Those with default values may be omitted.)
+            for (t, p) in params.iter_mut().zip(self.param_decls(x.func)) {
+                if p.default.is_some() && *t != Ty::Error {
+                    *t = Ty::union([*t, Ty::Undefined]);
+                }
+            }
+            let mut sig = MethodSig {
+                ret,
+                params,
+                has_rest: self.rest_methods.contains(&x.func),
+            };
+            if let Some(all) = self.overloads.get(&x.func) {
+                let sigs: Vec<MethodSig> = (all.iter())
+                    .map(|o| MethodSig {
+                        params: o.params.clone(),
+                        ret: o.ret,
+                        has_rest: o.has_rest,
+                    })
+                    .collect();
+                sig = self.dispatch_sig(&sigs, Span::default());
+                m.overloads.insert(x.name.clone(), sigs);
+            }
+            if sig.has_rest {
+                m.rest_methods.insert(x.name.clone());
+            }
+            if self.gives_this(&x) {
+                let name = x.name.accessor_of().unwrap_or(&x.name);
+                m.of_this.insert(name.to_string());
+            }
+            m.methods.push((x.name, sig.params, sig.ret));
         }
+        m.generic = self.generic_members(c);
         Some(m)
+    }
+
+    /// The public generic methods of class `class` as those of an interface:
+    /// a hidden one that has their signatures.
+    pub(crate) fn generic_members(&mut self, class: usize) -> Vec<(String, usize, usize, usize)> {
+        let generic = self.classes[class].generic_methods.iter();
+        let generic: Vec<(usize, usize)> = generic
+            .filter(|g| !g.is_static && g.access == ast::Access::Public)
+            .map(|g| (g.owner, g.mi))
+            .collect();
+        let mut out = Vec::new();
+        for (owner, mi) in generic {
+            let decl = &self.class_decl(owner).methods[mi];
+            let Some(ret) = &decl.ret else { continue };
+            let idx = match self.class_ifaces.get(&owner) {
+                Some(&idx) => idx,
+                None => {
+                    let name = self.classes[owner].name.clone();
+                    let (idx, _) = self.literal_interface(&name, Members::default());
+                    self.ifaces[idx].type_args = self.classes[owner].type_args.clone();
+                    self.anon_iface_ns.insert(idx, self.class_ns(owner));
+                    self.class_ifaces.insert(owner, idx);
+                    idx
+                }
+            };
+            let sigs = &mut self.ifaces[idx].sigs;
+            let of = |s: &ast::MemberSig| matches!(s, ast::MemberSig::Method { name, .. } if name.name == decl.name.name);
+            let si = sigs.iter().position(of).unwrap_or(sigs.len());
+            if si == sigs.len() {
+                sigs.push(ast::MemberSig::Method {
+                    name: decl.name.clone(),
+                    type_params: decl.type_params.clone(),
+                    params: decl.params.clone(),
+                    ret: ret.clone(),
+                });
+            }
+            out.push((decl.name.name.clone(), idx, si, decl.type_params.len()));
+        }
+        out
     }
 
     /// The members of an interface-like type.

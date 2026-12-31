@@ -264,7 +264,8 @@ impl Checker<'_> {
             .members()
             .iter()
             .all(|m| (target.members().iter()).any(|t| m == t || m.lit_within(*t)));
-        if !converted && (same_value(&x, &y) || target.is_dynamic() || widened) {
+        let base = self.extends_class(from.non_null(), target.non_null());
+        if !converted && (same_value(&x, &y) || target.is_dynamic() || widened || base) {
             return y;
         }
         let x = match self.cast_view(x, target) {
@@ -325,6 +326,8 @@ impl Checker<'_> {
                         || m.is_structural()
                             && self.class_index(t).is_some()
                             && self.can_coerce_to(t, m)
+                        // (An interface extending the class, `e as MsgEvent`.)
+                        || self.extends_class(t, m)
                 })
             });
         if downcast && !target.is_dynamic() {
@@ -811,6 +814,18 @@ impl Checker<'_> {
             }
             return true;
         }
+        // An instance given more properties (`Object.assign(new TypeError(m),
+        // { path })`): those are read by name.
+        if let Some((_, more)) = from.ext_parts() {
+            let lacks = self.open_conversion(from, target).unwrap_or_default();
+            let given = |n: &String| more.iter().any(|m| m.0 == *n);
+            if !lacks.iter().any(given) {
+                return false;
+            }
+            missing.extend(lacks);
+            opened.push(target);
+            return true;
+        }
         // (An interface value too: its object, whatever its class, read by
         // name where the target's itable is missing.)
         // (Or an object literal's class, one with accessors.)
@@ -1120,7 +1135,10 @@ impl Checker<'_> {
         // What a `catch` caught (an `Error`; TypeScript's `unknown`): also
         // properties the target requires (`e as { code: string }`),
         // checked when read.
-        let caught = self.error_class() == Some(class);
+        // So is an object as an interface that extends its class.
+        let caught = self.error_class() == Some(class) || self.extends_class(target, from);
+        // (And those an instance was given.)
+        let more = from.ext_parts().map(|p| p.1).unwrap_or_default();
         let declares = |c: &Self, n: &str| {
             c.classes[class].field(n).is_some()
                 || c.classes[class].method(n).is_some()
@@ -1129,7 +1147,8 @@ impl Checker<'_> {
         rest.fields.retain(|(n, t, _)| {
             let optional = t.has_member(Ty::Undefined)
                 || matches!(*t, Ty::Unknown | Ty::Any)
-                || (caught && self.castable(*t));
+                || (caught && self.castable(*t))
+                || (more.iter()).any(|(m, u)| m == n && self.same_repr_subtype(*u, *t));
             if declares(self, n) || !optional {
                 return true;
             }
@@ -1153,6 +1172,14 @@ impl Checker<'_> {
             return None;
         }
         Some(missing)
+    }
+
+    /// Whether `target` is an interface that extends the class `class` (or one
+    /// that extends it).
+    pub(crate) fn extends_class(&self, target: Ty, class: Ty) -> bool {
+        let base = (self.iface_index(target)).and_then(|i| self.ifaces[i].class_base);
+        base.zip(self.class_index(class))
+            .is_some_and(|(base, c)| self.is_subclass(base, c))
     }
 
     /// Whether a value of type `src` may also be a `target` (a checked

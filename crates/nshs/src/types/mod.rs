@@ -718,6 +718,13 @@ struct Checker<'a> {
     runs: Vec<(crate::diagnostics::FileId, GlobalId)>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// The hidden interfaces with the signatures of the generic methods
+    /// classes declare, by class (see `Checker::class_members`).
+    class_ifaces: HashMap<usize, usize>,
+    /// Whether an object literal is said to be of its type with `as`, and
+    /// the types of the properties of such ones, which may lack some.
+    casting_literal: bool,
+    partial_views: Vec<Ty>,
     /// What the object literals of a class type are made with, by class.
     class_literals: HashMap<usize, Option<iface::class_literal::ClassLiteral>>,
     /// Static types described for the runtime library
@@ -860,6 +867,9 @@ struct Checker<'a> {
     /// The types of the local variables visible where a type annotation
     /// with `typeof x` is being resolved.
     typeof_locals: HashMap<String, Ty>,
+    /// While the types of a closure's parameters are found: what default
+    /// values may use of the code around it.
+    default_scope: defaults::Scope,
     /// The implicit type parameters [`ast::TYPEOF`] of the local classes and
     /// generic functions declared in the function being checked.
     typeof_params: HashMap<String, Ty>,
@@ -1349,6 +1359,9 @@ impl<'a> Checker<'a> {
             lambda_parents: HashMap::default(),
             runs: Vec::new(),
             shape_classes: HashMap::default(),
+            class_ifaces: HashMap::default(),
+            casting_literal: false,
+            partial_views: Vec::new(),
             class_literals: HashMap::default(),
             types: Vec::new(),
             type_descs: HashMap::default(),
@@ -1400,6 +1413,7 @@ impl<'a> Checker<'a> {
             class_inst_depth: HashMap::default(),
             resolving_generic_aliases: Vec::new(),
             typeof_locals: HashMap::default(),
+            default_scope: defaults::Scope::default(),
             typeof_params: HashMap::default(),
             object_members: HashMap::default(),
             borrowed_methods: HashSet::default(),
@@ -1512,6 +1526,7 @@ impl<'a> Checker<'a> {
     /// Resolves the signature of function `id` if it waited for others'
     /// (see `late_sigs`): before its parameters' types are used.
     pub(crate) fn settle_sig(&mut self, id: FuncId) {
+        self.settle_default_params(id);
         if let Some(i) = self.late_sigs.iter().position(|e| e.0 == id) {
             let (_, item, _) = self.late_sigs.remove(i);
             self.resolve_late_sig(id, item);
@@ -1696,15 +1711,16 @@ impl<'a> Checker<'a> {
         let (ctx, params, body, ret) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.static_this = self.static_receiver(id);
-            ctx.boxed_names = closure::boxed_names(&fbody.stmts);
-            ctx.assigned = closure::closure_assigned(&fbody.stmts);
-            ctx.assigned_names = Some(narrow::assigned_paths(&fbody.stmts).0);
+            ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.assigned = closure::closure_assigned(fparams, &fbody.stmts);
+            ctx.assigned_names = Some(closure::assigned_names(fparams, &fbody.stmts));
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {
                 Vec::new()
             };
             let func_param_tys = self.funcs[id.0 as usize].params.clone();
+            let inner = defaults::inner_defaults(fparams);
             let mut inner_defaults: Vec<Option<Ty>> = Vec::with_capacity(fparams.len());
             let rest_arity = self.rest_arity.get(&id).copied();
             // (A version for no rest arguments has no type for the rest
@@ -1735,7 +1751,7 @@ impl<'a> Checker<'a> {
                         );
                     }
                     ctx.rest_spec = Some((p.name.name.clone(), n));
-                } else if defaults::has_required_after(fparams, i) && ty != Ty::Error {
+                } else if inner[i] && ty != Ty::Error {
                     inner_defaults.push(Some(ty.without(Ty::Undefined)));
                     let hidden = ast::Ident {
                         name: format!("#default{i}"),
@@ -1769,7 +1785,6 @@ impl<'a> Checker<'a> {
             ctx.scopes.push(HashMap::default());
             ctx.var_scope = ctx.scopes.len() - 1;
             self.param_defaults(&mut ctx, fparams, &inner_defaults, &mut body);
-            self.param_patterns(&mut ctx, fparams, &mut body);
             self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
             match self.finish_ret(&ctx, &mut body, &fname.name, fname.span) {
                 Ok(ret) if self.rec_guess.remove(&id) => {
@@ -2029,6 +2044,9 @@ impl<'a> Checker<'a> {
             type_keys: keys.types,
             runs: std::mem::take(&mut self.runs),
             rest_methods: std::mem::take(&mut self.rest_methods),
+            bound_methods: (std::mem::take(&mut self.bound_methods).into_iter())
+                .map(|((class, name, _), func)| (func, (hir::ClassId(class as u32), name)))
+                .collect(),
             closures: std::mem::take(&mut self.closures),
             any_entries: std::mem::take(&mut self.any_entries),
             funcs,

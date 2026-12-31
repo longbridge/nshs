@@ -442,6 +442,9 @@ pub struct Program {
     /// The methods with a rest parameter: calls through `any` pass the
     /// arguments from its position on as its array.
     pub rest_methods: Vec<FuncId>,
+    /// The functions made for methods used as values, with the class and the
+    /// name of the method: they capture its object.
+    pub bound_methods: crate::diagnostics::map::HashMap<FuncId, (ClassId, String)>,
     /// The functions of closures, as values.
     pub closures: Vec<(FuncId, ClosureInfo)>,
     /// In a program that others can go on from: [`ClosureInfo::key`] of the

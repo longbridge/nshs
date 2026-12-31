@@ -1,0 +1,7 @@
+6 N { n: 1, extra: 5 }
+6
+4 -2 6 undefined true
+4
+6 x 1
+pbadTypeError qwTypeError
+4 r

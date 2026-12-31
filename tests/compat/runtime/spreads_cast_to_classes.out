@@ -1,0 +1,8 @@
+{ ok: true, status: 4 } true 4
+{ ok: true, status: 3, url: 'z', more: 1, m: [Function: m] } 7 true
+{ url: 'u', status: 9 } u undefined false
+{ url: 'u', status: 1 }
+200 7 { ok: true, status: 200, m: [Function: m], url: 'l' } 8 5
+3 false { m: [Function: m], x: 1, ok: false }
+{ ok: true, url: 'c', status: 6 } c
+{ ok: false }

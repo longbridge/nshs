@@ -1017,17 +1017,18 @@ impl Checker<'_> {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.static_this = self.static_receiver(id);
             ctx.inferred_yields = first_pass.then(Inferred::default);
-            ctx.boxed_names = closure::boxed_names(&fbody.stmts);
-            ctx.assigned = closure::closure_assigned(&fbody.stmts);
-            ctx.assigned_names = Some(crate::types::narrow::assigned_paths(&fbody.stmts).0);
+            ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.assigned = closure::closure_assigned(fparams, &fbody.stmts);
+            ctx.assigned_names = Some(closure::assigned_names(fparams, &fbody.stmts));
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {
                 Vec::new()
             };
+            let inner = crate::types::defaults::inner_defaults(fparams);
             let mut inner_defaults: Vec<Option<Ty>> = Vec::with_capacity(fparams.len());
             for (i, (p, &ty)) in fparams.iter().zip(&param_tys).enumerate() {
-                if crate::types::defaults::has_required_after(fparams, i) && ty != Ty::Error {
+                if inner[i] && ty != Ty::Error {
                     inner_defaults.push(Some(ty.without(Ty::Undefined)));
                     let hidden = ast::Ident {
                         name: format!("#default{i}"),
@@ -1062,7 +1063,6 @@ impl Checker<'_> {
             self.begin_resumable(&mut ctx, mode, yield_ty, next_ty, declared);
             let mut body = Vec::new();
             self.param_defaults(&mut ctx, fparams, &inner_defaults, &mut body);
-            self.param_patterns(&mut ctx, fparams, &mut body);
             self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
             match self.finish_ret(&ctx, &mut body, &fname.name, fname.span) {
                 Ok(t) if first_pass => {

@@ -1,0 +1,15 @@
+got hi 1
+got e 2
+true 2 2 [ 4 ] 1 4 1 2- 3z undefined
+[ 'send', 'c' ] s1
+got viaE 0
+true s1 [ 'hi' ]
+[ 's12', 's10' ]
+true
+w 0
+[ 'sq:4red', 'sq:9red' ] 13
+7 5 n 2
+boom E1 true Error
+C t true
+b MyErr: a
+2 [ 'a', 'b' ]

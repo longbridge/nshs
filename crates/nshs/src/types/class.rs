@@ -10,8 +10,8 @@ use crate::{
     hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty},
     syntax::ast::{self, Access},
     types::{
-        hir_build::mk, synth::SynthFunc, Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
-        GlobalInfo, RetMode,
+        closure, defaults::inner_defaults, hir_build::mk, synth::SynthFunc, Binding, CheckState,
+        Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode,
     },
 };
 
@@ -711,8 +711,18 @@ impl Checker<'_> {
             let Some((access, readonly)) = p.property else {
                 continue;
             };
+            let before: Vec<ast::Param> = (decl.ctor.iter().flat_map(|c| &c.params[..i]))
+                .map(|p| p.param.clone())
+                .collect();
             let param = std::slice::from_ref(&p.param);
-            let ty = self.waiting_params(decl, |c| c.param_types(param))[0];
+            let ty = self.waiting_params(decl, |c| match &p.param {
+                ast::Param {
+                    ty: None,
+                    default: Some(d),
+                    ..
+                } if c.waits(d, &before) => vec![Ty::Error],
+                _ => c.param_types(param),
+            })[0];
             add_field(
                 self,
                 FieldInfo {
@@ -1539,25 +1549,56 @@ impl Checker<'_> {
         let mut order: Vec<usize> = (0..self.classes.len()).collect();
         order.sort_by_key(|&idx| ancestors(idx));
         for &idx in &order {
-            let c = &self.classes[idx];
-            if c.anonymous || !c.type_params.is_empty() || c.template.is_some() {
-                // Instances are checked when they are created.
-                continue;
-            }
-            if self.has_captured_fields(idx) {
-                // Checked at the class declaration (`bind_class_captures`).
-                continue;
-            }
-            let resolved = self.classes[idx].state == ResolveState::Done;
-            if !resolved || !self.fields_inferred.insert(idx) {
-                continue;
-            }
-            self.check_class_initializers(idx);
+            self.infer_fields(idx);
         }
         self.settle_defaults(None);
         // Subclasses copied field types before inference; refresh them.
         for idx in order {
             self.refresh_inherited_fields(idx);
+        }
+    }
+
+    /// Checks the field initializers of class `idx`, unless they were or
+    /// cannot be yet.
+    fn infer_fields(&mut self, idx: usize) {
+        let c = &self.classes[idx];
+        if c.anonymous || !c.type_params.is_empty() {
+            return;
+        }
+        let captures = self.has_captured_fields(idx);
+        if self.classes[idx].template.is_some() && !captures {
+            // Instances are checked when they are created.
+            return;
+        }
+        if captures && !self.captures_known(idx) {
+            // Checked at the class declaration (`bind_class_captures`).
+            return;
+        }
+        let resolved = self.classes[idx].state == ResolveState::Done;
+        if resolved && self.fields_inferred.insert(idx) {
+            self.check_class_initializers(idx);
+        }
+    }
+
+    /// Finds the types of the fields of class `idx` that are not known yet,
+    /// for an initializer of another class that uses them.
+    pub(crate) fn settle_fields(&mut self, idx: usize) {
+        if !self.classes[idx].fields.iter().any(|f| f.ty == Ty::Error) {
+            return;
+        }
+        let classes = std::iter::successors(Some(idx), |&c| self.classes[c].parent);
+        let classes: Vec<usize> = classes.collect();
+        let mark = self.diags.len();
+        for &c in classes.iter().rev() {
+            self.infer_fields(c);
+            let ctor = self.classes[c].ctor;
+            self.settle_default_params(ctor);
+            self.refresh_inherited_fields(c);
+        }
+        // (Not checked again when a trial is undone.)
+        if self.spec_depth > 0 {
+            let of_fields = self.diags.split_off(mark);
+            self.body_diags.extend(of_fields);
         }
     }
 
@@ -1761,10 +1802,13 @@ impl Checker<'_> {
         let decl = self.class_decl(class);
         let mut ctx = self.method_ctx(Some(class), Some(class), RetMode::Known(Ty::Void));
         ctx.in_ctor = true;
+        let decls: Vec<ast::Param> = (decl.ctor.iter().flat_map(|c| &c.params))
+            .map(|p| p.param.clone())
+            .collect();
         if let Some(c) = &decl.ctor {
-            ctx.boxed_names = crate::types::closure::boxed_names(&c.body.stmts);
-            ctx.assigned = crate::types::closure::closure_assigned(&c.body.stmts);
-            ctx.assigned_names = Some(crate::types::narrow::assigned_paths(&c.body.stmts).0);
+            ctx.boxed_names = closure::boxed_names(&decls, &c.body.stmts);
+            ctx.assigned = closure::closure_assigned(&decls, &c.body.stmts);
+            ctx.assigned_names = Some(closure::assigned_names(&decls, &c.body.stmts));
         }
         let param_tys = self.funcs[func.0 as usize].params.clone();
         let mut params = vec![hir::LocalId(0)];
@@ -1777,7 +1821,16 @@ impl Checker<'_> {
                 })
                 .collect(),
         };
-        for (name, &ty) in param_names.iter().zip(&param_tys) {
+        let inner = inner_defaults(&decls);
+        let mut defaults: Vec<Option<Ty>> = Vec::with_capacity(decls.len());
+        for (i, (name, &ty)) in param_names.iter().zip(&param_tys).enumerate() {
+            let inside = inner.get(i) == Some(&true) && ty != Ty::Error;
+            defaults.push(inside.then(|| ty.without(Ty::Undefined)));
+            let hidden = ast::Ident {
+                name: format!("#default{i}"),
+                span: name.span,
+            };
+            let name = if inside { &hidden } else { name };
             let local = ctx.add_local(&name.name, ty);
             params.push(local);
             self.declare_local(
@@ -1791,6 +1844,14 @@ impl Checker<'_> {
         }
         ctx.scopes.push(HashMap::default());
         ctx.ctor_body_depth = ctx.scopes.len();
+
+        // The default values computed here, and what is destructured (they
+        // may use what the class captures).
+        let mut body = Vec::new();
+        if defaults.iter().any(Option::is_some) || decls.iter().any(|p| p.pattern.is_some()) {
+            body = self.capture_stores(class);
+            self.param_defaults(&mut ctx, &decls, &defaults, &mut body);
+        }
 
         // Field setup: parameter properties, then initializers.
         let this = |ty: Ty| hir::Expr {
@@ -1812,9 +1873,13 @@ impl Checker<'_> {
             let (ty, span) = (f.ty, f.span);
             let value = match (f.param, &f.init) {
                 (Some(pi), _) => {
+                    let local = match self.lookup(&ctx, &param_names[pi].name) {
+                        Some(Binding::Local { id, .. }) => id,
+                        _ => params[pi + 1],
+                    };
                     let value = hir::Expr {
-                        kind: ExprKind::Load(Place::Local(params[pi + 1])),
-                        ty: param_tys[pi],
+                        kind: ExprKind::Load(Place::Local(local)),
+                        ty: ctx.locals[local.0 as usize].ty,
                         span,
                     };
                     self.coerce(value, ty)
@@ -1836,7 +1901,6 @@ impl Checker<'_> {
             }));
         }
 
-        let mut body = Vec::new();
         let parent = self.classes[class].parent;
         match (&decl.ctor, parent) {
             (None, None) => body.extend(setup),
@@ -1863,14 +1927,10 @@ impl Checker<'_> {
             }
             (Some(c), None) => {
                 body.extend(setup);
-                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
-                self.param_patterns(&mut ctx, &params, &mut body);
                 self.check_stmts(&mut ctx, &c.body.stmts, &mut body);
             }
             (Some(c), Some(_)) => {
                 ctx.pending_setup = Some(setup);
-                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
-                self.param_patterns(&mut ctx, &params, &mut body);
                 self.check_stmts(&mut ctx, &c.body.stmts, &mut body);
                 // (A constructor that throws at once, as an ambient one
                 // does, makes no instance.)

@@ -179,7 +179,7 @@ impl Checker<'_> {
 
     /// Whether `e` is a fresh literal, whose literal type widens where no
     /// literal type is expected.
-    fn fresh_literal(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
+    pub(crate) fn fresh_literal(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
         use ast::ExprKind as E;
         match &e.kind {
             E::Number { .. }
@@ -208,7 +208,22 @@ impl Checker<'_> {
                         || self.on_demand_types.contains_key(&id)
                         || declared.is_some_and(|d| d.widened() == d)
                 }
-                _ => false,
+                Some(_) => false,
+                // (One of a function around this one.)
+                None => {
+                    let of = |c: &FnCtx| {
+                        let mut scopes = c.scopes.iter().rev();
+                        let Binding::Local { id: l, .. } = scopes.find_map(|s| s.get(&id.name))?
+                        else {
+                            return Some(false);
+                        };
+                        let declared = c.locals[l.0 as usize].ty;
+                        Some(c.const_locals.contains_key(l) || declared.widened() == declared)
+                    };
+                    (self.outer.iter().rev().find_map(of))
+                        .or_else(|| self.widens_around_class(ctx, &id.name))
+                        .unwrap_or(false)
+                }
             },
             _ => false,
         }
@@ -742,6 +757,13 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let mut target = self.resolve_type_in(ctx, ty);
+        if !target.is_dynamic() {
+            if let Some(literal) = self.literal_in_cast(ctx, expr) {
+                if let Some(object) = self.literal_cast(ctx, literal, target) {
+                    return object;
+                }
+            }
+        }
         let bare = ast::Expr {
             kind: ast::ExprKind::Object(Vec::new()),
             span: expr.span,

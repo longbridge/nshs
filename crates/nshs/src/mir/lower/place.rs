@@ -266,8 +266,15 @@ impl<'a> FnBuilder<'a> {
             } => {
                 let literals = !self.literals_of(hir::ClassId(class)).is_empty();
                 let class = &self.prog.classes[class as usize];
+                let literals = literals
+                    || class.kind == hir::ClassKind::ObjectLiteral && class.parent.is_some();
                 if class.kind != hir::ClassKind::ObjectLiteral && !literals {
                     return;
+                }
+                // (The literals may lack any, see
+                // `types::iface::class_literal`.)
+                if literals {
+                    return self.note_own(p, object, class.fields[field as usize].name.clone());
                 }
                 (object, &class.fields[field as usize])
             }
@@ -286,7 +293,13 @@ impl<'a> FnBuilder<'a> {
         if !field.ty.has_member(Ty::Undefined) {
             return;
         }
-        let name = self.tables.intern(&field.name);
+        self.note_own(p, object, field.name.clone());
+    }
+
+    /// Before a write to `p`, property `name` of `object`: it is one of its
+    /// own from then on.
+    fn note_own(&mut self, p: &PlaceRef, object: Var, name: String) {
+        let name = self.tables.intern(&name);
         if let Some((src, key)) = p.deref() {
             let op = NullOp::Write;
             self.emit(Inst::CheckNonNull { src, op, key });

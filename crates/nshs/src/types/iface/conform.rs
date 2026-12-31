@@ -255,6 +255,7 @@ impl Checker<'_> {
                 Some(if self.quiet_mismatch { String::new() } else { format!($($t)*) })
             };
         }
+        self.settle_fields(class);
         if let Some(wc) = &members.ctor {
             if !wc.is_abstract && self.classes[class].method(NEW_MEMBER).is_none() {
                 return Some(
@@ -944,6 +945,10 @@ impl Checker<'_> {
         for idx in 0..self.classes.len() {
             let c = &self.classes[idx];
             if c.anonymous || !c.type_params.is_empty() || c.template.is_some() {
+                continue;
+            }
+            // (Those of functions' variables: where they are declared.)
+            if !self.captures_known(idx) {
                 continue;
             }
             self.check_class_implements(idx);

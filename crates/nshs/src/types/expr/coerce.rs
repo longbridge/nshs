@@ -102,6 +102,14 @@ impl Checker<'_> {
         e: &ast::Expr,
         target: Ty,
     ) -> hir::Expr {
+        // (`{ ... } as any` for a class type: as said to be of that.)
+        if matches!(e.kind, ast::ExprKind::As { .. }) && !target.is_dynamic() {
+            if let Some(literal) = self.literal_in_cast(ctx, e) {
+                if let Some(object) = self.literal_cast(ctx, literal, target) {
+                    return object;
+                }
+            }
+        }
         let x = self.check_expr_for(ctx, e, target);
         self.note_any_use(e.span, x.ty, target);
         self.note_evolving_use(ctx, &x, target);

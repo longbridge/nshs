@@ -348,7 +348,7 @@ impl Checker<'_> {
     }
 
     /// Checks an object literal with spread entries (`{ ...a, b: 1 }`).
-    pub(super) fn check_object_spread(
+    pub(crate) fn check_object_spread(
         &mut self,
         ctx: &mut FnCtx,
         props: &[(ast::Ident, ast::Expr)],

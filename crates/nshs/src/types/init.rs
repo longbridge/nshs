@@ -375,7 +375,7 @@ impl<'a> Checker<'a> {
                 _ => None,
             })
             .collect();
-        ctx.boxed_names = closure::boxed_names(&top);
+        ctx.boxed_names = closure::boxed_names(&[], &top);
         // (Module variables functions of the module assign, too: not
         // narrowed by their initializers, as in TypeScript.)
         let functions = module.items.iter().filter_map(|i| match i {

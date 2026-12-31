@@ -8,6 +8,7 @@ use super::{
     FnBuilder,
 };
 use crate::{
+    diagnostics::names::method_field,
     hir,
     hir::{ExprKind, Place, Ty},
     mir::*,
@@ -766,6 +767,83 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Before the closure of `func` is made, a method of the object in
+    /// `captures` used as a value: when that is an object literal of the
+    /// class's type, `dst` is the function it was written with, `undefined`
+    /// if it lacks it. (One of another type is converted when called: the
+    /// closure does that.) The block after both, if there is any such
+    /// literal.
+    fn literal_function(
+        &mut self,
+        func: hir::FuncId,
+        ty: Ty,
+        captures: &[Var],
+        dst: Var,
+    ) -> Option<BlockId> {
+        if self.tables.literal_classes.is_empty() {
+            return None;
+        }
+        let prog = self.prog;
+        let (class, name) = prog.bound_methods.get(&func)?;
+        let hidden = method_field(name);
+        let mut join = None;
+        for literal in self.literals_of(*class) {
+            let fields = &prog.classes[literal.0 as usize].fields;
+            let at = |n: &str| fields.iter().position(|f| f.name == n);
+            let Some(at) = at(&hidden).or_else(|| at(name)) else {
+                continue;
+            };
+            let (have, want) = (fields[at].ty.non_null(), ty.non_null());
+            let typed = have.signature().is_some()
+                && want.signature().is_some()
+                && self.tables.fn_type(have) == self.tables.fn_type(want);
+            let object = captures[0];
+            let is_literal = self.new_var(MTy::Bool);
+            self.emit(Inst::InstanceOf {
+                dst: is_literal,
+                object,
+                class: literal.0,
+            });
+            let (read, other, found) = (self.new_block(), self.new_block(), self.new_block());
+            self.terminate(Terminator::Branch {
+                cond: is_literal,
+                then: read,
+                else_: other,
+            });
+            self.switch_to(read);
+            let (offset, elem) = self.classes[literal.0 as usize].fields[at];
+            let function = self.new_var(MTy::Ref);
+            self.emit(Inst::FieldGet {
+                dst: function,
+                object,
+                offset,
+                elem,
+                class: literal.0,
+            });
+            if typed {
+                self.jump(found);
+            } else {
+                let lacks = self.new_var(MTy::Bool);
+                self.emit(Inst::TypeTest {
+                    dst: lacks,
+                    src: function,
+                    test: TypeTest::Nullish,
+                });
+                self.terminate(Terminator::Branch {
+                    cond: lacks,
+                    then: found,
+                    else_: other,
+                });
+            }
+            self.switch_to(found);
+            self.emit(Inst::Copy { dst, src: function });
+            let join = *join.get_or_insert_with(|| self.new_block());
+            self.jump(join);
+            self.switch_to(other);
+        }
+        join
+    }
+
     /// Lowers an object, closure, box or capture-cell expression.
     fn object_expr(&mut self, e: &hir::Expr) -> Option<Var> {
         let ty = mty(e.ty);
@@ -812,11 +890,16 @@ impl<'a> FnBuilder<'a> {
                 let refs: Vec<&hir::Expr> = captures.iter().collect();
                 let captures = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);
+                let join = self.literal_function(*func, e.ty, &captures, dst);
                 self.emit(Inst::NewClosure {
                     dst,
                     func: FuncId(func.0),
                     captures,
                 });
+                if let Some(join) = join {
+                    self.jump(join);
+                    self.switch_to(join);
+                }
                 Some(dst)
             }
             ExprKind::BoxOf(l) => Some(self.locals[l.0 as usize]),

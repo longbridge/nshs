@@ -1,6 +1,7 @@
 //! Parameter types of methods and constructors that are known only later: an
 //! untyped setter's, which is what its getter returns, and one inferred from
-//! a default value that uses variables of the function around a local class.
+//! a default value that uses variables of the function around a local class or
+//! other parameters.
 
 use crate::{
     diagnostics::{
@@ -12,7 +13,11 @@ use crate::{
         ast,
         visit::{walk_expr, VisitMut},
     },
-    types::{class::StaticMember, Checker},
+    types::{
+        class::{ResolveState, StaticMember},
+        defaults::{inferred_from, inner_defaults},
+        Checker,
+    },
 };
 
 /// A setter whose parameter has the type its getter returns, inferred once the
@@ -42,7 +47,8 @@ fn getter_for<'a>(decl: &'a ast::ClassDecl, m: &ast::MethodDecl) -> Option<&'a a
 }
 
 /// A function of a class with a parameter whose type is that of a
-/// default value using the variables the class captures, or `this`.
+/// default value using the variables the class captures, `this` or the
+/// parameters before it.
 pub(crate) struct LateDefaults {
     class: usize,
     func: FuncId,
@@ -63,6 +69,15 @@ impl VisitMut for Uses<'_> {
         };
         walk_expr(self, e);
     }
+}
+
+/// The variables that `params` declare.
+pub(crate) fn names_of(params: &[ast::Param]) -> Vec<String> {
+    let mut names: Vec<String> = params.iter().map(|p| p.name.name.clone()).collect();
+    for pattern in params.iter().filter_map(|p| p.pattern.as_ref()) {
+        pattern.each_name(&mut |name| names.push(name.name.clone()));
+    }
+    names
 }
 
 pub(crate) fn uses(e: &ast::Expr, names: &[String]) -> bool {
@@ -147,10 +162,12 @@ impl Checker<'_> {
         types
     }
 
-    /// Whether the type of default value `d` waits for the captured variables
-    /// of the class whose method has it.
-    pub(crate) fn waits_for_captures(&self, d: &ast::Expr) -> bool {
-        (self.captures_waited.as_ref()).is_some_and(|names| uses(d, names))
+    /// Whether the type of default value `d` of a method's parameter waits:
+    /// for the captured variables of the class, or for the parameters
+    /// `before` it (what their classes have may not be known yet).
+    pub(crate) fn waits(&self, d: &ast::Expr, before: &[ast::Param]) -> bool {
+        (self.captures_waited.as_ref())
+            .is_some_and(|names| uses(d, names) || uses(d, &names_of(before)))
     }
 
     /// Notes method or constructor `func` of class `idx`, declared with
@@ -162,11 +179,11 @@ impl Checker<'_> {
         params: &[ast::Param],
         func: FuncId,
     ) {
-        let untyped = params.iter().filter(|p| p.ty.is_none());
-        if untyped
-            .filter_map(|p| p.default.as_ref())
-            .any(|d| uses(d, &decl.captures))
-        {
+        let waits = |(i, p): (usize, &ast::Param)| {
+            let before = names_of(&params[..i]);
+            (inferred_from(p).iter()).any(|d| uses(d, &decl.captures) || uses(d, &before))
+        };
+        if params.iter().enumerate().any(waits) {
             self.late_defaults.push(LateDefaults { class: idx, func });
         }
     }
@@ -174,43 +191,90 @@ impl Checker<'_> {
     /// Finds the types of such parameters of `only`, or of every class whose
     /// captured variables are known.
     pub(crate) fn settle_defaults(&mut self, only: Option<usize>) {
-        let all = std::mem::take(&mut self.late_defaults);
-        let (now, later): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| match only {
+        // (One may need another's: see `settle_default_params`.)
+        let settles = |c: &Self, d: &LateDefaults| match only {
             Some(class) => d.class == class,
-            None => {
-                !self.has_captured_fields(d.class) || self.class_captures.contains_key(&d.class)
-            }
+            None => c.captures_known(d.class),
+        };
+        while let Some(i) = self.late_defaults.iter().position(|d| settles(self, d)) {
+            let d = self.late_defaults.remove(i);
+            self.settle_defaults_of(d);
+        }
+    }
+
+    /// Whether the variables `class` captures, if any, are known.
+    pub(crate) fn captures_known(&self, class: usize) -> bool {
+        !self.has_captured_fields(class) || self.class_captures.contains_key(&class)
+    }
+
+    /// Finds those of function `func`, whose parameters' types are used, if
+    /// they are not known yet but can be.
+    pub(crate) fn settle_default_params(&mut self, func: FuncId) {
+        let Some(i) = self.late_defaults.iter().position(|d| d.func == func) else {
+            return;
+        };
+        let class = self.late_defaults[i].class;
+        if self.classes[class].state == ResolveState::Done && self.captures_known(class) {
+            let d = self.late_defaults.remove(i);
+            self.settle_defaults_of(d);
+        }
+    }
+
+    fn settle_defaults_of(&mut self, LateDefaults { class, func }: LateDefaults) {
+        let ns = self.class_ns(class);
+        let env = self.classes[class].type_args.clone();
+        let waited = self.captures_waited.take();
+        self.with_ns(ns, |this| {
+            this.with_type_env(&env, |this| this.settle_defaults_inner(class, func))
         });
-        self.late_defaults = later;
-        for LateDefaults { class, func } in now {
-            let decls = self.param_decls(func);
-            let mut types = self.funcs[func.0 as usize].params.clone();
-            for (i, p) in decls.iter().enumerate() {
-                if types[i] == Ty::Error && p.ty.is_none() {
-                    types[i] = self.declared_param_type(p, &decls[..i], &types, Some(class));
-                }
-            }
-            self.funcs[func.0 as usize].params.clone_from(&types);
-            if self.classes[class].ctor != func {
+        self.captures_waited = waited;
+    }
+
+    fn settle_defaults_inner(&mut self, class: usize, func: FuncId) {
+        let decls = self.param_decls(func);
+        let mut types = self.funcs[func.0 as usize].params.clone();
+        // (What they are in the function, where a default value has replaced
+        // `undefined`.)
+        let mut inside = types.clone();
+        let inner = inner_defaults(&decls);
+        for (i, p) in decls.iter().enumerate() {
+            let waited = types[i] == Ty::Error;
+            let maybe_omitted = inner[i];
+            if p.default.is_none() || !(waited || maybe_omitted) {
                 continue;
             }
-            for f in &mut self.classes[class].fields {
-                if let Some(i) = f.param.filter(|_| f.set_by == class) {
-                    if f.ty == Ty::Error {
-                        f.ty = types[i];
-                    }
+            inside[i] = match &p.ty {
+                Some(t) => self.param_type_of(p, t),
+                None => self.declared_param_type(p, &decls[..i], &inside, Some(class)),
+            };
+            if waited {
+                types[i] = match inside[i] {
+                    Ty::Error => Ty::Error,
+                    ty if maybe_omitted => Ty::union([ty, Ty::Undefined]),
+                    ty => ty,
+                };
+            }
+        }
+        self.funcs[func.0 as usize].params.clone_from(&types);
+        if self.classes[class].ctor != func {
+            return;
+        }
+        for f in &mut self.classes[class].fields {
+            if let Some(i) = f.param.filter(|_| f.set_by == class) {
+                if f.ty == Ty::Error {
+                    f.ty = inside[i];
                 }
             }
-            // (Subclasses with no constructor of their own.)
-            for sub in 0..self.classes.len() {
-                if sub != class
-                    && self.is_subclass(sub, class)
-                    && self.classes[sub].item != usize::MAX
-                    && self.class_decl(sub).ctor.is_none()
-                {
-                    let ctor = self.classes[sub].ctor.0 as usize;
-                    self.funcs[ctor].params.clone_from(&types);
-                }
+        }
+        // (Subclasses with no constructor of their own.)
+        for sub in 0..self.classes.len() {
+            if sub != class
+                && self.is_subclass(sub, class)
+                && self.classes[sub].item != usize::MAX
+                && self.class_decl(sub).ctor.is_none()
+            {
+                let ctor = self.classes[sub].ctor.0 as usize;
+                self.funcs[ctor].params.clone_from(&types);
             }
         }
     }

@@ -1,0 +1,45 @@
+true 500
+[ undefined, 1 ] false
+[ undefined, 1, 4 ]
+true [ 'a' ]
+true undefined h 1 undefined false
+[ 5, 6 ] 3 {
+  res: { status: 3 },
+  n: 1,
+  list: [ { status: 4 }, { status: 5 } ],
+  pt: null
+}
+1 9
+7
+6
+[ { a: 1 } ]
+undefined { a: { b: 1 } }
+a
+1 {"data":{"items":[{"pt":{"x":1,"y":2}}]}}
+true
+{ res: { status: 1 } } undefined undefined undefined undefined false false [ 'res' ] {"res":{"status":1}}
+true
+{ res: { status: 1 }, name: 'set' } true
+g2 true [ { name: 'e', go: [Function: go], res: { ok: true } } ]
+[ 1, undefined ]
+undefined
+null
+3 undefined
+3 undefined undefined
+1 [ 'b' ]
+HTTP 503
+true
+{ u: 'q' } 503
+7 true false
+[ [ true, 200, false ], [ false, 404, true ], [ false, 503, false ] ]
+{ ok: true, status: 503 }
+bad
+ok
+status
+none 1
+true undefined
+3 undefined undefined
+no json
+true 500
+[ undefined, 1 ]
+true undefined

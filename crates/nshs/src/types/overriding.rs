@@ -416,7 +416,10 @@ impl Checker<'_> {
         let (Some(base), Some(func)) = (base, func) else {
             return;
         };
-        let f = self.method_entry(class, &slot.method, base, func, slot.given);
+        let f = match self.is_class_literal(class) {
+            true => self.literal_method(class, &slot.method.name, base, slot.given),
+            false => self.method_entry(class, &slot.method, base, func, slot.given),
+        };
         let vtable = &mut self.classes[class].vtable;
         while vtable.len() <= slot.slot as usize {
             vtable.push(f);

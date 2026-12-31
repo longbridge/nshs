@@ -1415,7 +1415,9 @@ impl Checker<'_> {
                     let all_always = members.iter().all(|&m| {
                         self.type_has_prop(m, k) == crate::types::narrow::PropPresence::Always
                     });
-                    if all_always && members.iter().all(|m| self.class_index(*m).is_some()) {
+                    let of_class =
+                        |c: &Self, m: Ty| c.class_index(m).is_some_and(|i| !c.may_be_literal(i, k));
+                    if all_always && members.iter().all(|&m| of_class(self, m)) {
                         return seq(
                             vec![hir::Stmt::Expr(dict)],
                             mk(ExprKind::Const(hir::Const::Bool(true)), Ty::Bool, span),
@@ -1446,7 +1448,10 @@ impl Checker<'_> {
                     let presence = self.type_has_prop(dict.ty, k);
                     // (It may have one its type does not tell, or, only said to
                     // be of the type as what `JSON.parse` gives, lack one.)
-                    if !class || presence != crate::types::narrow::PropPresence::Always {
+                    let literal =
+                        (self.class_index(dict.ty)).is_some_and(|c| self.may_be_literal(c, k));
+                    let always = presence == crate::types::narrow::PropPresence::Always;
+                    if !class || !always || literal {
                         return self.has_property(dict, key, span);
                     }
                     return seq(

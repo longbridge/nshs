@@ -50,8 +50,8 @@ pub(crate) struct CaptureInfo {
 ///
 /// Parameters are covered as well: they are boxed when their name is
 /// assigned in the body and referenced from a nested function.
-pub(crate) fn boxed_names(body: &[ast::Stmt]) -> HashSet<String> {
-    let mut w = Walker::default();
+pub(crate) fn boxed_names(params: &[ast::Param], body: &[ast::Stmt]) -> HashSet<String> {
+    let mut w = Walker::of_function(params);
     w.stmts(body);
     w.nested.intersection(&w.assigned).cloned().collect()
 }
@@ -96,11 +96,18 @@ fn still_narrowed(outer: &FnCtx, source: CaptureSource, name: &str, position: u3
     known.filter(|_| !outer.assigned.after(name, position))
 }
 
-/// The assignments in `body`.
-pub(crate) fn closure_assigned(body: &[ast::Stmt]) -> Assigned {
-    let mut w = Walker::default();
+/// The assignments in the function of `params` and `body`.
+pub(crate) fn closure_assigned(params: &[ast::Param], body: &[ast::Stmt]) -> Assigned {
+    let mut w = Walker::of_function(params);
     w.stmts(body);
     Assigned::of(w)
+}
+
+/// The variables that the function of `params` and `body` assigns.
+pub(crate) fn assigned_names(params: &[ast::Param], body: &[ast::Stmt]) -> HashSet<String> {
+    let mut names = crate::types::narrow::assigned_paths(body).0;
+    names.extend(Walker::of_function(params).assigned);
+    names
 }
 
 /// [`closure_assigned`] of a module: its top-level statements `top` and its
@@ -118,14 +125,14 @@ pub(crate) fn closure_assigned_by<'a>(
 }
 
 /// [`closure_assigned`] of an expression body.
-pub(crate) fn closure_assigned_expr(e: &ast::Expr) -> Assigned {
-    let mut w = Walker::default();
+pub(crate) fn closure_assigned_expr(params: &[ast::Param], e: &ast::Expr) -> Assigned {
+    let mut w = Walker::of_function(params);
     w.expr(e);
     Assigned::of(w)
 }
 
-pub(crate) fn boxed_names_expr(e: &ast::Expr) -> HashSet<String> {
-    let mut w = Walker::default();
+pub(crate) fn boxed_names_expr(params: &[ast::Param], e: &ast::Expr) -> HashSet<String> {
+    let mut w = Walker::of_function(params);
     w.expr(e);
     w.nested.intersection(&w.assigned).cloned().collect()
 }
@@ -273,11 +280,8 @@ fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
         let ast::StmtKind::Function(f) = &stmts[i].kind else {
             unreachable!("a function declaration")
         };
-        let mut w = Walker {
-            depth: 1,
-            ..Walker::default()
-        };
-        w.stmts(&f.body.stmts);
+        let mut w = Walker::default();
+        w.function(&f.params, |w| w.stmts(&f.body.stmts));
         // (Variables its types name, `x: typeof image`, as well.)
         for t in f.params.iter().filter_map(|p| p.ty.as_ref()).chain(&f.ret) {
             crate::types::typeops::typeof_names(t, &mut w.nested);
@@ -502,6 +506,25 @@ struct Walker {
 }
 
 impl Walker {
+    /// What has seen the default values of a function's `params`.
+    fn of_function(params: &[ast::Param]) -> Self {
+        let mut w = Self::default();
+        w.defaults(params);
+        w
+    }
+
+    /// The default values of a function's `params`, also in their patterns.
+    fn defaults(&mut self, params: &[ast::Param]) {
+        for p in params {
+            if let Some(d) = &p.default {
+                self.expr(d);
+            }
+            if let Some(pattern) = &p.pattern {
+                self.pattern(pattern, false);
+            }
+        }
+    }
+
     /// Whether `name` is a variable of the nested function being walked.
     fn shadowed(&self, name: &str) -> bool {
         self.scopes.iter().any(|s| s.contains(name))
@@ -539,11 +562,7 @@ impl Walker {
             }
         }
         self.scopes.push(names);
-        for p in params {
-            if let Some(d) = &p.default {
-                self.expr(d);
-            }
-        }
+        self.defaults(params);
         f(self);
         self.scopes.pop();
         self.depth -= 1;
@@ -1459,8 +1478,8 @@ impl Checker<'_> {
             ast::LambdaBody::Expr(e) => (ast::Stmts::default(), Some(e)),
         };
         let boxed = match body_expr {
-            Some(e) => boxed_names_expr(e),
-            None => boxed_names(&body_stmts),
+            Some(e) => boxed_names_expr(&lam.params, e),
+            None => boxed_names(&lam.params, &body_stmts),
         };
         let rest = lam.params.last().is_some_and(|p| p.rest);
         let self_name = lam.name.as_ref().map(|n| {
@@ -1598,7 +1617,7 @@ impl Checker<'_> {
         params.extend(tys);
         let rest = f.params.last().is_some_and(|p| p.rest);
         let ret = f.ret.as_ref().map(|t| self.resolve_type_in(ctx, t));
-        let boxed = boxed_names(&f.body.stmts);
+        let boxed = boxed_names(&f.params, &f.body.stmts);
         let closure = self.check_closure_body(
             ctx,
             ClosureSpec {
@@ -1678,12 +1697,12 @@ impl Checker<'_> {
             child.boxed_names = spec.boxed.clone();
             child.starts_at = spec.span.start;
             child.assigned = match spec.expr {
-                Some(e) => closure_assigned_expr(e),
-                None => closure_assigned(spec.stmts),
+                Some(e) => closure_assigned_expr(spec.params, e),
+                None => closure_assigned(spec.params, spec.stmts),
             };
             child.assigned_names = match spec.expr {
                 Some(_) => None,
-                None => Some(crate::types::narrow::assigned_paths(spec.stmts).0),
+                None => Some(assigned_names(spec.params, spec.stmts)),
             };
             child.is_lambda = true;
             child.inherits_fields = self.module.narrowing_fns.contains(&spec.span);
@@ -1757,7 +1776,6 @@ impl Checker<'_> {
                 );
             }
             self.param_defaults(ctx, spec.params, &spec.defaults, &mut body);
-            self.param_patterns(ctx, spec.params, &mut body);
             if let Some(e) = spec.expr {
                 // `x => expr` returns the expression, `x => (a, expr)` too.
                 let e = match &e.kind {
@@ -2229,7 +2247,7 @@ impl Checker<'_> {
                 ret: body_ret,
                 stmts: &body,
                 expr: None,
-                boxed: boxed_names(&body),
+                boxed: boxed_names(&lam.params, &body),
                 self_name: lam.name.as_ref().map(|n| {
                     (
                         n.name.clone(),
@@ -2251,20 +2269,31 @@ impl Checker<'_> {
     }
 
     /// [`Self::closure_param_types`] of a closure in the function `ctx`,
-    /// whose variables their types may name (`typeof x`).
+    /// whose variables their types (`typeof x`) and default values may name.
     fn closure_params_in(
         &mut self,
         ctx: &FnCtx,
         params: &[ast::Param],
         expected: Option<&[Ty]>,
     ) -> (Vec<Ty>, Vec<Option<Ty>>) {
-        let typeof_ = |p: &ast::Param| p.ty.as_ref().is_some_and(crate::types::typeops::has_typeof);
-        if !params.iter().any(typeof_) {
+        let names = |(i, p): (usize, &ast::Param)| match (&p.ty, &p.default) {
+            (Some(ty), _) => crate::types::typeops::has_typeof(ty),
+            (None, Some(_)) => {
+                let typed = expected.is_some_and(|ps| i < ps.len());
+                let from = crate::types::defaults::inferred_from(p);
+                !typed && !from.iter().all(|d| crate::types::defaults::is_plain(d))
+            }
+            (None, None) => false,
+        };
+        if !params.iter().enumerate().any(names) {
             return self.closure_param_types(params, expected);
         }
         let locals = self.typeof_locals_of(ctx);
         let saved = std::mem::replace(&mut self.typeof_locals, locals);
+        let scope = self.default_scope_of(ctx);
+        let scope = std::mem::replace(&mut self.default_scope, scope);
         let types = self.closure_param_types(params, expected);
+        self.default_scope = scope;
         self.typeof_locals = saved;
         types
     }
@@ -2305,7 +2334,11 @@ impl Checker<'_> {
                     Some(t) if p.default.is_some() => t.without(Ty::Undefined),
                     Some(t) => t,
                     None if p.default.is_some() => {
-                        self.declared_param_type(p, &params[..i], &tys, None)
+                        let inside: Vec<Ty> = (defaults.iter().zip(&tys))
+                            .map(|(d, &t): (&Option<Ty>, _)| d.unwrap_or(t))
+                            .collect();
+                        let this = self.default_scope.this;
+                        self.declared_param_type(p, &params[..i], &inside, this)
                     }
                     None => {
                         self.implicit_any(p);
@@ -2332,7 +2365,8 @@ impl Checker<'_> {
     }
 
     /// Declares the parameters with default values at the start of a
-    /// closure body: `let p: T = #default === undefined ? value : #default`.
+    /// function body: `let p: T = #default === undefined ? value : #default`,
+    /// and the variables of the destructured ones, in order.
     pub(crate) fn param_defaults(
         &mut self,
         ctx: &mut FnCtx,
@@ -2341,7 +2375,9 @@ impl Checker<'_> {
         out: &mut Vec<hir::Stmt>,
     ) {
         for (i, (p, d)) in params.iter().zip(defaults).enumerate() {
+            let pattern = std::slice::from_ref(p);
             let (Some(ty), Some(value)) = (d, &p.default) else {
+                self.param_patterns(ctx, pattern, out);
                 continue;
             };
             let span = p.span;
@@ -2366,6 +2402,7 @@ impl Checker<'_> {
                 span,
             };
             self.check_stmt(ctx, &stmt, out);
+            self.param_patterns(ctx, pattern, out);
         }
     }
 
