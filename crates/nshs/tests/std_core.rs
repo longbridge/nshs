@@ -331,10 +331,21 @@ same(urlToHttpOptions(new URL("https://example.com/")), {
   protocol: "https:", hostname: "example.com", pathname: "/", path: "/", href: "https://example.com/",
 });
 
-same(["/a b#%.txt", "/你好/f.txt", "/a?b", "/a\\b"].map((p) => pathToFileURL(p).href), [
-  "file:///a%20b%23%25.txt", "file:///%E4%BD%A0%E5%A5%BD/f.txt", "file:///a%3Fb", "file:///a%5Cb",
-]);
-same(fileURLToPath("file:///a%5Cb"), "/a\\b");
+// File paths follow the host, as in Node: on Windows a backslash separates
+// and a path needs a drive (a rooted one gets the drive of the working
+// directory).
+if (/^file:\/\/\/[A-Za-z]:\/x$/.test(pathToFileURL("/x").href)) {
+  same(["C:\\a b#%.txt", "C:\\你好\\f.txt", "C:\\a?b", "C:\\a\\b"].map((p) => pathToFileURL(p).href), [
+    "file:///C:/a%20b%23%25.txt", "file:///C:/%E4%BD%A0%E5%A5%BD/f.txt", "file:///C:/a%3Fb", "file:///C:/a/b",
+  ]);
+  same(fileURLToPath("file:///C:/a%20b"), "C:\\a b");
+  assert.throws(() => fileURLToPath("file:///C:/a%5Cb"));
+} else {
+  same(["/a b#%.txt", "/你好/f.txt", "/a?b", "/a\\b"].map((p) => pathToFileURL(p).href), [
+    "file:///a%20b%23%25.txt", "file:///%E4%BD%A0%E5%A5%BD/f.txt", "file:///a%3Fb", "file:///a%5Cb",
+  ]);
+  same(fileURLToPath("file:///a%5Cb"), "/a\\b");
+}
 const bare = new URL("https://example.com/p?#");
 same([bare.href, bare.search, bare.hash, format(bare)], ["https://example.com/p?#", "", "", "https://example.com/p"]);
 assert.throws(() => new URL("nope"), { message: "Invalid URL: nope" });
