@@ -4,7 +4,7 @@ use super::{literal::keeps_declared_literals, ops::str_literal_as_string, wants_
 use crate::{
     diagnostics::{
         codes,
-        names::{array_index, getter},
+        names::{array_index, getter, number_text},
         Diagnostic, Span,
     },
     hir,
@@ -609,7 +609,7 @@ impl Checker<'_> {
         if let Some(c) = self.const_of(ctx, key) {
             return match c {
                 Const::Str(s) => Some(s),
-                Const::F64(n) if n.fract() == 0.0 && n.abs() < 1e21 => Some((n as i64).to_string()),
+                Const::F64(n) => Some(number_text(n)),
                 _ => None,
             };
         }
@@ -655,10 +655,7 @@ impl Checker<'_> {
         let ty = ctx.known(&path).unwrap_or(declared);
         match ty.literals()?.1.as_slice() {
             [Lit::Str(s)] if ty.is_literal() => Some(s.clone()),
-            [Lit::Num(bits)] if ty.is_literal() => {
-                let n = f64::from_bits(*bits);
-                (n.fract() == 0.0 && n.abs() < 1e21).then(|| (n as i64).to_string())
-            }
+            [Lit::Num(bits)] if ty.is_literal() => Some(number_text(f64::from_bits(*bits))),
             _ => None,
         }
     }
@@ -842,13 +839,8 @@ impl Checker<'_> {
         }
         // `t[0]` on a tuple, or `o[1]` on an object / class / interface with a
         // numeric property name.
-        if let ast::ExprKind::Number {
-            value,
-            is_int: true,
-        } = &index.kind
-        {
+        if let ast::ExprKind::Number { value, .. } = &index.kind {
             if *value >= 0.0
-                && value.fract() == 0.0
                 && !obj.ty.is_dynamic()
                 && obj.ty != Ty::Str
                 && obj.ty.elem().is_none()
@@ -856,7 +848,7 @@ impl Checker<'_> {
                 && (obj.ty.is_structural() || self.class_index(obj.ty).is_some())
             {
                 let name = ast::Ident {
-                    name: (*value as u64).to_string(),
+                    name: number_text(*value),
                     span: index.span,
                 };
                 return self.member_access(ctx, obj, &name, span);

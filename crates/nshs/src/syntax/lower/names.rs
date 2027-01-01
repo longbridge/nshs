@@ -134,10 +134,8 @@ impl Lowerer {
             o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
                 s.value.as_str().map(|v| self.ident(v, s.span))
             }
-            o::PropertyKey::StaticNumericLiteral(n) | o::PropertyKey::NumericLiteral(n)
-                if n.value.fract() == 0.0 && n.value.abs() < 1e21 =>
-            {
-                Some(self.ident(&format!("{}", n.value as i64), n.span))
+            o::PropertyKey::StaticNumericLiteral(n) | o::PropertyKey::NumericLiteral(n) => {
+                Some(self.ident(&number_text(n.value), n.span))
             }
             key => {
                 let e = key.as_expression()?;
@@ -169,10 +167,8 @@ impl Lowerer {
                 }
             }
             // `1: v`: the canonical string form of the number.
-            o::PropertyKey::StaticNumericLiteral(n) | o::PropertyKey::NumericLiteral(n)
-                if n.value.fract() == 0.0 && n.value.abs() < 1e21 =>
-            {
-                Some(self.ident(&format!("{}", n.value as i64), n.span))
+            o::PropertyKey::StaticNumericLiteral(n) | o::PropertyKey::NumericLiteral(n) => {
+                Some(self.ident(&number_text(n.value), n.span))
             }
             // `[key]: v`: of a constant (see `crate::types::symkeys`).
             o::PropertyKey::Identifier(id) => {

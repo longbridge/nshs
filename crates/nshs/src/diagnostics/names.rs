@@ -130,8 +130,7 @@ pub fn static_field(name: &str) -> String {
 
 /// The property name that number `n` is.
 pub fn number_text(n: f64) -> String {
-    // (`-0` is `0`.)
-    format!("{}", n + 0.0)
+    crate::runtime::num::f64_to_string(n)
 }
 
 /// The static field with a subclass's own value of the inherited one `name`.

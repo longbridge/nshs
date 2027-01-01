@@ -13,7 +13,7 @@ use crate::{
     diagnostics::{
         codes,
         map::HashMap,
-        names::{array_index, getter, sort_index_names, MemberName},
+        names::{array_index, getter, number_text, sort_index_names, MemberName},
         Span,
     },
     hir::{Const, FuncId, Lit, Ty, TyKind},
@@ -551,7 +551,7 @@ impl Checker<'_> {
                 .into_iter()
                 .map(|v| match v {
                     Const::Str(s) => Some(s),
-                    Const::F64(n) if n.fract() == 0.0 => Some((n as i64).to_string()),
+                    Const::F64(n) => Some(number_text(n)),
                     _ => None,
                 })
                 .collect();
@@ -571,13 +571,7 @@ impl Checker<'_> {
             for v in values {
                 out.push(match v {
                     crate::hir::Lit::Str(s) => s.to_string(),
-                    crate::hir::Lit::Num(bits) => {
-                        let n = f64::from_bits(bits);
-                        if n.fract() != 0.0 {
-                            return None;
-                        }
-                        (n as i64).to_string()
-                    }
+                    crate::hir::Lit::Num(bits) => number_text(f64::from_bits(bits)),
                     crate::hir::Lit::Bool(_) => return None,
                 });
             }
@@ -1542,7 +1536,7 @@ impl Checker<'_> {
             // (`${infer N extends number}`: the number written.)
             let number = || {
                 let n: f64 = taken.parse().ok()?;
-                (crate::diagnostics::names::number_text(n) == taken).then(|| Ty::lit(Lit::num(n)))
+                (number_text(n) == taken).then(|| Ty::lit(Lit::num(n)))
             };
             let found = match bound {
                 Some(t) if t.is_numeric() => number(),
