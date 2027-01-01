@@ -244,9 +244,7 @@ pub(crate) fn visit_expr_mut(e: &mut hir::Expr, f: &mut dyn FnMut(&mut hir::Expr
     for s in seq_stmts_mut(e) {
         visit_stmt_mut(s, f);
     }
-    for c in children_mut(e) {
-        visit_expr_mut(c, f);
-    }
+    children_mut(e).for_each(|c| visit_expr_mut(c, f));
 }
 
 /// Calls `f` on every expression of `s` (see [`visit_expr_mut`]).
@@ -277,7 +275,5 @@ fn visit_expr(e: &hir::Expr, f: &mut dyn FnMut(&hir::Expr)) {
     for s in seq_stmts(e) {
         visit_stmt(s, f);
     }
-    for c in children(e) {
-        visit_expr(c, f);
-    }
+    children(e).for_each(|c| visit_expr(c, f));
 }

@@ -96,9 +96,9 @@ The gallery (`examples/gallery`, ~240 files with the runtime) once took
 | Top level | 0.09 s | 0.09 s |
 
 **This is no longer so** (2026-12-31): the gallery with the runtime has 9,907
-items (5,723 then), and the first compile takes 8.2 s with a debug build of nsh
-(2027-01-01; a release, not measured since the type checker copies less, took
-8.2 s before that). It took 37 s with a debug build before tuples were all
+items (5,723 then), and the first compile takes 7.7 s with a debug build of nsh
+(2027-01-01; a release was last measured before the type checker copied less,
+with 8.2 s). It took 37 s with a debug build before tuples were all
 arrays (which ended the second check) and instances of generic classes no code
 uses as one another were used by the names of their members (`types/views.rs`),
 21 s before the analyses kept their sets in one piece and passes ran on several
@@ -116,6 +116,15 @@ function types, the members of interfaces resolved before, chains without
 `globalThis`), which took 10% off the wait (9.2 s to 8.2 s) and 12% off the
 instructions. What it still allocates is spread thinly: no function has 1% of
 the time.
+
+The tables of the interfaces' methods (`types/iface/itable.rs`) were made twice
+in full, as making them may find more interfaces to use. Now the second time
+keeps those of the classes that match an interface, unless it was opened since
+(`NSHS_VERIFY_ITABLES` makes them again and compares). Whether an interface is
+used as another is only tried for those with the members it requires, and the
+structure of a type is found with one read for the first 131,072 types. Together
+this took 6% off the wait (8.2 s to 7.7 s) and off the instructions. What is
+left of it is mostly matching the classes with the interfaces.
 
 (nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
 on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see

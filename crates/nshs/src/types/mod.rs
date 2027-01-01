@@ -931,7 +931,9 @@ struct Checker<'a> {
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
     /// By class, the names of its fields and methods (see `itable_classes`).
-    class_member_names: HashMap<usize, Vec<String>>,
+    class_member_names: HashMap<usize, Vec<u32>>,
+    /// A number for each of these names.
+    member_ids: HashMap<String, u32>,
     /// Whether class fields' types fit interface members' (`field_type_fits`,
     /// the last part being `absent_ok`), kept once the program is checked.
     #[allow(clippy::type_complexity)]
@@ -1488,6 +1490,7 @@ impl<'a> Checker<'a> {
             probing: 0,
             opt_method_thunks: HashMap::default(),
             class_member_names: HashMap::default(),
+            member_ids: HashMap::default(),
             field_fits: None,
             matched: None,
             mismatch_entries: HashMap::default(),

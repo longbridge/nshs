@@ -29,8 +29,11 @@ struct MemberIndex {
     /// The fields and methods a class without a member for them does not
     /// have.
     required: Vec<Slot>,
-    /// The others, by the names of the class members for them.
-    optional: HashMap<String, Vec<Slot>>,
+    /// The others, by the names of the class members for them (by their
+    /// numbers, see [`Checker::member_id`]).
+    optional: HashMap<u32, Vec<Slot>>,
+    /// Those names.
+    names: Vec<String>,
 }
 
 /// The names of a class's members: fields, methods and accessors'
@@ -52,40 +55,6 @@ fn member_names_of(c: &crate::types::class::ClassInfo) -> Vec<String> {
     out
 }
 
-fn member_index(m: &Members) -> MemberIndex {
-    let mut out = MemberIndex::default();
-    for (i, (n, t, _)) in m.fields.iter().enumerate() {
-        if optional_field(*t) {
-            let slots = out.optional.entry(n.clone()).or_default();
-            slots.push(Slot::Field(i));
-        } else {
-            out.required.push(Slot::Field(i));
-        }
-    }
-    for (i, (n, ps, r)) in m.methods.iter().enumerate() {
-        // (An optional property a class may not have, see
-        // `class_mismatch_of`.)
-        let property = if let Some(p) = n.getter_of() {
-            (optional_field(*r) || r.is_nullable() && r.non_null().signature().is_some())
-                .then_some(p)
-        } else if let Some(p) = n.setter_of() {
-            ps.first().is_some_and(|&t| optional_field(t)).then_some(p)
-        } else {
-            None
-        };
-        match property {
-            // (Accessors count by their property's name, see
-            // `Checker::class_member_names`.)
-            Some(p) => {
-                let slots = out.optional.entry(p.to_string()).or_default();
-                slots.push(Slot::Method(i));
-            }
-            None => out.required.push(Slot::Method(i)),
-        }
-    }
-    out
-}
-
 /// The interface methods the functions checked so far call.
 #[derive(Default)]
 struct CalledMethods {
@@ -97,6 +66,16 @@ struct CalledMethods {
     /// looked at.
     seen: usize,
     seen_init: usize,
+}
+
+/// What holds function values for properties of one type.
+#[derive(Default)]
+struct Holders {
+    /// Whether fields of a type do.
+    fits: HashMap<Ty, bool>,
+    /// By the name of the property, the classes that do (see
+    /// [`Checker::holders`]).
+    by_name: HashMap<String, Vec<u32>>,
 }
 
 /// The classes that match an interface (see [`Checker::itable_classes`]).
@@ -113,12 +92,26 @@ struct Itables {
     of: State,
     ifaces: Vec<hir::Iface>,
     itables: Vec<hir::ITable>,
-    /// By interface, the itables of classes.
+    /// By interface, the itables of the classes that match it. (Others
+    /// follow them: of built-in types, and of views.)
     itables_of: Vec<Range<usize>>,
-    /// The entries left out: by interface and method, the itables of the
-    /// classes with a member of their own for it.
+    /// The entries left out: by interface and method, the itables (counted
+    /// from the interface's first) of the classes with a member of their own
+    /// for it.
     left_out: HashMap<(u32, u32), Vec<u32>>,
 }
+
+/// Whether the itables of the classes that match an interface are the same
+/// with `a` and with `b`, if it is open in both or in neither.
+fn same_matches(a: &State, b: &State) -> bool {
+    (MATCHED.iter()).all(|&i| a[i] == b[i])
+}
+
+/// What of a [`State`] they depend on: the classes, the interfaces matched
+/// with narrower results, the instances of generic methods, and the fields
+/// written. (What is used as something else since may have a field that is
+/// read by name be read as it is, which gives the same.)
+const MATCHED: [usize; 4] = [0, 3, 4, 10];
 
 /// How much there is of what the itables are made from, all of which only
 /// grows.
@@ -303,6 +296,53 @@ impl Checker<'_> {
         self.funcs.len() > before
     }
 
+    /// The number of the member name `name`.
+    fn member_id(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.member_ids.get(name) {
+            return id;
+        }
+        let id = self.member_ids.len() as u32;
+        self.member_ids.insert(name.to_string(), id);
+        id
+    }
+
+    fn member_index(&mut self, m: &Members) -> MemberIndex {
+        let mut out = MemberIndex::default();
+        let mut optional = |name: &str, slot: Slot| {
+            let slots = out.optional.entry(self.member_id(name)).or_default();
+            if slots.is_empty() {
+                out.names.push(name.to_string());
+            }
+            slots.push(slot);
+        };
+        for (i, (n, t, _)) in m.fields.iter().enumerate() {
+            if optional_field(*t) {
+                optional(n, Slot::Field(i));
+            } else {
+                out.required.push(Slot::Field(i));
+            }
+        }
+        for (i, (n, ps, r)) in m.methods.iter().enumerate() {
+            // (An optional property a class may not have, see
+            // `class_mismatch_of`.)
+            let property = if let Some(p) = n.getter_of() {
+                (optional_field(*r) || r.is_nullable() && r.non_null().signature().is_some())
+                    .then_some(p)
+            } else if let Some(p) = n.setter_of() {
+                ps.first().is_some_and(|&t| optional_field(t)).then_some(p)
+            } else {
+                None
+            };
+            match property {
+                // (Accessors count by their property's name, see
+                // `Checker::class_member_names`.)
+                Some(p) => optional(p, Slot::Method(i)),
+                None => out.required.push(Slot::Method(i)),
+            }
+        }
+        out
+    }
+
     /// The classes that get an itable for interface `ty` of `members`, with
     /// its members each has one of its own for or must have (the others are
     /// optional and absent). Those with functions to adapt only for an
@@ -311,7 +351,6 @@ impl Checker<'_> {
         &mut self,
         ty: Ty,
         members: &Members,
-        index: &MemberIndex,
         open: bool,
     ) -> Rc<Vec<(usize, Vec<Slot>)>> {
         let narrow = self.narrowed_ifaces.contains(&ty);
@@ -327,7 +366,7 @@ impl Checker<'_> {
             .map_or_else(Default::default, |m| (m.classes, m.found));
         let classes = self.classes.len();
         if from < classes {
-            let new = self.itable_classes_(members, index, from);
+            let new = self.itable_classes_(members, from);
             if !new.is_empty() {
                 Rc::make_mut(&mut out).extend(new);
             }
@@ -355,12 +394,8 @@ impl Checker<'_> {
     }
 
     /// [`Checker::itable_classes`], of the classes from `from` on.
-    fn itable_classes_(
-        &mut self,
-        members: &Members,
-        index: &MemberIndex,
-        from: usize,
-    ) -> Vec<(usize, Vec<Slot>)> {
+    fn itable_classes_(&mut self, members: &Members, from: usize) -> Vec<(usize, Vec<Slot>)> {
+        let index = self.member_index(members);
         // (A class matches only with every member it must have: those with
         // the one the fewest classes have. An accessor's may be a field or a
         // method of its property's name, a method's a field.)
@@ -387,7 +422,7 @@ impl Checker<'_> {
                 && members.ctor.is_none()
                 && members.generic.is_empty() =>
             {
-                let all: Vec<&str> = index.optional.keys().map(String::as_str).collect();
+                let all: Vec<&str> = index.names.iter().map(String::as_str).collect();
                 self.classes_with_member_or_empty(&all)
             }
             None => (0..self.classes.len()).collect(),
@@ -415,7 +450,11 @@ impl Checker<'_> {
                 continue;
             }
             only.clone_from(&index.required);
-            for n in names.entry(class).or_insert_with(|| member_names_of(c)) {
+            let of_class = names.entry(class).or_insert_with(|| {
+                let names = member_names_of(&self.classes[class]);
+                names.iter().map(|n| self.member_id(n)).collect()
+            });
+            for n in of_class {
                 if let Some(slots) = index.optional.get(n) {
                     only.extend(slots);
                 }
@@ -454,7 +493,7 @@ impl Checker<'_> {
             }
             let with_itable = with_itables.entry(t).or_insert_with(|| {
                 let members = self.members_of(t).unwrap_or_default();
-                let classes = self.itable_classes(t, &members, &member_index(&members), false);
+                let classes = self.itable_classes(t, &members, false);
                 classes.iter().map(|c| c.0).collect()
             });
             let lacks = |c: &usize| !with_itable.contains(c) && !self.classes[*c].is_abstract;
@@ -469,9 +508,21 @@ impl Checker<'_> {
     /// how many of `opened` were looked at.
     fn open_ifaces(&mut self, used: &[Ty], opened: &[Ty], known: &mut Vec<(bool, usize)>) {
         known.resize(used.len(), (false, 0));
+        let themselves: HashSet<Ty> = opened.iter().copied().collect();
+        let by_members = self.by_members(opened);
         for (&u, (open, looked)) in used.iter().zip(known) {
             let from = std::mem::replace(looked, opened.len());
-            *open = *open || opened[from..].iter().any(|&t| self.can_coerce_to(t, u));
+            *open = *open || themselves.contains(&u);
+            if *open || from == opened.len() {
+                continue;
+            }
+            *open = match self.may_convert_to(&by_members, u) {
+                Some(may) => {
+                    let may = &may[may.partition_point(|&i| i < from)..];
+                    may.iter().any(|&i| self.can_coerce_to(opened[i], u))
+                }
+                None => opened[from..].iter().any(|&t| self.can_coerce_to(t, u)),
+            };
         }
     }
 
@@ -489,7 +540,7 @@ impl Checker<'_> {
                 continue;
             }
             let members = self.members_of(ty).unwrap_or_default();
-            let classes = self.itable_classes(ty, &members, &member_index(&members), true);
+            let classes = self.itable_classes(ty, &members, true);
             for (class, _) in classes.iter() {
                 for i in &insts {
                     self.generic_entry(*class, &members, i);
@@ -520,13 +571,23 @@ impl Checker<'_> {
             self.register_ifaces();
             let more = called.add(self);
             let state = self.itables_state(&called);
-            made = match made.filter(|m| m.of == state) {
+            let (same, known) = match made {
+                Some(m) if m.of == state => (Some(m), None),
+                other => (None, other),
+            };
+            made = match same {
                 Some(done) if more.is_empty() && self.checked == self.funcs.len() => break done,
                 Some(mut done) => {
                     self.add_called(more, &mut done);
                     Some(done)
                 }
-                None => Some(self.make_itables(state, &called, unused, &mut open)),
+                None => {
+                    let mut known = known.filter(|m| same_matches(&m.of, &state));
+                    if let Some(known) = &mut known {
+                        self.add_called(more, known);
+                    }
+                    Some(self.make_itables(state, &called, unused, &mut open, known))
+                }
             };
             // (Kept without the field types compared for bodies.)
             fits = self.field_fits.take().unwrap_or_default();
@@ -660,11 +721,12 @@ impl Checker<'_> {
     }
 
     /// The classes that hold function values for the property `n` of type `t`
-    /// of an interface.
-    fn holders(&self, n: &str, t: Ty) -> Vec<u32> {
+    /// of an interface; `fits` says which types of fields do.
+    fn holders(&self, n: &str, t: Ty, fits: &mut HashMap<Ty, bool>) -> Vec<u32> {
         let holds = |&c: &usize| {
             let held = self.classes[c].field(n).map(|(_, f)| f.ty);
-            held.is_some_and(|h| self.fn_field_fits(h, t))
+            let mut fits = |h| *fits.entry(h).or_insert_with(|| self.fn_field_fits(h, t));
+            held.is_some_and(&mut fits)
         };
         let classes = self.classes_with_field(n).into_iter();
         classes.filter(holds).map(|c| c as u32).collect()
@@ -672,13 +734,15 @@ impl Checker<'_> {
 
     /// Makes the interfaces and itables, for the methods `called`; `state`
     /// is that of the program. (Those made for an earlier one are made
-    /// again: their functions are kept.)
+    /// again: their functions are kept.) Those of `known` have the same
+    /// matches.
     fn make_itables(
         &mut self,
         state: State,
         called: &CalledMethods,
         unused: hir::FuncId,
         open: &mut Vec<(bool, usize)>,
+        known: Option<Itables>,
     ) -> Itables {
         let mut ifaces = Vec::new();
         let mut itables = Vec::new();
@@ -702,10 +766,20 @@ impl Checker<'_> {
         // hundreds of classes, and an accessor for each of both would be
         // most of the program.
         let mut left_out: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
+        let (mut known_itables, known_of, known_open) = match known {
+            Some(known) => {
+                left_out = known.left_out;
+                let open: Vec<bool> = known.ifaces.iter().map(|i| i.open).collect();
+                (known.itables.into_iter(), known.itables_of, open)
+            }
+            None => Default::default(),
+        };
+        let verify = std::env::var_os("NSHS_VERIFY_ITABLES").is_some();
+        let mut known_at = 0;
         let mut itables_of: Vec<Range<usize>> = Vec::new();
         // By type and name of a property that an adapter reads, see
         // `Self::holders`; of so many classes.
-        let mut holders: HashMap<Ty, Option<HashMap<String, Vec<u32>>>> = HashMap::default();
+        let mut holders: HashMap<Ty, Option<Holders>> = HashMap::default();
         let mut held_by = self.classes.len();
         for (k, ty) in used.iter().enumerate() {
             if std::mem::replace(&mut held_by, self.classes.len()) != self.classes.len() {
@@ -720,16 +794,16 @@ impl Checker<'_> {
                 .map(|i| self.ifaces[i].generic_instances.clone())
                 .unwrap_or_default();
             // (By member: the classes holding its function values.)
-            type Holders = Vec<Option<Vec<u32>>>;
-            let (field_classes, getter_classes): (Holders, Holders) =
+            type Classes = Vec<Option<Vec<u32>>>;
+            let (field_classes, getter_classes): (Classes, Classes) =
                 prof("interfaces: holders", || {
                     let mut of = |n: &str, t: Ty| {
                         let by_name = holders
                             .entry(t)
-                            .or_insert_with(|| self.read_by_adapter(t).then(HashMap::default));
-                        let by_name = by_name.as_mut()?;
+                            .or_insert_with(|| self.read_by_adapter(t).then(Default::default));
+                        let Holders { fits, by_name } = by_name.as_mut()?;
                         if !by_name.contains_key(n) {
-                            by_name.insert(n.to_string(), self.holders(n, t));
+                            by_name.insert(n.to_string(), self.holders(n, t, fits));
                         }
                         by_name.get(n).cloned()
                     };
@@ -792,83 +866,51 @@ impl Checker<'_> {
                     }))
                     .collect(),
             });
-            let match_started = std::time::Instant::now();
-            let classes = prof("interfaces: matching classes", || {
-                self.itable_classes(*ty, &members, &member_index(&members), open[k].0)
+            // (Those made before, but of an interface opened since.)
+            let known = known_of.get(k).map(|of| {
+                let skipped = of.start - known_at;
+                known_at = of.end;
+                known_itables.by_ref().take(skipped).for_each(drop);
+                known_itables.by_ref().take(of.len())
             });
-            if crate::types::timing_on() && match_started.elapsed().as_millis() >= 100 {
-                eprintln!(
-                    "timing     slow match: {:.1} ms, {} classes, {} fields, {} methods: {}",
-                    match_started.elapsed().as_secs_f64() * 1000.0,
-                    classes.len(),
-                    members.fields.len(),
-                    members.methods.len(),
-                    ty
-                );
-            }
-            let itables_started = std::time::Instant::now();
-            // (The entries of the members a class does not have, shared by
-            // all: made when first needed.)
-            let mut absent: Vec<Option<hir::FuncId>> = vec![None; members.methods.len()];
-            let iface = k as u32;
-            let implementing: Vec<usize> = classes.iter().map(|c| c.0).collect();
-            for (class, own) in classes.iter() {
-                let class = *class;
-                let generic: Vec<hir::FuncId> = insts
-                    .iter()
-                    .map(|i| {
-                        self.generic_entry(class, &members, i)
-                            .unwrap_or_else(|| self.mismatch_entry(&i.0))
-                    })
-                    .collect();
-                let mut fields = vec![hir::ABSENT_FIELD; members.fields.len()];
-                let mut entries = vec![None; members.methods.len()];
-                for slot in own {
-                    match *slot {
-                        Slot::Field(i) => {
-                            let (n, t, _) = &members.fields[i];
-                            if let Some((field, f)) = self.classes[class].field(n) {
-                                // (Of a narrower type: written by name,
-                                // which checks the value.)
-                                let fty = f.seen_ty();
-                                let written = called.written.contains(&(iface, i as u32));
-                                if fty.within(*t) || !written && self.matched_field_retypes(fty, *t)
-                                {
-                                    fields[i] = field as u32;
-                                }
-                            }
-                        }
-                        Slot::Method(i) => {
-                            let at = (k as u32, i as u32);
-                            entries[i] = Some(if called.has(at) {
-                                self.itable_entry(class, &members, i)
-                            } else {
-                                left_out.entry(at).or_default().push(itables.len() as u32);
-                                unused
-                            });
-                        }
+            match known {
+                Some(known) if known_open[k] == open[k].0 => {
+                    itables.extend(known);
+                    if verify {
+                        let (open, mut left_out) = (open[k].0, HashMap::default());
+                        let made =
+                            self.class_itables(k, &members, open, called, unused, &mut left_out);
+                        let parts = |t: &hir::ITable| {
+                            let hir::Implementor::Class(class) = t.class else {
+                                unreachable!("an itable of a class");
+                            };
+                            (class, t.fields.clone(), t.methods.clone())
+                        };
+                        assert!(
+                            made.iter()
+                                .map(parts)
+                                .eq(itables[first_itable..].iter().map(parts)),
+                            "the itables of `{ty}` are others now"
+                        );
                     }
                 }
-                let mut methods = Vec::with_capacity(entries.len() + generic.len());
-                for (i, own) in entries.into_iter().enumerate() {
-                    methods.push(match own.or(absent[i]) {
-                        Some(f) => f,
-                        None if !called.has((k as u32, i as u32)) => unused,
-                        None => {
-                            let f = self.itable_entry(class, &members, i);
-                            *absent[i].insert(f)
-                        }
+                other => {
+                    other.into_iter().flatten().for_each(drop);
+                    (0..members.methods.len() as u32).for_each(|i| {
+                        left_out.remove(&(k as u32, i));
                     });
+                    let made =
+                        self.class_itables(k, &members, open[k].0, called, unused, &mut left_out);
+                    itables.extend(made);
                 }
-                methods.extend(generic);
-                itables.push(hir::ITable {
-                    class: hir::Implementor::Class(hir::ClassId(class as u32)),
-                    iface: hir::IfaceId(k as u32),
-                    fields,
-                    methods,
-                });
             }
-            crate::diagnostics::timing::add("interfaces: class itables", itables_started.elapsed());
+            itables_of.push(first_itable..itables.len());
+            let implementing: Vec<usize> = (itables[first_itable..].iter())
+                .filter_map(|t| match t.class {
+                    hir::Implementor::Class(c) => Some(c.0 as usize),
+                    _ => None,
+                })
+                .collect();
             // Built-in values: one itable per type (readonly arrays share
             // the itable of their mutable type, see `crate::mir::ArrayType`).
             let mut seen: Vec<Option<Ty>> = Vec::new();
@@ -899,7 +941,6 @@ impl Checker<'_> {
                     });
                 }
             }
-            itables_of.push(first_itable..itables.len());
             for (class, entries) in self.viewed_implementors(*ty, &implementing) {
                 let names = members.methods.iter().map(|m| &m.0);
                 let names = names.chain(insts.iter().map(|i| &i.0));
@@ -911,7 +952,7 @@ impl Checker<'_> {
                     .collect();
                 itables.push(hir::ITable {
                     class: hir::Implementor::Class(hir::ClassId(class as u32)),
-                    iface: hir::IfaceId(iface),
+                    iface: hir::IfaceId(k as u32),
                     fields: vec![hir::ABSENT_FIELD; members.fields.len()],
                     methods,
                 });
@@ -926,6 +967,100 @@ impl Checker<'_> {
         }
     }
 
+    /// The itables of the classes that match interface `k` of those used, of
+    /// `members`, for the methods `called` (see [`Self::make_itables`]).
+    fn class_itables(
+        &mut self,
+        k: usize,
+        members: &Members,
+        open: bool,
+        called: &CalledMethods,
+        unused: hir::FuncId,
+        left_out: &mut HashMap<(u32, u32), Vec<u32>>,
+    ) -> Vec<hir::ITable> {
+        let (ty, iface) = (self.used_ifaces[k], k as u32);
+        let insts = self
+            .iface_index(ty)
+            .map(|i| self.ifaces[i].generic_instances.clone())
+            .unwrap_or_default();
+        let match_started = std::time::Instant::now();
+        let classes = prof("interfaces: matching classes", || {
+            self.itable_classes(ty, members, open)
+        });
+        if crate::types::timing_on() && match_started.elapsed().as_millis() >= 100 {
+            eprintln!(
+                "timing     slow match: {:.1} ms, {} classes, {} fields, {} methods: {}",
+                match_started.elapsed().as_secs_f64() * 1000.0,
+                classes.len(),
+                members.fields.len(),
+                members.methods.len(),
+                ty
+            );
+        }
+        let itables_started = std::time::Instant::now();
+        // (The entries of the members a class does not have, shared by
+        // all: made when first needed.)
+        let mut absent: Vec<Option<hir::FuncId>> = vec![None; members.methods.len()];
+        let mut itables = Vec::with_capacity(classes.len());
+        for (class, own) in classes.iter() {
+            let class = *class;
+            let generic: Vec<hir::FuncId> = insts
+                .iter()
+                .map(|i| {
+                    self.generic_entry(class, members, i)
+                        .unwrap_or_else(|| self.mismatch_entry(&i.0))
+                })
+                .collect();
+            let mut fields = vec![hir::ABSENT_FIELD; members.fields.len()];
+            let mut entries = vec![None; members.methods.len()];
+            for slot in own {
+                match *slot {
+                    Slot::Field(i) => {
+                        let (n, t, _) = &members.fields[i];
+                        if let Some((field, f)) = self.classes[class].field(n) {
+                            // (Of a narrower type: written by name,
+                            // which checks the value.)
+                            let fty = f.seen_ty();
+                            let written = called.written.contains(&(iface, i as u32));
+                            if fty.within(*t) || !written && self.matched_field_retypes(fty, *t) {
+                                fields[i] = field as u32;
+                            }
+                        }
+                    }
+                    Slot::Method(i) => {
+                        let at = (iface, i as u32);
+                        entries[i] = Some(if called.has(at) {
+                            self.itable_entry(class, members, i)
+                        } else {
+                            left_out.entry(at).or_default().push(itables.len() as u32);
+                            unused
+                        });
+                    }
+                }
+            }
+            let mut methods = Vec::with_capacity(entries.len() + generic.len());
+            for (i, own) in entries.into_iter().enumerate() {
+                methods.push(match own.or(absent[i]) {
+                    Some(f) => f,
+                    None if !called.has((iface, i as u32)) => unused,
+                    None => {
+                        let f = self.itable_entry(class, members, i);
+                        *absent[i].insert(f)
+                    }
+                });
+            }
+            methods.extend(generic);
+            itables.push(hir::ITable {
+                class: hir::Implementor::Class(hir::ClassId(class as u32)),
+                iface: hir::IfaceId(iface),
+                fields,
+                methods,
+            });
+        }
+        crate::diagnostics::timing::add("interfaces: class itables", itables_started.elapsed());
+        itables
+    }
+
     /// Makes the entries of the methods `more`, whose calls were found since
     /// `made` was. (Usually none.)
     fn add_called(&mut self, more: Vec<(u32, u32)>, made: &mut Itables) {
@@ -937,14 +1072,17 @@ impl Checker<'_> {
             if i >= members.methods.len() {
                 continue;
             }
+            let Some(itables) = made.itables_of.get(k as usize).cloned() else {
+                continue;
+            };
             let own = made.left_out.remove(&(k, i as u32)).unwrap_or_default();
             let mut absent = None;
-            for t in made.itables_of[k as usize].clone() {
+            for (at, t) in itables.enumerate() {
                 let hir::Implementor::Class(class) = made.itables[t].class else {
                     continue;
                 };
                 let class = class.0 as usize;
-                made.itables[t].methods[i] = if own.binary_search(&(t as u32)).is_ok() {
+                made.itables[t].methods[i] = if own.binary_search(&(at as u32)).is_ok() {
                     self.itable_entry(class, &members, i)
                 } else {
                     *absent.get_or_insert_with(|| self.itable_entry(class, &members, i))

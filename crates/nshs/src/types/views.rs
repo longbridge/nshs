@@ -17,6 +17,8 @@
 //! functions for each of the pairs: they are used by the names of their
 //! members, as `any` values are.
 
+use std::rc::Rc;
+
 use crate::{
     diagnostics::{
         codes,
@@ -257,6 +259,10 @@ impl ExactFinder<'_> {
     }
 }
 
+/// The classes whose objects are used as those of one, and then those that
+/// may turn up as such (see [`Views::seen_as`]).
+type SeenAs = (Vec<usize>, Vec<usize>);
+
 impl Views {
     /// Function `func` runs the generators of class `class` made with it.
     pub(crate) fn steps_of(&mut self, func: FuncId, class: usize) {
@@ -271,15 +277,14 @@ impl Views {
 
     /// The classes whose objects are used as those of `class`, directly or
     /// through others, and then those that may turn up as such.
-    fn seen_as(&self, class: usize) -> (Vec<usize>, Vec<usize>) {
+    fn seen_as(&self, class: usize) -> SeenAs {
         fn reach(maps: &[&HashMap<usize, Vec<usize>>], class: usize) -> Vec<usize> {
             let mut out = vec![class];
             let mut seen: HashSet<usize> = out.iter().copied().collect();
             let mut at = 0;
-            while let Some(to) = out.get(at) {
-                let from = maps.iter().filter_map(|m| m.get(to)).flatten();
-                let new: Vec<usize> = from.copied().filter(|&c| seen.insert(c)).collect();
-                out.extend(new);
+            while let Some(&to) = out.get(at) {
+                let from = maps.iter().filter_map(|m| m.get(&to)).flatten();
+                out.extend(from.copied().filter(|&c| seen.insert(c)));
                 at += 1;
             }
             out.remove(0);
@@ -664,8 +669,19 @@ impl Checker<'_> {
             .filter(|&(class, _)| self.views.has(class))
             .collect();
         self.views.uses = uses;
+        // (Of each class, until there are more views.)
+        let mut seen_as: HashMap<usize, Rc<SeenAs>> = HashMap::default();
+        let mut views = self.views.known().0;
         for (class, access) in found {
-            self.build_dispatcher(class, access);
+            let now = self.views.known().0;
+            if now != views {
+                seen_as.clear();
+                views = now;
+            }
+            let seen = seen_as.entry(class);
+            let seen = seen.or_insert_with(|| Rc::new(self.views.seen_as(class)));
+            let seen = seen.clone();
+            self.build_dispatcher(class, access, &seen);
         }
         true
     }
@@ -861,9 +877,8 @@ impl Checker<'_> {
         (!own).then_some(class)
     }
 
-    fn build_dispatcher(&mut self, class: usize, access: Access) {
-        let (from, maybe) = self.views.seen_as(class);
-        let classes = (from.len(), maybe.len());
+    fn build_dispatcher(&mut self, class: usize, access: Access, seen_as: &SeenAs) {
+        let classes = (seen_as.0.len(), seen_as.1.len());
         let built = self.views.dispatchers.get(&(class, access));
         if built.is_some_and(|d| d.classes == classes) {
             return;
@@ -896,7 +911,7 @@ impl Checker<'_> {
             // (Once all classes are known: `finish_tests`.)
             Vec::new()
         } else {
-            self.dispatch(class, access, (from, maybe), &params, ret)
+            self.dispatch(class, access, seen_as.clone(), &params, ret)
         };
         let info = &mut self.funcs[func.0 as usize];
         info.params = types;
@@ -996,7 +1011,7 @@ impl Checker<'_> {
         &mut self,
         class: usize,
         access: Access,
-        (mut from, maybe): (Vec<usize>, Vec<usize>),
+        (mut from, maybe): SeenAs,
         params: &Params,
         ret: Ty,
     ) -> Vec<hir::Stmt> {

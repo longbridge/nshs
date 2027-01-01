@@ -209,49 +209,56 @@ static PRIMITIVES: [TyKind; 16] = [
 ];
 
 /// The structures of the types by handle, read without a lock (the checker
-/// asks for one at every step). They are never freed, nor is their place: a
-/// block holds as many as all before it together.
+/// asks for one at every step). They are never freed, nor is their place. The
+/// first ones, which are all that most programs have, are in a table of a
+/// fixed size (whose pages take no memory until they are used), and of the
+/// blocks after it each holds as many as all before it together.
 struct Kinds {
+    first: [AtomicPtr<TyKind>; Self::FIRST as usize],
     blocks: [OnceLock<Box<[AtomicPtr<TyKind>]>>; Self::BLOCKS],
 }
 
 static KINDS: Kinds = Kinds {
+    first: [const { AtomicPtr::new(std::ptr::null_mut()) }; Kinds::FIRST as usize],
     blocks: [const { OnceLock::new() }; Kinds::BLOCKS],
 };
 
 impl Kinds {
-    /// The size of the first block.
-    const FIRST: u32 = 1024;
+    /// The size of the first table.
+    const FIRST: u32 = 1 << 17;
     /// Enough for every handle.
-    const BLOCKS: usize = 33 - Self::FIRST.ilog2() as usize;
+    const BLOCKS: usize = 32 - Self::FIRST.ilog2() as usize;
 
-    /// The block of type `i`, its size, and where the type is in it.
-    fn place(i: u32) -> (usize, usize, usize) {
-        let block = (i / Self::FIRST).checked_ilog2().map_or(0, |b| b + 1);
-        let start = if block == 0 {
-            0
-        } else {
-            Self::FIRST << (block - 1)
-        };
-        (
-            block as usize,
-            start.max(Self::FIRST) as usize,
-            (i - start) as usize,
-        )
+    /// The block of type `i`, which is not in the first table, and the first
+    /// type in it (and so its size).
+    fn block(i: u32) -> (usize, u32) {
+        let block = (i / Self::FIRST).ilog2();
+        (block as usize, Self::FIRST << block)
     }
 
+    #[inline]
     fn get(&self, i: u32) -> Option<&'static TyKind> {
-        let (block, _, at) = Self::place(i);
-        let kind = self.blocks[block].get()?[at].load(Ordering::Acquire);
+        let kind = match self.first.get(i as usize) {
+            Some(kind) => kind,
+            None => {
+                let (block, start) = Self::block(i);
+                &self.blocks[block].get()?[(i - start) as usize]
+            }
+        };
         // SAFETY: null, or of a `&'static TyKind` (`set`).
-        unsafe { kind.as_ref() }
+        unsafe { kind.load(Ordering::Acquire).as_ref() }
     }
 
     fn set(&self, i: u32, kind: &'static TyKind) {
-        let (block, size, at) = Self::place(i);
-        let kinds =
-            self.blocks[block].get_or_init(|| (0..size).map(|_| AtomicPtr::default()).collect());
-        kinds[at].store(std::ptr::from_ref(kind).cast_mut(), Ordering::Release);
+        let of = match self.first.get(i as usize) {
+            Some(of) => of,
+            None => {
+                let (block, start) = Self::block(i);
+                let new = || (0..start).map(|_| AtomicPtr::default()).collect();
+                &self.blocks[block].get_or_init(new)[(i - start) as usize]
+            }
+        };
+        of.store(std::ptr::from_ref(kind).cast_mut(), Ordering::Release);
     }
 }
 
@@ -917,6 +924,7 @@ impl Ty {
     }
 
     /// The structure of this type.
+    #[inline]
     pub fn kind(self) -> &'static TyKind {
         KINDS.get(self.0).unwrap_or_else(|| {
             // (A primitive type, before any other was made.)
@@ -1392,13 +1400,13 @@ mod tests {
 
     #[test]
     fn each_type_has_its_place() {
-        assert_eq!(Kinds::place(0), (0, 1024, 0));
-        assert_eq!(Kinds::place(1023), (0, 1024, 1023));
-        assert_eq!(Kinds::place(1024), (1, 1024, 0));
-        assert_eq!(Kinds::place(2048), (2, 2048, 0));
-        assert_eq!(Kinds::place(4095), (2, 2048, 2047));
-        let (block, size, at) = Kinds::place(u32::MAX);
-        assert!(block < KINDS.blocks.len() && at == size - 1);
+        let first = Kinds::FIRST;
+        assert_eq!(Kinds::block(first), (0, first));
+        assert_eq!(Kinds::block(2 * first - 1), (0, first));
+        assert_eq!(Kinds::block(2 * first), (1, 2 * first));
+        assert_eq!(Kinds::block(4 * first - 1), (1, 2 * first));
+        // (As many as there are before it, so up to the last handle.)
+        assert_eq!(Kinds::block(u32::MAX), (KINDS.blocks.len() - 1, 1 << 31));
     }
 
     #[test]

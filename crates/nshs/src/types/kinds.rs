@@ -86,6 +86,15 @@ pub(crate) struct Shape {
     required: Vec<String>,
 }
 
+/// Types by the members they have (see [`Checker::by_members`]).
+#[derive(Default)]
+pub(crate) struct ByMembers {
+    /// By name, the indices of the types with such a member.
+    with: HashMap<String, Vec<usize>>,
+    /// Of the types whose members do not tell.
+    others: Vec<usize>,
+}
+
 /// How deep types are compared.
 const DEPTH: u32 = 3;
 
@@ -211,6 +220,50 @@ impl Checker<'_> {
             Some(Some(from)) => (wanted.all.get(name).copied().flatten())
                 .is_some_and(|to| self.never_converts_(*from, to, depth)),
         })
+    }
+
+    /// For finding those of `types` that may convert to others.
+    pub(crate) fn by_members(&mut self, types: &[Ty]) -> ByMembers {
+        let mut out = ByMembers::default();
+        for (i, &ty) in types.iter().enumerate() {
+            match self.told_by_members(ty) {
+                Some(shape) => {
+                    for name in shape.all.keys() {
+                        let with = out.with.entry(name.clone()).or_default();
+                        with.push(i);
+                    }
+                }
+                None => out.others.push(i),
+            }
+        }
+        out
+    }
+
+    /// The indices of those of the types `of` was made from that may convert
+    /// to `to`, in order; `None` when its members do not tell (any may).
+    pub(crate) fn may_convert_to(&mut self, of: &ByMembers, to: Ty) -> Option<Vec<usize>> {
+        let shape = self.told_by_members(to)?;
+        let with = shape.required.iter().map(|name| of.with.get(name));
+        // (Those with the required member the fewest have.)
+        let with = with.min_by_key(|with| with.map_or(0, Vec::len))?;
+        let mut out: Vec<usize> = with.into_iter().flatten().copied().collect();
+        out.extend(&of.others);
+        out.sort_unstable();
+        Some(out)
+    }
+
+    /// The members of `ty` if its values are objects which, without a member
+    /// that another such type requires, never convert to it (see
+    /// [`Checker::lacks_members`]).
+    fn told_by_members(&mut self, ty: Ty) -> Option<Rc<Shape>> {
+        let class_base = |i: usize| self.ifaces[i].class_base.is_some();
+        if self.verify_kinds || ty.is_tuple() || self.iface_index(ty).is_some_and(class_base) {
+            return None;
+        }
+        if self.kinds(ty) != Some(OBJECT) {
+            return None;
+        }
+        self.shape(ty)
     }
 
     /// The members of `ty`, if it is told by them.
