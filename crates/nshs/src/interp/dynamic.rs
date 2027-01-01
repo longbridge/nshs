@@ -968,6 +968,9 @@ pub(crate) unsafe fn dyn_set(
             Some(crate::runtime::DynProp::Accessor { set: None, .. }) => type_error(format!(
                 "cannot set property `{name}`, which has only a getter"
             )),
+            Some(_) if heap.dyn_marked(area, crate::runtime::READONLY_KEY, name) => type_error(
+                format!("Cannot assign to read only property '{name}' of the object"),
+            ),
             prop => {
                 let class = match kind {
                     ValueKind::Object(t) if prop.is_none() => prog.class_of_type(t, first_class),

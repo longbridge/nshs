@@ -231,15 +231,19 @@ namespace Object {
 
   /** What property `key` of `o` is. */
   export function getOwnPropertyDescriptor<O>(o: O, key: string | number | symbol): PropertyDescriptor | undefined {
-    if (!__hasOwnProperty(o, key)) {
-      return undefined;
+    if (o === null || o === undefined) {
+      throw new TypeError("Cannot convert undefined or null to object");
     }
+    const name = __propertyName(key);
+    const are = __attributes(o, name);
+    if (are < 0) return undefined;
     const from: any = o;
-    if (o instanceof __Prototype) return __prototypeProperty(o, __propertyName(key));
-    const functions: any = __objectAccessor(o, __propertyName(key));
-    const enumerable = __isEnumerable(o, key);
+    if (o instanceof __Prototype) return __prototypeProperty(o, name);
+    const functions: any = __objectAccessor(o, name);
+    const enumerable = (are & __ENUMERABLE) !== 0;
+    const configurable = (are & __CONFIGURABLE) !== 0;
     if (functions === undefined) {
-      return { value: from[key], writable: true, enumerable, configurable: true };
+      return { value: from[key], writable: (are & __WRITABLE) !== 0, enumerable, configurable };
     }
     // (`null`: an accessor of an object literal, which is no value.)
     const get: any = functions[0];
@@ -252,14 +256,21 @@ namespace Object {
         }
         : set,
       enumerable,
-      configurable: true,
+      configurable,
     };
   }
 
-  /** What the own properties of `o` are, by name. */
+  /** What the own properties of `o` are, by name and by symbol. */
   export function getOwnPropertyDescriptors<O>(o: O): PropertyDescriptorMap {
     const out: PropertyDescriptorMap = {};
     for (const key of getOwnPropertyNames(o)) {
+      const of = getOwnPropertyDescriptor(o, key);
+      if (of !== undefined) {
+        out[key] = of;
+      }
+    }
+    // (By the names of the properties: the program may use no symbols.)
+    for (const key of o instanceof __Prototype ? [] : __ownNames(o, true)) {
       const of = getOwnPropertyDescriptor(o, key);
       if (of !== undefined) {
         out[key] = of;
@@ -280,14 +291,8 @@ namespace Object {
 }
 
 Object.prototype.propertyIsEnumerable = function (this: unknown, key: string | number | symbol): boolean {
-  return __hasOwnProperty(this, key) && __isEnumerable(this, key);
+  return __isEnumerable(this, key);
 };
-
-/** Whether the own property `key` of `o` is enumerable. */
-function __isEnumerable(o: unknown, key: string | number | symbol): boolean {
-  const name = __propertyName(key);
-  return __fieldNames(o).includes(name) || __symbolNames(o).includes(name);
-}
 
 /** What a `Set`'s methods take: a set or a map (of its keys). */
 interface ReadonlySetLike<T> {

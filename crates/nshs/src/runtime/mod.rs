@@ -24,7 +24,10 @@ pub use array::{
     set_array_type, ElemLayout, ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_entries, dict_get, dict_value_prim};
-pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
+pub use dynobj::{
+    dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, LOCKED_KEY, READONLY_KEY,
+    SETTER_KEY,
+};
 pub use own::{with_split, OwnKnown, OwnLists, OwnSpread, ProgramLists, OWN_ADDED, OWN_IF_DEFINED};
 
 pub use crate::diagnostics::names::{array_index, sort_index_names};

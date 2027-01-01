@@ -235,6 +235,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyHasOwn
         | I::AnyDefine
         | I::AnyAccessor
+        | I::AnyAttributes
         | I::AnyDelete
         | I::AnyArrange
         | I::AnyArrangeAs

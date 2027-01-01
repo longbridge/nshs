@@ -2,6 +2,7 @@
 
 import {
   accessor as __objectAccessor,
+  attributes as __objectAttributes,
   arrange as __arrange,
   arrangeAs as __arrangeAs,
   classMethods as __classMethods,
@@ -213,8 +214,11 @@ class __ClassObject {
 
 /** The prototype of the instances of a class. */
 class __Prototype {
-  /** An object of the class, whose methods the prototype has. */
+  /** An object of the class, whose methods the prototype has; `null`: none
+   * can be made, of a built-in class. */
   like: any = undefined;
+  /** The methods read from that of a built-in class, by name. */
+  readonly methods: Record<string, any> = {};
 
   constructor(readonly of: __ClassObject) {}
 }
@@ -228,25 +232,62 @@ function __prototypeOf(of: __ClassObject): object {
 
 /** The names of the properties that the prototype `o` has itself. */
 function __prototypeNames(o: __Prototype): string[] {
-  return ["constructor", ...__classMethods(o.of.key)];
+  const names = ["constructor"];
+  for (const method of __classMethods(o.of.key)) {
+    const name = __withoutAccessor(method);
+    if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+/** `x` for the accessor `get#x` or `set#x`, one of `__classMethods`. */
+function __withoutAccessor(method: string): string {
+  return method.startsWith("get#") || method.startsWith("set#") ? method.slice(4) : method;
+}
+
+/** The object whose methods the prototype `o` has, if one can be made. */
+function __likeOf(o: __Prototype): any {
+  if (o.like === undefined) o.like = __blank(o.of.key, __asked);
+  return o.like;
+}
+
+/**
+ * The method `name` of a built-in class `of`, that of the prototype `o`: a
+ * function that calls the one of the object it is called on.
+ */
+function __builtinMethod(o: __Prototype, of: __ClassObject, name: string): any {
+  return (o.methods[name] ??= function (this: any, ...args: any[]): any {
+    __checkReceiver(this, of, name);
+    return this[name](...args);
+  });
+}
+
+/** Throws unless `self` is an object of the built-in class `of`, whose `name` was called on it. */
+function __checkReceiver(self: any, of: __ClassObject, name: string): void {
+  let has: __ClassObject | null = self === undefined || self === null ? null : __constructorOf(self);
+  while (has !== null && has !== of) has = has.base;
+  if (has === null) {
+    throw new TypeError(`Method ${of.name}.prototype.${name} called on incompatible receiver ${self}`);
+  }
 }
 
 /** The descriptor of property `name`, one that prototype `o` has itself. */
 function __prototypeProperty(o: __Prototype, name: string): PropertyDescriptor {
-  if (o.like === undefined) o.like = __blankOf(o);
-  const like: any = o.like;
-  const get = `get#${name}` in like;
-  if (!get && !(`set#${name}` in like)) {
+  const methods = __classMethods(o.of.key);
+  const get = methods.includes(`get#${name}`);
+  const set = methods.includes(`set#${name}`);
+  if (!get && !set) {
     const value: any = name === "constructor" ? (o as any)[name] : __prototypeMember(o, name);
     return { value, writable: true, enumerable: false, configurable: true };
   }
   return {
     get: get
       ? function (this: any): any {
+        if (__likeOf(o) === null) __checkReceiver(this, o.of, name);
         return this[name];
       }
       : undefined,
-    set: `set#${name}` in like
+    set: set
       ? function (this: any, v: any): void {
         this[name] = v;
       }
@@ -274,10 +315,17 @@ function __above(o: any): any {
 function __prototypeMember(o: any, name: string): any {
   if (!(o instanceof __Prototype)) return undefined;
   for (let of: __ClassObject | null = o.of; of !== null; of = of.base) {
-    if (__classMethods(of.key).includes(name)) {
-      if (o.like === undefined) o.like = __blankOf(o);
-      const read: any = o.like[name];
-      return __methodOr(read, o.like, name);
+    const methods = __classMethods(of.key);
+    const isMethod = methods.includes(name);
+    if (isMethod || methods.includes(`get#${name}`) || methods.includes(`set#${name}`)) {
+      const like = __likeOf(o);
+      if (like !== null) {
+        const read: any = like[name];
+        return __methodOr(read, like, name);
+      }
+      if (isMethod) return __builtinMethod(o, of, name);
+      // (As the getter does, called on what is no object of the class.)
+      throw new TypeError(`Method get ${of.name}.prototype.${name} called on incompatible receiver [object Object]`);
     }
   }
   return undefined;
@@ -526,10 +574,10 @@ namespace Object {
     },
     propertyIsEnumerable: {
       call(o: unknown, key: string | number | symbol): boolean {
-        return __hasOwnProperty(o, key);
+        return __isEnumerable(o, key);
       },
       apply(o: unknown, args: [string | number | symbol]): boolean {
-        return __hasOwnProperty(o, args[0]);
+        return __isEnumerable(o, args[0]);
       },
     },
     isPrototypeOf: {
@@ -678,16 +726,8 @@ namespace Object {
    * to the object (`{} as T`).
    */
   export function defineProperty<O>(o: O, key: string | number | symbol, desc: PropertyDescriptor): O {
-    const get = desc.get;
-    const set = desc.set;
-    const accessor = get !== undefined || set !== undefined;
-    const enumerable = desc.enumerable;
-    const flags = (accessor ? 1 : 0) + (enumerable === undefined ? 4 : enumerable ? 2 : 0);
-    const name = __propertyName(key);
-    if (!__objectDefine(o, name, desc.value, get, set, i32(flags))) {
-      const record: any = o;
-      record[name] = desc.value;
-    }
+    const refused = __define(o, key, desc);
+    if (refused !== undefined) throw new TypeError(refused);
     return o;
   }
 
@@ -737,6 +777,74 @@ namespace Object {
   export function __isObject(o: unknown): boolean {
     return (typeof o === "object" && o !== null) || typeof o === "function";
   }
+}
+
+/** What a property is, as the bits of `__attributes`. */
+const __WRITABLE = 1;
+const __ENUMERABLE = 2;
+const __CONFIGURABLE = 4;
+
+/**
+ * What own property `name` of `o` is, as `Object.getOwnPropertyDescriptor`
+ * says: the bits `__WRITABLE` (of one that is no accessor), `__ENUMERABLE`
+ * and `__CONFIGURABLE`; -1 when it has none.
+ */
+function __attributes(o: unknown, name: string): number {
+  if (o instanceof __Prototype) {
+    return __prototypeNames(o).includes(name) ? __WRITABLE | __CONFIGURABLE : -1;
+  }
+  const are = __objectAttributes(o, name);
+  if (are < 0 || __fixed === undefined || !__isFixed(o, 2)) return are;
+  return are & (__isFixed(o, 3) ? __ENUMERABLE : __WRITABLE | __ENUMERABLE);
+}
+
+/** Whether the own property `key` of `o` is enumerable. */
+function __isEnumerable(o: unknown, key: string | number | symbol): boolean {
+  if (o === null || o === undefined) {
+    throw new TypeError("Cannot convert undefined or null to object");
+  }
+  const are = __attributes(o, __propertyName(key));
+  return are >= 0 && (are & __ENUMERABLE) !== 0;
+}
+
+/** Defines property `key` of `o` as `desc` says, or gives why it cannot. */
+function __define(o: any, key: string | number | symbol, desc: PropertyDescriptor): string | undefined {
+  const get = desc.get;
+  const set = desc.set;
+  const name = __propertyName(key);
+  const is = Object.__isObject(o) ? __attributes(o, name) : -1;
+  const gives = desc.value !== undefined || desc.writable !== undefined || __hasOwn(desc, "value");
+  let accessor = get !== undefined || set !== undefined;
+  if (accessor && (desc.value !== undefined || desc.writable !== undefined)) {
+    throw new TypeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+  }
+  if (is < 0 && !Object.isExtensible(o) && Object.__isObject(o)) {
+    return `Cannot define property ${name}, object is not extensible`;
+  }
+  // What is not said stays as it is, and is `false` for a new property.
+  const was = is < 0 ? 0 : is;
+  const attribute = (said: boolean | undefined, bit: number): number => said === undefined ? was & bit : said ? bit : 0;
+  const enumerable = attribute(desc.enumerable, __ENUMERABLE);
+  const configurable = attribute(desc.configurable, __CONFIGURABLE);
+  const functions: any = is < 0 ? undefined : __objectAccessor(o, name);
+  const wasAccessor = functions !== undefined;
+  const keeps = !accessor && !gives;
+  if (keeps) accessor = wasAccessor;
+  const writable = accessor ? 0 : wasAccessor ? (desc.writable === true ? __WRITABLE : 0) : attribute(desc.writable, __WRITABLE);
+  const hasValue = desc.value !== undefined || __hasOwn(desc, "value");
+  const value: any = accessor || hasValue || is < 0 || wasAccessor ? desc.value : o[name];
+  if (is >= 0 && (is & __CONFIGURABLE) === 0) {
+    const same = configurable === 0 && enumerable === (is & __ENUMERABLE) && accessor === wasAccessor &&
+      (accessor
+        ? (get === undefined || get === functions[0]) && (set === undefined || set === functions[1])
+        : (is & __WRITABLE) !== 0 || (writable === 0 && Object.is(value, o[name])));
+    if (!same) return `Cannot redefine property: ${name}`;
+  }
+  const flags = (accessor ? 1 : 0) | enumerable | (accessor || writable !== 0 ? 0 : 4) | (configurable !== 0 ? 0 : 8);
+  if (!__objectDefine(o, name, value, get, set, i32(flags)) && hasValue) {
+    o[name] = value;
+  }
+  return undefined;
 }
 
 /** The objects given to `Object.preventExtensions` (1), `seal` (2) and

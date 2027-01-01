@@ -14,7 +14,10 @@
 //!
 //! An accessor property `x` has slots `#get:x` and `#set:x` holding its
 //! getter and setter, so that inline caches of `x`, which only ever see
-//! data slots, miss it. `#hidden:x` marks property `x` as not enumerable.
+//! data slots, miss it. `#hidden:x` marks property `x` as not enumerable,
+//! `#readonly:x` as not writable and `#locked:x` as not configurable; an
+//! object whose property `x` is in its layout has the marks alone in its
+//! dynamic area.
 //!
 //! Every other object (class instances, object literals, arrays,
 //! functions) can get properties beyond its layout: they are kept in a
@@ -36,6 +39,13 @@ pub const GETTER_KEY: &str = "#get:";
 pub const SETTER_KEY: &str = "#set:";
 /// Slot name prefix marking a property as not enumerable.
 pub const HIDDEN_KEY: &str = "#hidden:";
+/// Slot name prefix marking a property as not writable.
+pub const READONLY_KEY: &str = "#readonly:";
+/// Slot name prefix marking a property as not configurable.
+pub const LOCKED_KEY: &str = "#locked:";
+
+/// The prefixes of the slots that mark a property.
+const MARKS: [&str; 3] = [HIDDEN_KEY, READONLY_KEY, LOCKED_KEY];
 
 /// A property of a dynamic object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +114,9 @@ impl Shapes {
         }
         let len = shape.len;
         let plain = shape.plain
-            && ![GETTER_KEY, SETTER_KEY, HIDDEN_KEY]
+            && ![GETTER_KEY, SETTER_KEY]
                 .iter()
+                .chain(&MARKS)
                 .any(|p| key.starts_with(p));
         let indexed = shape.indexed || crate::runtime::array_index(key).is_some();
         let mut names = shape.names;
@@ -233,7 +244,7 @@ impl Shapes {
             return;
         }
         for (slot, k) in slots {
-            if k.starts_with(HIDDEN_KEY) {
+            if MARKS.iter().any(|mark| k.starts_with(mark)) {
                 continue;
             }
             let name = k
@@ -433,8 +444,46 @@ impl Heap {
         }
     }
 
-    /// Removes property `key` (data or accessor, and its enumerability)
-    /// of dynamic object `obj`; whether it had it.
+    /// Whether dynamic object `obj` marks property `key` with `mark`, such
+    /// as [`HIDDEN_KEY`].
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_marked(&self, obj: Raw, mark: &str, key: &str) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let shape = unsafe { dyn_shape(obj) };
+        !self.shapes.list[shape as usize].plain
+            && self.shapes.slot(shape, &format!("{mark}{key}")).is_some()
+    }
+
+    /// Marks property `key` of dynamic object `obj` with `mark`, or not.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_mark(
+        &mut self,
+        obj: Raw,
+        mark: &str,
+        key: &str,
+        marked: bool,
+    ) -> Result<(), crate::runtime::RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if marked != self.dyn_marked(obj, mark, key) {
+                let slot = format!("{mark}{key}");
+                match marked {
+                    true => self.dyn_put(obj, &slot, crate::runtime::NULL)?,
+                    false => drop(self.dyn_delete(obj, &slot)),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Removes property `key` (data or accessor, and its marks) of dynamic
+    /// object `obj`; whether it had it.
     ///
     /// # Safety
     ///
@@ -446,13 +495,10 @@ impl Heap {
             let gone: Vec<u32> = if self.shapes.list[shape as usize].plain {
                 self.shapes.slot(shape, key).into_iter().collect()
             } else {
-                let names = [
-                    key.to_string(),
-                    format!("{GETTER_KEY}{key}"),
-                    format!("{SETTER_KEY}{key}"),
-                    format!("{HIDDEN_KEY}{key}"),
-                ];
-                let slots = names.iter().filter_map(|k| self.shapes.slot(shape, k));
+                let of = [GETTER_KEY, SETTER_KEY].iter().chain(&MARKS);
+                let of = of.map(|prefix| format!("{prefix}{key}"));
+                let names = std::iter::once(key.to_string()).chain(of);
+                let slots = names.filter_map(|k| self.shapes.slot(shape, &k));
                 slots.collect()
             };
             let Some(&first) = gone.iter().min() else {

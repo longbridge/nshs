@@ -160,8 +160,8 @@ pub struct Class {
     /// their instances of `any`; and the static fields of a class value
     /// (`static_field` of their names), with the slots of their getters.
     pub any_methods: Vec<(String, u32)>,
-    /// The names of the methods and accessors it declares itself, in order,
-    /// in a program that asks for them ([`Intrinsic::ClassMethods`]).
+    /// The names of the methods and accessors (`get#x`) it declares itself, in
+    /// order, in a program that asks for them ([`Intrinsic::ClassMethods`]).
     pub own_methods: Vec<String>,
     /// For the object of a class used as a value: what `console.log` shows,
     /// `[class B extends A]` or `[Function: Map]`.
@@ -1065,12 +1065,18 @@ pub enum Intrinsic {
     /// defines property `key` in the object's dynamic area (design doc
     /// 11.17), replacing what it had: an accessor property with getter /
     /// setter `get` / `set` (functions or `undefined`) when `flags & 1`,
-    /// else a data property of `value`; enumerable when `flags & 2`.
+    /// else a data property of `value`; enumerable when `flags & 2`, not
+    /// writable when `flags & 4`, not configurable when `flags & 8`. `false`
+    /// when the value is still to be written by name.
     AnyDefine,
     /// `AnyAccessor(obj, key)` (`native:object`): the getter and the setter of
     /// own property `key`, as an array (`null`: one that is no value of its
     /// own, an object literal's), or `undefined` when it has neither.
     AnyAccessor,
+    /// `AnyAttributes(obj, key)` (`native:object`): what own property `key`
+    /// is: 1 (writable, when it is no accessor), 2 (enumerable) and 4
+    /// (configurable), or -1 when `obj` has no such property.
+    AnyAttributes,
     /// `AnyDelete(obj, key)` (`native:object`): removes property `key`
     /// from the object; a `TypeError` for a declared field that cannot be
     /// `undefined`.
@@ -1107,8 +1113,8 @@ pub enum Intrinsic {
     /// `ClassNames(obj)` (`native:object`): the names of the object's class
     /// and of its base classes, without type arguments, as a `string[]`.
     ClassNames,
-    /// `ClassMethods(name)`: the names of the methods and accessors that the
-    /// class called `name` declares itself, as a `string[]`.
+    /// `ClassMethods(name)`: the names of the methods and accessors (`get#x`,
+    /// `set#x`) that the class called `name` declares itself, as a `string[]`.
     ClassMethods,
     /// `Date.now()`: milliseconds since the Unix epoch; `performance.now()`:
     /// milliseconds (with a fraction) since the process started (S6).
@@ -1255,7 +1261,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 98] = {
+    pub const ALL: [Intrinsic; 99] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1305,6 +1311,7 @@ impl Intrinsic {
             AnyHasOwn,
             AnyDefine,
             AnyAccessor,
+            AnyAttributes,
             AnyDelete,
             AnyOwnAre,
             FnBound,

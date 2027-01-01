@@ -49,9 +49,14 @@ Object.defineProperties(p, { a: { value: "A" }, b: { value: "B" } });
 const pa = p as { a: string; b: string };
 console.log(pa.a + pa.b);
 
-// A declared field cannot be redefined.
-try {
-  Object.defineProperty(b, "v", { value: 2 });
-} catch (e) {
-  console.log(e instanceof TypeError);
+// A declared field takes values of its type, and stays enumerable.
+Object.defineProperty(b, "v", { value: 2 });
+console.log(b.v);
+const refused: PropertyDescriptor[] = [{ value: "text" }, { value: 3, enumerable: false }, { get: () => 4 }];
+for (const desc of refused) {
+  try {
+    Object.defineProperty(b, "v", desc);
+  } catch (e) {
+    console.log((e as Error).name + ": " + (e as Error).message, b.v);
+  }
 }

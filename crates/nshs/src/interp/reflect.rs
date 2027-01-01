@@ -21,8 +21,8 @@ use crate::{
     mir::{ClassKind, PrimKind},
     runtime::{
         array_get, array_len, array_move, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap,
-        Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, NULL, OWN_IF_DEFINED,
-        SETTER_KEY, UNDEFINED,
+        Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, LOCKED_KEY, NULL,
+        OWN_IF_DEFINED, READONLY_KEY, SETTER_KEY, UNDEFINED,
     },
 };
 
@@ -116,6 +116,10 @@ pub(crate) unsafe fn program_intrinsic(
             }
             Intrinsic::AnyDefine => define(heap, prog, first_class, class_of(heap, a[0]), a),
             Intrinsic::AnyAccessor => Ok(accessor(heap, class_of(heap, a[0]), a[0], a[1])),
+            Intrinsic::AnyAttributes => {
+                let are = attributes(heap, prog, class_of(heap, a[0]), a[0], a[1]);
+                Ok(are as u32 as u64)
+            }
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
                 let alike = elems_alike(heap, prog, array);
@@ -156,7 +160,7 @@ pub(crate) unsafe fn program_intrinsic(
                 Ok(string_array(heap, names))
             }
             Intrinsic::AnyBlank => {
-                Ok(blank(heap, prog, first_class, &str_ref(a[0]), a[1]).unwrap_or(0))
+                Ok(blank(heap, prog, first_class, &str_ref(a[0]), a[1]).unwrap_or(NULL))
             }
             Intrinsic::AnyDelete => delete(heap, prog, class_of(heap, a[0]), a[0], a[1]),
             Intrinsic::AnyOwnAre => Ok(u64::from(own_are(heap, prog, first_class, a[0], a[1]))),
@@ -239,7 +243,7 @@ unsafe fn prototype_has(
         let mut classes = (0..prog.classes.len()).map(|i| &prog.classes[i]);
         let mut class = classes.find(|c| c.name.split('<').next() == Some(&*key));
         while let Some(c) = class {
-            if c.own_methods.iter().any(|m| **m == *name) {
+            if (c.own_methods.iter()).any(|m| m.accessor_of().unwrap_or(m) == &*name) {
                 return true;
             }
             class = c.parent.map(|p| &prog.classes[p as usize]);
@@ -465,6 +469,10 @@ unsafe fn has_own(
                         .is_ok_and(|i| i.to_string() == name && i < array_len(raw))
                     || (heap.ext_area(raw)).is_some_and(|d| heap.dyn_prop(d, name).is_some());
             }
+            ValueKind::Str => {
+                let len = heap.units(raw).len();
+                return name == "length" || array_index(name).is_some_and(|i| (i as usize) < len);
+            }
             ValueKind::Object(_) if heap.is_dyn(raw) => {
                 return heap.dyn_prop(raw, name).is_some();
             }
@@ -561,9 +569,9 @@ fn sets_variable(class: &Class, key: &str) -> bool {
 }
 
 /// `Object.defineProperty(a[0], a[1], …)`: the value `a[2]`, or the getter
-/// `a[3]` and the setter `a[4]`; flags `a[5]`: 1 for an accessor, 2 for
-/// enumerable, 4 for as enumerable as it is. `false` when the value is still
-/// to be set, by name: a dictionary has values of its type only.
+/// `a[3]` and the setter `a[4]`; flags `a[5]` (see [`Intrinsic::AnyDefine`]).
+/// `false` when the value is still to be set, by name: as an entry of a
+/// dictionary or an element of an array, which are of its type only.
 ///
 /// # Safety
 ///
@@ -578,15 +586,41 @@ unsafe fn define(
     // SAFETY: guaranteed by the caller.
     unsafe {
         let (obj, key) = (a[0], str_ref(a[1]).into_owned());
-        let (accessor, enumerable) = (a[5] & 1 != 0, a[5] & 2 != 0);
+        let flag = |bit: u64| a[5] & bit != 0;
+        let (accessor, enumerable) = (flag(1), flag(2));
         let type_error = |m: String| RuntimeError::new(ErrorKind::TypeError, m);
-        if matches!(heap.kind_of(obj), ValueKind::Object(_)) && heap.is_dict(obj) {
-            return match accessor {
-                false => Ok(0),
-                true => Err(type_error(format!(
+        let kind = heap.kind_of(obj);
+        let is_dyn = matches!(kind, ValueKind::Object(_)) && heap.is_dyn(obj);
+        if matches!(kind, ValueKind::Object(_)) && heap.is_dict(obj) {
+            if accessor {
+                return Err(type_error(format!(
                     "a `Record<string, V>` holds values, not accessors (`{key}`): give the object the type `any`"
-                ))),
-            };
+                )));
+            }
+            mark(heap, obj, &key, false, a[5])?;
+            return Ok(0);
+        }
+        let is_length = kind == ValueKind::Array && key == "length";
+        let is_element = match kind {
+            ValueKind::Array => is_length || array_index(&key).is_some(),
+            _ if is_dyn => false,
+            _ => class.is_some_and(|c| {
+                crate::interp::dynamic::view_element(prog, c, obj, &key).is_some()
+            }),
+        };
+        if is_element {
+            if accessor {
+                return Err(type_error(format!(
+                    "an array holds values, not accessors (`{key}`)"
+                )));
+            }
+            if !enumerable && !is_length {
+                return Err(type_error(format!(
+                    "the elements of an array are enumerable (`{key}`): define it with `enumerable: true`"
+                )));
+            }
+            mark(heap, obj, &key, false, a[5])?;
+            return Ok(0);
         }
         let own = class.and_then(|c| {
             let name = own_method(&key);
@@ -604,16 +638,23 @@ unsafe fn define(
                 &class.fields[i],
                 a[2],
             )?;
+            mark(heap, obj, &key, false, a[5])?;
             return Ok(1);
         }
-        let area = match heap.kind_of(obj) {
-            ValueKind::Object(_) if heap.is_dyn(obj) => Some(obj),
+        let area = match kind {
+            _ if is_dyn => Some(obj),
             // (A variable of a class or of a namespace that is a value.)
             _ if !accessor && class.is_some_and(|c| sets_variable(c, &key)) => return Ok(0),
+            // (A property its layout has: what it is stays, or its value is
+            // written as its type.)
             _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == key)) => {
-                return Err(type_error(format!(
-                    "cannot redefine property `{key}` declared by the class"
-                )));
+                if accessor || !enumerable {
+                    return Err(type_error(format!(
+                        "cannot redefine property `{key}` declared by the class"
+                    )));
+                }
+                mark(heap, obj, &key, false, a[5])?;
+                return Ok(0);
             }
             ValueKind::Object(_) | ValueKind::Array => {
                 if let Some(err) = class.and_then(|c| fixed_member(c, &key)) {
@@ -628,50 +669,118 @@ unsafe fn define(
                 "properties can only be defined on objects".into(),
             ));
         };
-        let is = heap.dyn_prop(d, &key);
-        let enumerable = enumerable
-            || a[5] & 4 != 0
-                && is.is_some()
-                && heap.dyn_prop(d, &format!("{HIDDEN_KEY}{key}")).is_none();
-        if let (Some(DynProp::Data(_)), true, false) = (is, enumerable, accessor) {
-            if heap.dyn_prop(d, &format!("{HIDDEN_KEY}{key}")).is_none() {
-                // (It stays where it is.)
-                heap.dyn_put(d, &key, a[2])?;
-                return Ok(1);
+        let (get, set) = (a[3], a[4]);
+        match heap.dyn_prop(d, &key) {
+            // (It stays where it is, and so does what is not given.)
+            Some(DynProp::Data(_)) if !accessor => heap.dyn_put(d, &key, a[2])?,
+            Some(DynProp::Accessor { .. }) if accessor => {
+                if get != UNDEFINED {
+                    heap.dyn_put(d, &format!("{GETTER_KEY}{key}"), get)?;
+                }
+                if set != UNDEFINED {
+                    heap.dyn_put(d, &format!("{SETTER_KEY}{key}"), set)?;
+                }
+            }
+            is => {
+                if is.is_some() {
+                    heap.dyn_delete(d, &key);
+                }
+                if accessor {
+                    // (An accessor without functions reads `undefined`.)
+                    if get != UNDEFINED || set == UNDEFINED {
+                        let get = if get == UNDEFINED { NULL } else { get };
+                        heap.dyn_put(d, &format!("{GETTER_KEY}{key}"), get)?;
+                    }
+                    if set != UNDEFINED {
+                        heap.dyn_put(d, &format!("{SETTER_KEY}{key}"), set)?;
+                    }
+                } else {
+                    heap.dyn_put(d, &key, a[2])?;
+                }
             }
         }
-        let (mut get, mut set) = (a[3], a[4]);
-        if let Some(DynProp::Accessor { get: g, set: s }) = is {
-            // (What is not given stays.)
-            let slots = dyn_slots(d);
-            let old = |slot: Option<u32>| {
-                let v = slot.and_then(|i| array_get(slots, i64::from(i)));
-                v.filter(|&v| v != NULL).unwrap_or(UNDEFINED)
-            };
-            if get == UNDEFINED {
-                get = old(g);
-            }
-            if set == UNDEFINED {
-                set = old(s);
-            }
-        }
-        heap.dyn_delete(d, &key);
-        if accessor {
-            // (An accessor without functions reads `undefined`.)
-            if get != UNDEFINED || set == UNDEFINED {
-                let get = if get == UNDEFINED { NULL } else { get };
-                heap.dyn_put(d, &format!("{GETTER_KEY}{key}"), get)?;
-            }
-            if set != UNDEFINED {
-                heap.dyn_put(d, &format!("{SETTER_KEY}{key}"), set)?;
-            }
-        } else {
-            heap.dyn_put(d, &key, a[2])?;
-        }
-        if !enumerable {
-            heap.dyn_put(d, &format!("{HIDDEN_KEY}{key}"), NULL)?;
-        }
+        mark(heap, obj, &key, true, a[5])?;
         Ok(1)
+    }
+}
+
+/// Marks own property `key` of `obj` as the `flags` of
+/// [`Intrinsic::AnyDefine`] say; whether it is enumerable only with `hides`
+/// (when it is a property of its dynamic area).
+///
+/// # Safety
+///
+/// `obj` must be a live object of `heap`.
+unsafe fn mark(
+    heap: &mut Heap,
+    obj: Raw,
+    key: &str,
+    hides: bool,
+    flags: u64,
+) -> Result<(), RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let marks = [
+            (HIDDEN_KEY, hides && flags & 2 == 0),
+            (READONLY_KEY, flags & 4 != 0),
+            (LOCKED_KEY, flags & 8 != 0),
+        ];
+        let any = marks.iter().any(|m| m.1);
+        let area = match heap.is_dyn(obj) {
+            true => Some(obj),
+            false if any => heap.ext_area_or_new(obj),
+            false => heap.ext_area(obj),
+        };
+        if let Some(d) = area {
+            for (mark, marked) in marks {
+                heap.dyn_mark(d, mark, key, marked)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `Intrinsic::AnyAttributes` of `raw`'s property `key`.
+///
+/// # Safety
+///
+/// As for [`has_own`].
+unsafe fn attributes(
+    heap: &mut Heap,
+    prog: &Program,
+    class: Option<&Class>,
+    raw: Raw,
+    key: Raw,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if !has_own(heap, prog, class, raw, key) {
+            return -1;
+        }
+        let name = str_ref(key).into_owned();
+        let kind = heap.kind_of(raw);
+        if kind == ValueKind::Str {
+            return if name == "length" { 0 } else { 2 };
+        }
+        let is_dyn = heap.is_dyn(raw);
+        let area = if is_dyn {
+            Some(raw)
+        } else {
+            heap.ext_area(raw)
+        };
+        let marked = |mark| area.is_some_and(|d| heap.dyn_marked(d, mark, &name));
+        let (readonly, locked) = (marked(READONLY_KEY), marked(LOCKED_KEY));
+        if kind == ValueKind::Array && name == "length" {
+            return i32::from(!readonly);
+        }
+        let in_area = area.is_some_and(|d| heap.dyn_prop(d, &name).is_some());
+        let enumerable = match kind {
+            _ if in_area => !marked(HIDDEN_KEY),
+            ValueKind::Array => array_index(&name).is_some(),
+            _ if heap.is_dict(raw) => true,
+            _ => own_keys(heap, prog, class, raw, false).contains(&name),
+        };
+        i32::from(!readonly) | i32::from(enumerable) << 1 | i32::from(!locked) << 2
     }
 }
 
@@ -692,7 +801,26 @@ unsafe fn delete(
     // SAFETY: guaranteed by the caller.
     unsafe {
         let name = str_ref(key).into_owned();
-        match heap.kind_of(obj) {
+        let kind = heap.kind_of(obj);
+        if matches!(kind, ValueKind::Object(_) | ValueKind::Array) {
+            let is_dyn = heap.is_dyn(obj);
+            let area = if is_dyn {
+                Some(obj)
+            } else {
+                heap.ext_area(obj)
+            };
+            if let Some(d) = area {
+                if heap.dyn_marked(d, LOCKED_KEY, &name) {
+                    let text = format!("Cannot delete property '{name}' of the object");
+                    return Err(RuntimeError::new(ErrorKind::TypeError, text));
+                }
+                if !is_dyn {
+                    // (What its layout has is as any other when written again.)
+                    heap.dyn_mark(d, READONLY_KEY, &name, false)?;
+                }
+            }
+        }
+        match kind {
             ValueKind::Object(_) if heap.is_dyn(obj) => {
                 heap.dyn_delete(obj, &name);
             }

@@ -37,7 +37,8 @@ function __canSet(o: any, key: string | number | symbol): boolean {
   if (functions !== undefined) return functions[1] !== undefined;
   if (`set#${name}` in o) return true;
   if (`get#${name}` in o) return false;
-  return __hasOwnProperty(o, key) ? !Object.isFrozen(o) : Object.isExtensible(o);
+  const are = __attributes(o, name);
+  return are < 0 ? Object.isExtensible(o) : (are & __WRITABLE) !== 0;
 }
 
 namespace Reflect {
@@ -65,18 +66,15 @@ namespace Reflect {
   /** As `Object.defineProperty`: whether it could. */
   export function defineProperty(target: object, propertyKey: string | number | symbol, attributes: PropertyDescriptor): boolean {
     __reflected(target, "defineProperty");
-    if (__hasOwnProperty(target, propertyKey) ? Object.isSealed(target) : !Object.isExtensible(target)) {
-      return false;
-    }
-    Object.defineProperty(target, propertyKey, attributes);
-    return true;
+    return __define(target, propertyKey, attributes) === undefined;
   }
 
   /** `delete target[propertyKey]`: whether it could. */
   export function deleteProperty(target: object, propertyKey: string | number | symbol): boolean {
     __reflected(target, "deleteProperty");
-    if (!__hasOwnProperty(target, propertyKey)) return true;
-    if (Object.isSealed(target)) return false;
+    const are = __attributes(target, __propertyName(propertyKey));
+    if (are < 0) return true;
+    if ((are & __CONFIGURABLE) === 0) return false;
     const from: any = target;
     return delete from[propertyKey];
   }

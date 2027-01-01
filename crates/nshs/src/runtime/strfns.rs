@@ -904,6 +904,7 @@ impl Heap {
                 | I::FnLength
                 | I::AnyDefine
                 | I::AnyAccessor
+                | I::AnyAttributes
                 | I::AnyDelete
                 | I::AnyOwnAre
                 | I::AnyArrange

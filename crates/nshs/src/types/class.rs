@@ -2443,11 +2443,16 @@ impl Checker<'_> {
         if !self.lists_methods || self.classes[c].item == usize::MAX {
             return names;
         }
+        // (What the standard library's classes have for themselves is not
+        // there for programs.)
+        let prelude = self.is_prelude_class(c);
+        let internal =
+            |m: &ast::MethodDecl, name: &str| m.access != Access::Public || name.starts_with("__");
         for m in self.class_decl(c).methods.iter().filter(|m| !m.is_static) {
-            let name = &m.name.name;
-            let name = name.accessor_of().unwrap_or(name);
-            if !name.starts_with('#') && !is_symbol(name) && !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            let name = m.name.name.accessor_of().unwrap_or(&m.name.name);
+            let hidden = prelude && internal(m, name);
+            if !name.starts_with('#') && !is_symbol(name) && !hidden {
+                names.push(m.name.name.clone());
             }
         }
         names

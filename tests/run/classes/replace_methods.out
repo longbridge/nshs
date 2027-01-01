@@ -4,7 +4,7 @@ console.log: literal done
 console.log: literal deleted done
 console.log: getter TypeError: cannot replace or delete `x`, a method or an accessor of the object: declare it as a property holding a function
 console.log: assign done
-console.log: define TypeError: cannot replace or delete `f`, a method or an accessor of the object: declare it as a property holding a function
+console.log: define done
 console.log: prototype done
 console.log: constructor done
 console.log: by name h TypeError: cannot replace or delete `h`, a method or an accessor of the object: declare it as a property holding a function

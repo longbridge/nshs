@@ -1,0 +1,56 @@
+42 false true false
+false false 42
+TypeError
+TypeError
+n {"n":42}
+42 false false false
+false false false false
+42 true true true
+true 7 true undefined
+2 false true true
+5 false true true
+1 true false true
+b,c
+a,b,c {"a":1,"b":5,"c":3}
+6 true true true
+TypeError
+TypeError
+TypeError
+true
+true
+true
+TypeError
+TypeError
+false true
+3 false false false
+TypeError
+accessor undefined false true
+true false
+8 0
+9 v
+1 false true true
+true
+42 true true false
+42 false true false
+TypeError
+TypeError
+true
+false false
+1 42
+42 false true false
+0 true false false
+1 42 [42]
+2 43,44 [43,44] 0,1
+43 true true true
+none
+43
+1 false true true
+false 1
+a,b
+0,7
+7 true true true
+true false
+2 false true true
+2 false 2 {"x":2}
+2 false true false
+{"a":1,"b":2} false 2

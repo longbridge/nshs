@@ -208,6 +208,7 @@ fn prelude_prims() -> Vec<HostSig> {
         "native:object" {
             "define"(UNKNOWN, STR, UNKNOWN, UNKNOWN, UNKNOWN, I32) -> BOOL, I::AnyDefine;
             "accessor"(UNKNOWN, STR) -> UNKNOWN, I::AnyAccessor;
+            "attributes"(UNKNOWN, STR) -> I32, I::AnyAttributes;
             "deleteProperty"(UNKNOWN, STR) -> BOOL, I::AnyDelete;
             "hasOwn"(UNKNOWN, STR) -> BOOL, I::AnyHasOwn;
             "ownAre"(UNKNOWN, STR) -> BOOL, I::AnyOwnAre;
