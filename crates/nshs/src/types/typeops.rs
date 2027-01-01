@@ -679,7 +679,18 @@ impl Checker<'_> {
         if obj.is_none() && head.contains('.') {
             obj = self.typeof_property(head, missing);
         }
-        let obj = obj?;
+        self.typeof_member(obj?, member)
+    }
+
+    /// The type of property or method `member` of a value of type `obj`.
+    fn typeof_member(&mut self, obj: Ty, member: &str) -> Option<Ty> {
+        // (Of one of several types: of each of them.)
+        if obj.is_union() {
+            let each: Option<Vec<Ty>> = (obj.members().into_iter())
+                .map(|m| self.typeof_member(m, member))
+                .collect();
+            return each.map(Ty::union);
+        }
         if self.class_index(obj).is_some() {
             return self.property_of(obj, member, Span::default());
         }
