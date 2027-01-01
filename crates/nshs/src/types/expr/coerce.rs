@@ -1376,6 +1376,7 @@ impl Checker<'_> {
                 from.tuple_fields()?
             }
             TyKind::Array(_)
+            | TyKind::ReadonlyArray(_)
             | TyKind::MatchArray(_)
             | TyKind::MatchGroups
             | TyKind::MatchIndices(_)
@@ -1402,13 +1403,14 @@ impl Checker<'_> {
             _ => return None,
         };
         let union_of_arrays = from.is_union();
+        let only_read = union_of_arrays || from.is_readonly_array();
         let candidates: Vec<Ty> = target
             .members()
             .into_iter()
             .filter(|&t| {
                 t != from
                     && matches!(t.kind(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
-                    && (!union_of_arrays || t.is_readonly_array())
+                    && (!only_read || t.is_readonly_array())
             })
             .collect();
         'arrays: for arr in candidates {
@@ -1515,7 +1517,7 @@ impl Checker<'_> {
         if self.same_repr_subtype(x, te) {
             return true;
         }
-        let targets = te.members();
+        let (x, targets) = (x.flat(), te.flat().members());
         // (Two unions box the same values: numbers and booleans.)
         // (Those of `unknown` too.)
         let boxed = x.is_union() && (te.is_union() || te.is_dynamic());
@@ -1610,11 +1612,11 @@ impl Checker<'_> {
         }
         // (A union stores references as they are, its other values boxed:
         // `O` is an `O | false | null` as it is.)
-        let to_members = to.members();
+        let to_members = to.flat().members();
         if !to_members.iter().any(|t| t.is_reference()) {
             return false;
         }
-        from.members().iter().all(|&m| {
+        from.flat().members().iter().all(|&m| {
             m.is_reference()
                 && to_members.iter().any(|&t| {
                     t == m
