@@ -283,7 +283,7 @@ impl Checker<'_> {
                 return Ty::Error;
             };
             all.push(MethodSig {
-                params,
+                params: params.to_vec(),
                 ret,
                 has_rest: ty.has_rest(),
             });
@@ -414,7 +414,7 @@ impl Checker<'_> {
         let context = |i: usize| {
             let ty = checked[i].as_ref()?.ty;
             Some(Context {
-                params: ty.signature()?.0,
+                params: ty.signature()?.0.to_vec(),
                 rest: ty.has_rest(),
                 ret: None,
             })
@@ -707,7 +707,7 @@ impl Checker<'_> {
     ) -> Vec<Option<hir::Expr>> {
         let params = self.funcs[id.0 as usize].params.clone();
         // (Arguments for a rest parameter are its elements.)
-        let rest = self.param_decls(id).last().is_some_and(|p| p.rest) && !params.is_empty();
+        let rest = self.declared_shape(id).1 && !params.is_empty();
         let fixed = if rest { params.len() - 1 } else { params.len() };
         if checked.len() != args.len() || (!rest && args.len() > params.len()) {
             return checked;
@@ -754,7 +754,7 @@ impl Checker<'_> {
                     // (Nothing uses what it is given for parameters it does
                     // not have.)
                     let own = |i: usize| lam.params.get(i).is_none_or(|p| p.ty.is_some());
-                    let mut differ = (of.iter().zip(&to).enumerate())
+                    let mut differ = (of.iter().zip(to).enumerate())
                         .filter(|(_, (a, b))| a != b)
                         .peekable();
                     differ.peek().is_some() && differ.all(|(i, _)| own(i))

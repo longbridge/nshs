@@ -7,7 +7,7 @@ use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::{array_index, getter, method_field, setter, sort_index_names, MemberName},
+        names::{array_index, getter, method_field, sort_index_names, MemberName},
         Diagnostic, Span,
     },
     hir,
@@ -159,7 +159,7 @@ impl Checker<'_> {
     /// `field`.
     pub(super) fn shape_method(&mut self, class: usize, field: usize, name: String, fty: Ty) {
         let (params, ret) = fty.signature().expect("function type");
-        let params = Params::method(class, self.classes[class].ty, &params);
+        let params = Params::method(class, self.classes[class].ty, params);
         let span = Span::default();
         let callee = hir::Place::Field {
             object: Box::new(params.this()),
@@ -249,7 +249,7 @@ impl Checker<'_> {
     ) -> Vec<Ty> {
         let mut found = Vec::new();
         for m in t.members() {
-            if !m.is_structural() || m.tuple_fields().is_some() {
+            if !m.is_structural() || m.is_tuple() {
                 continue;
             }
             let Some(members) = self.members_of(m) else {
@@ -460,7 +460,7 @@ impl Checker<'_> {
                 let accessor = name.method_of().filter(|m| m.is_getter() || m.is_setter());
                 match (accessor, t.signature()) {
                     (Some(m), Some((params, ret))) => {
-                        members.methods.push((m.to_string(), params, ret));
+                        members.methods.push((m.to_string(), params.to_vec(), ret));
                     }
                     _ => members.fields.push((name, t, false)),
                 }
@@ -491,7 +491,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name: name.into(),
             ty,
-            sigs: Vec::new(),
+            sigs: Rc::default(),
             extends: Vec::new(),
             members: std::rc::Rc::new(members),
             state: ResolveState::Done,
@@ -927,7 +927,7 @@ impl Checker<'_> {
                 return error_expr(span);
             }
             // (`{ 0: "a" }` is no tuple.)
-            Some(t) if t.tuple_fields().is_some() => None,
+            Some(t) if t.is_tuple() => None,
             Some(t) if t.is_structural() => Some(t),
             Some(t) if t.is_union() => self
                 .literal_target(t, props)
@@ -1039,8 +1039,10 @@ impl Checker<'_> {
                     .find(|f| f.0 == name.name)
                     .map(|f| f.1)
                     .or_else(|| {
-                        let g = getter(&name.name);
-                        members.methods.iter().find(|m| m.0 == g).map(|m| m.2)
+                        let mut methods = members.methods.iter();
+                        methods
+                            .find(|m| m.0.getter_of() == Some(&name.name))
+                            .map(|m| m.2)
                     });
                 if let Some(fty) = exp_field {
                     values.push((name.name.clone(), self.check_expr_coerce(ctx, v, fty)));
@@ -1065,7 +1067,7 @@ impl Checker<'_> {
             let given = |values: &Vec<(String, hir::Expr)>, n: &str| {
                 values
                     .iter()
-                    .any(|(v, _)| v == n || *v == method_field(&getter(n)))
+                    .any(|(v, _)| v == n || v.method_of().and_then(|m| m.getter_of()) == Some(n))
             };
             let optional: Vec<(String, Ty)> = members
                 .fields
@@ -1076,7 +1078,7 @@ impl Checker<'_> {
                     // (A function-typed property, not an optional method,
                     // when it has a setter.)
                     let prop = r.non_null().signature().is_none()
-                        || members.methods.iter().any(|m| m.0 == setter(p));
+                        || members.methods.iter().any(|m| m.0.setter_of() == Some(p));
                     (ps.is_empty() && prop).then(|| (p.to_string(), *r))
                 }))
                 .filter(|(_, t)| *t == Ty::Any || *t == Ty::Unknown || t.has_member(Ty::Undefined))

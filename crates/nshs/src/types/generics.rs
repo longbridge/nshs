@@ -1858,7 +1858,7 @@ impl Checker<'_> {
                 .collect();
             let mut bindings = HashMap::default();
             if let Some((ps, r)) = expected.and_then(|t| t.signature()) {
-                for (p, t) in decl.params.iter().zip(ps) {
+                for (p, &t) in decl.params.iter().zip(ps) {
                     if let Some(te) = &p.ty {
                         self.unify_te(te, t, &vars, &mut bindings);
                     }
@@ -1939,7 +1939,8 @@ impl Checker<'_> {
         self.with_ns(sig.ns.clone(), |this| {
             if let Some((params, ret)) = expected.and_then(|t| t.non_null().signature()) {
                 this.with_type_env(&sig.outer, |this| {
-                    let given = (sig.params.iter().map(|p| p.ty.as_ref())).zip(params);
+                    let given =
+                        (sig.params.iter().map(|p| p.ty.as_ref())).zip(params.iter().copied());
                     for (te, t) in given.chain([(sig.ret, ret)]) {
                         if let Some(te) = te {
                             this.unify_te(te, t, &vars, &mut bindings);
@@ -1979,7 +1980,10 @@ impl Checker<'_> {
         self.with_ns(sig.ns.clone(), |c| {
             c.unify_te(this.ty.as_ref()?, recv, &vars, &mut bindings);
             if let Some((given, ret)) = expected.and_then(|t| t.non_null().signature()) {
-                let given = params.iter().map(|p| p.ty.as_ref()).zip(given);
+                let given = params
+                    .iter()
+                    .map(|p| p.ty.as_ref())
+                    .zip(given.iter().copied());
                 for (te, t) in given.chain([(sig.ret, ret)]) {
                     if let Some(te) = te {
                         c.unify_te(te, t, &vars, &mut bindings);
@@ -2046,7 +2050,7 @@ impl Checker<'_> {
                 let context = self.generic_context(ty)?;
                 let (params, ret) = context.signature()?;
                 return Some(Context {
-                    params,
+                    params: params.to_vec(),
                     rest: context.has_rest(),
                     ret: Some(ret),
                 });
@@ -2557,12 +2561,12 @@ impl Checker<'_> {
             .methods
             .iter()
             .find(|x| x.0 == name.name)
-            .map(|x| (x.1.clone(), x.2))
+            .map(|x| (&x.1[..], x.2))
             .or_else(|| prop_read_type(m, &name.name)?.signature());
         let Some((ps, r)) = have else {
             return;
         };
-        for (p, t) in params.iter().zip(ps) {
+        for (p, &t) in params.iter().zip(ps) {
             if let Some(pt) = &p.ty {
                 self.unify_te(pt, t, vars, bindings);
             }
@@ -2608,7 +2612,7 @@ impl Checker<'_> {
         let ns = self.iface_ns(template);
         let mut inner = HashMap::default();
         self.with_ns(ns, |this| {
-            for sig in &sigs {
+            for sig in sigs.iter() {
                 if let ast::MemberSig::Property {
                     name,
                     ty: pt,

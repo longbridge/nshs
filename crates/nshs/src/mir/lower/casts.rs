@@ -158,7 +158,7 @@ fn cast_target_in(
                 undefined: t.members().contains(&Ty::Undefined),
             }
         }
-        t if t.tuple_fields().is_some() => {
+        t if t.is_tuple() => {
             let fields = t.tuple_fields().expect("tuple");
             let array = t.tuple_array();
             if let Some(array) = array.filter(|_| fields.iter().all(|&e| e == fields[0])) {

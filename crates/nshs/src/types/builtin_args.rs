@@ -104,7 +104,7 @@ impl Checker<'_> {
     pub(crate) fn converting_params(
         &mut self,
         func: FuncId,
-        decls: &[ast::Param],
+        decls: &[&ast::Param],
         params: &[Ty],
         call: Span,
     ) -> Vec<bool> {
@@ -115,7 +115,7 @@ impl Checker<'_> {
         let own = self.own_type_params(func);
         let mut converts = none;
         for (i, converts) in converts.iter_mut().enumerate() {
-            let decl = decls.get(i).unwrap_or(&decls[decls.len() - 1]);
+            let decl = decls.get(i).copied().unwrap_or(decls[decls.len() - 1]);
             *converts = match &decl.ty {
                 Some(ty) if takes_primitive(ty) => true,
                 Some(ty) if mentions(ty, &own) => false,
@@ -317,7 +317,7 @@ impl Checker<'_> {
         let collection = |m: Ty| {
             m.elem().is_some()
                 || m.dict_value().is_some()
-                || m.tuple_fields().is_some()
+                || m.is_tuple()
                 || self.iterable_elem(m).is_some()
         };
         let targets = target.flat().members();
@@ -369,7 +369,7 @@ impl Checker<'_> {
                 t => {
                     match self.class_index(t) {
                         _ if self.collection_of(t).is_some() => collections.push(t),
-                        Some(c) if t.tuple_fields().is_none() => classes.push(c),
+                        Some(c) if !t.is_tuple() => classes.push(c),
                         _ => other = true,
                     }
                     continue;
@@ -493,7 +493,7 @@ impl Checker<'_> {
 
     /// Whether the values of `t` are arrays, tuples or iterables.
     pub(crate) fn iterates(&self, t: Ty) -> bool {
-        t.elem().is_some() || t.tuple_fields().is_some() || self.iterable_elem(t).is_some()
+        t.elem().is_some() || t.is_tuple() || self.iterable_elem(t).is_some()
     }
 
     /// Whether the values of `ty` hold primitive ones as elements or entries.

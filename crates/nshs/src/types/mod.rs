@@ -1017,9 +1017,9 @@ struct Checker<'a> {
     mapped_keys: Vec<(String, String)>,
     /// Imports and export lists / re-exports of TS files, linked once the
     /// referenced names are declared; with the names already linked.
-    ts_imports: Vec<ast::ImportDecl>,
+    import_links: Vec<link::ImportLink>,
     ts_exports: Vec<ast::ExportDecl>,
-    linked_imports: HashSet<(String, String)>,
+    linked_imports: HashSet<String>,
     /// Imported host modules bound as namespaces (`import * as M from
     /// "fs"`).
     host_namespaces: Vec<String>,
@@ -1521,7 +1521,7 @@ impl<'a> Checker<'a> {
             variadic_tuples: HashSet::default(),
             namespace_types: HashMap::default(),
             mapped_keys: Vec::new(),
-            ts_imports: Vec::new(),
+            import_links: Vec::new(),
             ts_exports: Vec::new(),
             linked_imports: HashSet::default(),
             host_namespaces: Vec::new(),

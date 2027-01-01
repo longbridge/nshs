@@ -45,8 +45,7 @@ impl Checker<'_> {
     /// a setter and no field of that name).
     pub(crate) fn has_accessor(&self, class: usize, name: &str) -> bool {
         let c = &self.classes[class];
-        c.field(name).is_none()
-            && (c.method(&getter(name)).is_some() || c.method(&setter(name)).is_some())
+        c.field(name).is_none() && (c.getter(name).is_some() || c.setter(name).is_some())
     }
 
     /// `o.x` through a getter.
@@ -181,7 +180,7 @@ impl Checker<'_> {
         // `super.x = v`: the base class's setter, called on `this`.
         if matches!(object.kind, ast::ExprKind::Super) {
             let parent = self.super_object(ctx, span)?.0;
-            let set = self.classes[parent].method(&setter(&property.name));
+            let set = self.classes[parent].setter(&property.name);
             let set = set.map(|m| m.func);
             let param = set.map(|f| self.setter_param(f, span));
             let recv = (**object).clone();
@@ -260,9 +259,7 @@ impl Checker<'_> {
         if !self.has_accessor(class, &property.name) {
             return None;
         }
-        let set_param = self.classes[class]
-            .method(&setter(&property.name))
-            .map(|m| m.func);
+        let set_param = self.classes[class].setter(&property.name).map(|m| m.func);
         let set_param = set_param.map(|f| self.setter_param(f, span));
         let obj = self.check_expr(ctx, object, None);
         let recv = self.bind_temp(ctx, obj, &mut stmts);

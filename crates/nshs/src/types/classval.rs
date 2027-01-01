@@ -11,6 +11,8 @@
 //! interfaces so subclasses and compatible constructors work seamlessly
 //! through the existing itable dispatch (and devirtualize when monomorphic).
 
+use std::rc::Rc;
+
 use crate::{
     diagnostics::{
         codes,
@@ -286,7 +288,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name: display,
             ty,
-            sigs: Vec::new(),
+            sigs: Rc::default(),
             extends: Vec::new(),
             members: std::rc::Rc::new(members),
             state: ResolveState::Done,
@@ -320,7 +322,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name: display,
             ty,
-            sigs: Vec::new(),
+            sigs: Rc::default(),
             extends: Vec::new(),
             members: Default::default(),
             state: ResolveState::InProgress,

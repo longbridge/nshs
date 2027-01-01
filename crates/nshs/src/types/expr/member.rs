@@ -731,7 +731,7 @@ impl Checker<'_> {
     fn is_being_inferred(&self, ty: Ty, name: &Lit) -> bool {
         let Lit::Str(name) = name else { return false };
         let class = self.class_index(ty).map(|c| &self.classes[c]);
-        let method = class.and_then(|c| c.method(name).or_else(|| c.method(&getter(name))));
+        let method = class.and_then(|c| c.method(name).or_else(|| c.getter(name)));
         method.is_some_and(|m| {
             let info = &self.funcs[m.func.0 as usize];
             info.ret.is_none() && matches!(info.state, crate::types::CheckState::InProgress)

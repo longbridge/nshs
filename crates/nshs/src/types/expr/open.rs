@@ -369,7 +369,7 @@ impl Checker<'_> {
             let Some((given, _)) = m.signature() else {
                 continue;
             };
-            for (t, g) in takes.iter().zip(given) {
+            for (t, &g) in takes.iter().zip(given) {
                 if t.is_dynamic() && !g.is_dynamic() {
                     self.open_called_dynamically(g);
                 }
@@ -1049,8 +1049,8 @@ impl Checker<'_> {
             return true;
         }
         // (One of the two is an array.)
-        if from.tuple_fields().is_some()
-            && target.tuple_fields().is_some()
+        if from.is_tuple()
+            && target.is_tuple()
             && from.tuple_array().is_some() != target.tuple_array().is_some()
         {
             return false;
@@ -1352,7 +1352,7 @@ impl Checker<'_> {
         let declares = |c: &Self, n: &str| {
             c.classes[class].field(n).is_some()
                 || c.classes[class].method(n).is_some()
-                || c.classes[class].method(&getter(n)).is_some()
+                || c.classes[class].getter(n).is_some()
         };
         rest.fields.retain(|(n, t, _)| {
             let optional = t.has_member(Ty::Undefined)

@@ -199,9 +199,7 @@ impl Checker<'_> {
         // (A tuple has the members of arrays too, and what extends a class is
         // an instance.)
         let class_base = |i: usize| self.ifaces[i].class_base.is_some();
-        if from.tuple_fields().is_some() && to.tuple_fields().is_none()
-            || self.iface_index(from).is_some_and(class_base)
-        {
+        if from.is_tuple() && !to.is_tuple() || self.iface_index(from).is_some_and(class_base) {
             return false;
         }
         let (Some(has), Some(wanted)) = (self.shape(from), self.shape(to)) else {

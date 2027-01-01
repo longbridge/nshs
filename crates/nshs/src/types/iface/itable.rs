@@ -394,7 +394,7 @@ impl Checker<'_> {
         };
         let verify = std::env::var_os("NSHS_VERIFY_ITABLES").is_some();
         let mut names = std::mem::take(&mut self.class_member_names);
-        let mut out = Vec::new();
+        let (mut out, mut only) = (Vec::new(), Vec::new());
         if verify && !required.is_empty() {
             for class in from..self.classes.len() {
                 let c = &self.classes[class];
@@ -414,7 +414,7 @@ impl Checker<'_> {
             if c.is_abstract || c.state != ResolveState::Done || !c.type_params.is_empty() {
                 continue;
             }
-            let mut only = index.required.clone();
+            only.clone_from(&index.required);
             for n in names.entry(class).or_insert_with(|| member_names_of(c)) {
                 if let Some(slots) = index.optional.get(n) {
                     only.extend(slots);
@@ -431,7 +431,7 @@ impl Checker<'_> {
                 );
             }
             if ok {
-                out.push((class, only));
+                out.push((class, only.clone()));
             }
         }
         self.class_member_names = names;
@@ -660,16 +660,14 @@ impl Checker<'_> {
     }
 
     /// The classes that hold function values for the property `n` of type `t`
-    /// of an interface, if it is read by an adapter.
-    fn holders(&self, n: &str, t: Ty) -> Option<Vec<u32>> {
+    /// of an interface.
+    fn holders(&self, n: &str, t: Ty) -> Vec<u32> {
         let holds = |&c: &usize| {
             let held = self.classes[c].field(n).map(|(_, f)| f.ty);
             held.is_some_and(|h| self.fn_field_fits(h, t))
         };
-        self.read_by_adapter(t).then(|| {
-            let classes = self.classes_with_field(n).into_iter();
-            classes.filter(holds).map(|c| c as u32).collect()
-        })
+        let classes = self.classes_with_field(n).into_iter();
+        classes.filter(holds).map(|c| c as u32).collect()
     }
 
     /// Makes the interfaces and itables, for the methods `called`; `state`
@@ -705,9 +703,9 @@ impl Checker<'_> {
         // most of the program.
         let mut left_out: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
         let mut itables_of: Vec<Range<usize>> = Vec::new();
-        // By name and type of a property, see `Self::holders`; of so many
-        // classes.
-        let mut holders: HashMap<(String, Ty), Option<Vec<u32>>> = HashMap::default();
+        // By type and name of a property that an adapter reads, see
+        // `Self::holders`; of so many classes.
+        let mut holders: HashMap<Ty, Option<HashMap<String, Vec<u32>>>> = HashMap::default();
         let mut held_by = self.classes.len();
         for (k, ty) in used.iter().enumerate() {
             if std::mem::replace(&mut held_by, self.classes.len()) != self.classes.len() {
@@ -726,9 +724,14 @@ impl Checker<'_> {
             let (field_classes, getter_classes): (Holders, Holders) =
                 prof("interfaces: holders", || {
                     let mut of = |n: &str, t: Ty| {
-                        let key = (n.to_string(), t);
-                        let found = holders.entry(key).or_insert_with(|| self.holders(n, t));
-                        found.clone()
+                        let by_name = holders
+                            .entry(t)
+                            .or_insert_with(|| self.read_by_adapter(t).then(HashMap::default));
+                        let by_name = by_name.as_mut()?;
+                        if !by_name.contains_key(n) {
+                            by_name.insert(n.to_string(), self.holders(n, t));
+                        }
+                        by_name.get(n).cloned()
                     };
                     let fields = members.fields.iter();
                     let methods = members.methods.iter();

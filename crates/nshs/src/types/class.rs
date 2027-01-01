@@ -232,6 +232,20 @@ impl ClassInfo {
     pub fn method(&self, name: &str) -> Option<&MethodInfo> {
         self.methods.iter().find(|m| m.name == name)
     }
+
+    /// The getter of property `name`.
+    pub fn getter(&self, name: &str) -> Option<&MethodInfo> {
+        self.methods
+            .iter()
+            .find(|m| m.name.getter_of() == Some(name))
+    }
+
+    /// The setter of property `name`.
+    pub fn setter(&self, name: &str) -> Option<&MethodInfo> {
+        self.methods
+            .iter()
+            .find(|m| m.name.setter_of() == Some(name))
+    }
 }
 
 impl<'a> Checker<'a> {
@@ -2442,7 +2456,7 @@ impl Checker<'_> {
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
         let prelude = self.prelude_class_kinds();
         let shapes = self.shape_classes.iter();
-        let tuples = shapes.filter(|(shape, _)| shape.tuple_fields().is_some());
+        let tuples = shapes.filter(|(shape, _)| shape.is_tuple());
         let tuples: HashMap<usize, Ty> = tuples.map(|(&shape, &c)| (c, shape)).collect();
         self.classes
             .iter()

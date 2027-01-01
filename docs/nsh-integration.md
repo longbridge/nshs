@@ -96,21 +96,26 @@ The gallery (`examples/gallery`, ~240 files with the runtime) once took
 | Top level | 0.09 s | 0.09 s |
 
 **This is no longer so** (2026-12-31): the gallery with the runtime has 9,907
-items (5,723 then), and the first compile takes 9.2 s with a debug build of
-nsh, 8.2 s with a release (2027-01-01). It took 37 s with a debug build before
-tuples were all arrays (which ended the second check) and instances of generic
-classes no code uses as one another were used by the names of their members
-(`types/views.rs`), 21 s before the analyses kept their sets in one piece and
-passes ran on several threads.
+items (5,723 then), and the first compile takes 8.2 s with a debug build of nsh
+(2027-01-01; a release, not measured since the type checker copies less, took
+8.2 s before that). It took 37 s with a debug build before tuples were all
+arrays (which ended the second check) and instances of generic classes no code
+uses as one another were used by the names of their members (`types/views.rs`),
+21 s before the analyses kept their sets in one piece and passes ran on several
+threads.
 
-`malloc` and `free` take nearly 30% of the time: with macOS's nano zone
-(`MallocNanoZone=1`) it was a fifth less, so a faster global allocator in nsh
-would help. The passes over the MIR use their tables again for one function
-after another (`par::map_mut_with`, `mir/small.rs`), which took 9% off the
-processor time (14.8 s to 13.4 s) but 3% off the wait (9.5 s to 9.2 s, medians
-of four): they run on several threads. What the start waits for is mostly the
-type checker, which runs on one: 56% of it, a third of that in `malloc` and
-`free`.
+`malloc` and `free` took nearly 30% of the time before the two changes below:
+with macOS's nano zone (`MallocNanoZone=1`) it was a fifth less, so a faster
+global allocator in nsh would help. The passes over the MIR use their tables
+again for one function after another (`par::map_mut_with`, `mir/small.rs`),
+which took 9% off the processor time (14.8 s to 13.4 s) but 3% off the wait
+(9.5 s to 9.2 s, medians of four): they run on several threads. What the start
+waits for is mostly the type checker, which runs on one thread: about half of
+it. It no longer copies what it only looks at (names, the parameters of
+function types, the members of interfaces resolved before, chains without
+`globalThis`), which took 10% off the wait (9.2 s to 8.2 s) and 12% off the
+instructions. What it still allocates is spread thinly: no function has 1% of
+the time.
 
 (nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
 on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see

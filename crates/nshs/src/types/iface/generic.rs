@@ -592,7 +592,7 @@ impl Checker<'_> {
             return None;
         }
         let params = Params::method(class, self.classes[class].ty, &want.params);
-        let args = (params.args().into_iter().zip(tys)).map(|(a, t)| self.coerce(a, t));
+        let args = (params.args().into_iter().zip(tys)).map(|(a, &t)| self.coerce(a, t));
         let args = args.collect();
         let callee = Box::new(self.field_of_this(class, field, &params));
         let call = mk(ExprKind::CallClosure { callee, args }, ret, Span::default());

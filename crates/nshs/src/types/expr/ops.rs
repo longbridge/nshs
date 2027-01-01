@@ -2,11 +2,7 @@
 
 use super::{coerce::literal_texts, numeric_literal, wants_literal};
 use crate::{
-    diagnostics::{
-        codes,
-        names::{getter, MemberName as _},
-        Diagnostic, Span,
-    },
+    diagnostics::{codes, names::MemberName as _, Diagnostic, Span},
     hir,
     hir::{BinOp, CmpOp, Const, ExprKind, Ty, UnOp},
     syntax::ast,
@@ -2115,7 +2111,7 @@ impl Checker<'_> {
                 return error_expr(span);
             }
             if self.classes[c].field("@@toStringTag").is_some()
-                || self.classes[c].method(&getter("@@toStringTag")).is_some()
+                || self.classes[c].getter("@@toStringTag").is_some()
             {
                 let span = e.span;
                 let prop = ast::Ident {

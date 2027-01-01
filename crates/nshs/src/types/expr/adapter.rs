@@ -539,12 +539,12 @@ impl Checker<'_> {
         if hp.len() != wp.len()
             || x.ty.has_rest() != target.has_rest()
             || hr == wr
-            || !self.params_accept(&hp, &wp)
+            || !self.params_accept(hp, wp)
         {
             return None;
         }
         let params = Params::closure(target, span);
-        let call = params.call_captured(x.ty, params.args_as(&hp));
+        let call = params.call_captured(x.ty, params.args_as(hp));
         let (y, d) = self.speculate(|c| c.narrow_checked(call, wr));
         let checked = match &y.kind {
             ExprKind::UnboxValue(inner) => matches!(inner.kind, ExprKind::NonNull(_)),

@@ -4,6 +4,8 @@
 //! type may be of any class. The properties the type declares are read as
 //! those of other object types.
 
+use std::rc::Rc;
+
 use crate::{
     diagnostics::{codes, names::MemberName, Span},
     hir,
@@ -67,7 +69,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name,
             ty,
-            sigs: Vec::new(),
+            sigs: Rc::default(),
             extends: Vec::new(),
             members: std::rc::Rc::new(members),
             state: ResolveState::Done,

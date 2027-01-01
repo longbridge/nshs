@@ -914,7 +914,7 @@ pub enum Pattern {
 
 impl Pattern {
     /// Every name the pattern of a declaration declares, to `f`.
-    pub fn each_name(&self, f: &mut dyn FnMut(&Ident)) {
+    pub fn each_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident)) {
         let (parts, rest): (Vec<&PatElem>, _) = match self {
             Pattern::Target(Expr {
                 kind: ExprKind::Ident(name),

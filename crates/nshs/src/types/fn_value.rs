@@ -81,7 +81,7 @@ impl Checker<'_> {
             (false, true) => FnKind::Generator,
             (true, true) => FnKind::AsyncGenerator,
         };
-        let params = self.param_decls(f);
+        let params = self.owned_params(f);
         self.note_closure(value, name, &params, kind);
         if let Some((_, info)) = self.closures.last_mut() {
             info.identity = FnIdentity::Value;

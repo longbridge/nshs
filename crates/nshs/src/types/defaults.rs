@@ -213,6 +213,77 @@ fn made_for_spread(e: &ast::Expr) -> bool {
     }
 }
 
+/// The parameters a function declares.
+#[derive(Clone, Copy)]
+enum Declared<'a> {
+    Params(&'a [ast::Param]),
+    /// Those of a constructor.
+    Ctor(&'a [ast::CtorParam]),
+}
+
+impl<'a> Declared<'a> {
+    fn len(self) -> usize {
+        match self {
+            Declared::Params(params) => params.len(),
+            Declared::Ctor(params) => params.len(),
+        }
+    }
+
+    fn get(self, i: usize) -> &'a ast::Param {
+        match self {
+            Declared::Params(params) => &params[i],
+            Declared::Ctor(params) => &params[i].param,
+        }
+    }
+}
+
+impl<'a> Checker<'a> {
+    /// The declared parameters of a function (empty if it has none in the
+    /// source, like abstract method stubs).
+    pub(crate) fn param_decls(&self, func: FuncId) -> Vec<&'a ast::Param> {
+        let declared = self.declared_params(func);
+        (0..declared.len()).map(|i| declared.get(i)).collect()
+    }
+
+    /// How many [`Self::param_decls`] `func` has, and whether the last is a
+    /// rest parameter.
+    pub(crate) fn declared_shape(&self, func: FuncId) -> (usize, bool) {
+        let declared = self.declared_params(func);
+        let len = declared.len();
+        (len, len > 0 && declared.get(len - 1).rest)
+    }
+
+    fn declared_params(&self, func: FuncId) -> Declared<'a> {
+        let module = self.module;
+        match self.funcs[func.0 as usize].source {
+            FuncSource::Function(i) => match &module.items[i] {
+                ast::Item::Function(f) => Declared::Params(&f.params),
+                _ => Declared::Params(&[]),
+            },
+            FuncSource::Method { class, method } | FuncSource::AbstractMethod { class, method } => {
+                Declared::Params(&self.class_decl(class).methods[method].params)
+            }
+            FuncSource::Ctor { class } => {
+                // A class without a constructor takes its base's arguments.
+                let mut c = Some(class);
+                while let Some(k) = c {
+                    if let Some(ctor) = &self.class_decl(k).ctor {
+                        return Declared::Ctor(&ctor.params);
+                    }
+                    c = self.classes[k].parent;
+                }
+                Declared::Params(&[])
+            }
+            FuncSource::Synthesized | FuncSource::Defaults { .. } => Declared::Params(&[]),
+        }
+    }
+
+    /// Copies of [`Self::param_decls`].
+    pub(crate) fn owned_params(&self, func: FuncId) -> Vec<ast::Param> {
+        self.param_decls(func).into_iter().cloned().collect()
+    }
+}
+
 impl Checker<'_> {
     /// The types of a parameter list: declared, or for a parameter without
     /// a type annotation, that of its default value (which may refer to
@@ -412,33 +483,6 @@ impl Checker<'_> {
             }
         }
         Ty::object(fields)
-    }
-
-    /// The declared parameters of a function (empty if it has none in the
-    /// source, like abstract method stubs).
-    pub(crate) fn param_decls(&self, func: FuncId) -> Vec<ast::Param> {
-        let module = self.module;
-        match self.funcs[func.0 as usize].source {
-            FuncSource::Function(i) => match &module.items[i] {
-                ast::Item::Function(f) => f.params.clone(),
-                _ => Vec::new(),
-            },
-            FuncSource::Method { class, method } | FuncSource::AbstractMethod { class, method } => {
-                self.class_decl(class).methods[method].params.clone()
-            }
-            FuncSource::Ctor { class } => {
-                // A class without a constructor takes its base's arguments.
-                let mut c = Some(class);
-                while let Some(k) = c {
-                    if let Some(ctor) = &self.class_decl(k).ctor {
-                        return ctor.params.iter().map(|p| p.param.clone()).collect();
-                    }
-                    c = self.classes[k].parent;
-                }
-                Vec::new()
-            }
-            FuncSource::Synthesized | FuncSource::Defaults { .. } => Vec::new(),
-        }
     }
 
     /// Required parameters after a parameter with a default value are allowed
@@ -922,7 +966,7 @@ impl Checker<'_> {
                 false => t,
             })
             .collect();
-        if self.param_decls(f).last().is_some_and(|p| p.rest) {
+        if self.declared_shape(f).1 {
             out.extend(params.last());
         }
         out
@@ -1002,7 +1046,7 @@ impl Checker<'_> {
         );
         let tys = self.funcs[target.0 as usize].params.clone();
         let decls = self.param_decls(from);
-        let inner = inner_defaults(&self.param_decls(target));
+        let inner = inner_defaults(&self.owned_params(target));
         let inner = |i: usize| inner.get(i) == Some(&true);
         let rest = decls.last().is_some_and(|p| p.rest);
         let fixed = if rest { tys.len() - 1 } else { tys.len() };
@@ -1042,12 +1086,12 @@ impl Checker<'_> {
                 raw.push((i, local, ty));
                 local
             } else {
-                declare(self, &mut ctx, &decls[i], tys[i])
+                declare(self, &mut ctx, decls[i], tys[i])
             };
             params.push(local);
         }
         let rest_local = rest.then(|| {
-            let local = declare(self, &mut ctx, &decls[fixed], tys[fixed]);
+            let local = declare(self, &mut ctx, decls[fixed], tys[fixed]);
             params.push(local);
             local
         });
@@ -1060,7 +1104,7 @@ impl Checker<'_> {
             let span = decls[i].span;
             let load = mk(ExprKind::Load(Place::Local(raw)), raw_ty, span);
             let test = self.null_compare(load.clone(), hir::TypeTest::Undefined, true, span);
-            let default = self.default_value(&mut ctx, &decls[i], tys[i], inner(i));
+            let default = self.default_value(&mut ctx, decls[i], tys[i], inner(i));
             let value = self.narrow_expr(load, tys[i]);
             let init = mk(
                 ExprKind::Cond {
@@ -1071,13 +1115,13 @@ impl Checker<'_> {
                 tys[i],
                 span,
             );
-            let local = declare(self, &mut ctx, &decls[i], tys[i]);
+            let local = declare(self, &mut ctx, decls[i], tys[i]);
             body.push(hir::Stmt::Let { local, init });
             values[i] = local;
         }
         for i in given.count..fixed {
-            let init = self.default_value(&mut ctx, &decls[i], tys[i], inner(i));
-            let local = declare(self, &mut ctx, &decls[i], tys[i]);
+            let init = self.default_value(&mut ctx, decls[i], tys[i], inner(i));
+            let local = declare(self, &mut ctx, decls[i], tys[i]);
             body.push(hir::Stmt::Let { local, init });
             values.push(local);
         }

@@ -47,8 +47,11 @@ pub(crate) struct Signature {
 impl Signature {
     pub fn of(fty: Ty) -> Option<Signature> {
         let (params, ret) = fty.signature()?;
-        let rest = fty.has_rest();
-        Some(Signature { params, rest, ret })
+        Some(Signature {
+            params: params.to_vec(),
+            rest: fty.has_rest(),
+            ret,
+        })
     }
 
     fn shape(&self) -> Shape {
@@ -110,12 +113,10 @@ impl Checker<'_> {
     /// Whether the last parameter of `f` is a rest parameter.
     pub(crate) fn func_shape(&self, f: FuncId) -> Shape {
         let params = self.funcs[f.0 as usize].params.len();
-        let decls = self.param_decls(f);
-        let rest = if decls.is_empty() {
+        let rest = match self.declared_shape(f) {
             // (Of a function built here.)
-            self.rest_methods.contains(&f)
-        } else {
-            decls.len() == params && decls.last().is_some_and(|p| p.rest)
+            (0, _) => self.rest_methods.contains(&f),
+            (declared, rest) => declared == params && rest,
         };
         Shape::new(params, rest)
     }
@@ -192,7 +193,7 @@ impl Checker<'_> {
             given.set_maybe(i);
         }
         let params = self.given_params(f, Some(given));
-        let decls = self.param_decls(f);
+        let decls = self.owned_params(f);
         if decls.len() == params.len() {
             self.note_required(
                 &params,

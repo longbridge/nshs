@@ -56,7 +56,7 @@ fn spread_name(span: Span) -> ast::Ident {
 pub(super) fn several_literals(ty: Ty) -> bool {
     ty.members()
         .iter()
-        .any(|m| m.literals().is_some_and(|(_, v)| v.len() > 1))
+        .any(|m| matches!(m.kind(), hir::TyKind::Literal(_, values) if values.len() > 1))
 }
 
 /// Whether a value of type `ty` that is not a fresh literal keeps its

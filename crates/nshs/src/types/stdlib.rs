@@ -139,6 +139,18 @@ impl Checker<'_> {
         ) {
             return None;
         }
+        // (Most chains start with something else: they are not copied.)
+        let mut at = e;
+        while !at_root(at, &is_global) {
+            at = match &at.kind {
+                ast::ExprKind::Member { object, .. } | ast::ExprKind::Index { object, .. } => {
+                    object
+                }
+                ast::ExprKind::Call { callee, .. } => callee,
+                ast::ExprKind::Chain(inner) => inner,
+                _ => return None,
+            };
+        }
         let mut out = e.clone();
         let r = root(&mut out, &is_global)?;
         let (object, property) = match &r.kind {

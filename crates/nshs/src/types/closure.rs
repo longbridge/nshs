@@ -7,6 +7,8 @@
 //! into the closure when it is created. Which names are boxed is decided
 //! by a conservative syntactic analysis of the function body.
 
+use std::ops::Range;
+
 use crate::{
     diagnostics::{
         codes,
@@ -53,7 +55,11 @@ pub(crate) struct CaptureInfo {
 pub(crate) fn boxed_names(params: &[ast::Param], body: &[ast::Stmt]) -> HashSet<String> {
     let mut w = Walker::of_function(params);
     w.stmts(body);
-    w.nested.intersection(&w.assigned).cloned().collect()
+    w.boxed()
+}
+
+fn owned(names: HashSet<&str>) -> HashSet<String> {
+    names.into_iter().map(str::to_string).collect()
 }
 
 /// The assignments of a function's variables.
@@ -77,9 +83,10 @@ impl Assigned {
     }
 
     fn of(w: Walker) -> Self {
+        let last = w.last.into_iter();
         Self {
-            by_closures: w.nested_assigned,
-            last: w.last,
+            by_closures: owned(w.nested_assigned),
+            last: last.map(|(name, at)| (name.to_string(), at)).collect(),
         }
     }
 }
@@ -106,7 +113,7 @@ pub(crate) fn closure_assigned(params: &[ast::Param], body: &[ast::Stmt]) -> Ass
 /// The variables that the function of `params` and `body` assigns.
 pub(crate) fn assigned_names(params: &[ast::Param], body: &[ast::Stmt]) -> HashSet<String> {
     let mut names = crate::types::narrow::assigned_paths(body).0;
-    names.extend(Walker::of_function(params).assigned);
+    names.extend(owned(Walker::of_function(params).assigned));
     names
 }
 
@@ -134,7 +141,7 @@ pub(crate) fn closure_assigned_expr(params: &[ast::Param], e: &ast::Expr) -> Ass
 pub(crate) fn boxed_names_expr(params: &[ast::Param], e: &ast::Expr) -> HashSet<String> {
     let mut w = Walker::of_function(params);
     w.expr(e);
-    w.nested.intersection(&w.assigned).cloned().collect()
+    w.boxed()
 }
 
 /// The names a function body refers to (also in nested functions).
@@ -144,7 +151,7 @@ pub(crate) fn names_used(body: &[ast::Stmt]) -> HashSet<String> {
         ..Walker::default()
     };
     w.stmts(body);
-    w.nested
+    w.nested.names().map(str::to_string).collect()
 }
 
 /// Whether a function inside `e` refers to `name` (a variable used in its
@@ -204,12 +211,12 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
 }
 
 fn classes_before_uses(stmts: &[ast::Stmt], order: &mut [usize]) {
-    let refs = |s: &ast::Stmt| {
+    fn refs(s: &ast::Stmt) -> Refs<'_> {
         let mut w = Walker::default();
         w.stmt(s);
         w.nested
-    };
-    let used: Vec<HashSet<String>> = stmts.iter().map(refs).collect();
+    }
+    let used: Vec<Refs> = stmts.iter().map(refs).collect();
     let mut at = 0;
     while at < order.len() {
         let i = order[at];
@@ -234,11 +241,9 @@ fn classes_before_uses(stmts: &[ast::Stmt], order: &mut [usize]) {
         let from = order[..at - 1].iter().rposition(declares_base);
         let from = from.map_or(0, |p| p + 1);
         // (The class of its static members moves with a class.)
-        let class = |name: &'_ str| {
-            name.strip_suffix(ast::STATICS_CLASS)
-                .unwrap_or(name)
-                .to_owned()
-        };
+        fn class(name: &str) -> &str {
+            name.strip_suffix(ast::STATICS_CLASS).unwrap_or(name)
+        }
         let names = [class(&name.name), class(qualified)];
         let uses = |&i: &usize| names.iter().any(|n| used[i].contains(n));
         if let Some(first) = order[from..at - 1].iter().position(uses) {
@@ -256,26 +261,24 @@ fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
         return None;
     }
     // Where each variable, class and function of the block is declared.
-    let mut decl_of: HashMap<String, usize> = HashMap::default();
+    let mut decl_of: HashMap<&str, usize> = HashMap::default();
     for (i, s) in stmts.iter().enumerate() {
         match &s.kind {
             ast::StmtKind::Let { name, .. }
             | ast::StmtKind::LocalClass { name, .. }
             | ast::StmtKind::LocalGenericFn { name, .. } => {
-                decl_of.entry(name.name.clone()).or_insert(i);
+                decl_of.entry(&name.name).or_insert(i);
             }
             ast::StmtKind::LetPattern { pattern, .. } => {
-                let mut names = Vec::new();
-                crate::types::generator::pattern_names(pattern, &mut names);
-                for n in names {
-                    decl_of.entry(n.name).or_insert(i);
-                }
+                pattern.each_name(&mut |n| {
+                    decl_of.entry(&n.name).or_insert(i);
+                });
             }
             _ => {}
         }
     }
-    let declared: HashSet<String> = decl_of.keys().cloned().collect();
-    let mut all: Vec<(usize, String, HashSet<String>)> = Vec::new();
+    let declared: HashSet<&str> = decl_of.keys().copied().collect();
+    let mut all: Vec<(usize, &str, Refs)> = Vec::new();
     for &i in &funcs {
         let ast::StmtKind::Function(f) = &stmts[i].kind else {
             unreachable!("a function declaration")
@@ -284,31 +287,31 @@ fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
         w.function(&f.params, |w| w.stmts(&f.body.stmts));
         // (Variables its types name, `x: typeof image`, as well.)
         for t in f.params.iter().filter_map(|p| p.ty.as_ref()).chain(&f.ret) {
-            crate::types::typeops::typeof_names(t, &mut w.nested);
+            crate::types::typeops::typeof_names(t, &mut |name| w.nested.insert(name));
         }
-        decl_of.entry(f.name.name.clone()).or_insert(i);
-        all.push((i, f.name.name.clone(), w.nested));
+        decl_of.entry(&f.name.name).or_insert(i);
+        all.push((i, &f.name.name, w.nested));
     }
-    let mut left: Vec<(usize, String, HashSet<String>)> = all
+    let mut left: Vec<(usize, &str, Refs)> = all
         .iter()
-        .filter(|(_, _, refs)| refs.is_disjoint(&declared))
+        .filter(|(_, _, refs)| !refs.names().any(|n| declared.contains(n)))
         .cloned()
         .collect();
     // A function referring to one that stays in place stays as well (it
     // would be checked before the other is declared).
     loop {
-        let staying: HashSet<String> = all
+        let staying: HashSet<&str> = all
             .iter()
             .filter(|(i, ..)| !left.iter().any(|(k, ..)| k == i))
-            .map(|(_, name, _)| name.clone())
+            .map(|&(_, name, _)| name)
             .collect();
         let before = left.len();
-        left.retain(|(_, _, refs)| refs.is_disjoint(&staying));
+        left.retain(|(_, _, refs)| !refs.names().any(|n| staying.contains(n)));
         if left.len() == before {
             break;
         }
     }
-    let staying: Vec<(usize, String, HashSet<String>)> = all
+    let staying: Vec<(usize, &str, Refs)> = all
         .into_iter()
         .filter(|(i, ..)| !left.iter().any(|(k, ..)| k == i))
         .collect();
@@ -337,7 +340,7 @@ fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     // they refer to of the block is declared before it (`effect(() =>
     // refresh()); function refresh() { … }`).
     if !staying.is_empty() {
-        let uses: Vec<HashSet<String>> = stmts
+        let uses: Vec<Refs> = stmts
             .iter()
             .map(|s| {
                 let mut w = Walker {
@@ -356,7 +359,7 @@ fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
                 let Some(first) = (0..at).find(|&p| uses[order[p]].contains(name)) else {
                     continue;
                 };
-                let ready = refs.iter().all(|r| match decl_of.get(r) {
+                let ready = refs.names().all(|r| match decl_of.get(r) {
                     Some(&d) if d != *k => pos(&order, d) < first,
                     _ => true,
                 });
@@ -380,17 +383,17 @@ fn functions_first(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
 /// Forward references in a statement list: declarations a nested
 /// function in an earlier statement refers to (`const run = () =>
 /// shell(); const shell = () => …`).
-pub(crate) struct ForwardRefs {
+pub(crate) struct ForwardRefs<'a> {
     /// `(index of the first statement referring to it, index of the
     /// declaration)`.
     pub first: Vec<(usize, usize)>,
     /// For each statement, the names nested functions in it refer to.
-    pub refs: Vec<HashSet<String>>,
+    pub refs: Vec<Refs<'a>>,
     /// The index of each variable or function declaration, by name.
-    pub decls: HashMap<String, usize>,
+    pub decls: HashMap<&'a str, usize>,
 }
 
-impl ForwardRefs {
+impl ForwardRefs<'_> {
     /// The declarations to declare before statement `i`: those first
     /// referred to there, and (for their types) the declarations from it on
     /// they refer to, in the order written: `stmts[i]` itself only when it
@@ -408,7 +411,7 @@ impl ForwardRefs {
             .collect();
         let mut k = 0;
         while k < set.len() {
-            for name in &self.refs[set[k]] {
+            for name in self.refs[set[k]].names() {
                 if let Some(&d) = self.decls.get(name) {
                     if (d > i || (d == i && typed)) && !set.contains(&d) {
                         set.push(d);
@@ -423,8 +426,8 @@ impl ForwardRefs {
 }
 
 /// The [`ForwardRefs`] of `stmts`.
-pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs {
-    let mut refs: Vec<HashSet<String>> = Vec::with_capacity(stmts.len());
+pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs<'_> {
+    let mut refs: Vec<Refs> = Vec::with_capacity(stmts.len());
     let mut first = Vec::new();
     let mut decls = HashMap::default();
     for (j, s) in stmts.iter().enumerate() {
@@ -446,8 +449,8 @@ pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs {
             _ => None,
         };
         if let Some(name) = name {
-            decls.entry(name.clone()).or_insert(j);
-            if let Some(i) = refs.iter().position(|r| r.contains(name)) {
+            decls.entry(name.as_str()).or_insert(j);
+            if let Some(i) = refs.iter().position(|r| r.contains(name.as_str())) {
                 first.push((i, j));
             }
         }
@@ -486,35 +489,86 @@ pub(crate) fn jsx_ref_target(call: &ast::Expr) -> Option<&ast::Expr> {
     .then_some(v)
 }
 
+/// Names referred to, and when.
+#[derive(Default, Clone)]
+pub(crate) struct Refs<'a> {
+    /// The last reference to each name.
+    last: HashMap<&'a str, u32>,
+    /// For each reference, the one before it to the same name (itself for
+    /// the first).
+    before: Vec<u32>,
+}
+
+impl<'a> Refs<'a> {
+    fn insert(&mut self, name: &'a str) {
+        let at = self.len();
+        self.before.push(self.last.insert(name, at).unwrap_or(at));
+    }
+
+    fn len(&self) -> u32 {
+        self.before.len() as u32
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.last.contains_key(name)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.last.keys().copied()
+    }
+
+    /// Whether one of the references `range` is to `name`.
+    fn in_range(&self, range: &Range<u32>, name: &str) -> bool {
+        let Some(&(mut at)) = self.last.get(name) else {
+            return false;
+        };
+        while at >= range.end {
+            let before = self.before[at as usize];
+            if before == at {
+                return false;
+            }
+            at = before;
+        }
+        range.contains(&at)
+    }
+}
+
 #[derive(Default)]
-struct Walker {
+struct Walker<'a> {
     depth: usize,
-    nested: HashSet<String>,
-    assigned: HashSet<String>,
+    /// What nested functions refer to.
+    nested: Refs<'a>,
+    assigned: HashSet<&'a str>,
     /// Names assigned inside nested functions.
-    nested_assigned: HashSet<String>,
+    nested_assigned: HashSet<&'a str>,
     /// See [`Assigned::last`].
-    last: HashMap<String, u32>,
+    last: HashMap<&'a str, u32>,
     /// The end of the outermost loop being walked.
     loop_end: Option<u32>,
     /// Inside nested functions: the names their scopes declare, which
     /// hide the enclosing function's variables of those names.
-    scopes: Vec<HashSet<String>>,
-    /// For each statement list being walked: the names nested functions
-    /// in its statements walked so far refer to.
-    earlier: Vec<HashSet<String>>,
+    scopes: Vec<HashSet<&'a str>>,
+    /// For each statement list being walked: which of `nested` are in its
+    /// statements walked so far.
+    earlier: Vec<Range<u32>>,
 }
 
-impl Walker {
+impl<'a> Walker<'a> {
+    /// The variables to box: assigned, and referenced by a nested function.
+    fn boxed(&self) -> HashSet<String> {
+        let names = self.assigned.iter().filter(|n| self.nested.contains(n));
+        names.map(ToString::to_string).collect()
+    }
+
     /// What has seen the default values of a function's `params`.
-    fn of_function(params: &[ast::Param]) -> Self {
+    fn of_function(params: &'a [ast::Param]) -> Self {
         let mut w = Self::default();
         w.defaults(params);
         w
     }
 
     /// The default values of a function's `params`, also in their patterns.
-    fn defaults(&mut self, params: &[ast::Param]) {
+    fn defaults(&mut self, params: &'a [ast::Param]) {
         for p in params {
             if let Some(d) = &p.default {
                 self.expr(d);
@@ -531,9 +585,9 @@ impl Walker {
     }
 
     /// Declares `name` in the innermost scope of a nested function.
-    fn declare(&mut self, name: &str) {
+    fn declare(&mut self, name: &'a str) {
         if let Some(s) = self.scopes.last_mut() {
-            s.insert(name.to_string());
+            s.insert(name);
         }
     }
 
@@ -550,15 +604,15 @@ impl Walker {
     }
 
     /// A nested function with parameters `params`.
-    fn function(&mut self, params: &[ast::Param], f: impl FnOnce(&mut Self)) {
+    fn function(&mut self, params: &'a [ast::Param], f: impl FnOnce(&mut Self)) {
         self.depth += 1;
-        let mut names = HashSet::default();
+        let mut names: HashSet<&str> = HashSet::default();
         for p in params {
-            names.insert(p.name.name.clone());
+            names.insert(&p.name.name);
             if let Some(pat) = &p.pattern {
-                let mut ns = Vec::new();
-                crate::types::generator::pattern_names(pat, &mut ns);
-                names.extend(ns.into_iter().map(|n| n.name));
+                pat.each_name(&mut |n| {
+                    names.insert(&n.name);
+                });
             }
         }
         self.scopes.push(names);
@@ -569,26 +623,24 @@ impl Walker {
     }
 
     /// `new N.C()`: `N` is used, or the local class `#local1.C`.
-    fn class_ref(&mut self, name: &str) {
+    fn class_ref(&mut self, name: &'a str) {
         let used = match name.starts_with(LOCAL_NS) {
             true => name,
             false => name.split('.').next().unwrap_or(name),
         };
-        self.nested.insert(used.to_string());
+        self.nested.insert(used);
     }
 
-    fn stmts(&mut self, stmts: &[ast::Stmt]) {
+    fn stmts(&mut self, stmts: &'a [ast::Stmt]) {
         // (In the order they are checked in, hoisted functions first.)
         let order: Vec<usize> = hoist_order(stmts).unwrap_or_else(|| (0..stmts.len()).collect());
-        self.earlier.push(HashSet::default());
+        let start = self.nested.len();
+        self.earlier.push(start..start);
         for i in order {
-            let outer = std::mem::take(&mut self.nested);
             self.stmt(&stmts[i]);
-            let added = std::mem::replace(&mut self.nested, outer);
             if let Some(e) = self.earlier.last_mut() {
-                e.extend(added.iter().cloned());
+                e.end = self.nested.len();
             }
-            self.nested.extend(added);
         }
         self.earlier.pop();
     }
@@ -596,20 +648,21 @@ impl Walker {
     /// A variable or function declared after a nested function in an
     /// earlier statement of its list referring to it: assigned after that
     /// function captured it (see `Checker::forward_decls`).
-    fn declared_late(&mut self, name: &str) {
-        if self.earlier.last().is_some_and(|e| e.contains(name)) {
-            self.assigned.insert(name.to_string());
+    fn declared_late(&mut self, name: &'a str) {
+        let earlier = self.earlier.last();
+        if earlier.is_some_and(|e| self.nested.in_range(e, name)) {
+            self.assigned.insert(name);
         }
     }
 
     /// Notes that `name` is assigned at `position`.
-    fn assigned_at(&mut self, name: &str, position: u32) {
-        self.assigned.insert(name.to_string());
-        let last = self.last.entry(name.to_string()).or_default();
+    fn assigned_at(&mut self, name: &'a str, position: u32) {
+        self.assigned.insert(name);
+        let last = self.last.entry(name).or_default();
         *last = (*last).max(position).max(self.loop_end.unwrap_or(0));
     }
 
-    fn stmt(&mut self, s: &ast::Stmt) {
+    fn stmt(&mut self, s: &'a ast::Stmt) {
         use ast::StmtKind as S;
         let is_loop = matches!(
             s.kind,
@@ -623,7 +676,7 @@ impl Walker {
         self.loop_end = outer;
     }
 
-    fn stmt_in_loop(&mut self, s: &ast::Stmt) {
+    fn stmt_in_loop(&mut self, s: &'a ast::Stmt) {
         use ast::StmtKind as S;
         match &s.kind {
             S::Let { init, name, .. } => {
@@ -633,14 +686,14 @@ impl Walker {
                     // `const t = setInterval(() => clearInterval(t))`: the
                     // variable is assigned after the closure captures it.
                     if refers_in_closure(&name.name, e) {
-                        self.assigned.insert(name.name.clone());
+                        self.assigned.insert(&name.name);
                     }
                     self.expr(e);
                 }
             }
             S::Using { init, name, .. } => {
                 if refers_in_closure(&name.name, init) {
-                    self.assigned.insert(name.name.clone());
+                    self.assigned.insert(&name.name);
                 }
                 self.expr(init);
             }
@@ -704,11 +757,7 @@ impl Walker {
             S::LetPattern { init, pattern, .. } => {
                 self.expr(init);
                 self.pattern(pattern, false);
-                let mut ns = Vec::new();
-                crate::types::generator::pattern_names(pattern, &mut ns);
-                for n in ns {
-                    self.declare(&n.name);
-                }
+                pattern.each_name(&mut |n| self.declare(&n.name));
             }
             S::Switch { disc, cases } => {
                 self.expr(disc);
@@ -745,7 +794,7 @@ impl Walker {
             }
             // The class's methods are nested functions.
             S::LocalClass { uses, assigns, .. } => {
-                self.nested.extend(uses.iter().cloned());
+                uses.iter().for_each(|name| self.nested.insert(name));
                 for name in assigns {
                     self.assigned_at(name, u32::MAX);
                 }
@@ -756,7 +805,7 @@ impl Walker {
     }
 
     /// The defaults of a pattern, and (in assignments) its targets.
-    fn pattern(&mut self, p: &ast::Pattern, assigns: bool) {
+    fn pattern(&mut self, p: &'a ast::Pattern, assigns: bool) {
         match p {
             ast::Pattern::Target(t) => {
                 if assigns {
@@ -789,29 +838,29 @@ impl Walker {
         }
     }
 
-    fn target(&mut self, t: &ast::Expr) {
+    fn target(&mut self, t: &'a ast::Expr) {
         if let ast::ExprKind::Ident(id) = &t.kind {
             if self.shadowed(&id.name) {
                 return;
             }
             self.assigned_at(&id.name, t.span.end);
             if self.depth > 0 {
-                self.nested_assigned.insert(id.name.clone());
+                self.nested_assigned.insert(&id.name);
             }
             if self.depth > 0 {
-                self.nested.insert(id.name.clone());
+                self.nested.insert(&id.name);
             }
         } else {
             self.expr(t);
         }
     }
 
-    fn expr(&mut self, e: &ast::Expr) {
+    fn expr(&mut self, e: &'a ast::Expr) {
         use ast::ExprKind as E;
         match &e.kind {
             E::Ident(id) => {
                 if self.depth > 0 && !self.shadowed(&id.name) {
-                    self.nested.insert(id.name.clone());
+                    self.nested.insert(&id.name);
                 }
             }
             E::Assign { target, value, .. } => {
@@ -912,7 +961,7 @@ impl Walker {
                 self.pattern(pattern, true);
             }
             E::ClassExpr { uses, assigns, .. } => {
-                self.nested.extend(uses.iter().cloned());
+                uses.iter().for_each(|name| self.nested.insert(name));
                 for name in assigns {
                     self.assigned_at(name, u32::MAX);
                 }
@@ -1261,7 +1310,7 @@ impl Checker<'_> {
         match sig {
             Some((params, ret)) => {
                 let context = Context {
-                    params,
+                    params: params.to_vec(),
                     rest: rest_expected,
                     ret,
                 };
@@ -2526,7 +2575,7 @@ impl Checker<'_> {
         if let Some(sigs) = self.overloads_of_type(callee.ty) {
             let mut callee = callee;
             let (params, ret) = callee.ty.signature().expect("a function type");
-            callee.ty = Ty::func_rest(params, ret, callee.ty.has_rest());
+            callee.ty = Ty::func_rest(params.to_vec(), ret, callee.ty.has_rest());
             return self.overload_call_value(ctx, callee, sigs, "the function", &[], args, span);
         }
         if callee.ty == Ty::Any {
@@ -2599,7 +2648,7 @@ impl Checker<'_> {
                 _ => self.cast_dynamic(result, ret),
             };
         } else {
-            self.check_args(ctx, "the function", &params, args, span)
+            self.check_args(ctx, "the function", params, args, span)
         };
         let text = self.callee_text(ctx, &callee);
         let callee = crate::types::expr::deref(callee, hir::Access::Call(text));
@@ -2639,7 +2688,7 @@ impl Checker<'_> {
             if m.has_rest() || m.is_structural() {
                 return None;
             }
-            for (i, p) in params.into_iter().enumerate() {
+            for (i, &p) in params.iter().enumerate() {
                 match out.get(i).copied() {
                     None => out.push(p),
                     Some(q) if q == p || self.can_coerce_to(q, p) => {}
@@ -2959,4 +3008,26 @@ fn trace_span(span: Span, probing: bool, spec_depth: u32) {
         "trace {span:?} probing={probing} speculating={spec_depth}: {}",
         frames.join(" < ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Refs;
+
+    #[test]
+    fn references_in_a_range() {
+        let mut refs = Refs::default();
+        for name in ["a", "b", "a", "c", "b"] {
+            refs.insert(name);
+        }
+        assert!(refs.contains("c") && !refs.contains("d"));
+        // (Later references do not hide the earlier ones.)
+        assert!(refs.in_range(&(0..1), "a"));
+        assert!(refs.in_range(&(1..2), "b"));
+        assert!(refs.in_range(&(0..2), "b"));
+        assert!(!refs.in_range(&(0..1), "b"));
+        assert!(!refs.in_range(&(3..5), "a"));
+        assert!(!refs.in_range(&(2..2), "a"));
+        assert!(!refs.in_range(&(0..5), "d"));
+    }
 }

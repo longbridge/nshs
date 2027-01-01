@@ -51,7 +51,7 @@ impl Params {
     pub fn closure(fty: Ty, span: Span) -> Params {
         let (params, _) = fty.signature().expect("a function type");
         let closure = ("<closure>", fty);
-        Params::new(Receiver::Closure, Some(closure), &params, span)
+        Params::new(Receiver::Closure, Some(closure), params, span)
     }
 
     /// Those of a method of `class`, whose objects are of type `this`.

@@ -1,10 +1,7 @@
 //! Functions synthesized as entries of itables.
 
 use crate::{
-    diagnostics::{
-        names::{getter, setter},
-        Span,
-    },
+    diagnostics::{names::setter, Span},
     hir,
     hir::{ExprKind, Place, Ty},
     types::{
@@ -157,7 +154,7 @@ impl Checker<'_> {
                 mk(ExprKind::Load(place), ty, span)
             }
             None => {
-                let get = self.classes[class].method(&getter(name));
+                let get = self.classes[class].getter(name);
                 let func = get.expect("an accessor").func;
                 let ty = self.method_ret(func, span);
                 let args = vec![params.this()];

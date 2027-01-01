@@ -908,7 +908,7 @@ impl Checker<'_> {
         let ty = self.type_of_function(ctx, function)?;
         let (mut params, ret) = ty.signature()?;
         if matches!(how, Bound::Named { takes_this: true }) {
-            params.remove(0);
+            params = &params[1..];
         }
         let mut stmts = Vec::new();
         let mut callee = function.clone();
@@ -958,8 +958,8 @@ impl Checker<'_> {
             let a = self.check_expr_coerce(ctx, a, want);
             given.push(self.bind_temp(ctx, a, &mut stmts));
         }
-        let left = params.split_off(args.len().min(fixed));
-        let bound = Ty::func_rest(left.clone(), ret, ty.has_rest());
+        let left = &params[args.len().min(fixed)..];
+        let bound = Ty::func_rest(left.to_vec(), ret, ty.has_rest());
         let mut names = Vec::new();
         for i in 0..left.len() {
             let name = format!("#b{i}");

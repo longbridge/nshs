@@ -231,7 +231,7 @@ impl Checker<'_> {
     }
 
     fn settle_defaults_inner(&mut self, class: usize, func: FuncId) {
-        let decls = self.param_decls(func);
+        let decls = self.owned_params(func);
         let mut types = self.funcs[func.0 as usize].params.clone();
         // (What they are in the function, where a default value has replaced
         // `undefined`.)

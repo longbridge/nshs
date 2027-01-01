@@ -1262,7 +1262,7 @@ impl Checker<'_> {
                 return false;
             }
             let changes = t.elem().is_some() && !t.is_readonly_array();
-            if arrays.is_readonly_array() && (changes || t.tuple_fields().is_some()) {
+            if arrays.is_readonly_array() && (changes || t.is_tuple()) {
                 return false;
             }
             let of_elem = |elem| of == Ty::Any || self.any_elements_as(of, elem);
@@ -1335,13 +1335,15 @@ impl Checker<'_> {
     /// as arrays, as they are: `[string, number]` as `[string, unknown]`.
     /// What is written through it is checked against the tuple's own types.
     fn tuple_upcasts(&self, from: Ty, to: Ty) -> bool {
+        if from == to || !to.is_tuple() {
+            return false;
+        }
         let (Some(have), Some(want)) = (from.tuple_fields(), to.tuple_fields()) else {
             return false;
         };
         // (What may be missing of one may be of the other.)
         let least = |t: Ty| t.tuple_required().unwrap_or_default();
-        from != to
-            && have.len() <= want.len()
+        have.len() <= want.len()
             && (least(to)..=have.len()).contains(&least(from))
             && (have.len() == want.len() || least(to) < want.len())
             && from.tuple_array().is_some()
@@ -1487,7 +1489,7 @@ impl Checker<'_> {
             return false;
         }
         wp.iter()
-            .zip(&hp)
+            .zip(hp)
             .all(|(&w, &h)| w == h || self.elem_upcasts(w, h, opened))
     }
 

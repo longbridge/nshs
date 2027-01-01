@@ -759,8 +759,8 @@ impl<'a> Checker<'a> {
         // (Of a function with an error in its signature, the check that
         // follows reports it.)
         let wrong = |t: Ty| {
-            let parts = t.signature().map(|(params, ret)| (params, vec![ret]));
-            (parts.into_iter()).any(|(p, r)| p.into_iter().chain(r).any(|t| t == Ty::Error))
+            t.signature()
+                .is_some_and(|(params, ret)| params.contains(&Ty::Error) || ret == Ty::Error)
         };
         let known = |ty: Option<Ty>| ty.filter(|&t| t != Ty::Error && t.is_value() && !wrong(t));
         if let Some(t) = known(ty) {

@@ -82,12 +82,8 @@ pub(crate) enum FieldUse {
 
 /// Whether `t` is a function type, or one with `null` / `undefined`.
 pub(crate) fn fn_like(t: Ty) -> bool {
-    let fns: Vec<Ty> = t
-        .members()
-        .into_iter()
-        .filter(|m| !m.is_nullish())
-        .collect();
-    !fns.is_empty() && fns.iter().all(|m| m.signature().is_some())
+    let fns = || t.members().into_iter().filter(|m| !m.is_nullish());
+    fns().next().is_some() && fns().all(|m| m.signature().is_some())
 }
 
 /// What [`Checker::signature_fits`] finds out: whether the first signature
@@ -98,9 +94,7 @@ pub(crate) type FitKey = (Signature, Signature, Option<(usize, hir::FuncId)>, bo
 
 /// The signature of the functions of type `t`.
 fn signature_of(t: Ty) -> Option<Signature> {
-    let (params, ret) = t.signature()?;
-    let rest = t.has_rest();
-    Some(Signature { params, rest, ret })
+    Signature::of(t)
 }
 
 /// Why something does not match: a message, but where only whether it does is
@@ -318,7 +312,18 @@ impl Checker<'_> {
                 }
             };
             let (name, params, ret) = &members.methods[i];
-            if let Some(m) = self.classes[class].method(name).cloned() {
+            if let Some(m) = self.classes[class].method(name) {
+                // (As most do.)
+                let func = &self.funcs[m.func.0 as usize];
+                if m.owner == class
+                    && name != NEW_MEMBER
+                    && func.ret == Some(*ret)
+                    && func.params == *params
+                    && self.func_shape(m.func).rest == members.rest_methods.contains(name)
+                {
+                    continue;
+                }
+                let m = m.clone();
                 if !self.method_fits(class, &m, &members.signature(i)) {
                     return Some(why!(self, "method `{name}` has a different signature"));
                 }
@@ -435,7 +440,7 @@ impl Checker<'_> {
 
     /// The type of `class`'s getter `name`.
     pub(crate) fn class_getter_type(&mut self, class: usize, name: &str) -> Option<Ty> {
-        let func = self.classes[class].method(&getter(name))?.func;
+        let func = self.classes[class].getter(name)?.func;
         Some(self.method_ret(func, Span::default()))
     }
 
@@ -734,7 +739,7 @@ impl Checker<'_> {
                             || self.same_repr_subtype(fret, *ret)
                             || self.retypes_to(fret, *ret))
                             && fps.len() <= params.len()
-                            && self.params_accept(&fps, params);
+                            && self.params_accept(fps, params);
                         if ok {
                             continue;
                         }
@@ -797,7 +802,7 @@ impl Checker<'_> {
         let mismatch = prof("structural_mismatch", || {
             self.structural_mismatch_(from, to)
         });
-        let tuples = from.tuple_fields().is_some() && to.tuple_fields().is_some();
+        let tuples = from.is_tuple() && to.is_tuple();
         if mismatch == Some(None)
             && tuples
             && from.tuple_array().is_some() != to.tuple_array().is_some()
@@ -813,10 +818,10 @@ impl Checker<'_> {
         if want.is_nothing() && from != Ty::AnyObject && self.is_non_primitive(from) {
             return Some(None);
         }
-        match (from.tuple_fields(), to.tuple_fields()) {
-            (None, Some(_)) => return Some(Some(why!(self, "`{from}` is not a tuple"))),
+        match (from.is_tuple(), to.is_tuple()) {
+            (false, true) => return Some(Some(why!(self, "`{from}` is not a tuple"))),
             // (One stored as an array is an array for its methods.)
-            (Some(_), None) => {
+            (true, false) => {
                 if let Some(array) = from.tuple_array() {
                     return self.builtin_mismatch(array, &want);
                 }
@@ -883,7 +888,7 @@ impl Checker<'_> {
                     let have_ty = have
                         .methods
                         .iter()
-                        .find(|m| m.0 == getter(p))
+                        .find(|m| m.0.getter_of() == Some(p))
                         .map(|m| m.2)
                         .or_else(|| have.fields.iter().find(|f| f.0 == p).map(|f| f.1));
                     let fits = match have_ty {

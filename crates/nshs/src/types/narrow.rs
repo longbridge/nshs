@@ -480,7 +480,7 @@ impl Checker<'_> {
         if let Some((_, field)) = class.field(name) {
             return Some(field.narrowed.unwrap_or(field.ty));
         }
-        let getter = class.method(&getter(name))?.func;
+        let getter = class.getter(name)?.func;
         self.funcs[getter.0 as usize].ret
     }
 
@@ -1642,8 +1642,8 @@ impl Checker<'_> {
             }
             if field.is_some()
                 || self.classes[c].method(prop).is_some()
-                || self.classes[c].method(&getter(prop)).is_some()
-                || self.classes[c].method(&setter(prop)).is_some()
+                || self.classes[c].getter(prop).is_some()
+                || self.classes[c].setter(prop).is_some()
                 || self.classes[c]
                     .generic_methods
                     .iter()

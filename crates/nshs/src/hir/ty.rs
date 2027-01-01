@@ -732,8 +732,15 @@ impl Ty {
     /// of one base merged, and absorbed by the base); a single member is
     /// returned as it is.
     pub fn union(members: impl IntoIterator<Item = Ty>) -> Ty {
+        let mut members = members.into_iter().peekable();
+        let Some(first) = members.next() else {
+            return Ty::Never;
+        };
+        if members.peek().is_none() && !first.is_union() {
+            return first;
+        }
         let mut flat: Vec<Ty> = Vec::new();
-        for m in members {
+        for m in std::iter::once(first).chain(members) {
             match m.kind() {
                 // (An empty union is a recursive alias not defined yet,
                 // which stays a member.)
@@ -887,9 +894,9 @@ impl Ty {
     }
 
     /// Parameters and return type of a function type.
-    pub fn signature(self) -> Option<(Vec<Ty>, Ty)> {
+    pub fn signature(self) -> Option<(&'static [Ty], Ty)> {
         match self.kind() {
-            TyKind::Func(p, r, _) => Some((p.clone(), *r)),
+            TyKind::Func(p, r, _) => Some((p, *r)),
             _ => None,
         }
     }
@@ -957,11 +964,19 @@ impl Ty {
         if !kind.is_tuple() {
             return None;
         }
+        // (Most are in order.)
+        let is = |f: &(String, Ty), i: usize| f.0.parse() == Ok(i);
         let elem = |i: usize| {
-            let name = i.to_string();
-            fields.iter().find(|f| f.0 == name).map(|f| f.1)
+            let found = Some(&fields[i]).filter(|f| is(f, i));
+            let found = found.or_else(|| fields.iter().find(|f| is(f, i)));
+            found.map(|f| f.1)
         };
         (0..fields.len()).map(elem).collect()
+    }
+
+    /// Whether this is a tuple type.
+    pub fn is_tuple(self) -> bool {
+        matches!(self.kind(), TyKind::Object(_, kind) if kind.is_tuple())
     }
 
     /// The array type a tuple type is stored as at run time: a tuple whose

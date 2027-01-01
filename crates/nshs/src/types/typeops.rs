@@ -13,7 +13,7 @@ use crate::{
     diagnostics::{
         codes,
         map::HashMap,
-        names::{array_index, getter, setter, sort_index_names, MemberName},
+        names::{array_index, getter, sort_index_names, MemberName},
         Span,
     },
     hir::{Const, FuncId, Lit, Ty, TyKind},
@@ -338,10 +338,10 @@ impl Checker<'_> {
             let s = m.signature(i);
             return Some(Self::value_type(s.params, s.ret, s.rest).0);
         };
-        if let Some(get) = self.classes[c].method(&getter(name)).map(|m| m.func) {
+        if let Some(get) = self.classes[c].getter(name).map(|m| m.func) {
             return Some(self.method_ret(get, span));
         }
-        if let Some(set) = self.classes[c].method(&setter(name)).map(|m| m.func) {
+        if let Some(set) = self.classes[c].setter(name).map(|m| m.func) {
             return self.funcs[set.0 as usize].params.first().copied();
         }
         let f = self.classes[c].method(name)?.func;
@@ -1697,7 +1697,7 @@ impl Checker<'_> {
                         let p_ty = if ps.is_empty() {
                             Ty::array(Ty::Never)
                         } else {
-                            self.arguments_type(&ps, 0)
+                            self.arguments_type(ps, 0)
                         };
                         return self.match_infer(p0, p_ty, bindings);
                     }
@@ -1705,7 +1705,7 @@ impl Checker<'_> {
                 if ps.len() < params.len() && !*rest {
                     return false;
                 }
-                for (p, t) in params.iter().zip(ps) {
+                for (p, &t) in params.iter().zip(ps) {
                     if !self.match_infer(p, t, bindings) {
                         return false;
                     }
@@ -2268,7 +2268,7 @@ impl Checker<'_> {
                         let _ = p;
                         r
                     }
-                    Some((p, _)) => self.arguments_type(&p, 0),
+                    Some((p, _)) => self.arguments_type(p, 0),
                     None => {
                         self.error(
                             codes::TYPE_MISMATCH,
@@ -2436,16 +2436,16 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
 
 /// The variables (`x` of `typeof x` and `typeof x.y`) type expression `te`
 /// names.
-pub(crate) fn typeof_names(te: &ast::TypeExpr, out: &mut crate::diagnostics::map::HashSet<String>) {
+pub(crate) fn typeof_names<'a>(te: &'a ast::TypeExpr, out: &mut dyn FnMut(&'a str)) {
     any_typeof(te, &mut |name| {
         let head = name.name.split('.').next().unwrap_or(&name.name);
-        out.insert(head.to_string());
+        out(head);
         false
     });
 }
 
 /// Whether `f` holds for the name of a `typeof x` in type expression `te`.
-fn any_typeof(te: &ast::TypeExpr, f: &mut dyn FnMut(&ast::Ident) -> bool) -> bool {
+fn any_typeof<'a>(te: &'a ast::TypeExpr, f: &mut dyn FnMut(&'a ast::Ident) -> bool) -> bool {
     use ast::TypeExpr as T;
     match te {
         T::TypeOf(name) => f(name),

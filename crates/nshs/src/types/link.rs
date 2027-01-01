@@ -8,11 +8,23 @@ use crate::{
     syntax::ast,
 };
 
+/// A name that an import from a TS file declares.
+pub(super) struct ImportLink {
+    /// The name, with the namespace of the importing module.
+    name: ast::Ident,
+    /// The namespace of the module imported from.
+    target: String,
+    /// What is imported of it, or all of it (`import * as`).
+    imported: Option<String>,
+    /// The module as written.
+    source: String,
+}
+
 impl<'a> Checker<'a> {
     /// Binds the names imported from a host module.
     pub(super) fn declare_import(&mut self, d: &ast::ImportDecl) {
         if d.module_ns.is_some() {
-            self.ts_imports.push(d.clone());
+            self.link_later(d);
             return;
         }
         if d.source.starts_with("./") || d.source.starts_with("../") {
@@ -587,115 +599,122 @@ impl<'a> Checker<'a> {
         true
     }
 
+    /// Notes the names that `d`, an import from a TS file, declares.
+    fn link_later(&mut self, d: &ast::ImportDecl) {
+        let target = d.module_ns.as_ref().expect("TS import");
+        let mut add = |local: &ast::Ident, imported: Option<&str>| {
+            let name = match d.ns.is_empty() {
+                true => local.name.clone(),
+                false => format!("{}.{}", d.ns, local.name),
+            };
+            self.import_links.push(ImportLink {
+                name: ast::Ident {
+                    name,
+                    span: local.span,
+                },
+                target: target.clone(),
+                imported: imported.map(str::to_string),
+                source: d.source.clone(),
+            });
+        };
+        if let Some(local) = &d.namespace {
+            add(local, None);
+        }
+        for n in &d.names {
+            add(&n.local, Some(&n.imported.name));
+        }
+        if let Some(local) = &d.default {
+            add(local, Some("default"));
+        }
+    }
+
     /// Declares the names imported from TS files (types after the first
     /// pass, then functions and variables); `report` reports what is missing.
     fn link_imports_pass(&mut self, report: bool) -> bool {
+        let links = std::mem::take(&mut self.import_links);
         let mut progress = false;
-        let module = self.module;
-        for d in self.ts_imports.clone() {
-            let target = d.module_ns.clone().expect("TS import");
-            let qualify = |local: &str| {
-                if d.ns.is_empty() {
-                    local.to_string()
-                } else {
-                    format!("{}.{local}", d.ns)
-                }
+        for link in &links {
+            progress |= self.link_import(link, report);
+        }
+        self.import_links = links;
+        progress
+    }
+
+    /// [`Self::link_imports_pass`] for one name; returns whether it declared
+    /// anything.
+    fn link_import(&mut self, link: &ImportLink, report: bool) -> bool {
+        let ImportLink {
+            name,
+            target,
+            imported,
+            source,
+        } = link;
+        let qname = &name.name;
+        let linked = self.linked_imports.contains(qname);
+        let Some(imported) = imported else {
+            if linked {
+                return false;
+            }
+            let namespaces = &self.module.namespaces;
+            let i = namespaces.iter().position(|n| n == target);
+            let i = i.expect("module namespace");
+            self.linked_imports.insert(qname.clone());
+            self.imported_locals.insert(qname.clone());
+            self.declare_module_name(name, Binding::Namespace(i));
+            return true;
+        };
+        if linked {
+            // Linked to a type whose module has since declared a value of
+            // that name: the value, with the type.
+            let mine = self.module_scope.get(qname).copied();
+            let Some(t @ (Binding::Interface(_) | Binding::Alias(_))) = mine else {
+                return false;
             };
-            let mut links: Vec<(ast::Ident, String)> = d
-                .names
-                .iter()
-                .map(|n| (n.local.clone(), n.imported.name.clone()))
-                .collect();
-            if let Some(local) = &d.default {
-                links.push((local.clone(), "default".to_string()));
+            if self.type_scope.contains_key(qname) {
+                return false;
             }
-            if let Some(local) = &d.namespace {
-                let qname = qualify(&local.name);
-                let key = (d.ns.clone(), qname.clone());
-                if self.linked_imports.insert(key) {
-                    let i = module
-                        .namespaces
-                        .iter()
-                        .position(|n| *n == target)
-                        .expect("module namespace");
-                    let name = ast::Ident {
-                        name: qname.clone(),
-                        span: local.span,
-                    };
-                    self.imported_locals.insert(qname);
-                    self.declare_module_name(&name, Binding::Namespace(i));
-                    progress = true;
-                }
+            let now = self.resolve_export(target, imported);
+            let Some(v @ (Binding::Global { .. } | Binding::Func(_) | Binding::Host(_))) = now
+            else {
+                return false;
+            };
+            self.type_scope.insert(qname.clone(), t);
+            self.module_scope.insert(qname.clone(), v);
+            return true;
+        }
+        let Some(b) = self.resolve_export(target, imported) else {
+            if report {
+                self.error(
+                    codes::NO_EXPORT,
+                    format!("module `{source}` has no export named `{imported}`"),
+                    name.span,
+                );
+                self.fail_import(name);
             }
-            for (local, imported) in links {
-                let qname = qualify(&local.name);
-                let key = (d.ns.clone(), qname.clone());
-                if self.linked_imports.contains(&key) {
-                    // Linked to a type whose module has since declared a
-                    // value of that name: the value, with the type.
-                    let now = self.resolve_export(&target, &imported);
-                    let mine = self.module_scope.get(&qname).copied();
-                    if let (Some(v), Some(t)) = (now, mine) {
-                        if matches!(t, Binding::Interface(_) | Binding::Alias(_))
-                            && matches!(
-                                v,
-                                Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
-                            )
-                            && !self.type_scope.contains_key(&qname)
-                        {
-                            self.type_scope.insert(qname.clone(), t);
-                            self.module_scope.insert(qname.clone(), v);
-                            progress = true;
-                        }
-                    }
-                    continue;
-                }
-                match self.resolve_export(&target, &imported) {
-                    Some(b) => {
-                        self.linked_imports.insert(key);
-                        let name = ast::Ident {
-                            name: qname.clone(),
-                            span: local.span,
-                        };
-                        // (With the type of that name, if it is another.)
-                        let ty_key = if target.is_empty() {
-                            imported.clone()
-                        } else {
-                            format!("{target}.{imported}")
-                        };
-                        if let Some(&t) = self.type_scope.get(&ty_key) {
-                            self.type_scope.insert(qname.clone(), t);
-                        }
-                        // An import hides a global of another file of that name
-                        // (`import process from "process"` with a global
-                        // `process`), as in a TypeScript module.
-                        if let Some(old) = self.module_scope.get(&qname).copied() {
-                            if self.binding_file(old).is_some_and(|f| f != local.span.file) {
-                                self.keep_global(&qname);
-                                self.module_scope.remove(&qname);
-                            }
-                        }
-                        self.imported_locals.insert(qname);
-                        self.declare_module_name(&name, b);
-                        progress = true;
-                    }
-                    None if report => {
-                        self.error(
-                            codes::NO_EXPORT,
-                            format!("module `{}` has no export named `{imported}`", d.source),
-                            local.span,
-                        );
-                        let q = ast::Ident {
-                            name: qname,
-                            span: local.span,
-                        };
-                        self.fail_import(&q);
-                    }
-                    None => {}
-                }
+            return false;
+        };
+        self.linked_imports.insert(qname.clone());
+        // (With the type of that name, if it is another.)
+        let ty_key = if target.is_empty() {
+            imported.clone()
+        } else {
+            format!("{target}.{imported}")
+        };
+        if let Some(&t) = self.type_scope.get(&ty_key) {
+            self.type_scope.insert(qname.clone(), t);
+        }
+        // An import hides a global of another file of that name (`import
+        // process from "process"` with a global `process`), as in a
+        // TypeScript module.
+        if let Some(old) = self.module_scope.get(qname).copied() {
+            if self.binding_file(old).is_some_and(|f| f != name.span.file) {
+                self.keep_global(qname);
+                self.module_scope.remove(qname);
             }
         }
-        progress
+        self.imported_locals.insert(qname.clone());
+        self.declare_module_name(name, b);
+        true
     }
 
     /// Declares the names of `import B = A.B`; `report` reports what is
@@ -711,8 +730,8 @@ impl<'a> Checker<'a> {
             });
             match value.or(ty) {
                 // (Itself, where it has the name of what it stands for.)
-                Some(b) if !self.linked_imports.contains(&(d.ns.clone(), key.clone())) => {
-                    self.linked_imports.insert((d.ns.clone(), key.clone()));
+                Some(b) if !self.linked_imports.contains(key) => {
+                    self.linked_imports.insert(key.clone());
                     self.imported_locals.insert(key.clone());
                     self.declare_module_name(&d.name, b);
                 }

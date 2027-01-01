@@ -795,9 +795,8 @@ impl Checker<'_> {
         };
         // (`pairs.concat([["a", 1]])`: the literal is an array of what the
         // array is of.)
-        let joined = (obj.ty.elem()).filter(|t| {
-            method.name == "concat" && t.members().iter().any(|m| m.tuple_fields().is_some())
-        });
+        let joined = (obj.ty.elem())
+            .filter(|t| method.name == "concat" && t.members().iter().any(|m| m.is_tuple()));
         if let Some(elem) = joined {
             let array = Ty::array(elem);
             let typed = args.iter().map(|a| match &a.kind {

@@ -13,6 +13,8 @@ pub(crate) mod itable;
 pub(crate) mod object;
 pub(crate) mod thunk;
 
+use std::rc::Rc;
+
 use crate::{
     diagnostics::{
         codes,
@@ -210,10 +212,10 @@ impl Members {
 pub(crate) struct IfaceInfo {
     pub name: String,
     pub ty: Ty,
-    pub sigs: Vec<ast::MemberSig>,
+    pub sigs: Rc<Vec<ast::MemberSig>>,
     pub extends: Vec<(ast::Ident, Vec<ast::TypeExpr>)>,
     /// (Shared: read far more often than made.)
-    pub members: std::rc::Rc<Members>,
+    pub members: Rc<Members>,
     pub state: ResolveState,
     /// Non-empty for generic interface templates (never resolved).
     pub type_params: Vec<ast::TypeParam>,
@@ -257,7 +259,7 @@ impl Checker<'_> {
                 && self.ifaces[i].type_params.len() == d.type_params.len()
                 && self.ifaces[i].template.is_none()
             {
-                self.ifaces[i].sigs.extend(d.members.iter().cloned());
+                Rc::make_mut(&mut self.ifaces[i].sigs).extend(d.members.iter().cloned());
                 self.ifaces[i].extends.extend(d.extends.iter().cloned());
                 return;
             }
@@ -272,7 +274,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name: d.name.name.clone(),
             ty: Ty::new_interface(&d.name.name),
-            sigs: d.members.clone(),
+            sigs: Rc::new(d.members.clone()),
             extends: d.extends.clone(),
             members: Default::default(),
             state: ResolveState::Pending,
@@ -347,7 +349,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name: "{ ... }".into(),
             ty,
-            sigs: sigs.to_vec(),
+            sigs: Rc::new(sigs.to_vec()),
             extends: Vec::new(),
             members: Default::default(),
             state: ResolveState::Pending,
@@ -622,9 +624,9 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name,
             ty,
-            sigs: Vec::new(),
+            sigs: Rc::default(),
             extends: Vec::new(),
-            members: std::rc::Rc::new(merged),
+            members: Rc::new(merged),
             state: ResolveState::Done,
             type_params: Vec::new(),
             type_args: Vec::new(),
@@ -654,7 +656,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name,
             ty,
-            sigs: Vec::new(),
+            sigs: Rc::default(),
             extends: Vec::new(),
             members: Default::default(),
             state: ResolveState::Pending,
@@ -739,7 +741,7 @@ impl Checker<'_> {
                     return None;
                 }
                 if self.classes[c].method(&name).is_some()
-                    || self.classes[c].method(&getter(&name)).is_some()
+                    || self.classes[c].getter(&name).is_some()
                 {
                     let own = self.property_of(base, &name, Span::default());
                     if own.is_some_and(|own| self.extends_ty(own, ty)) {
@@ -783,7 +785,7 @@ impl Checker<'_> {
         self.ifaces.push(IfaceInfo {
             name: shown.to_string(),
             ty,
-            sigs,
+            sigs: Rc::new(sigs),
             extends,
             members: Default::default(),
             state: ResolveState::Pending,
@@ -885,18 +887,19 @@ impl Checker<'_> {
     }
 
     pub(crate) fn resolve_interface(&mut self, idx: usize) {
-        if !self.ifaces[idx].type_params.is_empty() {
+        // (Being resolved, its own members are known: see below.)
+        if !self.ifaces[idx].type_params.is_empty()
+            || self.ifaces[idx].state != ResolveState::Pending
+        {
             return;
         }
-        if self.ifaces[idx].state == ResolveState::Pending {
-            let (ty, sigs) = (self.ifaces[idx].ty, self.ifaces[idx].sigs.clone());
-            self.record_sig_discriminants(ty, &sigs);
-        }
+        let (ty, sigs) = (self.ifaces[idx].ty, self.ifaces[idx].sigs.clone());
+        self.record_sig_discriminants(ty, &sigs);
         let env = self.ifaces[idx].type_args.clone();
         let ns = self.iface_ns(idx);
         let ((), waits) = self.noting_waits(|this| {
             this.with_ns(ns, |this| {
-                this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
+                this.with_type_env(&env, |this| this.resolve_interface_inner(idx, &sigs))
             })
         });
         // (Resolved again once what a `typeof` in it names is known.)
@@ -916,13 +919,7 @@ impl Checker<'_> {
         (r, more)
     }
 
-    fn resolve_interface_inner(&mut self, idx: usize) {
-        match self.ifaces[idx].state {
-            ResolveState::Done => return,
-            // (Its own members are known: see below.)
-            ResolveState::InProgress | ResolveState::Fields => return,
-            ResolveState::Pending => {}
-        }
+    fn resolve_interface_inner(&mut self, idx: usize, sigs_list: &[ast::MemberSig]) {
         if let Some(parts) = self.late_intersections.get(&idx).cloned() {
             if self.being_resolved(&parts) {
                 return;
@@ -937,13 +934,12 @@ impl Checker<'_> {
         }
         self.ifaces[idx].state = ResolveState::InProgress;
         let mut members = Members::default();
-        let sigs_list = self.ifaces[idx].sigs.clone();
         let has_ctor = members.ctor.is_some()
             || sigs_list
                 .iter()
                 .any(|s| matches!(s, ast::MemberSig::Ctor { .. }));
-        let generic_overloads = generic_overloads(&sigs_list);
-        for (si, sig) in sigs_list.into_iter().enumerate() {
+        let generic_overloads = generic_overloads(sigs_list);
+        for (si, sig) in sigs_list.iter().enumerate() {
             match sig {
                 ast::MemberSig::Property {
                     name,
@@ -951,25 +947,25 @@ impl Checker<'_> {
                     readonly,
                     optional,
                 } => {
-                    let t = self.resolve_type(&ty);
-                    let t = if optional {
+                    let t = self.resolve_type(ty);
+                    let t = if *optional {
                         Ty::union([t, Ty::Undefined])
                     } else {
                         t
                     };
-                    let is_opt_method = optional && matches!(ty, ast::TypeExpr::Func { .. });
+                    let is_opt_method = *optional && matches!(ty, ast::TypeExpr::Func { .. });
                     if has_ctor || is_opt_method {
                         // Accessor-backed property (constructor static or
                         // optional method): dispatched via `get#`/`set#`.
-                        members.add_accessors(&name.name, t, readonly);
+                        members.add_accessors(&name.name, t, *readonly);
                     } else {
-                        self.add_member_field(&mut members, &name, t, readonly);
+                        self.add_member_field(&mut members, name, t, *readonly);
                     }
                 }
                 ast::MemberSig::Ctor { params, ret, .. } => {
-                    let ps = self.param_types(&params);
+                    let ps = self.param_types(params);
                     let rest = params.last().is_some_and(|p| p.rest);
-                    let r = self.resolve_type(&ret);
+                    let r = self.resolve_type(ret);
                     members.ctor = Some(CtorSig {
                         params: ps.clone(),
                         ret: r,
@@ -987,7 +983,7 @@ impl Checker<'_> {
                         ));
                     }
                 }
-                ast::MemberSig::Index(ty) => members.index = Some(self.resolve_type(&ty)),
+                ast::MemberSig::Index(ty) => members.index = Some(self.resolve_type(ty)),
                 ast::MemberSig::Method {
                     name,
                     type_params,
@@ -1002,7 +998,7 @@ impl Checker<'_> {
                         if members.methods.iter().any(|m| m.0 == name.name)
                             || members.fields.iter().any(|f| f.0 == name.name)
                         {
-                            self.duplicate_member(&name);
+                            self.duplicate_member(name);
                             continue;
                         }
                         members.generic.retain(|g| g.0 != name.name);
@@ -1014,14 +1010,14 @@ impl Checker<'_> {
                     let mut ps = Vec::new();
                     let has_rest = params.last().is_some_and(|p| p.rest);
                     let mut erased: Vec<(String, Ty)> = Vec::new();
-                    for p in &type_params {
+                    for p in type_params {
                         let t = match &p.constraint {
                             Some(c) => self.with_type_env(&erased, |this| this.resolve_type(c)),
                             None => Ty::Any,
                         };
                         erased.push((p.name.name.clone(), t));
                     }
-                    for p in &params {
+                    for p in params {
                         match &p.ty {
                             Some(t) => {
                                 let mut ty =
@@ -1037,9 +1033,9 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    let r = self.with_type_env(&erased, |this| this.resolve_type(&ret));
+                    let r = self.with_type_env(&erased, |this| this.resolve_type(ret));
                     if members.fields.iter().any(|f| f.0 == name.name) {
-                        self.duplicate_member(&name);
+                        self.duplicate_member(name);
                         continue;
                     }
                     match members.methods.iter_mut().find(|m| m.0 == name.name) {
@@ -1084,7 +1080,7 @@ impl Checker<'_> {
         // resolve (a base may refer to them: `interface P extends
         // Host {}` with `type Host = { [K in "a"]?: P[K] }`); bases add the
         // members it does not declare.
-        self.ifaces[idx].members = std::rc::Rc::new(members.clone());
+        self.ifaces[idx].members = Rc::new(members.clone());
         for (base, args) in self.ifaces[idx].extends.clone() {
             match self.type_get(&base.name) {
                 Some(Binding::Interface(b)) => {
@@ -1181,7 +1177,7 @@ impl Checker<'_> {
             }
         }
         let info = &mut self.ifaces[idx];
-        info.members = std::rc::Rc::new(members);
+        info.members = Rc::new(members);
         info.state = ResolveState::Done;
     }
 
@@ -1340,7 +1336,7 @@ impl Checker<'_> {
                     idx
                 }
             };
-            let sigs = &mut self.ifaces[idx].sigs;
+            let sigs = Rc::make_mut(&mut self.ifaces[idx].sigs);
             let of = |s: &ast::MemberSig| matches!(s, ast::MemberSig::Method { name, .. } if name.name == decl.name.name);
             let si = sigs.iter().position(of).unwrap_or(sigs.len());
             if si == sigs.len() {
@@ -1357,11 +1353,11 @@ impl Checker<'_> {
     }
 
     /// The members of an interface-like type.
-    pub(crate) fn members_of(&mut self, ty: Ty) -> Option<std::rc::Rc<Members>> {
+    pub(crate) fn members_of(&mut self, ty: Ty) -> Option<Rc<Members>> {
         prof("members_of", || self.members_of_(ty))
     }
 
-    fn members_of_(&mut self, ty: Ty) -> Option<std::rc::Rc<Members>> {
+    fn members_of_(&mut self, ty: Ty) -> Option<Rc<Members>> {
         match ty.kind() {
             TyKind::Object(fields, _) => {
                 // (Once: accessors noted later do not change what the reads
@@ -1374,7 +1370,7 @@ impl Checker<'_> {
                     ..Members::default()
                 };
                 self.split_accessors(&mut members);
-                let members = std::rc::Rc::new(members);
+                let members = Rc::new(members);
                 self.object_members.insert(ty, members.clone());
                 Some(members)
             }
@@ -1437,7 +1433,7 @@ impl Checker<'_> {
         if members
             .methods
             .iter()
-            .any(|m| m.0 == setter(&property.name))
+            .any(|m| m.0.setter_of() == Some(&property.name))
         {
             self.error(
                 codes::NO_PROPERTY,
@@ -1545,7 +1541,10 @@ impl Checker<'_> {
         }
         let Some(i) = members.methods.iter().position(|m| m.0 == method.name) else {
             if members.fields.iter().any(|f| f.0 == method.name)
-                || members.methods.iter().any(|m| m.0 == getter(&method.name))
+                || members
+                    .methods
+                    .iter()
+                    .any(|m| m.0.getter_of() == Some(&method.name))
                 || members.index.is_some()
             {
                 let value = self.iface_field_read(obj, method, span)?;
