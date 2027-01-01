@@ -102,6 +102,10 @@ impl Checker<'_> {
             } else if self.by_name_fits_deep(field_ty, want) {
                 // (`number | undefined` for `number`: as `as` converts.)
                 self.as_cast(v, field_ty, Span::default())
+            } else if field_ty.within(want) {
+                // (`false` for a field of type `true`: written, as in
+                // JavaScript.)
+                hir::Expr { ty: field_ty, ..v }
             } else if self.matched_field_retypes(field_ty, want) {
                 // (An interface for a class of it, also in arrays: as an
                 // `any` is.)

@@ -553,8 +553,10 @@ impl Checker<'_> {
             }
             // (A function of another signature: converted as it is read, see
             // `converting_field_thunk`.)
+            // (Of a literal type, `true` for `boolean`: read as it is.)
             FieldUse::Get => {
-                self.fn_field_converts(have, want)
+                have.within(want)
+                    || self.fn_field_converts(have, want)
                     || self.field_retypes(have, want)
                     || self.absent_ok && self.by_name_fits_deep(have, want)
             }
@@ -562,9 +564,11 @@ impl Checker<'_> {
             // converts as `as` does, see `converting_field_thunk`. A function
             // field of another signature: a write converts the value, or
             // throws a `TypeError` when it cannot; TypeScript does not check
-            // writes.)
+            // writes. Of a literal type: as for `any`, see
+            // `converting_field_thunk`.)
             FieldUse::Set => {
-                self.field_retypes(have, want)
+                have.within(want)
+                    || self.field_retypes(have, want)
                     || self.absent_ok && self.by_name_fits_deep(have, want)
                     || fn_like(have) && fn_like(want)
             }
