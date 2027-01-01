@@ -48,7 +48,7 @@ pub(crate) fn lit_const(l: &ast::LitType) -> Const {
     }
 }
 
-fn literal_const(l: &Lit) -> Const {
+pub(crate) fn literal_const(l: &Lit) -> Const {
     match l {
         Lit::Bool(b) => Const::Bool(*b),
         Lit::Num(bits) => Const::F64(f64::from_bits(*bits)),

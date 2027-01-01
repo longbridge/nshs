@@ -13,7 +13,7 @@ use crate::{
         names::{getter, setter},
         Diagnostic, Span,
     },
-    hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest},
+    hir::{self as hir, Const, ExprKind, LocalId, Place, Ty, TyKind, TypeTest},
     syntax::ast,
     types::{
         class::StaticMember,
@@ -127,6 +127,45 @@ fn either_facts(a: &Facts, b: &Facts) -> Facts {
             Some((k.clone(), Ty::union([*x, *y])))
         })
         .collect()
+}
+
+/// A test of a property, which may tell the objects that have it apart.
+#[derive(Clone, Copy)]
+enum PropertyTest<'t> {
+    /// `=== null` or `=== undefined`.
+    Is(Ty),
+    /// `== null`.
+    Nullish,
+    /// `typeof x === "..."`.
+    TypeOf(&'t str),
+    Truthy,
+}
+
+impl PropertyTest<'_> {
+    /// Whether it holds for `value`.
+    fn holds_for(self, value: &Const) -> bool {
+        match self {
+            Self::Is(Ty::Null) => *value == Const::Null,
+            Self::Is(_) => *value == Const::Undefined,
+            Self::Nullish => matches!(value, Const::Null | Const::Undefined),
+            Self::TypeOf(tag) => {
+                tag == match value {
+                    Const::Undefined => "undefined",
+                    Const::Null => "object",
+                    Const::Str(_) => "string",
+                    Const::Bool(_) => "boolean",
+                    _ => "number",
+                }
+            }
+            Self::Truthy => match value {
+                Const::Undefined | Const::Null => false,
+                Const::Str(s) => !s.is_empty(),
+                Const::Bool(b) => *b,
+                Const::F64(n) => *n != 0.0 && !n.is_nan(),
+                _ => true,
+            },
+        }
+    }
 }
 
 impl Checker<'_> {
@@ -1210,10 +1249,15 @@ impl Checker<'_> {
                 }
                 let loose = op.strict() != *op;
                 let eq = op.strict() == ast::BinaryOp::Eq;
-                let facts = if let Some(lit) = nullish_literal(rhs) {
-                    self.null_facts(ctx, lhs, lit, loose)
-                } else if let Some(lit) = nullish_literal(lhs) {
-                    self.null_facts(ctx, rhs, lit, loose)
+                let facts = if let Some((of, lit)) = (nullish_literal(rhs).map(|l| (lhs, l)))
+                    .or_else(|| nullish_literal(lhs).map(|l| (rhs, l)))
+                {
+                    let facts = self.null_facts(ctx, of, lit, loose);
+                    let test = match (loose, lit) {
+                        (true, _) => PropertyTest::Nullish,
+                        (false, lit) => PropertyTest::Is(lit),
+                    };
+                    self.with_owner(ctx, of, test, facts)
                 } else if let (
                     E::Unary {
                         op: ast::UnaryOp::TypeOf,
@@ -1222,7 +1266,8 @@ impl Checker<'_> {
                     E::Str(s),
                 ) = (&lhs.kind, &rhs.kind)
                 {
-                    self.typeof_facts(ctx, expr, s)
+                    let facts = self.typeof_facts(ctx, expr, s);
+                    self.with_owner(ctx, expr, PropertyTest::TypeOf(s), facts)
                 } else if let (
                     E::Str(s),
                     E::Unary {
@@ -1231,7 +1276,8 @@ impl Checker<'_> {
                     },
                 ) = (&lhs.kind, &rhs.kind)
                 {
-                    self.typeof_facts(ctx, expr, s)
+                    let facts = self.typeof_facts(ctx, expr, s);
+                    self.with_owner(ctx, expr, PropertyTest::TypeOf(s), facts)
                 } else if loose && self.converts(ctx, lhs, rhs) {
                     Default::default()
                 } else {
@@ -1438,7 +1484,8 @@ impl Checker<'_> {
                     E::Ident(id) => self.aliased_facts(ctx, &id.name),
                     _ => Default::default(),
                 };
-                let (mut t, mut f) = self.cond_facts_path(ctx, cond);
+                let facts = self.cond_facts_path(ctx, cond);
+                let (mut t, mut f) = self.with_owner(ctx, cond, PropertyTest::Truthy, facts);
                 t.extend(aliased.0);
                 f.extend(aliased.1);
                 (t, f)
@@ -1546,40 +1593,8 @@ impl Checker<'_> {
 
     /// The facts of testing a path (`if (x)`, `if (x.done)`).
     fn cond_facts_path(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
-        use ast::ExprKind as E;
         {
             {
-                // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
-                // union.
-                if let E::Member {
-                    object,
-                    property,
-                    optional: false,
-                } = &cond.kind
-                {
-                    if let Some((key, ty)) = self.path_of(ctx, object) {
-                        if ty.is_union() {
-                            let yes = self.discriminate(
-                                ty,
-                                &property.name,
-                                &hir::Const::Bool(true),
-                                true,
-                            );
-                            let no = self.discriminate(
-                                ty,
-                                &property.name,
-                                &hir::Const::Bool(true),
-                                false,
-                            );
-                            if yes.is_some() || no.is_some() {
-                                return (
-                                    yes.map(|t| vec![(key.clone(), t)]).unwrap_or_default(),
-                                    no.map(|t| vec![(key, t)]).unwrap_or_default(),
-                                );
-                            }
-                        }
-                    }
-                }
                 let Some((key, ty)) = self.path_of(ctx, cond) else {
                     return (Vec::new(), Vec::new());
                 };
@@ -2104,6 +2119,104 @@ impl Checker<'_> {
             yes.map(|t| vec![(key.clone(), t)]).unwrap_or_default(),
             no.map(|t| vec![(key, t)]).unwrap_or_default(),
         ))
+    }
+
+    /// `facts` of a test of `e`, with what it says of the object `e` is a
+    /// property of: a union told apart by that property (`x.error ===
+    /// undefined` for `{ error: string } | { error?: undefined; value: T }`),
+    /// as in TypeScript when one of its members has a literal, `null` or
+    /// `undefined` there.
+    fn with_owner(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        test: PropertyTest,
+        mut facts: (Facts, Facts),
+    ) -> (Facts, Facts) {
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &e.kind
+        else {
+            return facts;
+        };
+        let Some((key, ty)) = self.path_of(ctx, object) else {
+            return facts;
+        };
+        if !ty.is_union() || ty.is_dynamic() {
+            return facts;
+        }
+        let members = ty.members();
+        let mut tells = false;
+        let (mut yes, mut no) = (Vec::new(), Vec::new());
+        for &m in &members {
+            let (t, f) = match self.discriminant(m, &property.name) {
+                Some(values) => {
+                    tells = true;
+                    let holds = |v: &Const| test.holds_for(v);
+                    (values.iter().any(holds), !values.iter().all(holds))
+                }
+                None => match self.property_type(m, &property.name) {
+                    Some(of) => self.outcomes(of, test),
+                    None => (true, true),
+                },
+            };
+            if t {
+                yes.push(m);
+            }
+            if f {
+                no.push(m);
+            }
+        }
+        if !tells {
+            return facts;
+        }
+        let some = |kept: &Vec<Ty>| !kept.is_empty() && kept.len() < members.len();
+        if some(&yes) || some(&no) {
+            self.note_tag(&members, &property.name);
+        }
+        if some(&yes) {
+            facts.0.push((key.clone(), Ty::union(yes)));
+        }
+        if some(&no) {
+            facts.1.push((key, Ty::union(no)));
+        } else if no.is_empty() {
+            facts.1.push((key, Ty::Never));
+        }
+        facts
+    }
+
+    /// Whether `test` may hold, and may not hold, for a value of type `ty`.
+    fn outcomes(&mut self, ty: Ty, test: PropertyTest) -> (bool, bool) {
+        let mut all = (false, false);
+        for m in ty.flat().members() {
+            // (An object type may be that of a primitive too.)
+            let (t, f) = if m.is_dynamic() || m == Ty::Void || self.is_empty_object(m) {
+                (true, true)
+            } else if let Some((_, values)) = m.literals() {
+                let mut values = values.iter().map(crate::types::typeops::literal_const);
+                let holds = values.clone().any(|v| test.holds_for(&v));
+                (holds, !values.all(|v| test.holds_for(&v)))
+            } else {
+                match test {
+                    PropertyTest::Is(lit) => (m == lit, m != lit),
+                    PropertyTest::Nullish => (m.is_nullish(), !m.is_nullish()),
+                    PropertyTest::TypeOf("string") if self.holds_strings(m) => (true, true),
+                    PropertyTest::TypeOf(tag) => {
+                        let is = self.typeof_tag_of(m) == tag;
+                        (is, !is)
+                    }
+                    PropertyTest::Truthy if m.is_nullish() => (false, true),
+                    PropertyTest::Truthy => {
+                        let falsy = is_falsy_able(m) || self.is_bigint(m) || self.holds_strings(m);
+                        (true, falsy)
+                    }
+                }
+            };
+            all = (all.0 || t, all.1 || f);
+        }
+        all
     }
 
     /// The facts of `e === lit` (`e == lit` when `loose`), where `lit` is

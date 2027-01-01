@@ -331,18 +331,12 @@ impl Checker<'_> {
                     Ok(e) => return e,
                     Err(obj) => obj,
                 };
-                // A property of every class in a union (with different
-                // types): read from the object's class.
-                let obj = match self.union_class_dispatch(ctx, obj, span, |this, ctx, member| {
-                    this.member_access(ctx, member, property, span)
-                }) {
-                    Ok(e) => return e,
-                    Err(obj) => obj,
-                };
                 // A property of every member of a union of interfaces and
                 // object types, of different types (`Finish | {
                 // backgroundColor: string }`): of an object with that property
-                // of their union, read by name if need be (P2005).
+                // of their union, read by name if need be (P2005). (Not by
+                // the member it is, as below: an object that was parsed is of
+                // none that can be told.)
                 let obj = match self.union_prop_view(obj.ty, &property.name) {
                     Some(view) if self.retypes_to(obj.ty, view) => {
                         let o = self.coerce(obj, view);
@@ -353,6 +347,14 @@ impl Checker<'_> {
                         Err(obj) => obj,
                     },
                     None => obj,
+                };
+                // A property of every class in a union (with different
+                // types): read from the object's class.
+                let obj = match self.union_class_dispatch(ctx, obj, span, |this, ctx, member| {
+                    this.member_access(ctx, member, property, span)
+                }) {
+                    Ok(e) => return e,
+                    Err(obj) => obj,
                 };
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
