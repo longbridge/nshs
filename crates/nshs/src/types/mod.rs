@@ -57,7 +57,7 @@ mod thistype;
 mod typeops;
 mod views;
 
-pub(crate) use builtin_args::is_node_module;
+pub(crate) use builtin_args::checks_arguments;
 use class::ClassInfo;
 pub use hostsigs::{host_sigs, simple_host_type};
 use iface::IfaceInfo;

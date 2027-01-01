@@ -206,6 +206,7 @@ impl Vm {
         let settings = (
             &p.paths,
             &p.global_files,
+            &p.web_modules,
             &p.jsx_import_source,
             p.skip_lib_check,
         );

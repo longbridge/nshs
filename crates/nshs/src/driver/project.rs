@@ -13,6 +13,11 @@ pub struct Project {
     /// Declaration files whose declarations are global (a `tsconfig.json`'s
     /// `files`), and those they name in `/// <reference path="..." />`.
     pub global_files: Vec<String>,
+    /// Modules the embedder registered that are the web's (`fetch`'s, say):
+    /// a value of type `any` given to their functions is converted to the
+    /// type they take, as in a browser and as by its global files. Its other
+    /// modules throw a `TypeError` for a value of another type.
+    pub web_modules: Vec<String>,
     /// `compilerOptions.jsxImportSource`: the module whose `jsx-runtime`
     /// gives the type of JSX elements (`JSX.Element`); without it, the
     /// global `JSX` namespace's.

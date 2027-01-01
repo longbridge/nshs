@@ -18,47 +18,22 @@ use crate::{
     },
 };
 
-/// The modules of Node.js whose functions check their arguments, `string`s
-/// mostly, where others convert them (`path.join(3)` throws): an `any` of
-/// another type stays an error there.
-const NODE_MODULES: &[&str] = &[
-    "assert",
-    "async_hooks",
-    "buffer",
-    "child_process",
-    "crypto",
-    "dgram",
-    "diagnostics_channel",
-    "dns",
-    "dns/promises",
-    "events",
-    "fs",
-    "fs/promises",
-    "http",
-    "http2",
-    "https",
-    "net",
-    "os",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "process",
-    "readline",
-    "readline/promises",
-    "stream",
-    "stream/consumers",
-    "stream/promises",
-    "string_decoder",
-    "timers",
-    "timers/promises",
-    "tls",
-    "url",
-    "util",
-    "zlib",
+/// The modules of the standard library whose functions convert what they are
+/// given, as the web's and the language's do. The others check it, as in
+/// Node.js, `string`s mostly (`path.join(3)` throws): an `any` of another
+/// type stays an error there.
+const CONVERTING_MODULES: &[&str] = &[
+    "console",
+    "constants",
+    "crypto/web",
+    "fetch",
+    "punycode",
+    "querystring",
+    "stream/web",
+    "util/types",
 ];
 
-/// What these modules have of the web's, which converts.
+/// What those that check have of the web's, which converts.
 const WEB_NAMES: &[&str] = &[
     "Blob",
     "File",
@@ -72,9 +47,11 @@ const WEB_NAMES: &[&str] = &[
     "domainToUnicode",
 ];
 
-/// Whether `name` is a module of Node.js that checks what it is given.
-pub(crate) fn is_node_module(name: &str) -> bool {
-    NODE_MODULES.contains(&name.strip_prefix("node:").unwrap_or(name))
+/// Whether registered module `name` checks what it is given: one of the
+/// embedder's does, unless it is among the project's `web_modules`.
+pub(crate) fn checks_arguments(name: &str, web_modules: &[String]) -> bool {
+    !CONVERTING_MODULES.contains(&name.strip_prefix("node:").unwrap_or(name))
+        && !web_modules.iter().any(|m| m == name)
 }
 
 /// Whether `ty`, as declared, takes a primitive value: not one of a type
@@ -162,7 +139,7 @@ impl Checker<'_> {
         if self.in_library(call) || !self.in_library(file) {
             return false;
         }
-        !self.module.node_files.contains(&file.file)
+        !self.module.checking_files.contains(&file.file)
             && (takes_primitive(ty)
                 || !mentions_names(ty, outer.iter().map(|o| &o.0)) && self.has_primitives(param))
     }
@@ -173,7 +150,7 @@ impl Checker<'_> {
         if !self.in_library(decl) || self.in_library(call) {
             return false;
         }
-        if !self.module.node_files.contains(&decl.file) {
+        if !self.module.checking_files.contains(&decl.file) {
             return true;
         }
         let info = &self.funcs[func.0 as usize];
@@ -229,7 +206,7 @@ impl Checker<'_> {
                 let own = |t| mentions(t, of) || mentions(t, type_params);
                 method.name == name
                     && self.in_library(method.span)
-                    && !self.module.node_files.contains(&method.span.file)
+                    && !self.module.checking_files.contains(&method.span.file)
                     && !(params.iter().filter_map(|p| p.ty.as_ref())).any(own)
             }
             _ => false,

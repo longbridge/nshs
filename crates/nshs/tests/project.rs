@@ -614,7 +614,7 @@ line(t("bar.save") + "; " + t("bar.at", given) + "; " + given.extra!.n);
 }
 
 /// The functions of a global file the host registers convert an `any`, as
-/// those of its modules do.
+/// those of its web modules do.
 #[test]
 fn a_global_file_of_the_host_converts_an_any() {
     let (mut vm, lines) = logging();
@@ -648,11 +648,59 @@ line(tag.name);
     );
 }
 
-/// The functions of a module the host declares convert an `any` given for a
-/// text, a number or a condition, as those of the language do; a function
-/// of the program does not.
+/// The functions of a module of the host throw for an `any` of another type
+/// than they take, as its own code in Rust does.
 #[test]
-fn a_module_of_the_host_converts_an_any() {
+fn a_module_of_the_host_checks_an_any() {
+    let (mut vm, lines) = logging();
+    let host = r#"
+export interface Options { tag?: string; size?: number }
+export class Item {
+  constructor(private kept: string) {}
+  get name(): string { return this.kept; }
+  set name(to: string) { this.kept = to; }
+  rename(to: string): string { return to; }
+  static of(names: string[]): string { return names.join(); }
+}
+export function call(name: string, options: Options = {}): string { return name + ((options.size ?? 0) + 1); }
+"#;
+    vm.register_ts_module("host", host).unwrap();
+    let main = r#"
+import { line } from "native:log";
+import { call, Item } from "host";
+const o: any = JSON.parse('{"n":3,"s":"x","names":["x",1],"options":{"size":"5"}}');
+const attempt = (f: () => unknown): void => {
+  try {
+    line(String(f()));
+  } catch (e) {
+    line(String(e));
+  }
+};
+attempt(() => call(o.s, { size: o.n }));
+attempt(() => call(o.n));
+attempt(() => call("a", { size: o.s }));
+attempt(() => call("a", o.options));
+attempt(() => new Item(o.n));
+const item = new Item("a");
+attempt(() => { item.name = o.n; });
+attempt(() => item.rename(o.n));
+attempt(() => Item.of(o.names));
+"#;
+    vm.load("main.ts", main).unwrap();
+    let lines = lines.borrow();
+    assert_eq!(lines[0], "x4");
+    assert_eq!(lines.len(), 8, "{lines:?}");
+    assert!(
+        lines[1..].iter().all(|l| l.starts_with("TypeError: ")),
+        "{lines:?}"
+    );
+}
+
+/// The functions of a module the host says is the web's convert an `any`
+/// given for a text, a number or a condition, as those of the language do; a
+/// function of the program does not.
+#[test]
+fn a_web_module_of_the_host_converts_an_any() {
     let (mut vm, lines) = logging();
     let web = r#"
 export type Init = Bag | Record<string, string> | Iterable<[string, string]>;
@@ -703,6 +751,10 @@ export function values(...texts: string[]): string { return texts.map(kind).join
 export function each(f: (name: string) => string, name: string): string { return f(name); }
 "#;
     vm.register_ts_module("web", web).unwrap();
+    vm.set_project(Project {
+        web_modules: vec!["web".into()],
+        ..Default::default()
+    });
     let main = r#"
 import { line } from "native:log";
 import { Bag, each, named, open, send, values } from "web";

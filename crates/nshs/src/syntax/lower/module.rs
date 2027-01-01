@@ -213,7 +213,7 @@ impl Lowerer {
             default_exports: std::mem::take(&mut self.default_exports),
             prelude_files: Vec::new(),
             prelude_parts: 0,
-            node_files: Vec::new(),
+            checking_files: Vec::new(),
             global_files: Vec::new(),
             host_globals: Vec::new(),
             is_module: self.module_file,

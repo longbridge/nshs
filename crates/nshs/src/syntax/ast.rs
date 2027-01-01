@@ -25,9 +25,9 @@ pub struct Module {
     /// How many of them, the first, are the prelude itself: the others are
     /// modules the host provides.
     pub prelude_parts: usize,
-    /// Those of them that are modules of Node.js, whose functions throw for
-    /// an argument of another type than theirs (see `types::builtin_args`).
-    pub node_files: Vec<FileId>,
+    /// Those of them whose functions throw for an argument of another type
+    /// than theirs, where others convert it (see `types::builtin_args`).
+    pub checking_files: Vec<FileId>,
     /// The global declaration files (a project's `files`): a module's own
     /// top-level declarations hide theirs.
     pub global_files: Vec<FileId>,

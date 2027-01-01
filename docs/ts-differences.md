@@ -147,6 +147,7 @@
 | 事件循环 | 宿主（浏览器 / Node）自动运行微任务、定时器与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::block_on_idle`（自建 tokio 运行时）/ 在 tokio 运行时中 `await vm.run_until_idle()` 驱动异步宿主函数与定时器（`nshs run` 会这样做）；不驱动时定时器不会触发 |
 | `setTimeout` / `setInterval`（C6a 起） | 额外参数传给回调，返回值在 Node 中是 `Timeout` 对象 | 额外参数同样传给回调（回调为 `(...args: any[]) => void`）；返回 `number`；小于 1 ms 的延迟按 1 ms（同 Node）；同时到期的定时器按到期时间、再按创建顺序执行，每个回调之后运行其微任务 |
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
+| An `any` of another type given to a function of a module the host registered | Passed as it is | A `TypeError`, as by a function of the program. Modules the host says are the web's (`Project::web_modules`) and its global files convert it, as the language's functions do |
 | 顶层 `await`（C7b 起） | 只在 ES 模块中允许；被拒绝时进程以未处理的拒绝结束 | 任何文件的顶层都允许（`nshs` 的文件都按模块处理）；之后的顶层代码在微任务中继续，被拒绝时错误从微任务中抛出，程序以 `uncaught` 错误结束 |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
 | `then` 的签名 | `then<TResult1, TResult2>(onfulfilled?, onrejected?)` | 相同（两个回调都可省略；回调返回 promise 时自动展开，按声明的 `Awaited` 类型）；`onrejected` 的参数类型是 `Error` |
