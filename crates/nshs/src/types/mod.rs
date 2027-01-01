@@ -1234,7 +1234,7 @@ struct FnCtx {
     /// Variables and functions declared before their declaration for a
     /// nested function in an earlier statement (see `forward_declare`), by
     /// declaration span.
-    forward: HashMap<Span, LocalId>,
+    forward: HashMap<Span, Vec<(ast::Ident, LocalId)>>,
     /// Overload signatures of nested function declarations.
     local_overloads: HashMap<LocalId, Vec<overload::Overload>>,
     /// Compile-time constant values of `const` locals (for computed property

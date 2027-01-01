@@ -431,29 +431,34 @@ pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs<'_> {
     let mut first = Vec::new();
     let mut decls = HashMap::default();
     for (j, s) in stmts.iter().enumerate() {
-        let name = match &s.kind {
+        let mut names: Vec<&ast::Ident> = Vec::new();
+        match &s.kind {
             ast::StmtKind::Let {
                 kind: ast::LetKind::Const | ast::LetKind::Let,
                 name,
                 init: Some(_),
                 ..
-            } => Some(&name.name),
-            // (Of the static members of a class, assigned after that.)
+            } => names.push(name),
+            // (Assigned after that.)
             ast::StmtKind::Let {
                 name,
                 ty: Some(_),
                 init: None,
                 ..
-            } if name.name.starts_with('#') => Some(&name.name),
-            ast::StmtKind::Function(f) => Some(&f.name.name),
-            _ => None,
-        };
-        if let Some(name) = name {
-            decls.entry(name.as_str()).or_insert(j);
-            if let Some(i) = refs.iter().position(|r| r.contains(name.as_str())) {
-                first.push((i, j));
+            } => names.push(name),
+            ast::StmtKind::LetPattern { pattern, .. } => {
+                pattern.each_name(&mut |name| names.push(name));
             }
+            ast::StmtKind::Function(f) => names.push(&f.name),
+            _ => {}
         }
+        let mut at = None;
+        for name in names {
+            decls.entry(name.name.as_str()).or_insert(j);
+            let used = refs.iter().position(|r| r.contains(name.name.as_str()));
+            at = at.into_iter().chain(used).min();
+        }
+        first.extend(at.map(|i| (i, j)));
         let mut w = Walker::default();
         w.stmt(s);
         refs.push(w.nested);
@@ -757,7 +762,10 @@ impl<'a> Walker<'a> {
             S::LetPattern { init, pattern, .. } => {
                 self.expr(init);
                 self.pattern(pattern, false);
-                pattern.each_name(&mut |n| self.declare(&n.name));
+                pattern.each_name(&mut |n| {
+                    self.declared_late(&n.name);
+                    self.declare(&n.name);
+                });
             }
             S::Switch { disc, cases } => {
                 self.expr(disc);

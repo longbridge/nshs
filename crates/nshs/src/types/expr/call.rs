@@ -2689,6 +2689,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        // (The body of a function may be checked for the type it gives before
+        // all classes are resolved.)
+        self.is_unresolved(class);
         let outer = self.static_callee.replace(receiver);
         let call = self.static_method_call(ctx, class, receiver, method, type_args, args, span);
         self.static_callee = outer;

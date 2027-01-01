@@ -107,10 +107,12 @@ impl Checker<'_> {
             // (The class of an object of static members is at the same place.)
             let declares = matches!(
                 s.kind,
-                ast::StmtKind::Let { .. } | ast::StmtKind::Function(_)
+                ast::StmtKind::Let { .. }
+                    | ast::StmtKind::LetPattern { .. }
+                    | ast::StmtKind::Function(_)
             );
-            match ctx.forward.get(&s.span).copied().filter(|_| declares) {
-                Some(local) => self.forward_define(ctx, s, local, out),
+            match ctx.forward.get(&s.span).filter(|_| declares).cloned() {
+                Some(locals) => self.forward_define(ctx, s, &locals, out),
                 None => self.check_stmt(ctx, s, out),
             }
         }
@@ -202,6 +204,29 @@ impl Checker<'_> {
                 };
                 (ast::LetKind::Const, &f.name, ty)
             }
+            ast::StmtKind::LetPattern { kind, pattern, .. } => {
+                let mut found = Vec::new();
+                self.probe(ctx, Some(decl.span), |this, ctx| {
+                    ctx.scopes.push(Default::default());
+                    this.check_stmt(ctx, decl, &mut Vec::new());
+                    let scope = ctx.scopes.pop().expect("a scope");
+                    pattern.each_name(&mut |name| {
+                        if let Some(Binding::Local { id, .. }) = scope.get(&name.name) {
+                            found.push((name.clone(), ctx.locals[id.0 as usize].ty));
+                        }
+                    });
+                });
+                if found.iter().any(|(_, ty)| *ty == Ty::Error) {
+                    return;
+                }
+                let mut locals = Vec::new();
+                for (name, ty) in found {
+                    let local = self.declare_missing(ctx, *kind, &name, ty, out);
+                    locals.push((name, local));
+                }
+                ctx.forward.insert(decl.span, locals);
+                return;
+            }
             _ => return,
         };
         let Some(ty) = ty.filter(|t| {
@@ -211,10 +236,7 @@ impl Checker<'_> {
         }) else {
             return;
         };
-        // (`undefined` until the declaration runs, as `let x!: T`: a call
-        // before it is a `TypeError`.)
-        let local = ctx.add_local(&name.name, ty);
-        self.declare_let(ctx, kind, name, local);
+        let local = self.declare_missing(ctx, kind, name, ty, out);
         if let ast::StmtKind::Function(f) = &decl.kind {
             if !f.overloads.is_empty() {
                 let sigs = self.resolve_overloads(&f.overloads);
@@ -224,9 +246,24 @@ impl Checker<'_> {
                 ctx.local_predicates.insert(local, p);
             }
         }
-        ctx.forward.insert(decl.span, local);
+        ctx.forward.insert(decl.span, vec![(name.clone(), local)]);
+    }
+
+    /// Declares `name` of type `ty`, `undefined` until its declaration runs,
+    /// as `let x!: T`: a call before it is a `TypeError`.
+    fn declare_missing(
+        &mut self,
+        ctx: &mut FnCtx,
+        kind: ast::LetKind,
+        name: &ast::Ident,
+        ty: Ty,
+        out: &mut Vec<crate::types::hir::Stmt>,
+    ) -> LocalId {
+        let local = ctx.add_local(&name.name, ty);
+        self.declare_let(ctx, kind, name, local);
         let init = self.missing_value(ty, name.span);
         out.push(crate::types::hir::Stmt::Let { local, init });
+        local
     }
 
     /// Whether `name` is a class without type parameters.
@@ -237,57 +274,58 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks declaration `decl` declared before it as `local` (see
-    /// [`Self::forward_declare`]): as written, then assigned to `local`.
+    /// Checks declaration `decl` of names declared before it as `locals` (see
+    /// [`Self::forward_declare`]): as written, then assigned to them.
     fn forward_define(
         &mut self,
         ctx: &mut FnCtx,
         decl: &ast::Stmt,
-        local: LocalId,
+        locals: &[(ast::Ident, LocalId)],
         out: &mut Vec<crate::types::hir::Stmt>,
     ) {
-        let name = match &decl.kind {
+        use crate::types::hir::{Expr, ExprKind, Place, Stmt};
+        let mutable = match &decl.kind {
             // (Nothing more: it is set later.)
             ast::StmtKind::Let { init: None, .. } => return,
-            ast::StmtKind::Let { name, .. } => name,
-            ast::StmtKind::Function(f) => &f.name,
-            _ => unreachable!("a forward declaration"),
+            ast::StmtKind::Let { kind, .. } | ast::StmtKind::LetPattern { kind, .. } => {
+                *kind == ast::LetKind::Let
+            }
+            _ => false,
         };
         // (What it is initialized with may use the variable: found around it.)
-        let declared = ctx.scopes.last_mut().and_then(|s| s.remove(&name.name));
-        let around = declared
-            .map(|b| (name.name.clone(), b))
-            .into_iter()
+        let scope = ctx.scopes.last_mut().expect("a scope");
+        let around = (locals.iter())
+            .filter_map(|(name, _)| Some((name.name.clone(), scope.remove(&name.name)?)))
             .collect();
-        let at = ctx.scopes.len().saturating_sub(1);
+        let at = ctx.scopes.len() - 1;
         ctx.scopes.insert(at, around);
         self.check_stmt(ctx, decl, out);
         ctx.scopes.remove(at);
-        let Some(Binding::Local { id, .. }) =
-            ctx.scopes.last().and_then(|s| s.get(&name.name)).copied()
-        else {
-            return;
-        };
-        let ty = ctx.locals[local.0 as usize].ty;
-        let value = crate::types::hir::Expr {
-            kind: crate::types::hir::ExprKind::Load(crate::types::hir::Place::Local(id)),
-            ty: ctx.locals[id.0 as usize].ty,
-            span: name.span,
-        };
-        let value = self.coerce_value(ctx, value, ty);
-        out.push(crate::types::hir::Stmt::Expr(crate::types::hir::Expr {
-            kind: crate::types::hir::ExprKind::Assign {
-                place: crate::types::hir::Place::Local(local),
-                value: Box::new(value),
-            },
-            ty,
-            span: decl.span,
-        }));
-        // (One variable: the functions before may set it.)
-        let mutable =
-            matches!(&decl.kind, ast::StmtKind::Let { kind, .. } if *kind == ast::LetKind::Let);
-        if let Some(scope) = ctx.scopes.last_mut() {
-            scope.insert(name.name.clone(), Binding::Local { id: local, mutable });
+        for (name, local) in locals {
+            let scope = ctx.scopes.last().expect("a scope");
+            let Some(Binding::Local { id, .. }) = scope.get(&name.name).copied() else {
+                continue;
+            };
+            let local = *local;
+            let ty = ctx.locals[local.0 as usize].ty;
+            let value = Expr {
+                kind: ExprKind::Load(Place::Local(id)),
+                ty: ctx.locals[id.0 as usize].ty,
+                span: name.span,
+            };
+            let value = self.coerce_value(ctx, value, ty);
+            out.push(Stmt::Expr(Expr {
+                kind: ExprKind::Assign {
+                    place: Place::Local(local),
+                    value: Box::new(value),
+                },
+                ty,
+                span: decl.span,
+            }));
+            // (One variable: the functions before may set it.)
+            if let Some(scope) = ctx.scopes.last_mut() {
+                scope.insert(name.name.clone(), Binding::Local { id: local, mutable });
+            }
         }
     }
 
