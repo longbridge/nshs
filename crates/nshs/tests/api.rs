@@ -712,3 +712,38 @@ fn typed_funcs_belong_to_their_vm_and_module() {
     // Another VM, even with the same module, is rejected.
     assert!(matches!(add.call(&mut b, (1, 2)), Err(Error::State(_))));
 }
+
+#[test]
+fn json_modules_with_non_ascii_and_trailing_whitespace() {
+    // Line-1 error after multi-byte UTF-8 reports the column in the JSON file.
+    let mut vm = Vm::new();
+    vm.add_source("bad1.json", r#"{"a": "师师", "b": ???}"#)
+        .unwrap();
+    let res = vm
+        .check("main.ts", r#"import x from "./bad1.json"; x;"#, &[])
+        .unwrap();
+    assert!(res.diagnostics.has_errors());
+    let rendered = vm.render(&res.diagnostics);
+    assert!(rendered.contains("bad1.json:1:18"), "{rendered}");
+
+    // The parser sees the wrapper's semicolon where the value is missing.
+    // Report it at the end of the original JSON.
+    let mut vm = Vm::new();
+    vm.add_source("short.json", r#"{"师":"#).unwrap();
+    let res = vm
+        .check("main.ts", r#"import x from "./short.json"; x;"#, &[])
+        .unwrap();
+    assert!(res.diagnostics.has_errors());
+    let rendered = vm.render(&res.diagnostics);
+    assert!(rendered.contains("short.json:1:6"), "{rendered}");
+
+    // The trailing ideographic space counts as one column before EOF.
+    let mut vm = Vm::new();
+    vm.add_source("space.json", "{\"a\":\u{3000}").unwrap();
+    let res = vm
+        .check("main.ts", r#"import x from "./space.json"; x;"#, &[])
+        .unwrap();
+    assert!(res.diagnostics.has_errors());
+    let rendered = vm.render(&res.diagnostics);
+    assert!(rendered.contains("space.json:1:7"), "{rendered}");
+}

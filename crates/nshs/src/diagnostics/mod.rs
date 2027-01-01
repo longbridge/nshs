@@ -252,6 +252,9 @@ pub type Text = Cow<'static, str>;
 pub struct SourceFile {
     pub name: String,
     pub text: Text,
+    /// Bytes put before `text` when parsing it (such as `export default ` for
+    /// a JSON module), taken off in [`Self::line_col`].
+    prefix: u32,
     /// Where its lines start, made when it is asked for.
     line_starts: OnceLock<Vec<u32>>,
 }
@@ -261,6 +264,7 @@ impl SourceFile {
         Self {
             name: name.into(),
             text: text.into(),
+            prefix: 0,
             line_starts: OnceLock::new(),
         }
     }
@@ -272,17 +276,27 @@ impl SourceFile {
         })
     }
 
-    /// Zero-based line index and one-based column (in characters). Places
-    /// after the text are those of copies of code in it: see
-    /// [`place_in_text`].
+    /// Maps a byte offset in the parsed input to a zero-based line and
+    /// one-based character column in the original text. For JSON modules,
+    /// offsets include the wrapper prefix. The prefix maps to the start
+    /// of the file and the suffix to its end. For unwrapped files, see
+    /// [`place_in_text`] for offsets in copies of code.
     pub fn line_col(&self, offset: u32) -> (usize, usize) {
-        let offset = place_in_text(offset, self.text.len());
+        let offset = if self.prefix > 0 {
+            offset
+                .saturating_sub(self.prefix)
+                .min(self.text.len() as u32)
+        } else {
+            place_in_text(offset, self.text.len())
+        };
         let line = match self.line_starts().binary_search(&offset) {
             Ok(l) => l,
             Err(l) => l - 1,
         };
         let start = self.line_starts()[line] as usize;
-        let end = (offset as usize).min(self.text.len());
+        let end = self
+            .text
+            .floor_char_boundary((offset as usize).min(self.text.len()));
         let col = self.text[start..end].chars().count() + 1;
         (line, col)
     }
@@ -329,6 +343,11 @@ impl SourceMap {
     pub fn replace(&mut self, id: FileId, text: impl Into<Text>) {
         let file = &mut self.files[id.0 as usize];
         *file = SourceFile::new(std::mem::take(&mut file.name), text);
+    }
+
+    /// Records how many bytes were put before file `id`'s text when parsing it.
+    pub(crate) fn set_prefix(&mut self, id: FileId, bytes: u32) {
+        self.files[id.0 as usize].prefix = bytes;
     }
 
     /// Number of files.
@@ -434,6 +453,39 @@ mod tests {
         let f = SourceFile::new("x", "ab\ncd");
         assert_eq!(f.line_col(4), (1, 2));
         assert_eq!(f.line_text(1), "cd");
+    }
+
+    #[test]
+    fn line_col_with_prefix_handles_non_ascii_and_trailing_bytes() {
+        let mut sm = SourceMap::new();
+        let prefix = "export default ".len() as u32;
+        let json = r#"{"a":"师师师师师师师师","b":"师师师师师师师师"}"#;
+        let f = sm.add("names.json", json);
+        sm.set_prefix(f, prefix);
+        let file = sm.file(f);
+        // Inside the synthetic prefix.
+        assert_eq!(file.line_col(0), (0, 1));
+        assert_eq!(file.line_col(prefix - 1), (0, 1));
+        // Byte 5 of `json` (`"` before `师`) is byte 20 in the wrapped text,
+        // which fell inside `师` (bytes 18..21) without subtracting `prefix`.
+        assert_eq!(file.line_col(prefix + 5), (0, 6));
+        assert_eq!(file.line_col(prefix + 32), (0, 17));
+        // Trailing `;\n` past `text.len()` clamps rather than wrapping via
+        // `place_in_text`.
+        let short = sm.add("short.json", "你好");
+        sm.set_prefix(short, prefix);
+        assert_eq!(sm.file(short).line_col(prefix + 7), (0, 3));
+        assert_eq!(sm.file(short).line_col(prefix + 8), (0, 3));
+        // Empty JSON module.
+        let empty = sm.add("empty.json", "");
+        sm.set_prefix(empty, prefix);
+        assert_eq!(sm.file(empty).line_col(prefix), (0, 1));
+        assert_eq!(sm.file(empty).line_col(prefix + 1), (0, 1));
+        // Replacing a file resets its prefix.
+        sm.replace(short, "你好");
+        assert_eq!(sm.file(short).line_col(3), (0, 2));
+        // A byte offset inside a multi-byte character does not panic.
+        assert_eq!(sm.file(short).line_col(1), (0, 1));
     }
 }
 

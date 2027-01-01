@@ -1,0 +1,5 @@
+error[NSHS0001]: Unexpected token
+ --> modules/bad_non_ascii.json:3:8
+  |
+3 |   "b": ???
+  |        ^^
