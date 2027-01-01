@@ -275,6 +275,10 @@ name = "extension"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "host_views"
+required-features = ["vm"]
+
+[[example]]
 name = "run"
 required-features = ["vm", "std-all"]
 
