@@ -478,7 +478,7 @@ mobile.
   restore it afterwards.
 
   ```toml
-  [patch."https://github.com/longbridge/nshs"]
+  [patch."https://github.com/nsh-core/nshs"]
   nshs = { path = "/path/to/nshs/crates/nshs" }
   ```
 
