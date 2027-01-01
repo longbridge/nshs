@@ -466,14 +466,18 @@ impl Checker<'_> {
     }
 
     /// `obj`, when its type is a union of arrays of different elements
-    /// (`number[] | string[]`), as the array of any of them it can be used as.
-    pub(super) fn as_one_array(&mut self, obj: hir::Expr) -> hir::Expr {
-        let arrays = obj.ty.members().into_iter().map(Ty::elem);
-        let Some(elems) = arrays.collect::<Option<Vec<Ty>>>() else {
+    /// (`number[] | string[]`), or of tuples stored as arrays and `[]`, as the
+    /// array of any of them it can be used as.
+    pub(crate) fn as_one_array(&mut self, obj: hir::Expr) -> hir::Expr {
+        let members = obj.ty.members();
+        let array = |m: &Ty| m.elem().or_else(|| m.tuple_array()?.elem());
+        let Some(elems) = members.iter().map(array).collect::<Option<Vec<Ty>>>() else {
             return obj;
         };
+        // (Nothing but their length tells tuples apart.)
+        let tuples = members.iter().any(|m| m.is_tuple());
         let elem = Ty::union(elems.iter().copied());
-        if elems.len() < 2 || elem == elems[0] {
+        if elems.len() < 2 || elem == elems[0] && !tuples {
             return obj;
         }
         let any = self.coerce(obj, Ty::Any);
@@ -854,7 +858,10 @@ impl Checker<'_> {
                 return self.member_access(ctx, obj, &name, span);
             }
         }
-        let obj = self.as_one_array(obj);
+        let obj = match self.tuple_union_elem(obj.ty, index) {
+            Some(_) => obj,
+            None => self.as_one_array(obj),
+        };
         if let Some(elems) = union_of_lists(obj.ty) {
             let key = self.check_expr(ctx, index, None);
             let key = self.runtime_key(key);
@@ -982,14 +989,17 @@ impl Checker<'_> {
                         let (ty, arr) = self.tuple_union_elem(t, index).expect("checked");
                         let mut obj = obj;
                         obj.ty = arr;
-                        checked_elem(mk(
+                        let elem = arr.elem().expect("array type");
+                        let same = self.same_repr_subtype(ty, elem);
+                        let read = checked_elem(mk(
                             ExprKind::Load(Place::Elem {
                                 array: Box::new(obj),
                                 index: Box::new(idx),
                             }),
-                            ty,
+                            if same { ty } else { elem },
                             span,
-                        ))
+                        ));
+                        self.narrow_expr(read, ty)
                     }
                     t => {
                         self.error(
@@ -1156,11 +1166,10 @@ impl Checker<'_> {
         let members = t.members();
         let mut all = Vec::new();
         for &m in &members {
-            m.tuple_array()?;
-            all.extend(m.tuple_fields()?);
+            all.push(m.tuple_array()?.elem()?);
         }
         let u = Ty::union(all.iter().copied());
-        if !all.iter().all(|&e| self.same_repr_subtype(e, u)) {
+        if !all.iter().all(|&e| self.elem_repr_within(e, u)) {
             return None;
         }
         if let ast::ExprKind::Number { value, .. } = index.kind {

@@ -1307,7 +1307,8 @@ impl Checker<'_> {
         // this covariance sound).
         if let hir::TyKind::ReadonlyArray(te) = to.kind() {
             if let Some(fe) = from.elem() {
-                return from != to && self.same_repr_subtype(fe, *te);
+                // (`never[]` has no elements to read.)
+                return from != to && (fe == Ty::Never || self.same_repr_subtype(fe, *te));
             }
         }
         // An array as an array of supertypes (as in TypeScript): writes
@@ -1423,7 +1424,7 @@ impl Checker<'_> {
             }
             let mut opened = Vec::new();
             for &x in &elems {
-                if x == te || Self::prim_in(x, te) {
+                if x == te || Self::prim_in(x, te) || readonly && x == Ty::Never {
                     continue;
                 }
                 if !self.elem_upcasts(x, te, &mut opened)

@@ -356,11 +356,8 @@ impl Checker<'_> {
         if ty == Ty::Str {
             return Some(Ty::Str);
         }
-        if let Some(u) = Self::union_array_elem(ty) {
-            let elems: Vec<Ty> = ty.members().iter().filter_map(|m| m.elem()).collect();
-            if elems.iter().all(|&e| self.elem_repr_within(e, u)) {
-                return Some(u);
-            }
+        if let Some(u) = self.union_array_elem(ty) {
+            return Some(u);
         }
         if let Some(t) = self.generator_elem(ty) {
             return Some(t);
@@ -452,7 +449,8 @@ impl Checker<'_> {
         let Some(elem) = self.union_iter_elem(it.ty, is_await, span) else {
             return Err(it);
         };
-        self.union_class_dispatch(ctx, it, span, |this, _, one| {
+        self.union_class_dispatch(ctx, it, span, |this, ctx, one| {
+            let one = this.tuple_as_array(ctx, one);
             let is_async = is_await && this.async_iterable_elem(one.ty, span).is_some();
             let own = if is_async {
                 this.async_iterable_elem(one.ty, span)

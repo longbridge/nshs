@@ -28,7 +28,9 @@ pub(super) fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
         return if nonempty(t) { vec![t] } else { Vec::new() };
     }
     let tuples: Vec<Ty> = t.members().into_iter().filter(|&m| nonempty(m)).collect();
-    if tuples.is_empty() || t.members().iter().any(|m| m.elem().is_some()) {
+    // (`never[]` is the empty tuple.)
+    let array = |m: &Ty| m.elem().is_some_and(|e| e != Ty::Never);
+    if tuples.is_empty() || t.members().iter().any(array) {
         return Vec::new();
     }
     let sized: Vec<Ty> = tuples
@@ -780,28 +782,34 @@ impl Checker<'_> {
         }
     }
 
-    /// The element type of a union of array types (`readonly A[] | B[]`):
-    /// `A | B`.
-    pub(crate) fn union_array_elem(ty: Ty) -> Option<Ty> {
+    /// The element types of a union of arrays, and tuples stored as arrays
+    /// (`readonly A[] | [B, C]`): `A`, `B | C`.
+    fn union_array_elems(ty: Ty) -> Option<Vec<Ty>> {
         let members = ty.members();
         if members.len() < 2 {
             return None;
         }
-        let elems: Option<Vec<Ty>> = members.iter().map(|m| m.elem()).collect();
-        Some(Ty::union(elems?))
+        let elem = |m: &Ty| m.elem().or_else(|| m.tuple_array()?.elem());
+        members.iter().map(elem).collect()
     }
 
-    /// A union of array types whose elements have one representation as
+    /// The element type of such a union whose elements have one
+    /// representation: `A | B | C`.
+    pub(crate) fn union_array_elem(&self, ty: Ty) -> Option<Ty> {
+        let elems = Self::union_array_elems(ty)?;
+        let u = Ty::union(elems.iter().copied());
+        (elems.iter())
+            .all(|&e| self.elem_repr_within(e, u))
+            .then_some(u)
+    }
+
+    /// A union of arrays and tuples whose elements have one representation as
     /// one read-only array of the union of their element types (for
     /// iterating and spreading it, as in TypeScript).
     pub(crate) fn union_arrays_as_array(&mut self, value: hir::Expr) -> hir::Expr {
-        let Some(u) = Self::union_array_elem(value.ty) else {
+        let Some(u) = self.union_array_elem(value.ty) else {
             return value;
         };
-        let elems: Vec<Ty> = value.ty.members().iter().filter_map(|m| m.elem()).collect();
-        if !elems.iter().all(|&e| self.elem_repr_within(e, u)) {
-            return value;
-        }
         let mut value = value;
         value.ty = Ty::readonly_array(u);
         value
@@ -811,7 +819,8 @@ impl Checker<'_> {
     /// `u` (a union containing it) as they are: the same values (in a union,
     /// references as they are, numbers and booleans boxed).
     pub(crate) fn elem_repr_within(&self, e: Ty, u: Ty) -> bool {
-        if e == u {
+        // (There are no elements of type `never`.)
+        if e == u || e == Ty::Never {
             return true;
         }
         let um = u.members();

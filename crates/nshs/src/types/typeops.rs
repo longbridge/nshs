@@ -175,6 +175,17 @@ impl Checker<'_> {
     /// class) when they tell it apart from others: as declared with literal
     /// types, or those its type has (`readonly kind = "a"`, `kind: Kind`).
     pub(crate) fn discriminant(&mut self, ty: Ty, name: &str) -> Option<Vec<Const>> {
+        if name == "length" {
+            // (A tuple's: `t.length === 2`.)
+            if let Some(elems) = tuple_elems(ty) {
+                let least = ty.tuple_required().unwrap_or(elems.len());
+                return Some(
+                    (least..=elems.len())
+                        .map(|n| Const::F64(n as f64))
+                        .collect(),
+                );
+            }
+        }
         if let Some(values) = self.discriminants.get(&(ty, name.to_string())) {
             return Some(values.clone());
         }

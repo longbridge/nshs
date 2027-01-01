@@ -979,18 +979,7 @@ impl Checker<'_> {
         // array of the union of their elements.
         let mut obj = obj;
         if obj.ty.is_union() && !is_array_mutator(&method.name) {
-            let elems: Option<Vec<Ty>> = obj
-                .ty
-                .members()
-                .into_iter()
-                .map(|m| m.elem().or_else(|| m.tuple_array().and_then(|a| a.elem())))
-                .collect();
-            if let Some(elems) = elems {
-                let u = Ty::union(elems.iter().copied());
-                if elems.iter().all(|&e| self.elem_repr_within(e, u)) {
-                    obj.ty = Ty::readonly_array(u);
-                }
-            }
+            obj = self.union_arrays_as_array(obj);
         }
         if obj.ty.is_readonly_array() && is_array_mutator(&method.name) {
             let (name, ty) = (&method.name, obj.ty);
@@ -1330,9 +1319,11 @@ impl Checker<'_> {
             Ty::Bool => Some(hir::TypeTest::Prim(Ty::Bool)),
             t => t.is_numeric().then_some(hir::TypeTest::Number),
         };
+        // (A tuple is an array too: nothing tells it from one.)
+        let array = |m: Ty| m.elem().is_some() || m.is_tuple();
         let mut arrays = 0;
         for m in &members {
-            if m.elem().is_some() {
+            if array(*m) {
                 arrays += 1;
             } else if self.class_index(*m).is_none()
                 && !m.is_structural()
@@ -1344,15 +1335,14 @@ impl Checker<'_> {
         if arrays > 1 {
             return Err(obj);
         }
-        let last = |c: &Self, m: Ty| {
-            m.elem().is_none() && c.class_index(m).is_none() && primitive(m).is_none()
-        };
+        let last =
+            |c: &Self, m: Ty| !array(m) && c.class_index(m).is_none() && primitive(m).is_none();
         members.sort_by_key(|m| last(self, *m));
         // What tells each member.
         let tests: Vec<Test> = (members.iter())
             .map(|m| match (self.class_index(*m), primitive(*m)) {
                 (Some(k), _) => Test::Class(k),
-                _ if m.elem().is_some() => Test::Other(hir::TypeTest::Array),
+                _ if array(*m) => Test::Other(hir::TypeTest::Array),
                 (None, Some(test)) => Test::Other(test),
                 _ => Test::Other(hir::TypeTest::Iface(self.iface_id(*m))),
             })

@@ -568,6 +568,7 @@ impl<'a> Checker<'a> {
         let it = self.check_expr(ctx, iterable, None);
         let it = self.tuple_as_array(ctx, it);
         let it = self.union_arrays_as_array(it);
+        let it = self.as_one_array(it);
         let it = match self.union_values(ctx, it, false, stmt.span) {
             Ok(values) | Err(values) => values,
         };
