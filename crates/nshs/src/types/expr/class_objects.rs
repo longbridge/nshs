@@ -260,7 +260,10 @@ impl Checker<'_> {
         if !known {
             return None;
         }
-        let function = super::fn_methods::method_by_name(method, None, span);
+        let function = match names[0].as_str() {
+            "Array" => super::fn_methods::array_method(method, span),
+            _ => super::fn_methods::method_by_name(method, None, span),
+        };
         Some(self.prototype_value(ctx, key, &function, None))
     }
 
@@ -786,6 +789,17 @@ impl Checker<'_> {
         }
         if crate::types::proto::proto_class(this.ty) == Some(names[0].as_str()) {
             return self.method_call_on(ctx, this, method, &[], args, span);
+        }
+        // (A method that only reads takes what is like an array.)
+        if names[0] == "Array" && !super::fn_methods::changes_array(&method.name) {
+            let literal = |kind| ast::Expr { kind, span };
+            let name = literal(ast::ExprKind::Str(method.name.clone()));
+            let name = self.check_expr(ctx, &name, Some(Ty::Str));
+            let changes = self.check_expr(ctx, &literal(ast::ExprKind::Bool(false)), None);
+            let on = vec![self.coerce(this, Ty::Any), name, changes];
+            let array = self.call_prelude_fn_hir(PreludeFn::Borrower, &[], on, span);
+            let array = self.cast_dynamic(array, Ty::array(Ty::Any));
+            return self.method_call_on(ctx, array, method, &[], args, span);
         }
         // (Whether it is one is known at run time.)
         if this.ty == Ty::Any {

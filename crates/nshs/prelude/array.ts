@@ -827,6 +827,23 @@ function __isArrayLike(x: any): boolean {
   return !(Symbol.iterator in x) && typeof x.length === "number";
 }
 
+/**
+ * What the method `name` of `Array.prototype` runs on when it is called on
+ * `x`, perhaps no array: an array of the elements of one that is like an
+ * array, so that the result is an array too. `changes`: the method writes to
+ * `x`, which has to be what it changes.
+ */
+function __borrower(x: any, name: string, changes: boolean): any {
+  if (x === undefined || x === null) {
+    throw new TypeError(`Array.prototype.${name} called on null or undefined`);
+  }
+  if (Array.isArray(x) || changes) return x;
+  const out: any[] = [];
+  const length = Number(x.length);
+  for (let i = 0; i < length; i++) out.push(x[i]);
+  return out;
+}
+
 /** Whether the type of `x` is iterable (decided at compile time). */
 function __isIterableOf<S>(x: S): x is Extract<S, Iterable<unknown>> {
   return __isIterable(x);

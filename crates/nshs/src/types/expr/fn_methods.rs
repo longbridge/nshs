@@ -256,8 +256,45 @@ pub(super) fn method_function(
 /// The method `method` of whatever a function is called on (of `own` when
 /// called without a receiver), as a function.
 pub(super) fn method_by_name(method: &ast::Ident, own: Option<ast::Expr>, span: Span) -> ast::Expr {
+    method_of(method, own, name_expr("#given", span), span)
+}
+
+/// The method `method` of `Array.prototype`, as a function.
+pub(super) fn array_method(method: &ast::Ident, span: Span) -> ast::Expr {
     let e = |kind| ast::Expr { kind, span };
-    let given = name_expr("#given", span);
+    let args = vec![
+        name_expr("#given", span),
+        e(ast::ExprKind::Str(method.name.clone())),
+        e(ast::ExprKind::Bool(changes_array(&method.name))),
+    ];
+    let given = crate::types::destructure::prelude_call("__borrower", args, span);
+    method_of(method, None, given, span)
+}
+
+/// Whether the method `name` of arrays changes the array it is called on.
+pub(super) fn changes_array(name: &str) -> bool {
+    matches!(
+        name,
+        "copyWithin"
+            | "fill"
+            | "pop"
+            | "push"
+            | "reverse"
+            | "shift"
+            | "sort"
+            | "splice"
+            | "unshift"
+    )
+}
+
+/// See [`method_by_name`]; `given`: what it is called on.
+fn method_of(
+    method: &ast::Ident,
+    own: Option<ast::Expr>,
+    given: ast::Expr,
+    span: Span,
+) -> ast::Expr {
+    let e = |kind| ast::Expr { kind, span };
     let object = match own {
         None => given,
         Some(own) => e(ast::ExprKind::Cond {

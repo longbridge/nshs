@@ -129,6 +129,8 @@ pub(crate) enum PreludeFn {
     UseBuiltin,
     /// `prototype` of the object of a class.
     PrototypeOf,
+    /// What a method of `Array.prototype` called on a value runs on.
+    Borrower,
     /// `prototype` of an `any` value, perhaps a class.
     AnyPrototype,
     IsClass,
@@ -199,6 +201,7 @@ impl PreludeFn {
             Self::AnyConstructorValue => "__anyConstructorValue",
             Self::UseBuiltin => "__useBuiltin",
             Self::PrototypeOf => "__prototypeOf",
+            Self::Borrower => "__borrower",
             Self::AnyPrototype => "__anyPrototype",
             Self::IsClass => "__isClass",
             Self::RestItem => "__restItem",
