@@ -696,6 +696,9 @@ unsafe fn delete(
             ValueKind::Object(_) if heap.is_dyn(obj) => {
                 heap.dyn_delete(obj, &name);
             }
+            ValueKind::Object(_) if heap.is_dict(obj) => {
+                crate::runtime::dict_delete(obj, heap.units(key));
+            }
             _ if class.is_some_and(|c| c.fields.iter().any(|f| f.0 == name)) => {
                 delete_field(heap, class.expect("a class"), obj, &name)?;
             }

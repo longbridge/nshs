@@ -1,0 +1,4 @@
+true true { y: 2, z: 3 } false [ 'y', 'z' ]
+true { '2': [ 'b' ] } true
+{ z: 3 } {"z":3}
+{ z: 3, x: 9 }
