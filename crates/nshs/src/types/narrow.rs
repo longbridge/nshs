@@ -118,6 +118,17 @@ impl FnCtx {
     }
 }
 
+/// What holds when `a` or `b` does: what either gives a path (`k === "a" ||
+/// k === "b"`: `"a" | "b"`), for paths both narrow.
+fn either_facts(a: &Facts, b: &Facts) -> Facts {
+    a.iter()
+        .filter_map(|(k, x)| {
+            let (_, y) = b.iter().rev().find(|(k2, _)| k2 == k)?;
+            Some((k.clone(), Ty::union([*x, *y])))
+        })
+        .collect()
+}
+
 impl Checker<'_> {
     // ----- conversions -----
 
@@ -1160,12 +1171,14 @@ impl Checker<'_> {
                 lhs,
                 rhs,
             } => {
-                let (t1, _) = self.cond_facts(ctx, lhs);
+                let (t1, f1) = self.cond_facts(ctx, lhs);
                 let saved = ctx.narrow.clone();
                 self.apply_facts(ctx, &t1);
-                let (t2, _) = self.cond_facts(ctx, rhs);
+                let (t2, f2) = self.cond_facts(ctx, rhs);
                 ctx.narrow = saved;
-                (t1.into_iter().chain(t2).collect(), Vec::new())
+                // (False: as an `||` is true.)
+                let f = either_facts(&f1, &f2);
+                (t1.into_iter().chain(t2).collect(), f)
             }
             E::Logical {
                 op: ast::LogicalOp::Or,
@@ -1177,16 +1190,7 @@ impl Checker<'_> {
                 self.apply_facts(ctx, &f1);
                 let (t2, f2) = self.cond_facts(ctx, rhs);
                 ctx.narrow = saved;
-                // True: what either side gives a path (`k === "a" || k ===
-                // "b"`: `"a" | "b"`), for paths both narrow.
-                let t: Facts = t1
-                    .iter()
-                    .filter_map(|(k, a)| {
-                        let (_, b) = t2.iter().rev().find(|(k2, _)| k2 == k)?;
-                        Some((k.clone(), Ty::union([*a, *b])))
-                    })
-                    .collect();
-                (t, f1.into_iter().chain(f2).collect())
+                (either_facts(&t1, &t2), f1.into_iter().chain(f2).collect())
             }
             E::Binary { op, lhs, rhs } if op.is_equality() => {
                 let (lhs, rhs) = (assigned_var(lhs), assigned_var(rhs));
