@@ -26,16 +26,31 @@ Remove an entry when it no longer holds.
     an engine with nshs only.
   - `nsh test --nshs` in `examples/gallery`: the gallery's tests.
 
-## Status (2026-12-30)
+## Status (2027-01-01)
 
 | Checked | Result |
 | --- | --- |
-| nsh's engine tests | 654 of 654 on either VM |
-| The gallery's tests (`nsh test --nshs`, 2026-12-31) | 684 of 684, as on QuickJS |
+| nsh's engine tests | 703 of 704 on QuickJS, 689 on nshs (below) |
+| The gallery's tests (`nsh test --nshs`) | 688 of 688, as on QuickJS |
 | nsh's compatibility scripts | the 18 apps |
 | `examples/*` | all start; `extra`'s tests (Rust crates of its own) pass |
 | Counter's test on macOS, GPUI, the terminal, an iOS simulator, an Android emulator | pass |
 | Hot updates on macOS, iOS and Android | 0.4 s for counter, 6 s for the gallery |
+
+The engine tests that fail came with nsh's `main` on 2026-12-31:
+
+- One fails on both: it expects the calendar of another month than January.
+- The apps of 9 are not correct TypeScript, which nshs reports: an attribute
+  given twice, variables and parameters without a type, a property only one
+  member of a union has.
+- 5 are for what nsh's runtime for nshs does not have yet:
+  `setSupportedOrientations` (nsh #8825), ending the presses inside a
+  responder (#9006), measuring a row whose render function throws (#9135, 2
+  tests) and releasing the keys of `captureKeys` (#9332). One of
+  `nsh-testing`'s 145 waits for #8972.
+
+Some of the `shader` tests fail when 6 run at a time, and pass alone: nshs
+compiles each app first.
 
 The commands take `--nshs`, for what they do on QuickJS:
 
