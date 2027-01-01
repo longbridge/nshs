@@ -532,7 +532,7 @@ impl Loader<'_> {
         // `resolveJsonModule`).
         if path.ends_with(".json") {
             let before = "export default ";
-            text = format!("{before}{};\n", text.trim_end());
+            text = format!("{before}{text};\n");
             sources.set_wrapped(file, before.len(), text.len());
         }
         let (mut m, more) = crate::syntax::parse_file_with(

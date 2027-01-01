@@ -712,3 +712,25 @@ fn typed_funcs_belong_to_their_vm_and_module() {
     // Another VM, even with the same module, is rejected.
     assert!(matches!(add.call(&mut b, (1, 2)), Err(Error::State(_))));
 }
+
+/// Errors in JSON modules are where the file has them, also next to text and
+/// white space of several bytes, and at its end.
+#[test]
+fn errors_in_json_modules_are_at_their_places() {
+    for (text, place) in [
+        (r#"{"a": "师师", "b": ???}"#, "1:18"),
+        (r#"{"师":"#, "1:6"),
+        ("{\"a\":\u{3000}", "1:7"),
+        ("{\"a\":\u{3000}\n\u{3000}", "2:2"),
+    ] {
+        let mut vm = Vm::new();
+        vm.add_source("names.json", text).unwrap();
+        let main = r#"import x from "./names.json"; x;"#;
+        let checked = vm.check("main.ts", main, &[]).unwrap();
+        let rendered = vm.render(&checked.diagnostics);
+        assert!(
+            rendered.contains(&format!("names.json:{place}")),
+            "{rendered}"
+        );
+    }
+}
