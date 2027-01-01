@@ -279,6 +279,10 @@ pub struct Field {
     /// No property of the objects that JS lists: what a class of the
     /// standard library keeps in them.
     pub internal: bool,
+    /// The type its values must be of, also those written by name, when they
+    /// tell the objects of a union of classes apart (`kind: "circle"`): what
+    /// is read of them then is at its place in the class they say.
+    pub tag: Option<Ty>,
 }
 
 /// The signature of a function provided by the Rust host.

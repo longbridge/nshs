@@ -102,6 +102,7 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/types/method_as_optional_function.ts", CHECKS),
     ("run/types/narrow_checked.ts", CHECKS),
     ("run/types/property_covariance_checked.ts", CHECKS),
+    ("run/types/tag_writes.ts", CHECKS),
     ("run/types/this_types_and_ambient.ts", HOST),
     ("run/types/tuple_writes.ts", CHECKS),
 ];

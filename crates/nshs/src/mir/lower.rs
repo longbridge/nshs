@@ -45,7 +45,11 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             l.field_casts = prog.classes[c]
                 .fields
                 .iter()
-                .map(|f| dyn_param(prog, f.ty, &mut tables.casts))
+                .map(|f| dyn_param(prog, f.tag.unwrap_or(f.ty), &mut tables.casts))
+                .collect();
+            l.tags = (prog.classes[c].fields.iter().zip(&l.fields))
+                .filter(|(f, _)| f.tag.is_some())
+                .map(|(_, (offset, _))| *offset)
                 .collect();
         }
     });

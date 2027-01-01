@@ -819,6 +819,9 @@ struct Checker<'a> {
     /// The array types and iterable interfaces an `any` may be of where it
     /// is used as one (see `arrays_as`), and strings likewise.
     opened_impls: HashSet<(Ty, Ty)>,
+    /// By property, the classes that a union with others was narrowed to by
+    /// its value.
+    tags: HashMap<String, HashSet<usize>>,
     /// The iterable types whose values became ones of other interfaces, with
     /// these: so may what is in `opened_impls`.
     iterables_as: Vec<(Ty, Ty)>,
@@ -1446,6 +1449,7 @@ impl<'a> Checker<'a> {
             builtin_impls: Vec::new(),
             builtins_seen: [0; 5],
             opened_impls: HashSet::default(),
+            tags: HashMap::default(),
             iterables_as: Vec::new(),
             array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),

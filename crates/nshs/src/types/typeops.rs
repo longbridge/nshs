@@ -1905,6 +1905,7 @@ impl Checker<'_> {
                 split.push((m, values));
             }
             split.sort_by_key(|(_, vs)| vs.len() > 1);
+            self.note_tag(members, &name);
             return Some((name, split));
         }
         None
@@ -1997,7 +1998,29 @@ impl Checker<'_> {
             // (Every member excluded: `never`, as in TypeScript.)
             return Some(Ty::Never);
         }
-        (known && kept.len() < members.len() && !kept.is_empty()).then(|| Ty::union(kept))
+        let some = known && kept.len() < members.len() && !kept.is_empty();
+        if some {
+            self.note_tag(members, name);
+        }
+        some.then(|| Ty::union(kept))
+    }
+
+    /// Records that property `name` tells the objects of `members` apart.
+    pub(crate) fn note_tag(&mut self, members: &[Ty], name: &str) {
+        for m in members {
+            let Some(class) = self.class_index(*m) else {
+                continue;
+            };
+            match self.tags.get_mut(name) {
+                Some(of) => {
+                    of.insert(class);
+                }
+                None => {
+                    self.tags
+                        .insert(name.to_string(), [class].into_iter().collect());
+                }
+            }
+        }
     }
 
     /// `ty` where `ty.name !== value`: `discriminate` for a union, `never`

@@ -64,6 +64,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 .map(|((n, (off, k)), cast)| (n.as_str().into(), *off, *k, cast.clone()))
                 .collect(),
             internal: c.internal.clone().into(),
+            tags: c.tags.clone().into(),
             error: c.error.as_deref().map(Into::into),
             methods: (c.methods.iter())
                 .map(|(n, slot)| (n.as_str().into(), *slot))

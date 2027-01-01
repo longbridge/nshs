@@ -108,14 +108,15 @@ fn same_matches(a: &State, b: &State) -> bool {
 }
 
 /// What of a [`State`] they depend on: the classes, the interfaces matched
-/// with narrower results, the instances of generic methods, and the fields
-/// written. (What is used as something else since may have a field that is
-/// read by name be read as it is, which gives the same.)
-const MATCHED: [usize; 4] = [0, 3, 4, 10];
+/// with narrower results, the instances of generic methods, the fields
+/// written, and those that tell classes apart. (What is used as something else
+/// since may have a field that is read by name be read as it is, which gives
+/// the same.)
+const MATCHED: [usize; 5] = [0, 3, 4, 10, 13];
 
 /// How much there is of what the itables are made from, all of which only
 /// grows.
-type State = [usize; 13];
+type State = [usize; 14];
 
 impl CalledMethods {
     fn has(&self, at: (u32, u32)) -> bool {
@@ -622,6 +623,7 @@ impl Checker<'_> {
             called.written.len(),
             views,
             view_entries,
+            self.tags.values().map(|of| of.len()).sum(),
         ]
     }
 
@@ -853,6 +855,7 @@ impl Checker<'_> {
                     .map(|(n, t, _)| hir::Field {
                         declared: false,
                         internal: false,
+                        tag: None,
                         name: n.clone(),
                         ty: *t,
                     })
@@ -1022,7 +1025,10 @@ impl Checker<'_> {
                             // which checks the value.)
                             let fty = f.seen_ty();
                             let written = called.written.contains(&(iface, i as u32));
-                            if fty.within(*t) || !written && self.matched_field_retypes(fty, *t) {
+                            let tag = || !t.within(fty) && self.is_tag(class, n);
+                            if fty.within(*t) && !(written && tag())
+                                || !written && self.matched_field_retypes(fty, *t)
+                            {
                                 fields[i] = field as u32;
                             }
                         }
@@ -1215,6 +1221,9 @@ impl Checker<'_> {
                 Some((fi, f)) if f.ty == params[0] => {
                     let fty = f.ty;
                     self.make_field_accessor_thunk(class, prop, fi, fty, true)
+                }
+                Some((_, f)) if f.ty.within(params[0]) && self.is_tag(class, prop) => {
+                    self.dyn_setter_thunk(class, prop, params[0])
                 }
                 Some((fi, f)) => {
                     let fty = f.ty;

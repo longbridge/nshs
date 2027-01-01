@@ -1483,6 +1483,7 @@ impl Checker<'_> {
                 per_member.push((m, vs));
             }
             if ok {
+                self.note_tag(&members, disc_name);
                 let result_ty = Ty::union(field_tys);
                 return Some((disc_name.clone(), *disc_ty, result_ty, per_member));
             }

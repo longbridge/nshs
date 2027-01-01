@@ -162,10 +162,31 @@ pub(crate) unsafe fn checked_cast(
     target: &CastTarget,
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
+    unsafe { cast_to(heap, prog, first_class, v, target, false) }
+}
+
+/// As [`checked_cast`]; `exact`: a string is none of other literals' types
+/// either.
+///
+/// # Safety
+///
+/// As for [`checked_cast`].
+unsafe fn cast_to(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    v: Raw,
+    target: &CastTarget,
+    exact: bool,
+) -> Result<Raw, RuntimeError> {
+    // SAFETY: guaranteed by the caller.
     unsafe {
         let mut uses = Vec::new();
         let v = cast(heap, prog, first_class, v, target, false, &mut uses)
-            .or_else(|_| {
+            .or_else(|e| {
+                if exact {
+                    return Err(e);
+                }
                 uses.clear();
                 cast(heap, prog, first_class, v, target, true, &mut uses)
             })
@@ -801,7 +822,8 @@ pub(crate) unsafe fn set_class_field(
             crate::mir::DynParam::Any => value,
             crate::mir::DynParam::Cast(i) => {
                 let target = &prog.casts[*i as usize];
-                checked_cast(heap, prog, first_class, value, target)?
+                let exact = class.tags.contains(off);
+                cast_to(heap, prog, first_class, value, target, exact)?
             }
             crate::mir::DynParam::Unsupported => {
                 let text = format!(

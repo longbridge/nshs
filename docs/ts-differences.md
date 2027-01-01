@@ -127,6 +127,7 @@
 | 场景 | TS 的行为 | nshs 的行为 |
 |------|-----------|----------------|
 | 字面量类型 `"a" \| "b"`、`1`、`true` | 只接受这些值；`const` 保留、`let` 拓宽；按 `===` / `switch` 收窄 | 相同（2c 起；运行时表示即 `string` / `number` / `boolean`）；类型显示时值按排序列出（`"down" \| "up"`） |
+| A property that tells the classes of a union apart (`shape.kind === "circle"`), written through a wider type (`(c as { kind: string }).kind = "square"`, `any`, `Object.assign`) | Allowed; what is read after narrowing is then missing | Throws a `TypeError` unless the value is one of the literals of the property's type. Objects of object types (`{ kind: "circle"; … }`) take it, as in JavaScript |
 | Rest parameter of a union of tuples (`...args: [string] \| [string, number]`) | Allowed | A compile error |
 | `keyof T` | 键的字面量联合 | 只有属性的对象类型（含泛型实例化后的 `T`）为键的字面量联合；类、接口、有方法的类型等为 `string` |
 | 模板字面量类型 | 匹配模式的字符串 | 期望字面量类型时，插值都是有限字面量类型（字符串、整数、布尔）的模板字符串得到这些组合的字符串字面量联合（`` `h${level}` `` 对 `level: 1 \| 2` 为 `"h1" \| "h2"`，最多 64 种，同 TS）；类型层面的模板字面量类型为 `string` |

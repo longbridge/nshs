@@ -175,6 +175,7 @@ pub(super) fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             },
             error: class.error.clone(),
             field_casts: Vec::new(),
+            tags: Vec::new(),
             assigned: vec![false; class.fields.len()],
             methods: class
                 .vtable

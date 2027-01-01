@@ -212,7 +212,8 @@ impl Checker<'_> {
     }
 
     /// A setter thunk for an optional property `prop` the class does not
-    /// have: writes it by name, into the object's dynamic area (design doc
+    /// have, or one that checks what is written (`Checker::is_tag`): writes it
+    /// by name, into the object's dynamic area (design doc
     /// 11.17). One for every class (its receiver is not used as a class).
     pub(super) fn dyn_setter_thunk(&mut self, class: usize, prop: &str, param: Ty) -> hir::FuncId {
         let key = (usize::MAX, setter(prop), param);

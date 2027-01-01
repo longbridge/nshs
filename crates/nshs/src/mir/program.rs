@@ -318,6 +318,9 @@ pub struct ClassLayout {
     pub error: Option<String>,
     /// How `any` values are stored in each field.
     pub field_casts: Vec<DynParam>,
+    /// The offsets of the fields of string literal types that take no other
+    /// strings either (see `hir::Field::tag`).
+    pub tags: Vec<u32>,
     /// By field, whether code assigns it other than in making the object
     /// (its literal, `this` in its constructor).
     pub assigned: Vec<bool>,

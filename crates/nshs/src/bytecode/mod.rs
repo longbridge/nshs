@@ -1190,6 +1190,8 @@ pub struct Class {
     /// By field, whether it is one of the standard library's own, not
     /// listed as a property; empty when none is.
     pub internal: Box<[bool]>,
+    /// See [`crate::mir::ClassLayout::tags`].
+    pub tags: Box<[u32]>,
     /// For the class of errors: that of the standard library they are of.
     pub error: Option<Name>,
     /// Method names and vtable slots (for dynamic calls).

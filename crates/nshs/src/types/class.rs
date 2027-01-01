@@ -2453,6 +2453,16 @@ impl Checker<'_> {
         names
     }
 
+    /// Whether field `name` of the objects of `class` tells them from those of
+    /// other classes somewhere (see [`hir::Field::tag`]).
+    pub(crate) fn is_tag(&self, class: usize, name: &str) -> bool {
+        let Some(of) = self.tags.get(name) else {
+            return false;
+        };
+        let up = std::iter::successors(Some(class), |&c| self.classes[c].parent);
+        up.into_iter().any(|c| of.contains(&c))
+    }
+
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
         let prelude = self.prelude_class_kinds();
         let shapes = self.shape_classes.iter();
@@ -2475,6 +2485,7 @@ impl Checker<'_> {
                         ty: f.ty,
                         declared: self.is_declared(f),
                         internal: self.is_internal(f),
+                        tag: self.is_tag(i, &f.name).then(|| f.seen_ty()),
                     })
                     .collect(),
                 vtable: c.vtable.clone(),

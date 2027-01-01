@@ -1275,6 +1275,7 @@ mod tests {
             internal: Vec::new(),
             error: None,
             field_casts: Vec::new(),
+            tags: Vec::new(),
             assigned: Vec::new(),
             methods: Vec::new(),
             vtable: Vec::new(),
