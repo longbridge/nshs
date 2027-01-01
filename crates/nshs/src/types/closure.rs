@@ -1873,8 +1873,11 @@ impl Checker<'_> {
                 };
                 let v = match spec.ret {
                     Some(Ty::Void) => {
-                        let v = self.check_expr(ctx, e, None);
-                        body.push(hir::Stmt::Expr(v));
+                        let unused = ast::Stmt {
+                            kind: ast::StmtKind::Expr(e.clone()),
+                            span: e.span,
+                        };
+                        self.check_stmt(ctx, &unused, &mut body);
                         None
                     }
                     Some(Ty::Bool) => Some(self.check_condition_result(ctx, e)),

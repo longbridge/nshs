@@ -217,16 +217,11 @@ impl Checker<'_> {
         };
         if !and && self.falsy_part(lhs.ty) == Ty::Never {
             // `obj || x` with a non-null object: `obj`, unless it is absent
-            // after all (`({} as T).a || []`).
-            let ty = lhs.ty;
-            let (other, diags) = self.speculate(|c| c.coerce(rhs, ty));
-            if !ty.is_reference() || diags.has_errors() || other.ty != ty {
+            // after all (`({} as T).a || []`, `items[0] || other`).
+            if !lhs.ty.is_reference() {
                 return lhs;
             }
-            let mut stmts = Vec::new();
-            let tmp = self.temp(ctx, lhs, &mut stmts);
-            let value = when(self.truthy(tmp.clone()), tmp, other, span);
-            return seq(stmts, value, ty, span);
+            return self.or_when_absent(ctx, lhs, rhs, expected, span);
         }
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, lhs, &mut stmts);
@@ -234,13 +229,35 @@ impl Checker<'_> {
             // `obj && x` with a non-null object (or `null || x`): `x`,
             // nothing when the object is absent after all.
             let ty = rhs.ty;
-            let absent = and && tmp.ty.is_reference() && ty.is_reference();
-            let value = if absent {
+            if !and || !tmp.ty.is_reference() {
+                return seq(stmts, rhs, ty, span);
+            }
+            let test = self.truthy(tmp);
+            if ty.is_reference() {
                 let none = crate::types::stmt::zero_value(ty, span);
-                when(self.truthy(tmp), rhs, none, span)
+                return seq(stmts, when(test, rhs, none, span), ty, span);
+            }
+            // (A number or boolean is never `undefined`: with one where
+            // that is taken, else an error.)
+            let or_none = Ty::union([ty, Ty::Undefined]);
+            let taken = expected
+                .is_some_and(|t| t == Ty::Void || self.can_coerce_to(Ty::Undefined, t))
+                && self.can_coerce_to(ty, or_none);
+            let value = if taken {
+                let none = mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span);
+                when(
+                    test,
+                    self.coerce(rhs, or_none),
+                    self.coerce(none, or_none),
+                    span,
+                )
             } else {
-                rhs
+                let none = mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span);
+                let message = format!("`&&` gives `undefined` where a `{ty}` is expected");
+                let fail = self.fail_as(ctx, none, ty, &message, span);
+                when(test, rhs, fail, span)
             };
+            let ty = value.ty;
             return seq(stmts, value, ty, span);
         }
         let test = self.truthy(tmp.clone());
@@ -264,6 +281,56 @@ impl Checker<'_> {
             ty,
             span,
         )
+    }
+
+    /// `lhs || rhs` where `lhs` is an object by its type, but may be absent
+    /// after all (read from a missing element). Its type is that of `lhs`,
+    /// as in TypeScript, or the union of both where that is expected.
+    fn or_when_absent(
+        &mut self,
+        ctx: &mut FnCtx,
+        lhs: hir::Expr,
+        rhs: hir::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let ty = lhs.ty;
+        let mut stmts = Vec::new();
+        let tmp = self.temp(ctx, lhs, &mut stmts);
+        let test = self.truthy(tmp.clone());
+        let fits = |c: &mut Self, e: &hir::Expr| {
+            let (e, diags) = c.speculate(|c| c.coerce(e.clone(), ty));
+            (!diags.has_errors() && e.ty == ty).then_some(e)
+        };
+        if let Some(other) = fits(self, &rhs) {
+            return seq(stmts, when(test, tmp, other, span), ty, span);
+        }
+        // (`items[0] || find()` with a `T | null`: `null` is as absent as the
+        // element was.)
+        let mut more = Vec::new();
+        let other = self.temp(ctx, rhs, &mut more);
+        let some = other.ty.non_null();
+        if some != other.ty && some != Ty::Never && self.falsy_part(some) == Ty::Never {
+            let narrowed = self.narrow_expr(other.clone(), some);
+            if let Some(found) = fits(self, &narrowed) {
+                let there = self.truthy(other.clone());
+                let none = seq(Vec::new(), other, ty, span);
+                let value = seq(more, when(there, found, none, span), ty, span);
+                return seq(stmts, when(test, tmp, value, span), ty, span);
+            }
+        }
+        let union = Ty::union([ty, other.ty]);
+        let value = if expected.is_some_and(|t| self.can_coerce_to(union, t)) {
+            let other = self.coerce(other, union);
+            let value = seq(more, other, union, span);
+            when(test, self.coerce(tmp, union), value, span)
+        } else {
+            let message = format!("`||` gives a `{}` where a `{ty}` is expected", other.ty);
+            let fail = self.fail_as(ctx, other, ty, &message, span);
+            when(test, tmp, seq(more, fail, ty, span), span)
+        };
+        let ty = value.ty;
+        seq(stmts, value, ty, span)
     }
 
     /// The members of `ty` that have falsy values (`null`, `undefined`,
@@ -398,6 +465,20 @@ impl Checker<'_> {
             }
             (t, Ty::Void) if t.is_value() && expected != Some(Ty::Void) => {
                 (then, self.storable(else_))
+            }
+            _ => (then, else_),
+        };
+        // (`c ? record : {}`: the empty one is such a record, as TypeScript's
+        // subtype reduction reads them.)
+        let none = |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Object(p) if p.is_empty());
+        let (then, else_) = match (then.ty.dict_value(), else_.ty.dict_value()) {
+            (Some(_), None) if none(else_ast) => {
+                let dict = then.ty;
+                (then, self.check_expr_coerce(ctx, else_ast, dict))
+            }
+            (None, Some(_)) if none(then_ast) => {
+                let dict = else_.ty;
+                (self.check_expr_coerce(ctx, then_ast, dict), else_)
             }
             _ => (then, else_),
         };
@@ -1061,12 +1142,17 @@ impl Checker<'_> {
             let b = self.coerce(b, t);
             return Ok((a, b, t));
         }
+        // (A variable narrowed to no type has a value all the same when it is
+        // not what its type says: as another type's, see `coerce`.)
+        let is_value = |x: &hir::Expr| matches!(x.kind, ExprKind::Impossible(_));
         if a.ty == Ty::Never {
             let t = b.ty;
+            let a = if is_value(&a) { self.coerce(a, t) } else { a };
             return Ok((a, b, t));
         }
         if b.ty == Ty::Never {
             let t = a.ty;
+            let b = if is_value(&b) { self.coerce(b, t) } else { b };
             return Ok((a, b, t));
         }
         if a.ty.widens_to(b.ty) {

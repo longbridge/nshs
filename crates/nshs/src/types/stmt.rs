@@ -773,6 +773,29 @@ impl<'a> Checker<'a> {
             }) if matches!(callee.kind, ast::ExprKind::Super) => {
                 self.super_call(ctx, args, *span, out);
             }
+            // (`a && f()`: its value is of no use, whatever `f` gives.)
+            ast::StmtKind::Expr(ast::Expr {
+                kind: ast::ExprKind::Logical { op, lhs, rhs },
+                span,
+            }) if *op != ast::LogicalOp::Coalesce => {
+                let then = ast::Stmt {
+                    kind: ast::StmtKind::Expr((**rhs).clone()),
+                    span: rhs.span,
+                };
+                match op {
+                    ast::LogicalOp::And => self.check_if(ctx, lhs, &then, None, out),
+                    _ => {
+                        let not = ast::Expr {
+                            kind: ast::ExprKind::Unary {
+                                op: ast::UnaryOp::Not,
+                                expr: lhs.clone(),
+                            },
+                            span: *span,
+                        };
+                        self.check_if(ctx, &not, &then, None, out);
+                    }
+                }
+            }
             ast::StmtKind::Expr(e) => {
                 let checked = self.check_expr(ctx, e, None);
                 out.push(hir::Stmt::Expr(checked));

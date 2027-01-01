@@ -671,7 +671,8 @@ impl Checker<'_> {
                     return known(it, x);
                 }
                 if t.elem().is_some() || crate::types::typeops::tuple_elems(t).is_some() {
-                    return known(true, x);
+                    // (One that is missing after all is none: `rows["y"]`.)
+                    return self.truthy(x);
                 }
                 if t.is_union() || t.is_dynamic() {
                     return hir::Expr {
