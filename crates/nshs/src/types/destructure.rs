@@ -345,6 +345,11 @@ impl Checker<'_> {
         init: &ast::Expr,
         out: &mut Vec<hir::Stmt>,
     ) {
+        let tuple = match ty {
+            None => self.literal_tuple(ctx, pattern, init),
+            Some(_) => None,
+        };
+        let ty = ty.or(tuple.as_ref());
         let check = |c: &mut Self, ctx: &mut FnCtx, init: &ast::Expr, out: &mut Vec<hir::Stmt>| {
             let (src, src_ty) = c.pattern_temp(ctx, init, ty, out);
             c.destructure(ctx, Mode::Declare(kind), pattern, &src, src_ty, out);
@@ -361,6 +366,38 @@ impl Checker<'_> {
         *ctx = before;
         out.truncate(len);
         check(self, ctx, &filled, out);
+    }
+
+    /// The tuple type of array literal `init` taken apart by `pattern`, each
+    /// name having the type of its own element (`const [user, count] =
+    /// [load(), 1]`): when its elements are of several types.
+    fn literal_tuple(
+        &mut self,
+        ctx: &mut FnCtx,
+        pattern: &ast::Pattern,
+        init: &ast::Expr,
+    ) -> Option<ast::TypeExpr> {
+        let (ast::Pattern::Array { elems, .. }, ast::ExprKind::Array(items)) =
+            (pattern, &init.kind)
+        else {
+            return None;
+        };
+        let spread = |x: &ast::Expr| matches!(x.kind, ast::ExprKind::Spread(_));
+        if items.len() < 2 || elems.len() > items.len() || items.iter().any(spread) {
+            return None;
+        }
+        let before = ctx.clone();
+        let (types, d) = self.speculate(|c| {
+            let of = |x| c.untyped_property(ctx, x, None).ty;
+            items.iter().map(of).collect::<Vec<_>>()
+        });
+        *ctx = before;
+        let told = |&t: &Ty| t != Ty::Error && t != Ty::Void && t != Ty::Never;
+        if d.has_errors() || !types.iter().all(told) || types.iter().all(|&t| t == types[0]) {
+            return None;
+        }
+        let tuple = crate::types::typeops::tuple_type(types);
+        Some(ast::TypeExpr::Internal(tuple.to_raw(), init.span))
     }
 
     /// `[a, b] = value` as an expression (its value is `value`).
