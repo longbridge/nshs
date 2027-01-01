@@ -7,10 +7,7 @@
 //! `typeof k === "string"` in a generic function instantiated for `string`:
 //! the function is then straight-line code the inliner accepts.
 
-use crate::{
-    diagnostics::map::HashMap,
-    mir::{par, Block, BlockId, Const, Function, Inst, Program, SourceLoc, Terminator, Var},
-};
+use crate::mir::{par, Block, BlockId, Const, Function, Inst, Program, SourceLoc, Terminator};
 
 /// By block, those that go to it, each once ([`preds`]).
 pub(crate) struct Preds {
@@ -268,11 +265,7 @@ pub(crate) fn use_counts(f: &Function) -> Vec<u32> {
 
 /// Simplifies the branches of every function.
 pub fn simplify_branches(prog: &mut Program) {
-    for f in &mut prog.funcs {
-        if fold_branches(f) {
-            empty_unreachable(f);
-        }
-    }
+    par::map_mut(&mut prog.funcs, |_, f| simplify_function(f));
 }
 
 /// [`simplify_branches`] for one function.
@@ -289,19 +282,12 @@ pub(crate) fn fold_branches(f: &mut Function) -> bool {
         let Terminator::Branch { cond, then, else_ } = block.term else {
             continue;
         };
-        let mut known: HashMap<Var, bool> = HashMap::default();
-        for inst in &block.insts {
-            if let Some(d) = inst.def() {
-                match inst {
-                    Inst::Const {
-                        value: Const::Bool(b),
-                        ..
-                    } => known.insert(d, *b),
-                    _ => known.remove(&d),
-                };
-            }
-        }
-        if let Some(&b) = known.get(&cond) {
+        let set = block.insts.iter().rfind(|i| i.def() == Some(cond));
+        if let Some(&Inst::Const {
+            value: Const::Bool(b),
+            ..
+        }) = set
+        {
             block.term = Terminator::Jump(if b { then } else { else_ });
             changed = true;
         }

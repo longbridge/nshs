@@ -28,16 +28,21 @@ pub fn alone<R>(f: impl FnOnce() -> R) -> R {
 /// What `work` returns for each of `items`, given with its index.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
     let chunks: Vec<&[T]> = items.chunks(CHUNK).collect();
-    run(items.len(), chunks, |at, chunk| {
-        let each = chunk.iter().enumerate();
-        each.map(|(i, x)| work(at * CHUNK + i, x)).collect()
-    })
+    run(
+        items.len(),
+        chunks,
+        || (),
+        |(), at, chunk| {
+            let each = chunk.iter().enumerate();
+            each.map(|(i, x)| work(at * CHUNK + i, x)).collect()
+        },
+    )
 }
 
 /// What `work` returns for each of `items`, each a lot of work.
 pub fn map_large<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let len = if items.len() > 1 { MIN_FUNCS } else { 0 };
-    run(len, items.iter().collect(), |_, x| vec![work(x)])
+    run(len, items.iter().collect(), || (), |(), _, x| vec![work(x)])
 }
 
 /// What `work` returns for each of `items`, which it may change, given with
@@ -46,11 +51,22 @@ pub fn map_mut<T: Send, R: Send>(
     items: &mut [T],
     work: impl Fn(usize, &mut T) -> R + Sync,
 ) -> Vec<R> {
+    map_mut_with(items, || (), |(), i, x| work(i, x))
+}
+
+/// [`map_mut`], with what `scratch` makes for each thread: memory that
+/// `work` uses again for one item after another. (What it holds then must
+/// not change a result.)
+pub fn map_mut_with<T: Send, R: Send, S>(
+    items: &mut [T],
+    scratch: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &mut T) -> R + Sync,
+) -> Vec<R> {
     let len = items.len();
     let chunks: Vec<&mut [T]> = items.chunks_mut(CHUNK).collect();
-    run(len, chunks, |at, chunk| {
+    run(len, chunks, scratch, |s, at, chunk| {
         let each = chunk.iter_mut().enumerate();
-        each.map(|(i, x)| work(at * CHUNK + i, x)).collect()
+        each.map(|(i, x)| work(s, at * CHUNK + i, x)).collect()
     })
 }
 
@@ -81,23 +97,26 @@ fn threads(len: usize) -> usize {
 }
 
 /// The results of `work` for each of `chunks` (of `len` items in all) in
-/// order.
-fn run<C: Send, R: Send>(
+/// order; each thread gives it a `scratch` of its own.
+fn run<C: Send, R: Send, S>(
     len: usize,
     chunks: Vec<C>,
-    work: impl Fn(usize, C) -> Vec<R> + Sync,
+    scratch: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, C) -> Vec<R> + Sync,
 ) -> Vec<R> {
     let threads = threads(len);
     if threads == 1 {
+        let mut s = scratch();
         let each = chunks.into_iter().enumerate();
-        return each.flat_map(|(at, chunk)| work(at, chunk)).collect();
+        return each.flat_map(|(at, c)| work(&mut s, at, c)).collect();
     }
     let queue = Mutex::new(chunks.into_iter().enumerate());
     let take = || queue.lock().expect("the queue of a pass").next();
     let worker = || {
         let mut done = Vec::new();
+        let mut s = scratch();
         while let Some((at, chunk)) = take() {
-            done.push((at, work(at, chunk)));
+            done.push((at, work(&mut s, at, chunk)));
         }
         done
     };
@@ -132,6 +151,12 @@ mod tests {
         });
         assert!(indices.iter().enumerate().all(|(i, x)| i == *x));
         assert!(items.iter().enumerate().all(|(i, x)| *x == i + 1));
+        let sums = super::map_mut_with(&mut items, Vec::new, |list, i, x| {
+            list.clear();
+            list.extend([i, *x]);
+            list.iter().sum::<usize>()
+        });
+        assert!(sums.iter().enumerate().all(|(i, x)| *x == 2 * i + 1));
         assert!(super::any_mut(&mut items, |x| *x == 10_000));
         assert!(!super::any_mut(&mut items, |x| *x == 0));
     }

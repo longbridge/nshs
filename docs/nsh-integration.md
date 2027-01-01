@@ -101,10 +101,16 @@ nsh, 8.2 s with a release (2027-01-01). It took 37 s with a debug build before
 tuples were all arrays (which ended the second check) and instances of generic
 classes no code uses as one another were used by the names of their members
 (`types/views.rs`), 21 s before the analyses kept their sets in one piece and
-passes ran on several threads. More than a third of the time is `malloc` and
-`free`: with macOS's nano zone (`MallocNanoZone=1`) it is a fifth less, so a
-faster global allocator in nsh would help.
-What is left is spread over all phases.
+passes ran on several threads.
+
+`malloc` and `free` take nearly 30% of the time: with macOS's nano zone
+(`MallocNanoZone=1`) it was a fifth less, so a faster global allocator in nsh
+would help. The passes over the MIR use their tables again for one function
+after another (`par::map_mut_with`, `mir/small.rs`), which took 9% off the
+processor time (14.8 s to 13.4 s) but 3% off the wait (9.5 s to 9.2 s, medians
+of four): they run on several threads. What the start waits for is mostly the
+type checker, which runs on one: 56% of it, a third of that in `malloc` and
+`free`.
 
 (nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
 on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see

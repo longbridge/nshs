@@ -122,27 +122,26 @@ fn order(f: &mut Function) {
     let n = f.blocks.len();
     let mut seen = vec![false; n];
     seen[0] = true;
-    // Blocks and those they lead to that are still to be followed; what is
-    // done last comes first, so the way a branch falls through to is the
-    // last to follow.
-    let next = |f: &Function, b: usize| {
+    // Blocks and how many of those they lead to are still to be followed;
+    // what is done last comes first, so the way a branch falls through to is
+    // the last to follow.
+    let targets = |f: &Function, b: usize| {
         let block = &f.blocks[b];
-        let mut to: Vec<usize> = block.term.successors().collect();
-        to.extend(block.handler.map(|(h, _)| h.0 as usize));
-        to
+        let handler = block.handler.map(|(h, _)| h.0 as usize);
+        block.term.successors().chain(handler)
     };
     let mut done = Vec::with_capacity(n);
-    let mut stack = vec![(0, next(f, 0))];
+    let mut stack = vec![(0, targets(f, 0).count())];
     while let Some((b, left)) = stack.last_mut() {
-        match left.pop() {
-            Some(t) if !std::mem::replace(&mut seen[t], true) => {
-                let to = next(f, t);
-                stack.push((t, to));
-            }
-            Some(_) => {}
-            None => {
-                done.push(*b);
-                stack.pop();
+        let Some(k) = left.checked_sub(1) else {
+            done.push(*b);
+            stack.pop();
+            continue;
+        };
+        *left = k;
+        if let Some(t) = targets(f, *b).nth(k) {
+            if !std::mem::replace(&mut seen[t], true) {
+                stack.push((t, targets(f, t).count()));
             }
         }
     }

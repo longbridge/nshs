@@ -151,24 +151,48 @@ const MAX_DEFS: usize = 4000;
 struct Defs {
     /// Definition id -> variable.
     var: Vec<Var>,
-    /// `(block, instruction)` -> definition id.
-    at: HashMap<(usize, usize), usize>,
-    /// `(block, instruction)` of an array access whose index is
-    /// `ToIndex(x)` -> the id of a pseudo-definition of `x` after it (the
-    /// same value, now known to be a valid index).
-    refine: HashMap<(usize, usize), usize>,
-    /// Block -> the ids of such pseudo-definitions where the condition it
-    /// ends with holds.
-    refine_then: HashMap<usize, Vec<usize>>,
-    /// Variable -> its definition ids.
-    of_var: HashMap<Var, Vec<usize>>,
+    /// The instructions with definitions, in order.
+    steps: Vec<Step>,
+    /// By block, where its part of `steps` starts.
+    starts: Vec<u32>,
+    /// By block, the first id of the pseudo-definitions (as
+    /// [`Step::valid`]) where the condition it ends with holds.
+    valid_then: Vec<u32>,
+    /// Variable -> its first definition, and definition -> the next one of
+    /// its variable ([`NONE`] after the last).
+    first: Vec<u32>,
+    next: Vec<u32>,
     /// Number of 64-bit words of a set of definitions.
     words: usize,
     /// Ids below this are the entry pseudo-definitions.
     n_entry: usize,
 }
 
-type Set = Vec<u64>;
+/// No definition.
+const NONE: u32 = u32::MAX;
+
+/// What an instruction defines: definition ids, or [`NONE`].
+#[derive(Clone, Copy)]
+struct Step {
+    /// Where the instruction is in its block.
+    at: u32,
+    /// That of the variable it writes.
+    own: u32,
+    /// Of an array access whose index is `ToIndex(x)`: a pseudo-definition of
+    /// `x` after it (the same value, now known to be a valid index).
+    valid: u32,
+}
+
+impl Step {
+    /// The definitions, in order.
+    fn defs(self) -> impl Iterator<Item = usize> {
+        let defs = [self.own, self.valid].into_iter();
+        defs.filter(|&d| d != NONE).map(|d| d as usize)
+    }
+}
+
+/// A set of definitions, or those of each block one after another.
+type Set = [u64];
 
 fn has(s: &Set, d: usize) -> bool {
     s[d / 64] & (1 << (d % 64)) != 0
@@ -179,45 +203,53 @@ fn put(s: &mut Set, d: usize) {
 }
 
 impl Defs {
-    fn new(f: &Function) -> Option<(Defs, Set)> {
-        let mut var = Vec::new();
-        let mut at = HashMap::default();
-        let mut of_var: HashMap<Var, Vec<usize>> = HashMap::default();
-        for (v, ty) in f.vars.iter().enumerate() {
-            if *ty == MTy::F64 {
-                of_var.entry(Var(v as u32)).or_default().push(var.len());
-                var.push(Var(v as u32));
-            }
-        }
+    fn new(f: &Function) -> Option<Defs> {
+        let is_f64 = |v: Var| f.vars[v.0 as usize] == MTy::F64;
+        let mut var: Vec<Var> = (0..f.vars.len() as u32).map(Var).collect();
+        var.retain(|&v| is_f64(v));
         let n_entry = var.len();
-        let mut refine = HashMap::default();
-        let mut refine_then: HashMap<usize, Vec<usize>> = HashMap::default();
-        let mut valid_then: Vec<(usize, Vec<Var>)> = Vec::new();
+        let mut steps = Vec::new();
+        let mut starts = Vec::with_capacity(f.blocks.len() + 1);
+        // What holds where the condition a block ends with does: blocks with
+        // variables that are valid indices then.
+        let mut holds: Vec<(usize, Var)> = Vec::new();
+        // `ToIndex` results of this block -> their sources.
+        let mut index_of: Vec<(Var, Var)> = Vec::new();
+        // Elements read in this block, which may be `undefined`, and
+        // comparisons that only hold when they are not -> those sources.
+        let mut read_at: Vec<(Var, Var)> = Vec::new();
+        let mut read: Vec<Var> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
-            // `ToIndex` results of this block -> their sources.
-            let mut index_of: HashMap<Var, Var> = HashMap::default();
-            // Elements read in this block, which may be `undefined`, and
-            // comparisons that only hold when they are not -> those sources.
-            let mut read_at: HashMap<Var, Vec<Var>> = HashMap::default();
+            starts.push(steps.len() as u32);
+            index_of.clear();
+            read_at.clear();
+            let source = |index_of: &[(Var, Var)], t: Var| {
+                let of = index_of.iter().find(|(to, _)| *to == t);
+                of.map(|&(_, x)| x)
+            };
             for (ii, inst) in b.insts.iter().enumerate() {
                 let def = inst.def();
-                if let Some(d) = def {
-                    if f.vars[d.0 as usize] == MTy::F64 {
-                        at.insert((bi, ii), var.len());
-                        of_var.entry(d).or_default().push(var.len());
-                        var.push(d);
-                    }
+                let mut step = Step {
+                    at: ii as u32,
+                    own: NONE,
+                    valid: NONE,
+                };
+                if let Some(d) = def.filter(|&d| is_f64(d)) {
+                    step.own = var.len() as u32;
+                    var.push(d);
                 }
                 let index = inst.valid_index().map(|(_, index)| index);
-                if let Some(&x) = index.and_then(|t| index_of.get(&t)) {
-                    if def != Some(x) {
-                        refine.insert((bi, ii), var.len());
-                        of_var.entry(x).or_default().push(var.len());
-                        var.push(x);
-                    }
+                let valid = index.and_then(|t| source(&index_of, t));
+                if let Some(x) = valid.filter(|&x| def != Some(x)) {
+                    step.valid = var.len() as u32;
+                    var.push(x);
                 }
-                let read = match *inst {
-                    Inst::ArrayGet { index, .. } => index_of.get(&index).map(|&x| vec![x]),
+                if step.own != NONE || step.valid != NONE {
+                    steps.push(step);
+                }
+                read.clear();
+                match *inst {
+                    Inst::ArrayGet { index, .. } => read.extend(source(&index_of, index)),
                     Inst::Compare {
                         op,
                         ty: MTy::F64,
@@ -225,89 +257,109 @@ impl Defs {
                         rhs,
                         ..
                     } if !matches!(op, CmpOp::Eq | CmpOp::Ne) => {
-                        let of = |v| read_at.get(&v).into_iter().flatten().copied();
-                        Some(of(lhs).chain(of(rhs)).collect())
+                        for v in [lhs, rhs] {
+                            let of = read_at.iter().filter(|(to, _)| *to == v);
+                            read.extend(of.map(|&(_, x)| x));
+                        }
                     }
-                    _ => None,
-                };
+                    _ => {}
+                }
                 if let Some(d) = def {
-                    index_of.remove(&d);
-                    index_of.retain(|_, x| *x != d);
-                    read_at.remove(&d);
-                    read_at.values_mut().for_each(|xs| xs.retain(|x| *x != d));
-                    if let Some(mut xs) = read {
-                        xs.retain(|x| *x != d);
-                        read_at.insert(d, xs);
-                    }
+                    index_of.retain(|&(to, x)| to != d && x != d);
+                    read_at.retain(|&(to, x)| to != d && x != d);
+                    read_at.extend(read.iter().filter(|&&x| x != d).map(|&x| (d, x)));
                 }
                 if let Inst::ToIndex { dst, src } = *inst {
-                    if f.vars[src.0 as usize] == MTy::F64 {
-                        index_of.insert(dst, src);
+                    if is_f64(src) {
+                        index_of.push((dst, src));
                     }
                 }
             }
             if let crate::mir::Terminator::Branch { cond, .. } = b.term {
-                valid_then.extend(read_at.remove(&cond).map(|xs| (bi, xs)));
+                let of = read_at.iter().filter(|(to, _)| *to == cond);
+                holds.extend(of.map(|&(_, x)| (bi, x)));
             }
         }
-        for (bi, xs) in valid_then {
-            for x in xs {
-                refine_then.entry(bi).or_default().push(var.len());
-                of_var.entry(x).or_default().push(var.len());
+        starts.push(steps.len() as u32);
+        let mut holds = holds.into_iter().peekable();
+        let mut valid_then = Vec::with_capacity(f.blocks.len() + 1);
+        for bi in 0..f.blocks.len() {
+            valid_then.push(var.len() as u32);
+            while let Some((_, x)) = holds.next_if(|h| h.0 == bi) {
                 var.push(x);
             }
         }
+        valid_then.push(var.len() as u32);
         if var.len() == n_entry || var.len() - n_entry > MAX_DEFS {
             return None;
         }
-        let words = var.len().div_ceil(64);
-        let mut entry = vec![0u64; words];
-        for d in 0..n_entry {
-            put(&mut entry, d);
+        let mut first = vec![NONE; f.vars.len()];
+        let mut next = vec![NONE; var.len()];
+        for (d, v) in var.iter().enumerate().rev() {
+            next[d] = std::mem::replace(&mut first[v.0 as usize], d as u32);
         }
-        Some((
-            Defs {
-                var,
-                at,
-                refine,
-                refine_then,
-                of_var,
-                words,
-                n_entry,
-            },
-            entry,
-        ))
+        Some(Defs {
+            steps,
+            starts,
+            valid_then,
+            first,
+            next,
+            words: var.len().div_ceil(64),
+            n_entry,
+            var,
+        })
+    }
+
+    /// The instructions of block `b` with definitions, in order.
+    fn steps(&self, b: usize) -> &[Step] {
+        &self.steps[self.starts[b] as usize..self.starts[b + 1] as usize]
+    }
+
+    /// The pseudo-definitions where the condition block `b` ends with holds.
+    fn valid_then(&self, b: usize) -> impl Iterator<Item = usize> {
+        self.valid_then[b] as usize..self.valid_then[b + 1] as usize
+    }
+
+    /// The definitions of `v`, in order.
+    fn of_var(&self, v: Var) -> impl Iterator<Item = usize> + '_ {
+        // (Variables made since have none.)
+        let of = |d: u32| (d != NONE).then_some(d as usize);
+        let first = self.first.get(v.0 as usize).and_then(|&d| of(d));
+        std::iter::successors(first, move |&d| of(self.next[d]))
     }
 
     /// After definition `d`: the other definitions of its variable no
     /// longer reach.
     fn assign(&self, s: &mut Set, d: usize) {
-        for &o in &self.of_var[&self.var[d]] {
+        for o in self.of_var(self.var[d]) {
             s[o / 64] &= !(1 << (o % 64));
         }
         put(s, d);
     }
 
     /// Reaching definitions at the start of each block.
-    fn reaching(&self, f: &Function, entry: Set) -> Vec<Set> {
-        let n = f.blocks.len();
-        let mut ins = vec![vec![0u64; self.words]; n];
-        ins[0] = entry;
+    fn reaching(&self, f: &Function) -> Vec<u64> {
+        let (n, words) = (f.blocks.len(), self.words);
+        let mut ins = vec![0u64; n * words];
+        (0..self.n_entry).for_each(|d| put(&mut ins, d));
         let mut work: Vec<usize> = (0..n).collect();
         let mut queued = vec![true; n];
+        // Those at the end of the block, where its condition holds, and all
+        // that reach somewhere in it.
+        let mut sets = vec![0u64; 3 * words];
+        let (s, more) = sets.split_at_mut(words);
+        let (holds, all) = more.split_at_mut(words);
         while let Some(b) = work.pop() {
             queued[b] = false;
-            let mut s = ins[b].clone();
-            let mut all = s.clone();
-            for ii in 0..f.blocks[b].insts.len() {
-                for d in self.defs_at(b, ii) {
-                    self.assign(&mut s, d);
-                    put(&mut all, d);
-                }
+            s.copy_from_slice(&ins[b * words..][..words]);
+            all.copy_from_slice(s);
+            for d in self.steps(b).iter().flat_map(|s| s.defs()) {
+                self.assign(s, d);
+                put(all, d);
             }
-            let mut flow = |t: usize, from: &Set, work: &mut Vec<usize>| {
+            let mut flow = |t: usize, from: &Set| {
                 let mut grew = false;
-                for (w, x) in ins[t].iter_mut().zip(from) {
+                for (w, x) in ins[t * words..][..words].iter_mut().zip(from) {
                     let y = *w | x;
                     grew |= y != *w;
                     *w = y;
@@ -318,42 +370,31 @@ impl Defs {
                 }
             };
             match f.blocks[b].term {
-                crate::mir::Terminator::Jump(t) => flow(t.0 as usize, &s, &mut work),
+                crate::mir::Terminator::Jump(t) => flow(t.0 as usize, s),
                 crate::mir::Terminator::Branch { then, else_, .. } => {
-                    let mut holds = s.clone();
-                    for &d in self.refine_then.get(&b).into_iter().flatten() {
-                        self.assign(&mut holds, d);
-                    }
-                    flow(then.0 as usize, &holds, &mut work);
-                    flow(else_.0 as usize, &s, &mut work);
+                    holds.copy_from_slice(s);
+                    self.valid_then(b).for_each(|d| self.assign(holds, d));
+                    flow(then.0 as usize, holds);
+                    flow(else_.0 as usize, s);
                 }
                 _ => {}
             }
             // An exception may leave the block after any instruction.
             if let Some((h, _)) = f.blocks[b].handler {
-                flow(h.0 as usize, &all, &mut work);
+                flow(h.0 as usize, all);
             }
         }
         ins
     }
 
-    /// The definitions at instruction `ii` of block `b`, in order.
-    fn defs_at(&self, b: usize, ii: usize) -> impl Iterator<Item = usize> + '_ {
-        self.at
-            .get(&(b, ii))
-            .into_iter()
-            .chain(self.refine.get(&(b, ii)))
-            .copied()
-    }
-
     /// The join of the ranges of the definitions of `v` in `s`.
     fn range(&self, s: &Set, v: Var, ranges: &[Range]) -> Range {
-        let Some(ds) = self.of_var.get(&v) else {
+        if self.first.get(v.0 as usize).is_none_or(|&d| d == NONE) {
             return Range::Top;
-        };
-        ds.iter()
-            .filter(|&&d| has(s, d))
-            .fold(Range::Bottom, |acc, &d| acc.join(ranges[d]))
+        }
+        self.of_var(v)
+            .filter(|&d| has(s, d))
+            .fold(Range::Bottom, |acc, d| acc.join(ranges[d]))
     }
 }
 
@@ -386,10 +427,13 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     if !has_integers(f, versions) {
         return false;
     }
-    let Some((defs, entry)) = Defs::new(f) else {
+    let Some(defs) = Defs::new(f) else {
         return false;
     };
-    let ins = defs.reaching(f, entry);
+    let ins = defs.reaching(f);
+    let ins = |b: usize| &ins[b * defs.words..][..defs.words];
+    // Those that reach the instruction looked at.
+    let mut s = vec![0u64; defs.words];
     let n_defs = defs.var.len();
     let mut ranges = vec![Range::Bottom; n_defs];
     // Entry pseudo-definitions (parameters, unassigned values) are unknown.
@@ -428,13 +472,13 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
                 Range::Top => Range::Top,
             };
             for (bi, b) in f.blocks.iter().enumerate() {
-                let mut s = ins[bi].clone();
-                for (ii, inst) in b.insts.iter().enumerate() {
-                    for d in defs.defs_at(bi, ii) {
+                s.copy_from_slice(ins(bi));
+                for step in defs.steps(bi) {
+                    for d in step.defs() {
                         if ranges[d] != Range::Top {
-                            let range = if defs.at.get(&(bi, ii)) == Some(&d) {
+                            let range = if step.own == d as u32 {
                                 let r = |v: Var| defs.range(&s, v, &ranges);
-                                transfer(inst, &r, &f.vars)
+                                transfer(&b.insts[step.at as usize], &r, &f.vars)
                             } else {
                                 valid(&s, defs.var[d], &ranges)
                             };
@@ -443,7 +487,7 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
                         defs.assign(&mut s, d);
                     }
                 }
-                for &d in defs.refine_then.get(&bi).into_iter().flatten() {
+                for d in defs.valid_then(bi) {
                     let range = valid(&s, defs.var[d], &ranges);
                     join(&mut ranges, d, range);
                 }
@@ -547,7 +591,8 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     let mut needed: HashSet<Var> = HashSet::default();
     let mut untracked_read: HashSet<Var> = HashSet::default();
     for (bi, b) in f.blocks.iter().enumerate() {
-        let mut s = ins[bi].clone();
+        s.copy_from_slice(ins(bi));
+        let mut steps = defs.steps(bi).iter().peekable();
         for (ii, inst) in b.insts.iter().enumerate() {
             if int_use(&s, inst, &mut || Var(0)).is_some() {
                 // (Of a call, only the integer arguments.)
@@ -568,7 +613,8 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
                     untracked_read.insert(v);
                 }
             });
-            for d in defs.defs_at(bi, ii) {
+            let step = steps.next_if(|s| s.at as usize == ii);
+            for d in step.into_iter().flat_map(|s| s.defs()) {
                 defs.assign(&mut s, d);
             }
         }
@@ -580,13 +626,16 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     }
     loop {
         let before = needed.len();
-        for (&(bi, ii), &d) in &defs.at {
-            if matches!(ranges[d], Range::Int(..)) && needed.contains(&defs.var[d]) {
-                f.blocks[bi].insts[ii].uses(|v| {
-                    if shadow.contains_key(&v) {
-                        needed.insert(v);
-                    }
-                });
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for step in defs.steps(bi).iter().filter(|s| s.own != NONE) {
+                let d = step.own as usize;
+                if matches!(ranges[d], Range::Int(..)) && needed.contains(&defs.var[d]) {
+                    b.insts[step.at as usize].uses(|v| {
+                        if shadow.contains_key(&v) {
+                            needed.insert(v);
+                        }
+                    });
+                }
             }
         }
         if needed.len() == before {
@@ -628,7 +677,8 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
         })
     };
     for (bi, b) in blocks.iter_mut().enumerate() {
-        let mut s = ins[bi].clone();
+        s.copy_from_slice(ins(bi));
+        let mut steps = defs.steps(bi).iter().peekable();
         let old = std::mem::take(&mut b.insts);
         let old_locs = std::mem::take(&mut b.locs);
         let keep_locs = !old_locs.is_empty();
@@ -639,7 +689,8 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
                 .get(ii)
                 .copied()
                 .unwrap_or(crate::mir::SourceLoc::NONE);
-            let own = defs.at.get(&(bi, ii)).copied();
+            let step = steps.next_if(|s| s.at as usize == ii);
+            let own = step.filter(|s| s.own != NONE).map(|s| s.own as usize);
             let twin = own
                 .filter(|&d| matches!(ranges[d], Range::Int(..)))
                 .map(|d| twin_of(&inst, shadow[&defs.var[d]], &shadow));
@@ -677,7 +728,7 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
                     locs.push(loc);
                 }
             }
-            for d in defs.defs_at(bi, ii) {
+            for d in step.into_iter().flat_map(|s| s.defs()) {
                 defs.assign(&mut s, d);
             }
         }

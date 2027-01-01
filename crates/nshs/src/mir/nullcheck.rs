@@ -39,8 +39,8 @@ pub fn insert_null_checks(prog: &mut Program) {
     }
     let once: Vec<bool> = sets.iter().map(|&n| n == 1).collect();
     let init = prog.init.0 as usize;
-    par::map_mut(&mut prog.funcs, |i, f| {
-        null_checks(f, if i == init { &once } else { &[] })
+    par::map_mut_with(&mut prog.funcs, Scratch::default, |s, i, f| {
+        null_checks(f, if i == init { &once } else { &[] }, s);
     });
 }
 
@@ -153,22 +153,35 @@ pub(crate) fn makes_non_null(inst: &Inst, known: &dyn Fn(Var) -> bool) -> bool {
 }
 
 /// A set of variables known to be non-null.
+#[derive(Default)]
 struct Known(Vec<u64>);
 
 /// One [`Known`] a block.
+#[derive(Default)]
 struct Blocks {
     words: usize,
     sets: Vec<u64>,
 }
 
+/// Memory used for one function after another.
+#[derive(Default)]
+struct Scratch {
+    /// What is known where each block starts, and where it ends.
+    entry: Blocks,
+    exit: Blocks,
+    /// What is known at the instruction looked at, and on a way to a block.
+    known: Known,
+    edge: Known,
+    /// By block, whether it is a handler.
+    handlers: Vec<bool>,
+}
+
 impl Blocks {
-    /// Every set full: the identity of the meet.
-    fn full(blocks: usize, n: usize) -> Self {
-        let words = n.div_ceil(64);
-        Self {
-            words,
-            sets: vec![u64::MAX; blocks * words],
-        }
+    /// Makes every set full: the identity of the meet.
+    fn fill(&mut self, blocks: usize, n: usize) {
+        self.words = n.div_ceil(64);
+        self.sets.clear();
+        self.sets.resize(blocks * self.words, u64::MAX);
     }
 
     fn at(&self, block: usize) -> &[u64] {
@@ -183,6 +196,12 @@ impl Blocks {
 impl Known {
     fn empty(n: usize) -> Self {
         Known(vec![0; n.div_ceil(64)])
+    }
+
+    /// Becomes an empty set of `n` variables.
+    fn reset(&mut self, n: usize) {
+        self.0.clear();
+        self.0.resize(n.div_ceil(64), 0);
     }
 
     fn has(&self, v: Var) -> bool {
@@ -262,7 +281,7 @@ fn step(inst: &Inst, known: &mut Known, g: Globals) {
     }
 }
 
-fn null_checks(f: &mut Function, once: &[bool]) {
+fn null_checks(f: &mut Function, once: &[bool], s: &mut Scratch) {
     let g = Globals {
         base: f.vars.len(),
         once,
@@ -273,22 +292,25 @@ fn null_checks(f: &mut Function, once: &[bool]) {
         return;
     }
     let preds = cfg::preds(f, false);
-    let handlers: Vec<bool> = {
-        let mut h = vec![false; nb];
-        for b in &f.blocks {
-            if let Some((hb, _)) = b.handler {
-                h[hb.0 as usize] = true;
-            }
-        }
-        h
-    };
+    let Scratch {
+        entry,
+        exit,
+        known: k,
+        edge,
+        handlers,
+    } = s;
+    handlers.clear();
+    handlers.resize(nb, false);
+    for (h, _) in f.blocks.iter().filter_map(|b| b.handler) {
+        handlers[h.0 as usize] = true;
+    }
     // Entry states, iterated to the greatest fixed point (unvisited blocks
     // start as "everything", the identity of the meet).
     let at_entry = entry_known(f, n);
-    let mut entry = Blocks::full(nb, n);
-    let mut exit = Blocks::full(nb, n);
-    let mut k = Known::empty(n);
-    let mut edge = Known::empty(n);
+    entry.fill(nb, n);
+    exit.fill(nb, n);
+    k.reset(n);
+    edge.reset(n);
     let facts = BranchFacts::of(f);
     let mut changed = true;
     // (Without a jump back, one round in order finds it all.)
@@ -316,12 +338,12 @@ fn null_checks(f: &mut Function, once: &[bool]) {
                     }
                 }
             }
-            entry.put(bi, &k);
+            entry.put(bi, k);
             for inst in &f.blocks[bi].insts {
-                step(inst, &mut k, g);
+                step(inst, k, g);
             }
             if k.0 != exit.at(bi) {
-                exit.put(bi, &k);
+                exit.put(bi, k);
                 changed = again;
             }
         }
@@ -349,7 +371,7 @@ fn null_checks(f: &mut Function, once: &[bool]) {
                     missing.push((i, v));
                 }
             });
-            step(inst, &mut k, g);
+            step(inst, k, g);
         }
         if redundant.is_empty() && missing.is_empty() {
             continue;

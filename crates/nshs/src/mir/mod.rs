@@ -38,6 +38,7 @@ mod param_version;
 mod program;
 mod reach;
 mod reuse;
+mod small;
 mod store_checks;
 pub mod table;
 mod types;

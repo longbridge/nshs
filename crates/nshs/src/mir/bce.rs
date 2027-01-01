@@ -10,65 +10,83 @@
 
 use crate::{
     diagnostics::map::{HashMap, HashSet},
-    mir::{par, BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var},
+    mir::{
+        par,
+        small::{SmallMap, SmallSet},
+        BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var,
+    },
 };
 
 /// Eliminates provably redundant array bounds checks across `prog` (dataflow
 /// only, without cloning/versioning counted loops — safe to run before
 /// inlining).
 pub fn eliminate_bounds_checks_dataflow(prog: &mut Program) {
-    par::map_mut(&mut prog.funcs, |_, f| eliminate_in_func(f, false));
+    par::map_mut_with(&mut prog.funcs, Scratch::default, |s, _, f| {
+        eliminate_in_func(f, false, s);
+    });
 }
 
 /// Eliminates provably redundant array bounds checks across `prog`, including
 /// preheader bounds-check versioning for counted `i32` loops.
 pub fn eliminate_bounds_checks(prog: &mut Program) {
-    par::map_mut(&mut prog.funcs, |_, f| eliminate_in_func(f, true));
+    par::map_mut_with(&mut prog.funcs, Scratch::default, |s, _, f| {
+        eliminate_in_func(f, true, s);
+    });
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Debug, Default)]
 struct Facts {
     /// Variables proven to be `>= 0` and, for `F64`, whole numbers (or
     /// infinite): an index of another number is that of no element.
-    non_neg: HashSet<Var>,
+    non_neg: SmallSet<Var>,
     /// Pairs `(v, arr)` proven `v < arr.length` (signed `I32` or `F64`).
-    lt_len: HashSet<(Var, Var)>,
+    lt_len: SmallSet<(Var, Var)>,
     /// Pairs `(v, arr)` proven `v <= arr.length` (signed `I32` or `F64`).
-    le_len: HashSet<(Var, Var)>,
+    le_len: SmallSet<(Var, Var)>,
     /// Known non-negative `I32` constants (used to bound small positive steps).
-    const_i32: HashMap<Var, i32>,
+    const_i32: SmallMap<Var, i32>,
     /// `(cond_var) -> (op, ty, lhs, rhs)` for a comparison defined in this
     /// block (used at `Terminator::Branch` to refine successor facts).
-    cmps: HashMap<Var, (CmpOp, MTy, Var, Var)>,
+    cmps: SmallMap<Var, (CmpOp, MTy, Var, Var)>,
 }
 
-/// The arrays `v` is paired with in `pairs`.
-fn arrays_of(pairs: &HashSet<(Var, Var)>, v: Var) -> Vec<Var> {
-    let of = pairs.iter().filter(|&&(x, _)| x == v);
-    of.map(|&(_, a)| a).collect()
+/// Gives `to`, which is in none of `pairs`, those of `from`.
+fn copy_pairs(pairs: &mut SmallSet<(Var, Var)>, to: Var, from: Var) {
+    pairs.derive(|(x, a)| match (x == from, a == from) {
+        (true, _) => Some((to, a)),
+        (_, true) => Some((x, to)),
+        _ => None,
+    });
 }
 
-/// The variables array `a` is paired with in `pairs`.
-fn indices_of(pairs: &HashSet<(Var, Var)>, a: Var) -> Vec<Var> {
-    let of = pairs.iter().filter(|&&(_, x)| x == a);
-    of.map(|&(x, _)| x).collect()
-}
-
-/// Keeps what `other` has too. Returns whether that is less.
-fn keep_shared(pairs: &mut HashSet<(Var, Var)>, other: &HashSet<(Var, Var)>) -> bool {
-    let before = pairs.len();
-    pairs.retain(|p| other.contains(p));
-    pairs.len() != before
+/// Pairs `to` with the arrays `from` is paired with too.
+fn copy_arrays(pairs: &mut SmallSet<(Var, Var)>, to: Var, from: Var) {
+    pairs.derive(|(x, a)| (x == from).then_some((to, a)));
 }
 
 impl Facts {
+    fn clear(&mut self) {
+        self.non_neg.clear();
+        self.const_i32.clear();
+        self.invalidate_lengths();
+        self.cmps.clear();
+    }
+
+    /// Becomes a copy of `other`, in the memory this has.
+    fn copy_from(&mut self, other: &Facts) {
+        self.non_neg.copy_from(&other.non_neg);
+        self.lt_len.copy_from(&other.lt_len);
+        self.le_len.copy_from(&other.le_len);
+        self.const_i32.copy_from(&other.const_i32);
+        self.cmps.copy_from(&other.cmps);
+    }
+
     fn kill_var(&mut self, v: Var) {
-        self.non_neg.remove(&v);
-        self.const_i32.remove(&v);
-        self.lt_len.retain(|&(x, a)| x != v && a != v);
-        self.le_len.retain(|&(x, a)| x != v && a != v);
-        self.cmps
-            .retain(|&c, &mut (_, _, l, r)| c != v && l != v && r != v);
+        self.non_neg.remove(v);
+        self.const_i32.remove(v);
+        self.lt_len.retain(|(x, a)| x != v && a != v);
+        self.le_len.retain(|(x, a)| x != v && a != v);
+        self.cmps.retain(|c, (_, _, l, r)| ![c, l, r].contains(&v));
     }
 
     fn invalidate_lengths(&mut self) {
@@ -80,57 +98,33 @@ impl Facts {
         if dst == src {
             return;
         }
-        let nn = self.non_neg.contains(&src);
-        let ci = self.const_i32.get(&src).copied();
-        let lt = arrays_of(&self.lt_len, src);
-        let le = arrays_of(&self.le_len, src);
-        let lt_arr = indices_of(&self.lt_len, src);
-        let le_arr = indices_of(&self.le_len, src);
         self.kill_var(dst);
-        if nn {
+        if self.non_neg.contains(src) {
             self.non_neg.insert(dst);
         }
-        if let Some(k) = ci {
+        if let Some(k) = self.const_i32.get(src) {
             self.const_i32.insert(dst, k);
         }
-        for a in lt {
-            self.lt_len.insert((dst, a));
-        }
-        for a in le {
-            self.le_len.insert((dst, a));
-        }
-        for x in lt_arr {
-            self.lt_len.insert((x, dst));
-        }
-        for x in le_arr {
-            self.le_len.insert((x, dst));
-        }
+        copy_pairs(&mut self.lt_len, dst, src);
+        copy_pairs(&mut self.le_len, dst, src);
     }
 
     fn is_in_bounds(&self, array: Var, index: Var) -> bool {
-        self.non_neg.contains(&index) && self.lt_len.contains(&(index, array))
+        self.non_neg.contains(index) && self.lt_len.contains((index, array))
     }
 
     fn bounded_non_neg_i32(&self, v: Var) -> bool {
-        if let Some(&k) = self.const_i32.get(&v) {
+        if let Some(k) = self.const_i32.get(v) {
             return (0..=1024).contains(&k);
         }
-        self.non_neg.contains(&v) && self.lt_len.iter().any(|&(x, _)| x == v)
+        self.non_neg.contains(v) && self.lt_len.iter().any(|(x, _)| x == v)
     }
 
     fn intersect(&mut self, other: &Facts) -> bool {
-        let mut changed = false;
-        let before = self.non_neg.len();
-        self.non_neg.retain(|v| other.non_neg.contains(v));
-        changed |= self.non_neg.len() != before;
-
-        let before = self.const_i32.len();
-        self.const_i32
-            .retain(|k, v| other.const_i32.get(k) == Some(v));
-        changed |= self.const_i32.len() != before;
-
-        changed |= keep_shared(&mut self.lt_len, &other.lt_len);
-        changed |= keep_shared(&mut self.le_len, &other.le_len);
+        let mut changed = self.non_neg.keep_shared(&other.non_neg);
+        changed |= (self.const_i32).retain(|k, v| other.const_i32.get(k) == Some(v));
+        changed |= self.lt_len.keep_shared(&other.lt_len);
+        changed |= self.le_len.keep_shared(&other.le_len);
         changed |= !self.cmps.is_empty();
         self.cmps.clear();
         changed
@@ -141,7 +135,7 @@ impl Facts {
         bi: usize,
         ii: usize,
         inst: &Inst,
-        assumed_in_bounds_sets: &HashSet<(usize, usize)>,
+        assumed_in_bounds_sets: &SmallSet<(usize, usize)>,
     ) {
         match *inst {
             Inst::Const { dst, value } => {
@@ -183,19 +177,13 @@ impl Facts {
                 // `dst` is `src`, or -1 when that is not a possible index: it
                 // is below what `src` is below. It is not negative when `src`
                 // is a whole number that is small enough (below a length).
-                let lt = arrays_of(&self.lt_len, src);
-                let le = arrays_of(&self.le_len, src);
-                let nn = self.non_neg.contains(&src) && !(lt.is_empty() && le.is_empty());
                 self.kill_var(dst);
-                if nn {
+                let mut pairs = self.lt_len.iter().chain(self.le_len.iter());
+                if self.non_neg.contains(src) && pairs.any(|(x, _)| x == src) {
                     self.non_neg.insert(dst);
                 }
-                for a in lt {
-                    self.lt_len.insert((dst, a));
-                }
-                for a in le {
-                    self.le_len.insert((dst, a));
-                }
+                copy_arrays(&mut self.lt_len, dst, src);
+                copy_arrays(&mut self.le_len, dst, src);
             }
             Inst::Binary {
                 dst,
@@ -209,8 +197,8 @@ impl Facts {
                 // non-negative values each `< arr.len` (or `<= 1024`) cannot
                 // overflow `i32::MAX`.
                 let safe_nn = self.bounded_non_neg_i32(lhs) && self.bounded_non_neg_i32(rhs);
-                let const_sum = match (self.const_i32.get(&lhs), self.const_i32.get(&rhs)) {
-                    (Some(&a), Some(&b)) => a.checked_add(b).filter(|&s| s >= 0),
+                let const_sum = match (self.const_i32.get(lhs), self.const_i32.get(rhs)) {
+                    (Some(a), Some(b)) => a.checked_add(b).filter(|&s| s >= 0),
                     _ => None,
                 };
                 self.kill_var(dst);
@@ -228,7 +216,7 @@ impl Facts {
                 lhs,
                 rhs,
             } => {
-                let nn = self.non_neg.contains(&lhs) && self.non_neg.contains(&rhs);
+                let nn = self.non_neg.contains(lhs) && self.non_neg.contains(rhs);
                 self.kill_var(dst);
                 if nn {
                     self.non_neg.insert(dst);
@@ -257,7 +245,7 @@ impl Facts {
                 }
             }
             Inst::ArraySet { .. } => {
-                if !assumed_in_bounds_sets.contains(&(bi, ii)) {
+                if !assumed_in_bounds_sets.contains((bi, ii)) {
                     self.invalidate_lengths();
                 }
             }
@@ -301,7 +289,7 @@ impl Facts {
 
     /// What is known besides where the branch on `cond` is taken (or is not).
     fn refine_branch(&mut self, cond: Var, taken: bool) {
-        let Some(&(op, ty, lhs, rhs)) = self.cmps.get(&cond) else {
+        let Some((op, ty, lhs, rhs)) = self.cmps.get(cond) else {
             return;
         };
         let eff = if taken {
@@ -326,13 +314,13 @@ impl Facts {
             // `a < b`
             CmpOp::Lt => {
                 // If `b <= arr.len`, then `a < arr.len`.
-                for arr in arrays_of(&self.le_len, b) {
+                for (_, arr) in self.le_len.iter().filter(|p| p.0 == b) {
                     self.lt_len.insert((a, arr));
-                    self.le_len.insert((a, arr));
                 }
+                copy_arrays(&mut self.le_len, a, b);
                 // If `a >= 0`, then `b >= 0` (in fact `> 0`; but an `F64` may
                 // be no whole number).
-                if ty == MTy::I32 && self.non_neg.contains(&a) {
+                if ty == MTy::I32 && self.non_neg.contains(a) {
                     self.non_neg.insert(b);
                 }
             }
@@ -340,13 +328,9 @@ impl Facts {
             CmpOp::Le => {
                 // If `b <= arr.len`, then `a <= arr.len`; if `b < arr.len`, `a
                 // < arr.len`.
-                for arr in arrays_of(&self.le_len, b) {
-                    self.le_len.insert((a, arr));
-                }
-                for arr in arrays_of(&self.lt_len, b) {
-                    self.lt_len.insert((a, arr));
-                }
-                if ty == MTy::I32 && self.non_neg.contains(&a) {
+                copy_arrays(&mut self.le_len, a, b);
+                copy_arrays(&mut self.lt_len, a, b);
+                if ty == MTy::I32 && self.non_neg.contains(a) {
                     self.non_neg.insert(b);
                 }
             }
@@ -453,57 +437,88 @@ fn decisive(f: &Function) -> Vec<bool> {
     }
 }
 
+/// What is known where the blocks of a function start.
+#[derive(Default)]
+struct Starts {
+    /// By block, if it is reached. (Those of an earlier function are written
+    /// over.)
+    facts: Vec<Facts>,
+    reached: Vec<bool>,
+    /// The blocks whose facts have changed since they were looked at.
+    todo: Vec<bool>,
+}
+
+impl Starts {
+    /// Those of a function of `blocks` blocks: nothing is known in the first,
+    /// and no other is reached yet.
+    fn reset(&mut self, blocks: usize) {
+        if self.facts.len() < blocks {
+            self.facts.resize_with(blocks, Facts::default);
+        }
+        self.reached.clear();
+        self.reached.resize(blocks, false);
+        self.todo.clear();
+        self.todo.resize(blocks, true);
+        self.facts[0].clear();
+        self.reached[0] = true;
+    }
+
+    /// `facts` hold where block `target` is entered from somewhere. Returns
+    /// whether that changes what is known there.
+    fn enter(&mut self, target: usize, facts: &Facts) -> bool {
+        let known = &mut self.facts[target];
+        let changed = if std::mem::replace(&mut self.reached[target], true) {
+            known.intersect(facts)
+        } else {
+            known.copy_from(facts);
+            true
+        };
+        self.todo[target] |= changed;
+        changed
+    }
+}
+
+/// Memory used for one function after another.
+#[derive(Default)]
+struct Scratch {
+    starts: Starts,
+    /// What is known at the instruction looked at, and where a branch is
+    /// taken.
+    cur: Facts,
+    taken: Facts,
+}
+
+/// Finds what is known where each block of `f` starts (`s.starts`).
 fn run_dataflow(
     f: &Function,
     steps: &Steps,
-    assumed_in_bounds_sets: &HashSet<(usize, usize)>,
-) -> Vec<Option<Facts>> {
-    let nb = f.blocks.len();
-    let mut in_facts: Vec<Option<Facts>> = vec![None; nb];
-    if nb == 0 {
-        return in_facts;
-    }
-    in_facts[0] = Some(Facts::default());
-    // The blocks whose facts have changed since they were looked at.
-    let mut todo = vec![true; nb];
+    assumed_in_bounds_sets: &SmallSet<(usize, usize)>,
+    s: &mut Scratch,
+) {
+    let Scratch { starts, cur, taken } = s;
+    starts.reset(f.blocks.len());
 
     loop {
         let mut changed = false;
-        for bi in 0..nb {
-            if !std::mem::take(&mut todo[bi]) {
+        for (bi, block) in f.blocks.iter().enumerate() {
+            if !std::mem::take(&mut starts.todo[bi]) || !starts.reached[bi] {
                 continue;
             }
-            let Some(mut cur) = in_facts[bi].clone() else {
-                continue;
-            };
-            let block = &f.blocks[bi];
+            cur.copy_from(&starts.facts[bi]);
             for (ii, inst) in steps.in_block(f, bi) {
                 cur.apply_inst(bi, ii, inst, assumed_in_bounds_sets);
             }
-            let mut propagate = |target: usize, facts: Facts| match &mut in_facts[target] {
-                None => {
-                    in_facts[target] = Some(facts);
-                    todo[target] = true;
-                    changed = true;
-                }
-                Some(existing) => {
-                    if existing.intersect(&facts) {
-                        todo[target] = true;
-                        changed = true;
-                    }
-                }
-            };
             match block.term {
                 Terminator::Jump(t) => {
                     cur.cmps.clear();
-                    propagate(t.0 as usize, cur);
+                    changed |= starts.enter(t.0 as usize, cur);
                 }
                 Terminator::Branch { cond, then, else_ } => {
-                    let mut taken = cur.clone();
+                    taken.copy_from(cur);
                     taken.refine_branch(cond, true);
                     cur.refine_branch(cond, false);
-                    propagate(then.0 as usize, taken);
-                    propagate(else_.0 as usize, cur);
+                    changed |= starts.enter(then.0 as usize, taken);
+                    changed |= starts.enter(else_.0 as usize, cur);
                 }
                 _ => {}
             }
@@ -511,17 +526,16 @@ fn run_dataflow(
             // array-length facts unless already reachable through normal
             // control flow.
             if let Some((h, _)) = block.handler {
-                propagate(h.0 as usize, Facts::default());
+                changed |= starts.enter(h.0 as usize, &Facts::default());
             }
         }
         if !changed {
             break;
         }
     }
-    in_facts
 }
 
-fn eliminate_in_func(f: &mut Function, version_loops: bool) {
+fn eliminate_in_func(f: &mut Function, version_loops: bool, s: &mut Scratch) {
     let has_array_op = f.blocks.iter().any(|b| {
         b.insts
             .iter()
@@ -534,52 +548,53 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
     // Inductive fixpoint: start assuming every `ArraySet` stays in bounds
     // (does not resize), run dataflow, and drop any `ArraySet` not proven
     // in-bounds until every assumed `ArraySet` is verified.
-    let mut assumed_sets: HashSet<(usize, usize)> = HashSet::default();
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for (ii, inst) in b.insts.iter().enumerate() {
-            if matches!(inst, Inst::ArraySet { .. }) {
-                assumed_sets.insert((bi, ii));
-            }
-        }
-    }
+    let blocks = f.blocks.iter().enumerate();
+    let mut assumed_sets: SmallSet<(usize, usize)> = blocks
+        .flat_map(|(bi, b)| {
+            let sets = b.insts.iter().enumerate();
+            let sets = sets.filter(|(_, i)| matches!(i, Inst::ArraySet { .. }));
+            sets.map(move |(ii, _)| (bi, ii))
+        })
+        .collect();
 
     let steps = Steps::of(f);
-    let mut in_facts = loop {
-        let in_facts = run_dataflow(f, &steps, &assumed_sets);
-        let mut to_remove = Vec::new();
-        // By block, where its last one is.
-        let mut last: Vec<Option<usize>> = vec![None; f.blocks.len()];
-        for &(bi, ii) in &assumed_sets {
-            last[bi] = last[bi].max(Some(ii));
-        }
-        for bi in 0..f.blocks.len() {
-            let (Some(last), Some(facts)) = (last[bi], &in_facts[bi]) else {
+    let mut to_remove = Vec::new();
+    loop {
+        run_dataflow(f, &steps, &assumed_sets, s);
+        let mut sets = assumed_sets.iter().peekable();
+        while let Some((bi, mut last)) = sets.next() {
+            while let Some((_, ii)) = sets.next_if(|s| s.0 == bi) {
+                last = ii;
+            }
+            if !s.starts.reached[bi] {
                 continue;
-            };
-            let mut cur = facts.clone();
+            }
+            s.cur.copy_from(&s.starts.facts[bi]);
             for (k, inst) in steps.in_block(f, bi).take_while(|s| s.0 <= last) {
                 if let Inst::ArraySet { array, index, .. } = *inst {
-                    if assumed_sets.contains(&(bi, k)) && !cur.is_in_bounds(array, index) {
+                    if assumed_sets.contains((bi, k)) && !s.cur.is_in_bounds(array, index) {
                         to_remove.push((bi, k));
                     }
                 }
-                cur.apply_inst(bi, k, inst, &assumed_sets);
+                s.cur.apply_inst(bi, k, inst, &assumed_sets);
             }
         }
         if to_remove.is_empty() {
-            break in_facts;
+            break;
         }
-        for key in to_remove {
-            assumed_sets.remove(&key);
+        for set in to_remove.drain(..) {
+            assumed_sets.remove(set);
         }
-    };
+    }
 
     // Apply proven bounds-check eliminations.
     let mut proven = Vec::new();
-    for (bi, facts) in in_facts.iter_mut().enumerate() {
-        let Some(mut cur) = facts.take() else {
+    for bi in 0..f.blocks.len() {
+        if !s.starts.reached[bi] {
             continue;
-        };
+        }
+        let cur = &mut s.cur;
+        cur.copy_from(&s.starts.facts[bi]);
         for (ii, inst) in steps.in_block(f, bi) {
             let known = match *inst {
                 Inst::ArrayGet { array, index, .. } if cur.is_in_bounds(array, index) => {
@@ -589,7 +604,7 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
                     true
                 }
                 Inst::ArraySet { array, index, .. } => {
-                    assumed_sets.contains(&(bi, ii)) && cur.is_in_bounds(array, index)
+                    assumed_sets.contains((bi, ii)) && cur.is_in_bounds(array, index)
                 }
                 _ => false,
             };
@@ -1231,7 +1246,7 @@ mod tests {
     #[test]
     fn eliminates_checked_loop_get_and_set() {
         let mut f = make_loop_func(false, ElemKind::F64);
-        eliminate_in_func(&mut f, true);
+        eliminate_in_func(&mut f, true, &mut Scratch::default());
         assert!(matches!(
             f.blocks[2].insts[0],
             Inst::ArrayGet { checked: false, .. }
@@ -1245,7 +1260,7 @@ mod tests {
     #[test]
     fn keeps_checks_when_loop_mutates_length() {
         let mut f = make_loop_func(true, ElemKind::I32);
-        eliminate_in_func(&mut f, true);
+        eliminate_in_func(&mut f, true, &mut Scratch::default());
         // `ArrayPush` invalidates length across loop iterations, so the first
         // `ArrayGet` must remain checked; the immediately following `ArraySet`
         // at the same index is dominated by that check.
@@ -1262,7 +1277,7 @@ mod tests {
         let mut f2 = make_loop_func(true, ElemKind::I32);
         let push = f2.blocks[2].insts.remove(2);
         f2.blocks[2].insts.insert(1, push);
-        eliminate_in_func(&mut f2, true);
+        eliminate_in_func(&mut f2, true, &mut Scratch::default());
         assert!(matches!(
             f2.blocks[2].insts[0],
             Inst::ArrayGet { checked: true, .. }
@@ -1277,7 +1292,7 @@ mod tests {
     fn reading_undefined_proves_no_index() {
         // Out of range, the get gives `undefined`: the set still appends.
         let mut f = make_loop_func(true, ElemKind::F64);
-        eliminate_in_func(&mut f, true);
+        eliminate_in_func(&mut f, true, &mut Scratch::default());
         assert!(matches!(
             f.blocks[2].insts[1],
             Inst::ArraySet { checked: true, .. }
@@ -1298,7 +1313,7 @@ mod tests {
                 ic: 0,
             },
         );
-        eliminate_in_func(&mut f, true);
+        eliminate_in_func(&mut f, true, &mut Scratch::default());
         assert!(matches!(
             f.blocks[2].insts[1],
             Inst::ArrayGet { checked: true, .. }

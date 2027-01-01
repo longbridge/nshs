@@ -187,13 +187,13 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
             if !calls_small {
                 continue;
             }
-            let insts = std::mem::take(&mut f.blocks[b].insts);
+            let mut insts = std::mem::take(&mut f.blocks[b].insts);
             let old_locs = std::mem::take(&mut f.blocks[b].locs);
             let mut out = Vec::with_capacity(insts.len());
             let mut out_locs = Vec::with_capacity(old_locs.len());
-            for (i, inst) in insts.iter().enumerate() {
+            for i in 0..insts.len() {
                 let loc = old_locs.get(i).copied().unwrap_or(SourceLoc::NONE);
-                if let Inst::Call { dst, func, args } = inst {
+                if let Inst::Call { dst, func, args } = &insts[i] {
                     if bodies[func.0 as usize].is_some() {
                         // The rest of the function, for the closures known
                         // in it (the block being rebuilt is split around
@@ -207,18 +207,18 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
                         // (Without the call's assignment: when that leaves
                         // its result assigned once, which may make it a
                         // known closure, made again.)
-                        let exact;
+                        let mut exact;
                         let known = match dst {
-                            Some(d) if all_known.defs.get(d) == Some(&2) => {
+                            Some(d) if all_known.count(*d) == 2 => {
                                 exact = part("inline: known", || {
                                     let rest = other_blocks(f, b);
                                     Known::of(f, out.iter().chain(&insts[i + 1..]).chain(rest))
                                 });
-                                &exact
+                                &mut exact
                             }
                             _ => {
                                 all_known.excluded = *dst;
-                                &*all_known
+                                &mut *all_known
                             }
                         };
                         if verify_known() {
@@ -248,7 +248,7 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
                         }
                     }
                 }
-                out.push(inst.clone());
+                out.push(std::mem::replace(&mut insts[i], TAKEN));
                 out_locs.push(loc);
             }
             f.blocks[b].insts = out;
@@ -262,6 +262,12 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
     changed
 }
 
+/// What is left of an instruction that was moved elsewhere.
+const TAKEN: Inst = Inst::Copy {
+    dst: Var(0),
+    src: Var(0),
+};
+
 /// `NSHS_VERIFY_KNOWN`: checks the closures known at each call inlined
 /// against those of its context made again (a test of `Known::replaced`).
 fn verify_known() -> bool {
@@ -270,20 +276,17 @@ fn verify_known() -> bool {
 }
 
 /// The instructions of `f`'s blocks but `b`.
-fn other_blocks(f: &Function, b: usize) -> Vec<&Inst> {
-    f.blocks
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| *k != b)
-        .flat_map(|(_, bl)| bl.insts.iter())
-        .collect()
+fn other_blocks(f: &Function, b: usize) -> impl Iterator<Item = &Inst> + Clone {
+    let (before, after) = (&f.blocks[..b], &f.blocks[b + 1..]);
+    before.iter().chain(after).flat_map(|b| &b.insts)
 }
 
 /// The closures known in a function: variables assigned exactly once, by
 /// creating a closure or copying a known one, and the number of
 /// assignments of every variable.
 struct Known {
-    defs: HashMap<Var, u32>,
+    /// By variable; those made since are not in it yet.
+    defs: Vec<u32>,
     closures: HashMap<Var, (FuncId, Vec<Var>)>,
     /// A variable with one assignment fewer than `defs` says (that of the
     /// call being inlined, whose context these are).
@@ -292,14 +295,12 @@ struct Known {
 
 impl Known {
     fn of<'i>(f: &Function, insts: impl Iterator<Item = &'i Inst> + Clone) -> Known {
-        let mut defs: HashMap<Var, u32> = HashMap::default();
+        let mut defs = vec![0; f.vars.len()];
         for p in &f.params {
-            *defs.entry(*p).or_default() += 1;
+            defs[p.0 as usize] += 1;
         }
-        for inst in insts.clone() {
-            if let Some(d) = inst.def() {
-                *defs.entry(d).or_default() += 1;
-            }
+        for d in insts.clone().filter_map(Inst::def) {
+            defs[d.0 as usize] += 1;
         }
         let mut k = Known {
             defs,
@@ -316,17 +317,50 @@ impl Known {
 
     /// Whether these are the closures and assignment counts of `other`.
     fn same(&self, other: &Known) -> bool {
+        let vars = self.defs.len().max(other.defs.len()) as u32;
         self.closures == other.closures
-            && self
-                .defs
-                .keys()
-                .chain(other.defs.keys())
-                .all(|&v| self.count(v) == other.count(v))
+            && (0..vars).all(|v| self.count(Var(v)) == other.count(Var(v)))
     }
 
     fn count(&self, v: Var) -> u32 {
-        let n = self.defs.get(&v).copied().unwrap_or(0);
+        let n = self.defs.get(v.0 as usize).copied().unwrap_or(0);
         n - u32::from(self.excluded == Some(v) && n > 0)
+    }
+
+    /// Counts one more assignment of `v`.
+    fn assigned(&mut self, v: Var) {
+        let i = v.0 as usize;
+        if i >= self.defs.len() {
+            self.defs.resize(i + 1, 0);
+        }
+        self.defs[i] += 1;
+    }
+
+    /// What `f` returns with the assignments and closures of `region` known
+    /// too.
+    fn with<R>(&mut self, region: &[Inst], f: impl FnOnce(&Self) -> R) -> R {
+        region
+            .iter()
+            .filter_map(Inst::def)
+            .for_each(|d| self.assigned(d));
+        // (Without a new closure, or a copy of one, they stay as they are.)
+        let adds = region.iter().any(|inst| match inst {
+            Inst::NewClosure { .. } => true,
+            Inst::Copy { src, .. } => self.closures.contains_key(src),
+            _ => false,
+        });
+        let before = adds.then(|| self.closures.clone());
+        if adds {
+            self.scan(region.iter());
+        }
+        let r = f(self);
+        if let Some(before) = before {
+            self.closures = before;
+        }
+        for d in region.iter().filter_map(Inst::def) {
+            self.defs[d.0 as usize] -= 1;
+        }
+        r
     }
 
     /// Updates these closures of a function's instructions for the call
@@ -336,17 +370,15 @@ impl Known {
     fn replaced(&mut self, dst: Option<Var>, region: &[Inst], fresh: u32) -> bool {
         let before = dst.map(|d| self.count(d));
         if let Some(d) = dst {
-            if let Some(n) = self.defs.get_mut(&d) {
+            if let Some(n) = self.defs.get_mut(d.0 as usize) {
                 *n -= 1;
             }
         }
-        for inst in region {
-            if let Some(v) = inst.def() {
-                if v.0 < fresh && Some(v) != dst {
-                    return false;
-                }
-                *self.defs.entry(v).or_default() += 1;
+        for v in region.iter().filter_map(Inst::def) {
+            if v.0 < fresh && Some(v) != dst {
+                return false;
             }
+            self.assigned(v);
         }
         if dst.map(|d| self.count(d)) != before {
             return false;
@@ -357,12 +389,15 @@ impl Known {
     }
 
     /// Records the closures created or copied by `insts` (in order).
-    fn scan<'i>(&mut self, insts: impl Iterator<Item = &'i Inst>) {
+    fn scan<'i>(&mut self, insts: impl Iterator<Item = &'i Inst> + Clone) {
+        let makes = |i: &Inst| matches!(i, Inst::NewClosure { .. });
+        if self.closures.is_empty() && !insts.clone().any(makes) {
+            return;
+        }
         // Copies may come before the creation in block order: iterate.
-        let insts: Vec<&Inst> = insts.collect();
         loop {
             let before = self.closures.len();
-            for inst in &insts {
+            for inst in insts.clone() {
                 match inst {
                     Inst::NewClosure {
                         dst,
@@ -408,9 +443,18 @@ impl Known {
     }
 }
 
+/// Whether `f` creates a closure: without one, none is known in it.
+fn makes_closures(f: &Function) -> bool {
+    let mut insts = f.blocks.iter().flat_map(|b| &b.insts);
+    insts.any(|i| matches!(i, Inst::NewClosure { .. }))
+}
+
 /// Resolves the known closures of `f` in place; returns whether anything
 /// changed.
 fn resolve_function(f: &mut Function) -> bool {
+    if !makes_closures(f) {
+        return false;
+    }
     let known = Known::of(f, f.blocks.iter().flat_map(|b| b.insts.iter()));
     if known.closures.is_empty() {
         return false;
@@ -435,7 +479,7 @@ fn resolve_function(f: &mut Function) -> bool {
 fn speculate(
     f: &mut Function,
     bodies: &[Option<Body>],
-    caller: &Known,
+    caller: &mut Known,
     (func, dst, args, loc): (FuncId, Option<Var>, &[Var], SourceLoc),
     origins: &mut NewOrigins,
 ) -> Option<(Vec<Inst>, Vec<SourceLoc>)> {
@@ -448,28 +492,26 @@ fn speculate(
     for _ in 0..2 * MAX_EXPANSIONS {
         // Closures known from the caller and from the expansion (the
         // caller's assignments exclude the call being replaced).
-        let mut known = Known {
-            defs: caller.defs.clone(),
-            closures: caller.closures.clone(),
-            excluded: caller.excluded,
-        };
-        for inst in &region {
-            if let Some(d) = inst.def() {
-                *known.defs.entry(d).or_default() += 1;
-            }
+        let resolved: Vec<(usize, Inst)> = caller.with(&region, |known| {
+            let each = region.iter().enumerate();
+            each.filter_map(|(i, inst)| Some((i, known.resolve(inst)?)))
+                .collect()
+        });
+        let calls =
+            |i: &Inst| matches!(i, Inst::Call { func, .. } if bodies[func.0 as usize].is_some());
+        let mut progress = !resolved.is_empty();
+        for (i, inst) in resolved {
+            region[i] = inst;
         }
-        known.scan(region.iter());
-        let mut progress = false;
+        if expansions >= MAX_EXPANSIONS || !region.iter().any(calls) {
+            if !progress || region.len() > MAX_REGION {
+                break;
+            }
+            continue;
+        }
         let mut next = Vec::with_capacity(region.len());
         let mut next_locs = Vec::with_capacity(region.len());
         for (inst, loc) in region.into_iter().zip(locs) {
-            let inst = match known.resolve(&inst) {
-                Some(r) => {
-                    progress = true;
-                    r
-                }
-                None => inst,
-            };
             match inst {
                 Inst::Call { dst, func, args }
                     if expansions < MAX_EXPANSIONS && bodies[func.0 as usize].is_some() =>
@@ -572,23 +614,18 @@ pub(crate) fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
 /// [`candidate`] instructions that reads no variable before assigning it
 /// (inlined variables are not reset to zero).
 fn inlinable(func: FuncId, f: &Function) -> Option<Body> {
-    // Follow jumps from the entry block to a return.
-    let mut insts = Vec::new();
-    let mut locs = Vec::new();
-    let mut b = 0usize;
-    let mut seen = vec![false; f.blocks.len()];
+    // Follow jumps from the entry block to a return. (Most functions are
+    // none: they are told without copying anything.)
+    let (mut blocks, mut len, mut b) = (0, 0, 0usize);
     let ret = loop {
-        if seen[b] {
-            return None;
-        }
-        seen[b] = true;
         let block = &f.blocks[b];
-        if block.handler.is_some() {
+        blocks += 1;
+        len += block.insts.len();
+        // (Blocks that lead to each other are seen again.)
+        if blocks > f.blocks.len() || len > MAX_INLINE || block.handler.is_some() {
             return None;
         }
-        insts.extend(block.insts.iter().cloned());
-        locs.extend((0..block.insts.len()).map(|i| block.loc_at(i)));
-        if insts.len() > MAX_INLINE {
+        if !block.insts.iter().all(candidate) {
             return None;
         }
         match &block.term {
@@ -597,25 +634,19 @@ fn inlinable(func: FuncId, f: &Function) -> Option<Body> {
             _ => return None,
         }
     };
-    let mut defined = vec![false; f.vars.len()];
-    for p in &f.params {
-        defined[p.0 as usize] = true;
+    let mut path = Vec::with_capacity(blocks);
+    path.push(&f.blocks[0]);
+    while let Terminator::Jump(t) = path[path.len() - 1].term {
+        path.push(&f.blocks[t.0 as usize]);
     }
-    for inst in &insts {
-        if !candidate(inst) {
-            return None;
-        }
-        let mut ok = true;
-        inst.uses(|v| ok &= defined[v.0 as usize]);
-        if !ok {
-            return None;
-        }
-        if let Some(d) = inst.def() {
-            defined[d.0 as usize] = true;
-        }
-    }
-    if ret.is_some_and(|v| !defined[v.0 as usize]) {
+    if !defines_first(f, path.iter().flat_map(|b| &b.insts), ret) {
         return None;
+    }
+    let mut insts = Vec::with_capacity(len);
+    let mut locs = Vec::with_capacity(len);
+    for block in path {
+        insts.extend(block.insts.iter().cloned());
+        locs.extend((0..block.insts.len()).map(|i| block.loc_at(i)));
     }
     Some(Body {
         func,
@@ -626,6 +657,30 @@ fn inlinable(func: FuncId, f: &Function) -> Option<Body> {
         locs,
         ret,
     })
+}
+
+/// Whether `insts`, all of a call of `f` that returns `ret`, read no variable
+/// before assigning it.
+fn defines_first<'i>(
+    f: &Function,
+    insts: impl Iterator<Item = &'i Inst>,
+    ret: Option<Var>,
+) -> bool {
+    let mut defined = vec![false; f.vars.len()];
+    for p in &f.params {
+        defined[p.0 as usize] = true;
+    }
+    for inst in insts {
+        let mut ok = true;
+        inst.uses(|v| ok &= defined[v.0 as usize]);
+        if !ok {
+            return false;
+        }
+        if let Some(d) = inst.def() {
+            defined[d.0 as usize] = true;
+        }
+    }
+    ret.is_none_or(|v| defined[v.0 as usize])
 }
 
 /// Whether `inst` may appear in an inlined body: it calls nothing, or it is
@@ -704,35 +759,34 @@ fn cold_blocks(f: &Function) -> Vec<bool> {
 /// Computes which functions in `prog` call nothing but such functions
 /// (their instructions may fail), by a simple fixpoint over direct calls.
 fn compute_leaves(prog: &Program) -> Vec<bool> {
-    let n = prog.funcs.len();
-    let mut leaves = vec![true; n];
+    let calls = |f: &Function, all: &dyn Fn(FuncId) -> bool| {
+        let mut insts = f.blocks.iter().flat_map(|b| &b.insts);
+        insts.all(|inst| match inst {
+            Inst::Call { func, .. } => all(*func),
+            _ => local(inst),
+        })
+    };
+    // What they do besides, which needs no other function looked at.
+    let mut leaves = par::map(&prog.funcs, |_, f| {
+        f.blocks.iter().all(|b| {
+            b.handler.is_none()
+                && matches!(
+                    b.term,
+                    Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Return(_)
+                )
+        }) && calls(f, &|_| true)
+    });
+    let mut left: Vec<usize> = (0..leaves.len()).filter(|&i| leaves[i]).collect();
     loop {
-        let mut changed = false;
-        for (fi, f) in prog.funcs.iter().enumerate() {
-            if !leaves[fi] {
-                continue;
-            }
-            let ok = f.blocks.iter().all(|b| {
-                b.handler.is_none()
-                    && matches!(
-                        b.term,
-                        Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Return(_)
-                    )
-                    && b.insts.iter().all(|inst| match inst {
-                        Inst::Call { func, .. } => leaves[func.0 as usize],
-                        _ => local(inst),
-                    })
-            });
-            if !ok {
-                leaves[fi] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
+        let before = left.len();
+        left.retain(|&i| {
+            leaves[i] = calls(&prog.funcs[i], &|func| leaves[func.0 as usize]);
+            leaves[i]
+        });
+        if left.len() == before {
+            return leaves;
         }
     }
-    leaves
 }
 
 /// Returns `Some(CfgBody)` if `f` is a small acyclic multi-block function
@@ -822,67 +876,8 @@ fn inlinable_cfg(f: &Function, fi: usize, leaves: &[bool]) -> Option<CfgBody> {
     // Verify every variable read in any reachable block is defined along all
     // paths from entry (so inlining inside a loop can never observe stale
     // values).
-    let nv = f.vars.len();
-    let mut def_in: Vec<Option<Vec<bool>>> = vec![None; nb];
-    let mut entry_def = vec![false; nv];
-    for p in &f.params {
-        entry_def[p.0 as usize] = true;
-    }
-    def_in[0] = Some(entry_def);
-    loop {
-        let mut changed = false;
-        for bi in 0..nb {
-            let Some(mut cur) = def_in[bi].clone() else {
-                continue;
-            };
-            for inst in &f.blocks[bi].insts {
-                if let Some(d) = inst.def() {
-                    cur[d.0 as usize] = true;
-                }
-            }
-            let mut prop = |t: usize, out: &[bool]| match &mut def_in[t] {
-                None => {
-                    def_in[t] = Some(out.to_vec());
-                    changed = true;
-                }
-                Some(prev) => {
-                    for i in 0..nv {
-                        if prev[i] && !out[i] {
-                            prev[i] = false;
-                            changed = true;
-                        }
-                    }
-                }
-            };
-            for t in f.blocks[bi].term.successors() {
-                prop(t, &cur);
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for bi in 0..nb {
-        let Some(mut cur) = def_in[bi].clone() else {
-            continue;
-        };
-        for inst in &f.blocks[bi].insts {
-            let mut ok = true;
-            inst.uses(|v| ok &= cur[v.0 as usize]);
-            if !ok {
-                return None;
-            }
-            if let Some(d) = inst.def() {
-                cur[d.0 as usize] = true;
-            }
-        }
-        match f.blocks[bi].term {
-            Terminator::Branch { cond, .. } if !cur[cond.0 as usize] => return None,
-            Terminator::Return(Some(v)) | Terminator::Throw(v) if !cur[v.0 as usize] => {
-                return None
-            }
-            _ => {}
-        }
+    if !defines_on_all_paths(f) {
+        return None;
     }
 
     let blocks = f
@@ -907,6 +902,59 @@ fn inlinable_cfg(f: &Function, fi: usize, leaves: &[bool]) -> Option<CfgBody> {
     })
 }
 
+/// Whether every variable a reachable block of `f` reads is assigned before
+/// on all paths from the entry.
+fn defines_on_all_paths(f: &Function) -> bool {
+    let (nb, nv) = (f.blocks.len(), f.vars.len());
+    // By block, those assigned where it starts; the last is that of the
+    // block looked at.
+    let mut sets = vec![true; (nb + 1) * nv];
+    let (starts, cur) = sets.split_at_mut(nb * nv);
+    let mut reached = vec![false; nb];
+    reached[0] = true;
+    starts[..nv].fill(false);
+    for p in &f.params {
+        starts[p.0 as usize] = true;
+    }
+    loop {
+        let mut changed = false;
+        for (bi, block) in f.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            cur.copy_from_slice(&starts[bi * nv..][..nv]);
+            for d in block.insts.iter().filter_map(Inst::def) {
+                cur[d.0 as usize] = true;
+            }
+            for t in block.term.successors() {
+                changed |= !std::mem::replace(&mut reached[t], true);
+                for (at, &after) in starts[t * nv..][..nv].iter_mut().zip(&*cur) {
+                    changed |= *at && !after;
+                    *at &= after;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    f.blocks.iter().enumerate().all(|(bi, block)| {
+        if !reached[bi] {
+            return true;
+        }
+        cur.copy_from_slice(&starts[bi * nv..][..nv]);
+        let mut ok = true;
+        for inst in &block.insts {
+            inst.uses(|v| ok &= cur[v.0 as usize]);
+            if let Some(d) = inst.def() {
+                cur[d.0 as usize] = true;
+            }
+        }
+        block.term.uses(|v| ok &= cur[v.0 as usize]);
+        ok
+    })
+}
+
 /// Inlines direct calls to small acyclic non-failing multi-block functions.
 fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
     let leaves = compute_leaves(prog);
@@ -918,6 +966,16 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
     let classes = &prog.classes;
     let known_origins = &*origins;
     let done = par::map_mut(&mut prog.funcs, |fi, f| {
+        let inlines = |inst: &Inst| {
+            matches!(
+                inst,
+                Inst::Call { func, .. }
+                    if func.0 as usize != fi && bodies[func.0 as usize].is_some()
+            )
+        };
+        if !f.blocks.iter().any(|b| b.insts.iter().any(inlines)) {
+            return (false, Vec::new());
+        }
         let origins = &mut NewOrigins::new(known_origins);
         // Calls on error paths are not worth inlining.
         let mut cold = cold_blocks(f);
@@ -928,13 +986,7 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
                 bi += 1;
                 continue;
             }
-            let call_pos = f.blocks[bi].insts.iter().position(|inst| {
-                matches!(
-                    inst,
-                    Inst::Call { func, .. }
-                        if func.0 as usize != fi && bodies[func.0 as usize].is_some()
-                )
-            });
+            let call_pos = f.blocks[bi].insts.iter().position(inlines);
             let Some(ii) = call_pos else {
                 bi += 1;
                 continue;
@@ -1165,21 +1217,7 @@ fn inlinable_undef_guard(func: FuncId, f: &Function) -> Option<UndefGuardBody> {
             _ => return None,
         }
     };
-    let mut defined = vec![false; f.vars.len()];
-    for p in &f.params {
-        defined[p.0 as usize] = true;
-    }
-    for inst in &insts {
-        let mut ok = true;
-        inst.uses(|v| ok &= defined[v.0 as usize]);
-        if !ok {
-            return None;
-        }
-        if let Some(d) = inst.def() {
-            defined[d.0 as usize] = true;
-        }
-    }
-    if ret.is_some_and(|v| !defined[v.0 as usize]) {
+    if !defines_first(f, insts.iter(), ret) {
         return None;
     }
     Some(UndefGuardBody {
@@ -1300,6 +1338,10 @@ fn specialize_closure_args(prog: &mut Program) {
     let mut fi = 0;
     while fi < prog.funcs.len() {
         let f = &prog.funcs[fi];
+        if !makes_closures(f) {
+            fi += 1;
+            continue;
+        }
         let known = Known::of(f, f.blocks.iter().flat_map(|b| b.insts.iter()));
         if known.closures.is_empty() {
             fi += 1;
