@@ -77,7 +77,7 @@ pub(super) fn taken_apart(
     else {
         return None;
     };
-    if !props.iter().any(|p| split(&p.0.name)) {
+    if props.iter().any(|p| p.1.key.is_some()) || !props.iter().any(|p| split(&p.0.name)) {
         return None;
     }
     let read = |p: &(Ident, PatElem)| {

@@ -40,8 +40,9 @@ impl Lowerer {
             o::BindingPattern::ObjectPattern(o) => {
                 let mut props = Vec::new();
                 for p in &o.properties {
-                    let key = self.property_key(&p.key)?;
-                    props.push((key, self.binding_elem(&p.value)?));
+                    let (name, key) = self.pattern_key(&p.key)?;
+                    let elem = self.binding_elem(&p.value)?;
+                    props.push((name, PatElem { key, ..elem }));
                 }
                 let rest = match &o.rest {
                     Some(r) => Some(Box::new(self.binding_pattern(&r.argument)?)),
@@ -60,13 +61,28 @@ impl Lowerer {
         })
     }
 
+    /// The name of a property in an object pattern, and its key when that is
+    /// only known once it runs (`{ [id]: v }`).
+    fn pattern_key(&mut self, key: &o::PropertyKey<'_>) -> Option<(Ident, Option<Box<Expr>>)> {
+        if let Some(name) = self.static_property_key(key) {
+            return Some((name, None));
+        }
+        let Some(e) = key.as_expression() else {
+            return Some((self.property_key(key)?, None));
+        };
+        let name = self.ident(PATTERN_KEY, e.span());
+        Some((name, Some(Box::new(self.expr(e)?))))
+    }
+
     fn binding_elem(&mut self, p: &o::BindingPattern<'_>) -> Option<PatElem> {
         match p {
             o::BindingPattern::AssignmentPattern(a) => Some(PatElem {
+                key: None,
                 pattern: self.binding_pattern(&a.left)?,
                 default: Some(self.expr(&a.right)?),
             }),
             other => Some(PatElem {
+                key: None,
                 pattern: self.binding_pattern(other)?,
                 default: None,
             }),
@@ -125,14 +141,16 @@ impl Lowerer {
                             props.push((
                                 key,
                                 PatElem {
+                                    key: None,
                                     pattern: Pattern::Target(target),
                                     default,
                                 },
                             ));
                         }
                         o::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                            let key = self.property_key(&p.name)?;
-                            props.push((key, self.assign_elem(&p.binding)?));
+                            let (name, key) = self.pattern_key(&p.name)?;
+                            let elem = self.assign_elem(&p.binding)?;
+                            props.push((name, PatElem { key, ..elem }));
                         }
                     }
                 }
@@ -161,11 +179,13 @@ impl Lowerer {
     fn assign_elem(&mut self, e: &o::AssignmentTargetMaybeDefault<'_>) -> Option<PatElem> {
         match e {
             o::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => Some(PatElem {
+                key: None,
                 pattern: self.assign_target(&d.binding)?,
                 default: Some(self.expr(&d.init)?),
             }),
             other => match other.as_assignment_target() {
                 Some(t) => Some(PatElem {
+                    key: None,
                     pattern: self.assign_target(t)?,
                     default: None,
                 }),
@@ -175,160 +195,6 @@ impl Lowerer {
                 }
             },
         }
-    }
-
-    /// `const { [k]: v, a, ...rest } = init` (computed keys, a dictionary
-    /// as the source): `v` and `a` read from it and `rest` a copy without
-    /// the keys, as plain declarations.
-    pub(super) fn computed_key_pattern(
-        &mut self,
-        kind: LetKind,
-        op: &o::ObjectPattern<'_>,
-        init: &o::Expression<'_>,
-        out: &mut Vec<Stmt>,
-    ) {
-        let span = self.span(op.span);
-        let ex = |kind| Expr { kind, span };
-        let name_of = |p: &o::BindingPattern<'_>| match p {
-            o::BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
-            _ => None,
-        };
-        // (A pattern or a default: `const [p = d] = [value]`.)
-        let destructured = |elem: PatElem, value: Expr| Stmt {
-            kind: StmtKind::LetPattern {
-                kind,
-                pattern: Pattern::Array {
-                    elems: vec![Some(elem)],
-                    rest: None,
-                    span,
-                },
-                ty: None,
-                init: ex(ExprKind::Array(vec![value])),
-            },
-            span,
-        };
-        let Some(init) = self.expr(init) else {
-            return;
-        };
-        let decl = |name: String, init: Expr| Stmt {
-            kind: StmtKind::Let {
-                kind,
-                name: Ident { name, span },
-                ty: None,
-                init: Some(init),
-            },
-            span,
-        };
-        self.local_count += 1;
-        let src = format!("#pick{}x{}", self.file.0, self.local_count);
-        let mut stmts = vec![Stmt {
-            kind: StmtKind::Let {
-                kind: LetKind::Const,
-                name: Ident {
-                    name: src.clone(),
-                    span,
-                },
-                ty: None,
-                init: Some(init),
-            },
-            span,
-        }];
-        let src_ref = || Expr {
-            kind: ExprKind::Ident(Ident {
-                name: src.clone(),
-                span,
-            }),
-            span,
-        };
-        let mut keys = Vec::new();
-        for p in &op.properties {
-            let name = name_of(&p.value);
-            let elem = match &name {
-                Some(_) => None,
-                None => match self.binding_elem(&p.value) {
-                    Some(elem) => Some(elem),
-                    None => return,
-                },
-            };
-            let bind = |value: Expr| match (name, elem) {
-                (Some(name), _) => decl(name, value),
-                (None, elem) => destructured(elem.expect("no name"), value),
-            };
-            let key = if self.static_property_key(&p.key).is_none() {
-                {
-                    let Some(k) = p.key.as_expression().and_then(|e| self.expr(e)) else {
-                        return;
-                    };
-                    self.local_count += 1;
-                    let kname = format!("#key{}x{}", self.file.0, self.local_count);
-                    stmts.push(Stmt {
-                        kind: StmtKind::Let {
-                            kind: LetKind::Const,
-                            name: Ident {
-                                name: kname.clone(),
-                                span,
-                            },
-                            ty: None,
-                            init: Some(k),
-                        },
-                        span,
-                    });
-                    let key = ex(ExprKind::Ident(Ident { name: kname, span }));
-                    keys.push(key.clone());
-                    stmts.push(bind(ex(ExprKind::Index {
-                        object: Box::new(src_ref()),
-                        index: Box::new(key),
-                        optional: false,
-                    })));
-                    continue;
-                }
-            } else {
-                let Some(k) = self.property_key(&p.key) else {
-                    return;
-                };
-                k
-            };
-            keys.push(ex(ExprKind::Str(key.name.clone())));
-            stmts.push(bind(ex(ExprKind::Member {
-                object: Box::new(src_ref()),
-                property: key,
-                optional: false,
-            })));
-        }
-        if let Some(r) = &op.rest {
-            let Some(rest) = name_of(&r.argument) else {
-                self.not_implemented("this rest pattern", r.span);
-                return;
-            };
-            // A copy, then the keys deleted.
-            stmts.push(decl(
-                rest.clone(),
-                ex(ExprKind::Object(vec![(
-                    Ident {
-                        name: "...".into(),
-                        span,
-                    },
-                    src_ref(),
-                )])),
-            ));
-            for k in keys {
-                stmts.push(Stmt {
-                    kind: StmtKind::Expr(ex(ExprKind::Unary {
-                        op: UnaryOp::Delete,
-                        expr: Box::new(ex(ExprKind::Index {
-                            object: Box::new(ex(ExprKind::Ident(Ident {
-                                name: rest.clone(),
-                                span,
-                            }))),
-                            index: Box::new(k),
-                            optional: false,
-                        })),
-                    })),
-                    span,
-                });
-            }
-        }
-        out.extend(stmts);
     }
 
     /// `const <pattern> = name;`

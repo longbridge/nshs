@@ -99,7 +99,7 @@ pub(crate) fn inferred_from(p: &ast::Param) -> Vec<&ast::Expr> {
     out
 }
 
-/// The default values in the patterns of `params`.
+/// The default values (and computed keys) in the patterns of `params`.
 fn pattern_defaults(params: &[ast::Param]) -> Vec<&ast::Expr> {
     fn parts<'a>(pattern: &'a ast::Pattern, out: &mut Vec<&'a ast::Expr>) {
         let (elems, rest): (Vec<&ast::PatElem>, _) = match pattern {
@@ -110,6 +110,7 @@ fn pattern_defaults(params: &[ast::Param]) -> Vec<&ast::Expr> {
             }
         };
         for part in elems {
+            out.extend(part.key.as_deref());
             out.extend(&part.default);
             parts(&part.pattern, out);
         }
@@ -459,7 +460,7 @@ impl Checker<'_> {
             return ty;
         };
         let mut fields = fields.clone();
-        for (key, part) in props {
+        for (key, part) in props.iter().filter(|(_, part)| part.key.is_none()) {
             let given = fields.iter().position(|f| f.0 == key.name);
             let of = match (given, &part.default) {
                 (Some(i), _) => fields[i].1,

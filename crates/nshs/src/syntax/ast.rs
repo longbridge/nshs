@@ -933,9 +933,15 @@ impl Pattern {
     }
 }
 
+/// The name of a property in an object pattern that has a [`PatElem::key`].
+pub const PATTERN_KEY: &str = "[key]";
+
 /// An element of a pattern and its default value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatElem {
+    /// The key of an object pattern's `[key]: pattern`, when it is not known
+    /// from how it is written (the property's name is then [`PATTERN_KEY`]).
+    pub key: Option<Box<Expr>>,
     pub pattern: Pattern,
     pub default: Option<Expr>,
 }

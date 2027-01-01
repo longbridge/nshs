@@ -164,6 +164,9 @@ fn pattern_defaults(p: &mut ast::Pattern, name: &str, found: &mut bool) {
         }
         ast::Pattern::Object { props, rest, .. } => {
             for (_, el) in props {
+                if let Some(key) = &mut el.key {
+                    expr(key, name, found);
+                }
                 if let Some(d) = &mut el.default {
                     expr(d, name, found);
                 }

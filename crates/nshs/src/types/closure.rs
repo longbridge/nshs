@@ -826,6 +826,9 @@ impl<'a> Walker<'a> {
             }
             ast::Pattern::Object { props, rest, .. } => {
                 for (_, el) in props {
+                    if let Some(key) = &el.key {
+                        self.expr(key);
+                    }
                     if let Some(d) = &el.default {
                         self.expr(d);
                     }
@@ -2922,6 +2925,7 @@ fn gather_rest(lam: &ast::Lambda, ps: &[Ty]) -> Option<ast::Lambda> {
     let elems = (elems.into_iter())
         .map(|p| {
             Some(ast::PatElem {
+                key: None,
                 pattern: pattern(p),
                 default: p.default.clone(),
             })

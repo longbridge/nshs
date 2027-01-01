@@ -650,16 +650,6 @@ impl Lowerer {
             _ => unreachable!(),
         };
         for decl in &d.declarations {
-            if let (o::BindingPattern::ObjectPattern(op), Some(init)) = (&decl.id, &decl.init) {
-                if op
-                    .properties
-                    .iter()
-                    .any(|p| self.static_property_key(&p.key).is_none())
-                {
-                    self.computed_key_pattern(kind, op, init, out);
-                    continue;
-                }
-            }
             let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
                 let Some(pattern) = self.binding_pattern(&decl.id) else {
                     continue;

@@ -270,6 +270,9 @@ pub fn walk_pattern<V: VisitMut + ?Sized>(v: &mut V, p: &mut Pattern) {
         }
         Pattern::Object { props, rest, .. } => {
             for (_, el) in props {
+                if let Some(key) = &mut el.key {
+                    v.visit_expr(key);
+                }
                 v.visit_pattern(&mut el.pattern);
                 if let Some(d) = &mut el.default {
                     v.visit_expr(d);

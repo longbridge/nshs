@@ -70,8 +70,9 @@ fn with_missing(pattern: &ast::Pattern, init: &ast::Expr) -> Option<ast::Expr> {
     let fill = |x: &ast::Expr| {
         let empty = matches!(&x.kind, ast::ExprKind::Object(have) if have.is_empty());
         empty.then(|| {
+            let named = props.iter().filter(|p| p.1.key.is_none());
             let missing = |p: &(ast::Ident, _)| (p.0.clone(), name_expr("undefined", x.span));
-            let object = ast::ExprKind::Object(props.iter().map(missing).collect());
+            let object = ast::ExprKind::Object(named.map(missing).collect());
             // (Of a type of its own, not that of the other value.)
             let own = ast::ExprKind::ConstAssert(Box::new(e(object, x.span)));
             let own = ast::ExprKind::Satisfies {
@@ -439,6 +440,7 @@ impl Checker<'_> {
             let Some(ast::PatElem {
                 pattern: ast::Pattern::Target(t),
                 default: None,
+                ..
             }) = el
             else {
                 return None;
@@ -719,7 +721,21 @@ impl Checker<'_> {
             }
             ast::Pattern::Object { props, rest, span } => {
                 let span = *span;
+                let computed = props.iter().any(|(_, el)| el.key.is_some());
+                let mut keys = Vec::new();
                 for (key, el) in props {
+                    if let Some(computed) = &el.key {
+                        let key = self.key_temp(ctx, computed, out);
+                        let item = index(src, key.clone(), key.span);
+                        keys.push(key);
+                        let value = match &el.default {
+                            Some(d) => or_default(item, d),
+                            None => item,
+                        };
+                        self.destructure_part(ctx, mode, &el.pattern, &value, out);
+                        continue;
+                    }
+                    keys.push(e(ast::ExprKind::Str(key.name.clone()), key.span));
                     // (`{ 0: first }` of an array.)
                     let element = key.name.parse::<usize>().ok().filter(|_| {
                         src_ty.elem().is_some()
@@ -738,6 +754,11 @@ impl Checker<'_> {
                 if src_ty.is_union() {
                     let vars = self.constant_parts(ctx, mode, props);
                     self.note_parts(ctx, src, src_ty, vars);
+                }
+                if let (Some(rest), true) = (rest, computed) {
+                    let rest_of = self.rest_without(ctx, src, keys, span, out);
+                    self.destructure_part(ctx, mode, rest, &rest_of, out);
+                    return;
                 }
                 if let Some(rest) = rest {
                     if src_ty == Ty::Any {
@@ -954,6 +975,60 @@ impl Checker<'_> {
         }
     }
 
+    /// A new constant that holds `key`, the computed key of a pattern.
+    fn key_temp(
+        &mut self,
+        ctx: &mut FnCtx,
+        key: &ast::Expr,
+        out: &mut Vec<hir::Stmt>,
+    ) -> ast::Expr {
+        self.temps += 1;
+        self.const_temp(ctx, &format!("#key{}", self.temps), key.clone(), out)
+    }
+
+    /// The rest of `src` in a pattern with computed keys: a copy, without
+    /// `keys`.
+    fn rest_without(
+        &mut self,
+        ctx: &mut FnCtx,
+        src: &ast::Expr,
+        keys: Vec<ast::Expr>,
+        span: Span,
+        out: &mut Vec<hir::Stmt>,
+    ) -> ast::Expr {
+        self.temps += 1;
+        let copy = ast::ExprKind::Object(vec![(ident("...", span), src.clone())]);
+        let rest = self.const_temp(ctx, &format!("#without{}", self.temps), e(copy, span), out);
+        for key in keys {
+            let delete = ast::ExprKind::Unary {
+                op: ast::UnaryOp::Delete,
+                expr: Box::new(index(&rest, key, span)),
+            };
+            let delete = stmt(ast::StmtKind::Expr(e(delete, span)), span);
+            self.check_stmt(ctx, &delete, out);
+        }
+        rest
+    }
+
+    /// Declares the constant `name` with the value `init`.
+    fn const_temp(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        init: ast::Expr,
+        out: &mut Vec<hir::Stmt>,
+    ) -> ast::Expr {
+        let span = init.span;
+        let constant = ast::StmtKind::Let {
+            kind: ast::LetKind::Const,
+            name: ident(name, span),
+            ty: None,
+            init: Some(init),
+        };
+        self.check_stmt(ctx, &stmt(constant, span), out);
+        name_expr(name, span)
+    }
+
     /// The variables that object pattern `props` declared and nothing
     /// assigns, by property.
     fn constant_parts(
@@ -966,7 +1041,7 @@ impl Checker<'_> {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (key, el) in props {
+        for (key, el) in props.iter().filter(|(_, el)| el.key.is_none()) {
             let ast::Pattern::Target(target) = &el.pattern else {
                 continue;
             };
