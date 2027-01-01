@@ -289,8 +289,8 @@ mod tests {
             vec![codes::REFLECTION]
         );
         assert_eq!(
-            codes_of("let k = Reflect.ownKeys;"),
-            vec![codes::REFLECTION]
+            codes_of("Reflect.setPrototypeOf(a, b);"),
+            vec![codes::PROTOTYPE]
         );
         assert_eq!(codes_of("@dec class A {}"), vec![codes::DECORATOR]);
     }

@@ -157,7 +157,7 @@ fn main() -> nshs::Result<()> {
 nshs is made for typed app code, not for every JavaScript program:
 
 - It runs TypeScript only. A package that ships only JavaScript cannot be used; its TypeScript sources are needed.
-- `eval`, `new Function`, `Proxy`, `Reflect`, decorators and changing prototypes at run time are not supported.
+- `eval`, `new Function`, `Proxy`, decorators and changing prototypes at run time are not supported.
 - It is not compatible with Node.js, though its modules have familiar names.
 - Some behavior differs from TypeScript run by a JavaScript engine. For example, classes are compatible by name, not
   by shape. [All differences](docs/ts-differences.md) (in Chinese).

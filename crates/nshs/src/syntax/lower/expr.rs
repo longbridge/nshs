@@ -1039,12 +1039,6 @@ impl Lowerer {
             self.prototype(m.span);
             return None;
         }
-        if let o::Expression::Identifier(id) = &m.object {
-            if id.name.as_str() == "Reflect" {
-                self.reflect(m.span);
-                return None;
-            }
-        }
         let mut property = self.ident(m.property.name.as_str(), m.property.span);
         if matches!(m.object, o::Expression::Super(_)) {
             let object = self.locals.static_object(m.object.span().start);
@@ -1243,7 +1237,7 @@ impl Lowerer {
             return false;
         };
         match (obj.name.as_str(), m.property.name.as_str()) {
-            ("Object", "setPrototypeOf") => self.prototype(m.span),
+            ("Object" | "Reflect", "setPrototypeOf") => self.prototype(m.span),
             _ => return false,
         }
         true
@@ -1254,15 +1248,6 @@ impl Lowerer {
             codes::PROTOTYPE,
             "modifying a prototype at run time is not supported",
             "use inheritance or composition, or declare the behavior as a field of function type",
-            s,
-        );
-    }
-
-    fn reflect(&mut self, s: oxc_span::Span) {
-        self.unsupported(
-            codes::REFLECTION,
-            "`Reflect` is not supported",
-            "access the members directly",
             s,
         );
     }
@@ -1380,9 +1365,15 @@ fn gives_values(callee: &o::Expression<'_>) -> bool {
 
 /// Which argument of a call of `callee` describes properties.
 fn described_argument(callee: &o::Expression<'_>) -> Option<usize> {
-    match of_object(callee)? {
-        "defineProperty" => Some(2),
-        "defineProperties" => Some(1),
+    let o::Expression::StaticMemberExpression(m) = callee else {
+        return None;
+    };
+    let o::Expression::Identifier(of) = &m.object else {
+        return None;
+    };
+    match (of.name.as_str(), m.property.name.as_str()) {
+        ("Object" | "Reflect", "defineProperty") => Some(2),
+        ("Object", "defineProperties") => Some(1),
         _ => None,
     }
 }

@@ -1,0 +1,33 @@
+5 n1
+12
+3
+15
+21 1
+4
+2
+7 true Point { tag: undefined, x: 3, y: 4 }
+11 1 0
+2 two undefined 3 8 undefined 1
+true false true true true
+true 5 true three
+true { k: [ 1 ] }
+true 4 false 6 true t
+false 1
+true true [ 9, 2, 3 ]
+true true { y: 2 }
+[ 'z', 'a', Symbol(s) ] 2 true [ 'y' ] [ '0', '1', 'length' ] [ 'tag', 'x', 'y' ]
+true 1 [] [ 'v' ]
+true 2
+{ value: 5, writable: true, enumerable: true, configurable: true } undefined
+true true
+false false false true { f: 1 }
+true true false
+true false false { c: 2 }
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+true [ true, false ]
+object function

@@ -827,6 +827,9 @@ impl Checker<'_> {
             }
             ast::TypeExpr::KeyOf(inner, _) => {
                 let t = self.resolve_type(inner);
+                if t == Ty::AnyObject || self.is_empty_object(t) {
+                    return Ty::Never;
+                }
                 // The property names of an object type or interface of
                 // properties (as in TypeScript); `string` otherwise.
                 let props_only = (t.is_structural() || self.class_index(t).is_some())

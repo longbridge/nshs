@@ -328,8 +328,14 @@ impl VisitMut for Uses<'_> {
                 expr,
             } if is_global_this(expr) => return,
             ExprKind::Call { callee, args, .. } => {
-                if let ExprKind::Member { property, .. } = &callee.kind {
-                    if WRITERS.contains(&property.name.as_str()) {
+                if let ExprKind::Member {
+                    object, property, ..
+                } = &callee.kind
+                {
+                    let name = property.name.as_str();
+                    let sets =
+                        || matches!(&object.kind, ExprKind::Ident(of) if of.name == "Reflect");
+                    if WRITERS.contains(&name) || name == "set" && sets() {
                         self.by_name = true;
                         self.define(args);
                     }

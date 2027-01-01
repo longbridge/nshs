@@ -47,7 +47,7 @@ pub(crate) const PRELUDES: &[Prelude] = preludes! {
     // Binary data uses `bigint` (`BigInt64Array`, `DataView.getBigInt64`), and
     // `Intl` writes them.
     "bigint" if |text| uses_bigint(text) || uses_binary(text) || uses_float16(text) || uses_intl(text);
-    "symbol" if uses_symbol;
+    "symbol" if |text| uses_symbol(text) || uses_reflect(text);
     "date" if uses_intl;
     "intl" if uses_intl;
     "regexp" if uses_regexp;
@@ -56,7 +56,8 @@ pub(crate) const PRELUDES: &[Prelude] = preludes! {
     "html" if uses_html;
     "base64" if uses_base64;
     "float16" if uses_float16;
-    "esnext" if |text| uses_esnext(text) || uses_disposable(text);
+    "esnext" if |text| uses_esnext(text) || uses_disposable(text) || uses_reflect(text);
+    "reflect" if uses_reflect;
     "disposable" if uses_disposable;
     "domexception" if |text| text.contains("DOMException");
     "globals" if |text| text.contains("globalThis");
@@ -137,6 +138,11 @@ fn uses_intl(text: &str) -> bool {
         || text.contains("Locale")
         || text.contains("locale")
         || text.contains("Date")
+}
+
+/// Whether `text` mentions `Reflect`, which is made of the others.
+fn uses_reflect(text: &str) -> bool {
+    text.contains("Reflect")
 }
 
 fn uses_symbol(text: &str) -> bool {

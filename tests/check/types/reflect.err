@@ -1,0 +1,33 @@
+error[NSHS2001]: expected `string`, found `number`
+ --> reflect.ts:7:23
+  |
+7 | const wrong: string = Reflect.get(o, "a");
+  |                       ^^^^^^^^^^^^^^^^^^^
+
+error[NSHS2001]: expected `number`, found `string`
+ --> reflect.ts:8:24
+  |
+8 | const called: number = Reflect.apply((x: string) => x, undefined, ["a"]);
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[NSHS2001]: expected `object`, found `number`
+ --> reflect.ts:9:13
+  |
+9 | Reflect.has(1, "a");
+  |             ^
+  |
+  = help: primitives, `null` and `undefined` are not objects
+
+error[NSHS2006]: `Reflect.get` takes 2 arguments but 3 were given
+  --> reflect.ts:10:1
+   |
+10 | Reflect.get(o, "a", o);
+   | ^^^^^^^^^^^^^^^^^^^^^^
+
+error[NSHS2001]: no overload of `Reflect.construct` matches this call
+  --> reflect.ts:11:1
+   |
+11 | Reflect.construct(A, [], B);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning[NSHS-P2003]: `any` value checked and converted to `string` at run time
