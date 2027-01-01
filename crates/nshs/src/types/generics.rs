@@ -744,7 +744,11 @@ impl Checker<'_> {
                 });
                 t.members()
                     .iter()
-                    .all(|m| m.is_literal() || matches!(*m, Ty::Str | Ty::F64 | Ty::Bool))
+                    .all(|m| {
+                        m.is_literal()
+                            || matches!(*m, Ty::Str | Ty::F64 | Ty::Bool)
+                            || self.is_symbol(*m)
+                    })
                     .then(|| (p.name.name.clone(), t))
             })
             .collect();
@@ -858,6 +862,37 @@ impl Checker<'_> {
                 .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default())),
             _ => false,
         };
+        // The arguments of a function that declares its parameters, for an
+        // array literal next to it: `run((n: number, s: string) => ..., [1,
+        // "a"])` for `f: (...args: A) => R` and `args: A`.
+        let has_list = |a: &ast::Expr| matches!(&a.kind, ast::ExprKind::Array(l) if !l.is_empty());
+        for (i, a) in args.iter().enumerate() {
+            let (ast::ExprKind::Lambda(l), true) = (&a.kind, args.iter().any(has_list)) else {
+                continue;
+            };
+            let Some(ast::TypeExpr::Func {
+                params, rest: true, ..
+            }) = self.arg_type_expr(sig.params, i + offset)
+            else {
+                continue;
+            };
+            let [ast::TypeExpr::Named(id)] = params.as_slice() else {
+                continue;
+            };
+            let declared: Option<Vec<&ast::TypeExpr>> = (l.params.iter())
+                .map(|p| {
+                    let plain = !p.rest && !p.optional && p.default.is_none();
+                    p.ty.as_ref().filter(|_| plain)
+                })
+                .collect();
+            if let (Some(types), true) = (declared, vars.contains(&id.name)) {
+                let types: Vec<Ty> = types.into_iter().map(|t| self.resolve_type(t)).collect();
+                if !types.is_empty() && !types.contains(&Ty::Error) {
+                    let list = crate::types::typeops::tuple_type(types);
+                    bindings.entry(id.name.clone()).or_insert(list);
+                }
+            }
+        }
         // Generic functions that are objects: as those `deferred`.
         let mut generic_values: HashMap<usize, hir::Expr> = HashMap::default();
         for (i, a) in args.iter().enumerate() {
@@ -987,6 +1022,24 @@ impl Checker<'_> {
                     self.with_ns(sig.ns.clone(), |this| {
                         this.unify_te(te, e.ty, &vars, &mut bindings)
                     });
+                    continue;
+                }
+            }
+            // An array literal for a tuple known from the arguments before
+            // (`apply(f, [1, "a"])`, `f: (...args: A) => R` and `Readonly<A>`).
+            if let Some(te) = param_te.filter(|te| {
+                matches!(a.kind, ast::ExprKind::Array(_))
+                    && mentions_unbound(te, &vars, &HashMap::default())
+                    && !mentions_unbound(te, &vars, &bindings)
+            }) {
+                let mut env = sig.outer.clone();
+                env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
+                let t = self.with_ns(sig.ns.clone(), |this| {
+                    this.with_type_env(&env, |this| this.resolve_type(te))
+                });
+                let fits = t.is_tuple()
+                    && !(self.speculate(|c| c.check_expr_coerce(ctx, a, t)).1).has_errors();
+                if fits {
                     continue;
                 }
             }

@@ -667,6 +667,18 @@ impl Checker<'_> {
             // (Evaluated before: what they call may take it.)
             self.diags.truncate(mark);
             for a in &mut args {
+                // (Of an `any` value: what gives its elements is called too.)
+                if let ast::ExprKind::Spread(list) = &a.kind {
+                    if self
+                        .speculate(|c| c.check_expr(ctx, list, None).ty.is_dynamic())
+                        .0
+                    {
+                        let list = spread_list(a);
+                        let list = self.check_expr_coerce(ctx, &list, Ty::array(Ty::Any));
+                        *a = spread_of(self.bind_temp(ctx, list, &mut stmts));
+                        continue;
+                    }
+                }
                 let a = match &mut a.kind {
                     ast::ExprKind::Spread(list) => &mut **list,
                     _ => a,
