@@ -16,3 +16,4 @@ clear,constructor,delete,entries,forEach,get,has,keys,set,size,values
 true true false
 constructor,balance,close
 5 false true
+true

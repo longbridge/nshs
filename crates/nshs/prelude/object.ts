@@ -264,10 +264,11 @@ function __builtinMethod(o: __Prototype, of: __ClassObject, name: string): any {
 
 /** Throws unless `self` is an object of the built-in class `of`, whose `name` was called on it. */
 function __checkReceiver(self: any, of: __ClassObject, name: string): void {
-  let has: __ClassObject | null = self === undefined || self === null ? null : __constructorOf(self);
+  const none = self === undefined || self === null || self instanceof __Prototype;
+  let has: __ClassObject | null = none ? null : __constructorOf(self);
   while (has !== null && has !== of) has = has.base;
   if (has === null) {
-    throw new TypeError(`Method ${of.name}.prototype.${name} called on incompatible receiver ${self}`);
+    throw new TypeError(`Method ${of.name}.prototype.${name} called on incompatible receiver ${none && self ? of.name + ".prototype" : self}`);
   }
 }
 

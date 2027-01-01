@@ -48,3 +48,10 @@ const balance = Object.getOwnPropertyDescriptor(Account.prototype, "balance");
 const account = new Account();
 balance?.set?.call(account, 5);
 console.log(balance?.get?.call(account), balance?.enumerable, balance?.configurable);
+
+// A prototype is no object of its class.
+try {
+  Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get?.call(Map.prototype);
+} catch (e) {
+  console.log(e instanceof TypeError);
+}
