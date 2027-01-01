@@ -254,6 +254,16 @@ pub struct SourceFile {
     pub text: Text,
     /// Where its lines start, made when it is asked for.
     line_starts: OnceLock<Vec<u32>>,
+    /// What was parsed in place of `text`, when it is not that.
+    wrapped: Option<Wrapped>,
+}
+
+/// Code parsed with a text in it (a JSON file, as a module that exports it).
+#[derive(Debug, Clone, Copy)]
+struct Wrapped {
+    /// How many bytes are before the text.
+    before: u32,
+    len: usize,
 }
 
 impl SourceFile {
@@ -262,6 +272,7 @@ impl SourceFile {
             name: name.into(),
             text: text.into(),
             line_starts: OnceLock::new(),
+            wrapped: None,
         }
     }
 
@@ -276,7 +287,13 @@ impl SourceFile {
     /// after the text are those of copies of code in it: see
     /// [`place_in_text`].
     pub fn line_col(&self, offset: u32) -> (usize, usize) {
-        let offset = place_in_text(offset, self.text.len());
+        let offset = match self.wrapped {
+            Some(Wrapped { before, len }) => {
+                let offset = place_in_text(offset, len).saturating_sub(before);
+                offset.min(self.text.len() as u32)
+            }
+            None => place_in_text(offset, self.text.len()),
+        };
         let line = match self.line_starts().binary_search(&offset) {
             Ok(l) => l,
             Err(l) => l - 1,
@@ -329,6 +346,13 @@ impl SourceMap {
     pub fn replace(&mut self, id: FileId, text: impl Into<Text>) {
         let file = &mut self.files[id.0 as usize];
         *file = SourceFile::new(std::mem::take(&mut file.name), text);
+    }
+
+    /// Places in file `id` are those in code of `len` bytes, in which its
+    /// text comes after `before` bytes.
+    pub fn set_wrapped(&mut self, id: FileId, before: usize, len: usize) {
+        let before = before as u32;
+        self.files[id.0 as usize].wrapped = Some(Wrapped { before, len });
     }
 
     /// Number of files.
@@ -434,6 +458,23 @@ mod tests {
         let f = SourceFile::new("x", "ab\ncd");
         assert_eq!(f.line_col(4), (1, 2));
         assert_eq!(f.line_text(1), "cd");
+    }
+
+    #[test]
+    fn places_in_wrapped_text_are_those_of_the_file() {
+        // (`export default (` before the text of a JSON module, `)` after.)
+        let text = "{\n  \"a\": 1\n}";
+        let (before, after) = ("export default (", ")");
+        let mut sm = SourceMap::new();
+        let f = sm.add("names.json", text);
+        sm.set_wrapped(f, before.len(), before.len() + text.len() + after.len());
+        let file = &sm.files[f.0 as usize];
+        let at = |place: usize| file.line_col((before.len() + place) as u32);
+        assert_eq!(at(0), (0, 1));
+        assert_eq!(at(4), (1, 3));
+        // (The code around it is at its ends.)
+        assert_eq!(file.line_col(0), (0, 1));
+        assert_eq!(at(text.len() + 1), (2, 2));
     }
 }
 

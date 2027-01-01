@@ -531,7 +531,9 @@ impl Loader<'_> {
         // A JSON file is a module whose default export is its value (tsc's
         // `resolveJsonModule`).
         if path.ends_with(".json") {
-            text = format!("export default {};\n", text.trim_end());
+            let before = "export default ";
+            text = format!("{before}{};\n", text.trim_end());
+            sources.set_wrapped(file, before.len(), text.len());
         }
         let (mut m, more) = crate::syntax::parse_file_with(
             file,
