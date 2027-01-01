@@ -167,6 +167,10 @@ mod tests {
 
     #[test]
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(
+        clippy::redundant_closure,
+        reason = "the closure is needed before Rust 1.101: an `extern \"C\" fn` is not `FnOnce` on 1.100"
+    )]
     fn code_written_over_other_code_runs() {
         let page = region::page::size();
         let mut memory = region::alloc(page, Protection::READ_WRITE).unwrap();
