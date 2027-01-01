@@ -1,5 +1,8 @@
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-setTimeout(() => console.log("t30"), 30);
+// t150 is started first and due last: the gap to t10 is wide enough that a
+// slow start of t10 (debug build, `gc_stress`, a loaded machine) cannot make
+// t150 due first (deadlines are taken when each timer starts, as in Node).
+setTimeout(() => console.log("t150"), 150);
 setTimeout(() => console.log("t0"), 0);
 setTimeout(() => console.log("t10"), 10);
 const id = setTimeout(() => console.log("never"), 5);
@@ -25,7 +28,7 @@ handler.bump();
 console.log("count", handler.count);
 
 async function main() {
-  await sleep(60);
+  await sleep(200);
   console.log("woke");
   setTimeout(() => {
     console.log("nested");
