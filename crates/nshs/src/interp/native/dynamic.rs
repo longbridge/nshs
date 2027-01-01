@@ -83,16 +83,35 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         {
             let method =
                 (!is_nullish(*method)).then(|| crate::runtime::str_ref(*method).into_owned());
-            let mut all = vec![*callee];
-            all.extend_from_slice(fixed);
-            match crate::interp::dynamic::array_items(env(ctx).heap, *last) {
-                Ok(items) => all.extend(items),
-                Err(err) => {
-                    raise(ctx, err);
-                    return 0;
+            let heap = &mut *env(ctx).heap;
+            let given = match heap.kind_of(*last) {
+                ValueKind::Array => crate::runtime::array_len(*last) as usize,
+                _ => 0,
+            };
+            // (Few, as of most calls, need no memory of their own.)
+            let n = 1 + fixed.len() + given;
+            let mut few = [crate::runtime::UNDEFINED; 8];
+            let mut many = Vec::new();
+            let all = match few.get_mut(..n) {
+                Some(all) => all,
+                None => {
+                    many.resize(n, crate::runtime::UNDEFINED);
+                    &mut many[..]
+                }
+            };
+            all[0] = *callee;
+            all[1..][..fixed.len()].copy_from_slice(fixed);
+            for (i, to) in (0..).zip(&mut all[1 + fixed.len()..]) {
+                match crate::interp::dynamic::dyn_element(heap, *last, i) {
+                    Some(Ok(item)) => *to = item,
+                    Some(Err(err)) => {
+                        raise(ctx, err);
+                        return 0;
+                    }
+                    None => {}
                 }
             }
-            return dyn_call(ctx, method.as_deref(), &all);
+            return dyn_call(ctx, method.as_deref(), all);
         }
         if name == Some(crate::mir::DYN_GET_NAME) && args.len() == 2 {
             return dyn_prop(ctx, args[0], args[1]);

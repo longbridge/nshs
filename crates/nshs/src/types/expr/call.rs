@@ -190,7 +190,22 @@ impl Checker<'_> {
                 kind: ast::ExprKind::Array(args.to_vec()),
                 span,
             };
-            let list = self.check_expr(ctx, &list, Some(Ty::array(Ty::Any)));
+            // (All of them in one array already: they are read before the
+            // call.)
+            let alone = match args {
+                [ast::Expr {
+                    kind: ast::ExprKind::Spread(alone),
+                    ..
+                }] => Some(&**alone).filter(|alone| {
+                    let (is, _) = self.speculate(|c| c.check_expr(ctx, alone, None).ty);
+                    is == Ty::array(Ty::Any)
+                }),
+                _ => None,
+            };
+            let list = match alone {
+                Some(alone) => self.check_expr(ctx, alone, None),
+                None => self.check_expr(ctx, &list, Some(Ty::array(Ty::Any))),
+            };
             all.push(
                 name.unwrap_or_else(|| mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
             );

@@ -1059,23 +1059,6 @@ pub(crate) unsafe fn dyn_element(
     }
 }
 
-/// The elements of `arr` as `any` values.
-///
-/// # Safety
-///
-/// `arr` must be 0 or a live object of `heap`.
-pub(crate) unsafe fn array_items(heap: &mut Heap, arr: Raw) -> Result<Vec<Raw>, RuntimeError> {
-    // SAFETY: guaranteed by the caller (allocating does not collect).
-    unsafe {
-        if heap.kind_of(arr) != ValueKind::Array {
-            return Ok(Vec::new());
-        }
-        (0..array_len(arr))
-            .filter_map(|i| dyn_element(heap, arr, i))
-            .collect()
-    }
-}
-
 /// `arr[i] = value` on an `any` value that is an array: converted to its
 /// elements' representation, or checked to be of their type (as a write
 /// through an array of a supertype is); past the end it grows.
