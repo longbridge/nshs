@@ -66,7 +66,7 @@ fn upload(cx: &mut HostCx, data: AnyValue) -> Result<f64, HostError> {
         .read(cx)
         .bytes()
         .ok_or_else(|| HostError::type_error("expected a buffer or byte view"))?;
-    // The sum borrows only the visible range. Copy only to keep it after return.
+    // Borrow the visible range; copy only to keep it after return.
     let sum = bytes.iter().map(|&b| f64::from(b)).sum();
     let saved = bytes.to_vec();
     cx.data::<View>().unwrap().upload = saved;
