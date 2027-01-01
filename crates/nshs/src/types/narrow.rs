@@ -281,13 +281,14 @@ impl Checker<'_> {
     }
 
     /// The interface types a checked cast to `to` tests for (also as
-    /// elements, or with `null` / `undefined`) are accessed dynamically.
+    /// elements or the values of dictionaries, or with `null` / `undefined`)
+    /// are accessed dynamically.
     pub(crate) fn register_cast_target(&mut self, to: Ty) {
         self.register_cast_target_in(to, &mut Vec::new());
     }
 
-    /// [`Self::register_cast_target`]; `seen` the array types entered (a
-    /// recursive type's, `type R = (T | R)[]`, once).
+    /// [`Self::register_cast_target`]; `seen` the array and dictionary types
+    /// entered (a recursive type's, `type R = (T | R)[]`, once).
     fn register_cast_target_in(&mut self, to: Ty, seen: &mut Vec<Ty>) {
         let t = to.non_null();
         if t.is_union() {
@@ -301,7 +302,7 @@ impl Checker<'_> {
         }
         // (A tuple stored as an array converts as one.)
         let t = t.tuple_array().unwrap_or(t);
-        if let Some(e) = t.elem() {
+        if let Some(e) = t.elem().or_else(|| t.dict_value()) {
             if !seen.contains(&t) {
                 seen.push(t);
                 self.register_cast_target_in(e, seen);
