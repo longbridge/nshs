@@ -569,7 +569,7 @@ impl Checker<'_> {
             self.make_enum_values();
             // (The classes and types are complete.)
             self.field_fits = Some(std::mem::take(&mut fits));
-            self.register_ifaces();
+            self.register_ifaces(&open);
             let more = called.add(self);
             let state = self.itables_state(&called);
             let (same, known) = match made {
@@ -628,8 +628,9 @@ impl Checker<'_> {
     }
 
     /// Registers the interfaces that values are checked against or read
-    /// through when the program runs, and opens those that need it.
-    fn register_ifaces(&mut self) {
+    /// through when the program runs, and opens those that need it; `open`
+    /// says which of them turned out to be (see [`Self::open_ifaces`]).
+    fn register_ifaces(&mut self, open: &[(bool, usize)]) {
         // The object types of functions' parameters: a function called by
         // reflection (read from an `any`) converts its arguments to them.
         let params: Vec<Ty> = self
@@ -667,28 +668,12 @@ impl Checker<'_> {
         // checks its elements against `Close`'s interface).
         let mut k = 0;
         while k < self.opened_ifaces.len() {
-            let t = self.opened_ifaces[k];
+            self.register_members(self.opened_ifaces[k]);
             k += 1;
-            let members = self.members_of(t).unwrap_or_default();
-            // (Function-typed properties: adapters for values from dynamic
-            // objects, see `hir::Iface::field_adapters`.)
-            let fn_props: Vec<Ty> = members
-                .fields
-                .iter()
-                .map(|f| f.1)
-                .chain(
-                    members
-                        .methods
-                        .iter()
-                        .filter(|m| m.0.is_getter() && m.1.is_empty())
-                        .map(|m| m.2),
-                )
-                .filter(|&p| self.read_by_adapter(p))
-                .collect();
-            for p in fn_props {
-                self.any_to_callable(p);
-            }
-            self.register_nested_ifaces(members.fields.iter().map(|f| f.1).collect());
+        }
+        // (Also of those that values of open ones are used as.)
+        for (k, _) in open.iter().enumerate().filter(|(_, open)| open.0) {
+            self.register_members(self.used_ifaces[k]);
         }
         // The object types in the optional properties of all of them: those
         // a class does not have, or has of a narrower type, are read by name
@@ -720,6 +705,31 @@ impl Checker<'_> {
             self.register_nested_ifaces(optional);
         }
         crate::diagnostics::timing::add("interfaces: opened", opened_started.elapsed());
+    }
+
+    /// Registers what the properties of open interface `t` need to be read by
+    /// name.
+    fn register_members(&mut self, t: Ty) {
+        let members = self.members_of(t).unwrap_or_default();
+        // (Function-typed properties: adapters for values from dynamic
+        // objects, see `hir::Iface::field_adapters`.)
+        let fn_props: Vec<Ty> = members
+            .fields
+            .iter()
+            .map(|f| f.1)
+            .chain(
+                members
+                    .methods
+                    .iter()
+                    .filter(|m| m.0.is_getter() && m.1.is_empty())
+                    .map(|m| m.2),
+            )
+            .filter(|&p| self.read_by_adapter(p))
+            .collect();
+        for p in fn_props {
+            self.any_to_callable(p);
+        }
+        self.register_nested_ifaces(members.fields.iter().map(|f| f.1).collect());
     }
 
     /// The classes that hold function values for the property `n` of type `t`
@@ -1252,7 +1262,7 @@ impl Checker<'_> {
             }
             seen.push(x);
             for m in x.flat().members() {
-                if let Some(e) = m.elem() {
+                if let Some(e) = m.elem().or_else(|| m.dict_value()) {
                     todo.push(e);
                 } else if let Some(es) = m.tuple_fields() {
                     // (One stored as an object: an array is converted into
