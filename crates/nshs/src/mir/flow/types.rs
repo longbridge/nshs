@@ -127,7 +127,7 @@ impl<'p> Types<'p> {
             CastTarget::Union(ts) => (ts.iter())
                 .find(|t| self.cast(o, t) != (false, false))
                 .is_some_and(|t| self.keeps(o, t)),
-            CastTarget::Str | CastTarget::Func { .. } => true,
+            CastTarget::Str | CastTarget::Value | CastTarget::Func { .. } => true,
             CastTarget::Class(c) => self.passes(o, TypeTest::Class(*c)) == Some(true),
             CastTarget::Iface(..) => matches!(o, Origin::Class(_)),
             // (A boxed value of this kind, when it stays boxed.)
@@ -209,6 +209,7 @@ impl<'p> Types<'p> {
                 o,
                 Origin::Str | Origin::Num | Origin::Int | Origin::Bool
             )),
+            CastTarget::Value => SAME,
             CastTarget::Function => {
                 when(self.passes(o, TypeTest::TypeOf(TypeOfTag::Function)) != Some(false))
             }
@@ -292,6 +293,7 @@ pub(super) fn inner_cast(to: &CastTarget) -> (&CastTarget, bool) {
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
             | CastTarget::Object
+            | CastTarget::Value
             | CastTarget::Function
     );
     (to, nullish || any)

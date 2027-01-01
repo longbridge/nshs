@@ -282,6 +282,7 @@ fn takes_nullish(t: &CastTarget) -> (bool, bool) {
         | CastTarget::Dict(_)
         | CastTarget::Iface(..)
         | CastTarget::Object
+        | CastTarget::Value
         | CastTarget::Function => (true, true),
         CastTarget::Union(members) => members.iter().fold((false, false), |(n, u), m| {
             let (m, v) = takes_nullish(m);

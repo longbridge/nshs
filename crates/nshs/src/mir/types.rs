@@ -350,6 +350,8 @@ pub enum CastTarget {
     StrIn(Vec<String>),
     /// Anything but a primitive value or a string (`object`).
     Object,
+    /// Anything but `null` and `undefined` (`{}`).
+    Value,
     /// What `typeof` calls a function: a closure or a class (`Function`).
     Function,
     /// A value of one of the targets (none of them `OrNullish`); the
@@ -408,6 +410,7 @@ impl CastTarget {
             | Self::Iface(..)
             | Self::StrIn(_)
             | Self::Object
+            | Self::Value
             | Self::Function
             | Self::Rec(_) => {}
         }
@@ -437,6 +440,7 @@ impl CastTarget {
             | Self::Iface(..)
             | Self::StrIn(_)
             | Self::Object
+            | Self::Value
             | Self::Function
             | Self::Rec(_) => {}
         }

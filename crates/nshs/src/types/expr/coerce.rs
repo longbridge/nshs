@@ -792,14 +792,20 @@ impl Checker<'_> {
                 }
             }
         }
-        // A number or a boolean as `{}`, which every value but `null` and
-        // `undefined` is.
-        if e.ty.is_numeric() || e.ty.repr() == Ty::Bool {
+        // A number or a boolean (or one of a union's) as `{}`, which every
+        // value but `null` and `undefined` is.
+        let from = e.ty.members();
+        let prims = from.iter().any(|m| m.is_numeric() || m.repr() == Ty::Bool);
+        if prims && (from.iter()).all(|&m| !m.is_nullish() || target.has_member(m)) {
             let empty = (target.members().into_iter()).find(|&m| self.is_empty_object(m));
             if let Some(empty) = empty {
                 let span = e.span;
                 let boxed = self.coerce(e, Ty::Any);
-                return self.coerce(seq(Vec::new(), boxed, empty, span), target);
+                let value = Ty::union([empty, target]);
+                return match value == target {
+                    true => seq(Vec::new(), boxed, target, span),
+                    false => self.coerce(seq(Vec::new(), boxed, empty, span), target),
+                };
             }
         }
         // A function with properties as a function: its function. (Of a

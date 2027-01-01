@@ -78,6 +78,7 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         },
         CastTarget::Str => "string".into(),
         CastTarget::Object => "object".into(),
+        CastTarget::Value => "{}".into(),
         CastTarget::Function => "Function".into(),
         CastTarget::Null => "null".into(),
         CastTarget::Undefined => "undefined".into(),
@@ -296,6 +297,7 @@ pub(super) unsafe fn cast<'p>(
             | CastTarget::Dict(_)
             | CastTarget::Iface(..)
             | CastTarget::Object
+            | CastTarget::Value
             | CastTarget::Function => {
                 return Ok(v);
             }
@@ -316,6 +318,7 @@ pub(super) unsafe fn cast<'p>(
             )
         },
         CastTarget::Object if matches!(kind, ValueKind::Object(_) | ValueKind::Array) => Ok(v),
+        CastTarget::Value => Ok(v),
         CastTarget::Function if is_function(heap, prog, first_class, kind) => Ok(v),
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),

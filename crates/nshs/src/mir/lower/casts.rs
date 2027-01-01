@@ -208,6 +208,9 @@ fn cast_target_in(
         }
         t if t.is_structural() => {
             let i = prog.ifaces.iter().position(|i| i.ty == t)?;
+            if prog.ifaces[i].any_value {
+                return Some(CastTarget::Value);
+            }
             let iface = CastTarget::Iface(i as u32, t.to_string());
             // (An array for an iterable type: its elements are checked.)
             let array = prog.ifaces[i].array;

@@ -849,6 +849,7 @@ impl Checker<'_> {
                 open: open[k].0,
                 ty: *ty,
                 array: self.iterable_elem(*ty).map(Ty::array),
+                any_value: self.is_empty_object(*ty),
                 fields: members
                     .fields
                     .iter()
