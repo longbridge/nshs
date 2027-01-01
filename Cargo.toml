@@ -9,3 +9,9 @@ rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/nsh-core/nshs"
 homepage = "https://nsh.dev"
+
+# The tests run a thousand programs in seven modes each: unoptimized, that takes
+# five times as long, in CI most of an hour. Assertions and overflow checks stay.
+[profile.test]
+opt-level = 1
+debug = "line-tables-only"
