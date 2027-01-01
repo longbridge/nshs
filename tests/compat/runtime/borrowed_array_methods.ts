@@ -12,6 +12,7 @@ console.log(Array.prototype.join.call(view, "-"), Array.prototype.indexOf.call(v
 console.log(JSON.stringify(Array.prototype.concat.call([1], [2], 3)));
 console.log(JSON.stringify(Array.prototype.filter.call("abcabc", (c: string) => c !== "b")));
 console.log(JSON.stringify(Array.prototype.slice.call({ length: 2, 0: "a", 1: "b" })));
+console.log(Array.prototype.concat.call(view, [1]).length, Reflect.apply(Array.prototype.concat, view, [[1], 2]).length);
 const slice = Array.prototype.slice;
 console.log(JSON.stringify(slice.call([1, 2, 3], 1)), JSON.stringify(slice.call(view)));
 const unknown: any = new Float64Array([1.5, 2.5]);

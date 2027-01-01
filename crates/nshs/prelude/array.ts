@@ -838,6 +838,8 @@ function __borrower(x: any, name: string, changes: boolean): any {
     throw new TypeError(`Array.prototype.${name} called on null or undefined`);
   }
   if (Array.isArray(x) || changes) return x;
+  // (It is one element of the result.)
+  if (name === "concat") return [x];
   const out: any[] = [];
   const length = Number(x.length);
   for (let i = 0; i < length; i++) out.push(x[i]);
