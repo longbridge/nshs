@@ -598,7 +598,8 @@ impl Ctx<'_, '_> {
     pub(crate) fn itable(&mut self, obj: Value, iface: u32) -> (Value, Value) {
         let (class, ok) = self.class_of(obj);
         let row = self.table_entry(ctx_offset::ITABLES, class);
-        let slot = self.b.ins().iadd_imm_s(row, 2 * iface as i64);
+        let [slot, _] = self.h.prog.ifaces.get(iface);
+        let slot = self.b.ins().iadd_imm_s(row, slot as i64);
         let owner = self.table_entry(ctx_offset::ITABLES, slot);
         let own = self.b.ins().icmp(IntCC::Equal, owner, class);
         let slot = self.b.ins().iadd_imm_s(slot, 1);
@@ -618,11 +619,8 @@ impl Ctx<'_, '_> {
     ) -> Value {
         let elem = field_elem(t);
         let (place, ok) = self.itable(obj, iface);
-        let i = place_at(
-            self,
-            place,
-            self.h.prog.iface_methods[iface as usize] + member,
-        );
+        let [_, n_methods] = self.h.prog.ifaces.get(iface);
+        let i = place_at(self, place, n_methods + member);
         let code = self.table_entry(ctx_offset::ITABLES, i);
         // (The offset, when the kind is the expected one.)
         let kind = crate::runtime::native::field_kind(elem.size(), elem.is_ref());

@@ -12,7 +12,7 @@ mod regalloc;
 use std::fmt::Write as _;
 
 pub use codegen::{generate, CodegenError};
-pub use dispatch::{Dispatch, Entries, ITable};
+pub use dispatch::{Dispatch, Entries, ITables};
 
 pub use crate::mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, SourceLoc, TypeTest};
 use crate::{

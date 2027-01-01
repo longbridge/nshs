@@ -126,6 +126,18 @@ structure of a type is found with one read for the first 131,072 types. Together
 this took 6% off the wait (8.2 s to 7.7 s) and off the instructions. What is
 left of it is mostly matching the classes with the interfaces.
 
+The tables themselves (`bytecode/dispatch.rs`) took a quarter of the compiled
+module: 338,554 of them, for which an index had 1.44 million slots. Their
+contents are only 41,034 different ones, now each kept once. And 485 classes
+match the same 382 interfaces, whose numbers were spread over nearly all 3,332,
+so that each class took almost that many slots of its own: an interface now has
+a place in the index apart from its number, next to those the same classes
+match. That leaves 0.41 million slots, found in about a quarter of the time. The
+compiled module went from 103.5 MB to 84.1 MB, the peak of memory while compiling
+from 980 MB to 940 MB, and the instructions down by 2% (the wait by 1%, 7.7 s to
+7.6 s). Native code knows the place when it is made; the interpreter reads it
+at each access through an interface, 2% of a loop that does nothing else.
+
 (nshs is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
 on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see
 "Performance against QuickJS", which takes 0.5 s.) A change to a source

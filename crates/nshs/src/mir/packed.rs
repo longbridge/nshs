@@ -13,6 +13,24 @@ use crate::mir::{
 /// through the tables only ([`Packed::iface_targets`]).
 const MAX_TARGETS: usize = 4;
 
+/// By interface, where the slot of its itable is after the first slot of a
+/// class (or built-in type), and how many methods its itables list (their
+/// fields come after them): see [`crate::bytecode::Dispatch`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ifaces(Words);
+
+impl Ifaces {
+    pub fn new(ifaces: impl Iterator<Item = [u32; 2]>) -> Self {
+        Self(Words::new(ifaces.flatten().collect()))
+    }
+
+    /// The slot and the number of methods of `iface`.
+    #[inline]
+    pub fn get(&self, iface: u32) -> [u32; 2] {
+        self.0.as_chunks::<2>().0[iface as usize]
+    }
+}
+
 /// What native code is generated from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Packed {
@@ -36,16 +54,16 @@ pub struct Packed {
     /// [`crate::mir::table_stride`]).
     pub vt_stride: u32,
     pub n_ifaces: u32,
-    /// By interface, how many methods its itables list (their fields come
-    /// after them).
-    pub iface_methods: Words,
+    /// See [`crate::bytecode::Dispatch::ifaces`].
+    pub ifaces: Ifaces,
     /// By interface, the first of its methods in `iface_targets`.
     iface_first: Words,
     iface_targets: Lists,
 }
 
 impl Packed {
-    pub fn new(prog: &Program) -> Self {
+    /// `ifaces`: those of the program's bytecode.
+    pub fn new(prog: &Program, ifaces: Ifaces) -> Self {
         let mut captures_refs = vec![0; prog.funcs.len().div_ceil(32)];
         for (i, f) in prog.funcs.iter().enumerate() {
             if f.captures.as_ref().is_some_and(|c| c.contains(&true)) {
@@ -57,14 +75,10 @@ impl Packed {
             words.flat_map(|(at, w)| [at, w as u32, (w >> 32) as u32])
         });
 
-        let mut iface_methods = vec![0; prog.n_ifaces as usize];
-        // (The itables of an interface list the same methods.)
-        for t in &prog.itables {
-            iface_methods[t.iface as usize] = t.methods.len() as u32;
-        }
         let mut n_methods = 0;
-        let iface_first: Vec<u32> = (iface_methods.iter())
-            .map(|n| {
+        let iface_first: Vec<u32> = (0..prog.n_ifaces)
+            .map(|i| {
+                let [_, n] = ifaces.get(i);
                 n_methods += n;
                 n_methods - n
             })
@@ -104,7 +118,7 @@ impl Packed {
                 .collect(),
             vt_stride: crate::mir::table_stride(prog.classes.iter().map(|c| c.vtable.len())),
             n_ifaces: prog.n_ifaces,
-            iface_methods: Words::new(iface_methods),
+            ifaces,
             iface_first: Words::new(iface_first),
             iface_targets: Lists::new(iface_targets),
         }

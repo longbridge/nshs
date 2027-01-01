@@ -66,7 +66,8 @@ pub struct VmCtx {
     /// `vtables[class * vt_stride + slot]`: the function of a method slot
     /// (`u32::MAX` past the end of a class's vtable).
     pub vtables: *const u32,
-    /// With `s = itables[class] + 2 * iface`: when `itables[s] == class`,
+    /// With `s = itables[class]` + the slot of an interface
+    /// ([`crate::mir::Ifaces`]): when `itables[s] == class`,
     /// `itables[itables[s + 1] + method]` is the function implementing an
     /// interface method (otherwise there is none). The fields come after
     /// the methods ([`field_code`]).

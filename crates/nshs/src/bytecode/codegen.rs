@@ -4,7 +4,7 @@ use std::{collections::HashMap, fmt};
 
 use crate::{
     bytecode::{
-        Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITable, LoopEntry, Op,
+        Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITables, LoopEntry, Op,
         Program, Reg, NO_REG,
     },
     mir::{
@@ -13,6 +13,7 @@ use crate::{
         table::{Lists, Table, Texts, Words},
         BinOp, BlockId, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
     },
+    runtime::native::field_code,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,34 +174,25 @@ fn closure((f, i): (&mir::Function, u32)) -> Option<([u32; 4], Vec<u32>)> {
 }
 
 fn dispatch(prog: &mir::Program) -> Result<Dispatch, CodegenError> {
-    let mut itables = Vec::with_capacity(prog.itables.len());
+    let mut itables = ITables::new(prog.n_ifaces as usize);
+    let mut entries = Vec::new();
     for t in &prog.itables {
-        let mut fields = Vec::with_capacity(t.fields.len());
+        entries.clear();
+        entries.extend(t.methods.iter().map(|f| f.0));
         for &(off, elem) in &t.fields {
-            // (Size 0: a property the class does not have, read by name.)
-            fields.push(match off {
-                mir::ABSENT_FIELD => (0, 0, false),
-                _ => (field_offset("<itable>", off)?, elem.size(), elem.is_ref()),
+            entries.push(match off {
+                mir::ABSENT_FIELD => field_code(0, 0, false),
+                _ => field_code(field_offset("<itable>", off)?, elem.size(), elem.is_ref()),
             });
         }
-        itables.push(ITable {
-            row: t.class,
-            iface: t.iface,
-            methods: t.methods.iter().map(|f| f.0).collect(),
-            fields,
-        });
+        itables.add(t.class, t.iface, t.methods.len(), &entries);
     }
     let vtables: Vec<Vec<u32>> = (prog.classes.iter())
         .map(|c| c.vtable.iter().map(|f| f.0).collect())
         .collect();
     // Rows of the classes, then of the built-in types.
     let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize + prog.array_types.len();
-    Ok(Dispatch::new(
-        &vtables,
-        &itables,
-        rows,
-        prog.n_ifaces as usize,
-    ))
+    Ok(Dispatch::new(&vtables, &itables, rows))
 }
 
 /// `x` as a narrower operand field, or an error naming `what` in function
