@@ -1238,10 +1238,11 @@ impl Checker<'_> {
         // is an error. One that is a function or another value, `boolean |
         // (() => boolean)`, is adapted whatever `from` holds.)
         let lacked = |n: &str| lacks.iter().any(|l| l == n);
+        // (`unknown`, beside one that `from` lacks: any value.)
+        let dynamic = |u: Ty| !lacks.is_empty() && u.is_dynamic();
         let readable = want.fields.iter().all(|f| {
-            // (`unknown`: any value.)
             self.castable(f.1)
-                || f.1.is_dynamic()
+                || dynamic(f.1)
                 || fn_ok(self, &f.0, f.1)
                 || lacked(&f.0)
                 || self.value_or_fn(f.1)
@@ -1249,7 +1250,7 @@ impl Checker<'_> {
         }) && want.methods.iter().all(|m| match m.0.getter_of() {
             Some(p) => {
                 self.castable(m.2)
-                    || m.2.is_dynamic()
+                    || dynamic(m.2)
                     || fn_ok(self, p, m.2)
                     || lacked(p)
                     || self.value_or_fn(m.2)
