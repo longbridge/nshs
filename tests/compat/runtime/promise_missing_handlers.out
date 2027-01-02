@@ -1,0 +1,21 @@
+false false false false
+source
+first
+null
+second
+catch
+null
+reject
+null
+direct 7
+then 7
+catch 7
+finally 7
+explicit 7
+both 7
+mixed 8
+rejected true
+recovered 9
+shadow true
+pass 7
+reason true
