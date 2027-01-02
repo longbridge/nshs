@@ -621,10 +621,9 @@ struct Checker<'a> {
     /// Set for an inferred function result: a fresh union of literals is
     /// kept (see `check_expr`).
     keep_literal_unions: bool,
-    /// The length of the tuple the next arrow function without an expected
-    /// result type returns when its body is an array literal of that many
-    /// elements (see `infer_call_inner`).
-    tuple_ret_hint: Option<usize>,
+    /// The shape of a tuple in the result of the call being checked for
+    /// inference, scoped to the expression that produces it.
+    tuple_ret_hint: Option<generics::TupleHint>,
     /// Set while an argument is checked to infer a type parameter whose
     /// constraint is primitive (`T extends string`): literal types are kept
     /// (also inside object and array literals, not in lambda bodies), as

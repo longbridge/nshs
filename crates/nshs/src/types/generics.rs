@@ -997,13 +997,9 @@ impl Checker<'_> {
                     continue;
                 }
             }
-            // A call or an array literal for a parameter whose type has a
-            // tuple in it (`fromEntries(groups.map((g) => [g.id, g.label]))`
-            // for `[string, V][]`): its type without the tuple's context
-            // (`string[][]`) infers the type parameters, and it is checked
-            // against the parameter type once known (`finish_call`), which
-            // gives its arrays the tuple's shape, as TypeScript's contextual
-            // typing does.
+            // Infer by position where the parameter asks for tuples. A
+            // callback can know the tuple's shape before we know its element
+            // types; `finish_call` checks the argument against the latter.
             if let Some(te) = param_te.filter(|te| {
                 mentions_unbound(te, &vars, &HashMap::default())
                     && deep_tuple(te)
@@ -1013,11 +1009,8 @@ impl Checker<'_> {
                 if self.unify_tuples(ctx, te, a, ns, &vars, &mut bindings) {
                     continue;
                 }
-                // (A callback's array literal is the tuple: `[g.id, g.label]`
-                // is `[string, string]`, not `string[]`.)
-                self.tuple_ret_hint = tuple_len(te);
-                let (e, diags) = self.speculate(|c| c.check_expr(ctx, a, None));
-                self.tuple_ret_hint = None;
+                let hint = tuple_hint(te, a.span);
+                let (e, diags) = self.speculate(|c| c.check_tuple_result(ctx, a, None, hint));
                 if !diags.has_errors() && e.ty != Ty::Error {
                     self.with_ns(sig.ns.clone(), |this| {
                         this.unify_te(te, e.ty, &vars, &mut bindings)
@@ -1423,27 +1416,25 @@ impl Checker<'_> {
             }
             let unbound = param_te.is_some_and(|t| mentions_unbound(t, &vars, &bindings));
             let e = match (&a.kind, plain) {
-                // Parameter types not all known yet: checked for inference
-                // only, and again once the type arguments are known.
-                (ast::ExprKind::Lambda(lam), Some(context)) if unbound => {
-                    retry.push(i);
-                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, Some(context)));
-                    count_outcome("lambda trial", &d);
-                    if !d.has_errors() {
-                        tried.insert(i, (e.clone(), d));
-                    }
-                    self.note_own_type(a.span, e.ty);
-                    e
-                }
-                (ast::ExprKind::Lambda(lam), Some(context)) => {
+                (ast::ExprKind::Lambda(lam), Some(context)) if !unbound => {
                     self.check_lambda_in(ctx, lam, Some(context))
                 }
-                // No context yet: checked for inference only, and again
-                // once the type arguments are known.
-                (ast::ExprKind::Lambda(lam), None) => {
+                // Checked for inference only, and again once the type
+                // arguments are known.
+                (ast::ExprKind::Lambda(lam), context) => {
                     retry.push(i);
-                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, None));
-                    count_outcome("lambda trial without context", &d);
+                    let trial = if context.is_some() {
+                        "lambda trial"
+                    } else {
+                        "lambda trial without context"
+                    };
+                    let saved = self.tuple_ret_hint;
+                    self.tuple_ret_hint = saved
+                        .filter(|h| h.span == span && lam.ret.is_none())
+                        .and_then(|h| h.callback(sig.ret?, param_te?, lam));
+                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, context));
+                    self.tuple_ret_hint = saved;
+                    count_outcome(trial, &d);
                     if !d.has_errors() {
                         tried.insert(i, (e.clone(), d));
                     }
@@ -2947,11 +2938,8 @@ impl Checker<'_> {
                 }
             }
             // Checked again later with the instance's parameter types.
-            // (A callback's array literal for a parameter with a tuple in
-            // it is the tuple: `new Map(xs.map((x) => [x.id, x]))`.)
-            self.tuple_ret_hint = p_ty.as_ref().filter(|t| deep_tuple(t)).and_then(tuple_len);
-            let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
-            self.tuple_ret_hint = None;
+            let hint = p_ty.as_ref().and_then(|t| tuple_hint(t, a.span));
+            let (e, _) = self.speculate(|c| c.check_tuple_result(ctx, a, None, hint));
             if let Some(t) = p_ty {
                 self.unify_te(t, e.ty, vars, bindings);
             }
@@ -3440,18 +3428,87 @@ fn row_tuple(te: &ast::TypeExpr) -> Option<&[ast::TupleElem]> {
     }
 }
 
-/// The length of the first tuple type in `te` (see `deep_tuple`), when it
-/// has no rest or optional elements.
-fn tuple_len(te: &ast::TypeExpr) -> Option<usize> {
-    match te {
-        ast::TypeExpr::Tuple(elems, _) => elems
-            .iter()
-            .all(|e| matches!(e, ast::TupleElem::Required(_)))
-            .then_some(elems.len()),
-        ast::TypeExpr::Union(members, _) => members.iter().find_map(tuple_len),
-        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => tuple_len(e),
-        ast::TypeExpr::Generic { args, .. } => args.iter().find_map(tuple_len),
-        _ => None,
+/// A fixed tuple, possibly under arrays, whose elements are still unknown.
+/// Only the expression at `span` gets this context, not e.g. a callback
+/// checked while evaluating its receiver.
+#[derive(Clone, Copy)]
+pub(super) struct TupleHint {
+    pub(super) span: Span,
+    pub(super) len: usize,
+    pub(super) depth: usize,
+}
+
+fn tuple_hint(te: &ast::TypeExpr, span: Span) -> Option<TupleHint> {
+    use ast::TypeExpr as T;
+    let mut hint = match te {
+        T::Tuple(elems, _) => {
+            return elems
+                .iter()
+                .all(|e| matches!(e, ast::TupleElem::Required(_)))
+                .then_some(TupleHint {
+                    span,
+                    len: elems.len(),
+                    depth: 0,
+                });
+        }
+        T::Union(members, _) => return members.iter().find_map(|t| tuple_hint(t, span)),
+        T::Array(e, _) | T::ReadonlyArray(e, _) => tuple_hint(e, span)?,
+        T::Generic { args, .. } => args.iter().find_map(|t| tuple_hint(t, span))?,
+        _ => return None,
+    };
+    hint.depth += 1;
+    Some(hint)
+}
+
+impl TupleHint {
+    /// For a call returning `U[]` in a context `[K, V][]`, a callback
+    /// returning `U` gives a tuple; one returning `U[]` gives rows of them.
+    fn callback(
+        mut self,
+        result: &ast::TypeExpr,
+        param: &ast::TypeExpr,
+        lam: &ast::Lambda,
+    ) -> Option<Self> {
+        use ast::TypeExpr as T;
+        fn element(t: &ast::TypeExpr) -> Option<(&str, usize)> {
+            match t {
+                T::Named(id) => Some((&id.name, 0)),
+                T::Array(e, _) | T::ReadonlyArray(e, _) => {
+                    let (name, depth) = element(e)?;
+                    Some((name, depth + 1))
+                }
+                T::Generic { args, .. } if args.len() == 1 => {
+                    let (name, depth) = element(&args[0])?;
+                    Some((name, depth + 1))
+                }
+                _ => None,
+            }
+        }
+        let T::Func { ret, .. } = param else {
+            return None;
+        };
+        let (name, depth) = element(result)?;
+        let of = |t: &ast::TypeExpr| {
+            let (var, n) = element(t)?;
+            (var == name).then_some(n)
+        };
+        let nested = match &**ret {
+            T::Union(parts, _) => parts.iter().filter_map(of).max()?,
+            t => of(t)?,
+        };
+        self.depth = self.depth.checked_sub(depth)? + nested;
+        let body = match &lam.body {
+            ast::LambdaBody::Expr(e) => e.as_ref(),
+            ast::LambdaBody::Block(b) => match &b.stmts.last()?.kind {
+                ast::StmtKind::Return(Some(e)) => e,
+                _ => return None,
+            },
+        };
+        self.span = match &body.kind {
+            ast::ExprKind::Comma(items) => items.last()?.span,
+            _ => body.span,
+        };
+        Some(self)
     }
 }
 
