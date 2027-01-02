@@ -700,7 +700,7 @@ impl Checker<'_> {
             let mut entries = Vec::new();
             for (i, (name, ..)) in members.methods.iter().enumerate() {
                 if let Some(m) = self.classes[class].method(name).cloned() {
-                    let entry = self.viewed_method(class, &m, &members.signature(i));
+                    let entry = self.viewed_method(class, &m, &members.implementation_signature(i));
                     entries.extend(entry.map(|f| (name.clone(), f)));
                 }
             }
