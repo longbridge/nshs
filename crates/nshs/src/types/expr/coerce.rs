@@ -801,8 +801,9 @@ impl Checker<'_> {
                 true => target.has_member(m),
                 false => m == d || self.is_non_primitive(m) && self.dict_view(m, d),
             });
-            if fits {
-                let (span, ty) = (e.span, Ty::union([d, e.ty.nullish_part()]));
+            let ty = Ty::union([d, e.ty.nullish_part()]);
+            if fits && ty != e.ty {
+                let span = e.span;
                 let object = self.coerce(e, Ty::Any);
                 return self.coerce(seq(Vec::new(), object, ty, span), target);
             }
