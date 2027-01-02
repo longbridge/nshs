@@ -1500,8 +1500,10 @@ impl Checker<'_> {
         expected_params: Option<Vec<Ty>>,
         expected_ret: Option<Ty>,
     ) -> hir::Expr {
-        // (A lambda's body widens its literals as usual.)
-        if std::mem::take(&mut self.infer_literals) {
+        // (A lambda's body widens its literals as usual, but one a transform
+        // made for an expression of the source: see `Module::narrowing_fns`.)
+        if self.infer_literals && !self.module.narrowing_fns.contains(&lam.span) {
+            self.infer_literals = false;
             let e = self.check_lambda_with(ctx, lam, expected_params, expected_ret);
             self.infer_literals = true;
             return e;

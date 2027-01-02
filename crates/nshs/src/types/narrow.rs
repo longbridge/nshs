@@ -2521,6 +2521,9 @@ impl Checker<'_> {
         let saved = ctx.narrow.clone();
         let r = if own {
             self.check_expr(ctx, rhs, None)
+        } else if expected.is_none() && empty_beside_tuple(rhs, inner) {
+            // (`pair ?? []`: no tuple, but nothing, as `never[]`.)
+            self.check_expr(ctx, rhs, Some(Ty::array(Ty::Never)))
         } else {
             self.check_expr(ctx, rhs, expected.or(Some(inner)))
         };
@@ -3008,6 +3011,13 @@ pub(crate) fn without_lits(ty: Ty, lits: &[hir::Lit]) -> Ty {
     } else {
         Ty::union(kept)
     }
+}
+
+/// Whether `e` is `[]` beside a value of tuple type `other`, which it is not.
+pub(crate) fn empty_beside_tuple(e: &ast::Expr, other: Ty) -> bool {
+    matches!(&e.kind, ast::ExprKind::Array(items) if items.is_empty())
+        && other.is_tuple()
+        && other.tuple_required() != Some(0)
 }
 
 /// The type of a `null` or `undefined` literal.
