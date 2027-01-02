@@ -201,7 +201,32 @@ impl Checker<'_> {
             })
         };
         let (last, rest) = keys.split_last()?;
-        let mut chain = store(last);
+        // (A key that is missing, `undefined as K`, is not the last one: the
+        // property it names is written.)
+        let as_type = |x, ty: Ty| {
+            ex(ast::ExprKind::As {
+                expr: Box::new(x),
+                ty: ast::TypeExpr::Internal(ty.to_raw(), span),
+            })
+        };
+        let other = ex(ast::ExprKind::Assign {
+            op: None,
+            target: Box::new(ex(ast::ExprKind::Index {
+                object: Box::new(as_type(o.clone(), Ty::Any)),
+                index: Box::new(k.clone()),
+                optional: false,
+            })),
+            value: Box::new(as_type(v.clone(), Ty::Any)),
+        });
+        let mut chain = ex(ast::ExprKind::Cond {
+            cond: Box::new(ex(ast::ExprKind::Binary {
+                op: ast::BinaryOp::LooseEq,
+                lhs: Box::new(k.clone()),
+                rhs: Box::new(ex(ast::ExprKind::Null)),
+            })),
+            then: Box::new(as_type(other, t)),
+            else_: Box::new(store(last)),
+        });
         for key in rest.iter().rev() {
             chain = ex(ast::ExprKind::Cond {
                 cond: Box::new(ex(ast::ExprKind::Binary {
@@ -1382,7 +1407,7 @@ impl Checker<'_> {
 
     /// Drops what is known of `target`, which is written: of a property,
     /// through whatever name; of a variable's properties.
-    pub(super) fn forget_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
+    pub(crate) fn forget_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
         if let Some((key, _)) = self.path_of(ctx, target) {
             ctx.given.add(key, None);
         }

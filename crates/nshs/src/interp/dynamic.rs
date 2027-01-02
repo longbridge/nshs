@@ -14,7 +14,7 @@ use crate::{
         value::{instance_of, BOOL_TAG, F64_TAG},
         views::View,
     },
-    mir::{CastTarget, ClassKind, PrimKind, TypeOfTag},
+    mir::{CastTarget, ClassKind, DynParam, PrimKind, TypeOfTag},
     runtime::{
         array_get, array_len, array_prim, is_nullish, num, str_len, ErrorKind, Heap, Raw,
         RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
@@ -259,6 +259,43 @@ fn takes_prim(t: &CastTarget, tag: u8) -> bool {
     }
 }
 
+/// Whether interface `iface` is open and an object without any property is of
+/// it: all of its members are optional.
+fn all_optional(prog: &Program, iface: u32) -> bool {
+    let optional = |p: &DynParam| match p {
+        DynParam::Any => true,
+        DynParam::Cast(i) => takes_undefined(prog, &prog.casts[*i as usize]),
+        _ => false,
+    };
+    (prog.ifaces.get(iface as usize)).is_some_and(|m| {
+        m.open
+            && m.fields.iter().all(|f| optional(&f.cast))
+            && m.methods.iter().all(|f| {
+                f.name.starts_with("set#")
+                    || f.name.starts_with("get#") && f.ret.as_ref().is_some_and(optional)
+            })
+    })
+}
+
+fn takes_undefined(prog: &Program, t: &CastTarget) -> bool {
+    match t {
+        CastTarget::Undefined => true,
+        CastTarget::OrNullish { undefined, .. } => *undefined,
+        CastTarget::Union(members) => members.iter().any(|m| takes_undefined(prog, m)),
+        CastTarget::Rec(i) => takes_undefined(prog, &prog.casts[*i as usize]),
+        _ => false,
+    }
+}
+
+/// Whether `t`, a member of a union, is a type of arrays.
+fn takes_arrays(prog: &Program, t: &CastTarget) -> bool {
+    match t {
+        CastTarget::Array { .. } | CastTarget::ArrayTuple { .. } | CastTarget::Tuple { .. } => true,
+        CastTarget::Rec(i) => takes_arrays(prog, &prog.casts[*i as usize]),
+        _ => false,
+    }
+}
+
 /// [`checked_cast`], whose error is put in words only for the caller: most
 /// values are not of the first types of a union that are tried. `lenient`:
 /// string literal types take every string. `uses`: the arrays of the value
@@ -290,6 +327,7 @@ pub(super) unsafe fn cast<'p>(
                 }
             }
             CastTarget::Str
+            | CastTarget::StrIn(_)
             | CastTarget::Class(_)
             | CastTarget::Tuple { .. }
             | CastTarget::Array { .. }
@@ -348,6 +386,12 @@ pub(super) unsafe fn cast<'p>(
             }
             for m in members {
                 if matches!(m, CastTarget::Dict(_)) && !object {
+                    continue;
+                }
+                let of_arrays = || (members.iter()).any(|m| takes_arrays(prog, m));
+                if matches!(m, CastTarget::Iface(i, _) if kind == ValueKind::Array && all_optional(prog, *i))
+                    && of_arrays()
+                {
                     continue;
                 }
                 // SAFETY: as above.
@@ -524,6 +568,10 @@ pub(super) unsafe fn cast<'p>(
         {
             Ok(v)
         }
+        // (An array has none of an open interface's properties, which is fine
+        // when all are optional: what some JSON encoders make of an empty
+        // object.)
+        CastTarget::Iface(i, _) if kind == ValueKind::Array && all_optional(prog, *i) => Ok(v),
         CastTarget::OrNullish { null: true, .. } if v == NULL => Ok(v),
         CastTarget::OrNullish {
             undefined: true, ..

@@ -721,7 +721,7 @@ unsafe fn spread_order(
         return None;
     }
     let mut order: Vec<u32> = Vec::new();
-    let mut add = |name: &str, certain: bool| {
+    let add = |order: &mut Vec<u32>, name: &str, certain: bool| {
         let i = (class.fields.iter()).position(|f| property_of(&f.0) == Some(name))? as u32;
         match order.iter().find(|e| *e & !OWN_IF_DEFINED == i) {
             Some(&e) if e == i => {}
@@ -734,18 +734,39 @@ unsafe fn spread_order(
     let mut sources = sources.iter();
     for part in parts {
         let Some(names) = part.strip_prefix('*') else {
-            add(&part[1..], true)?;
+            add(&mut order, &part[1..], true)?;
             continue;
         };
         let source = *sources.next()?;
+        // What the source lacks though its type has it, an earlier one may
+        // give: `__spreadAll` copies that.
+        let lacks_given = |order: &[u32], has: &dyn Fn(&str) -> bool| {
+            order.iter().any(|e| {
+                let field = &class.fields[(e & !OWN_IF_DEFINED) as usize].0;
+                property_of(field).is_some_and(|n| is_marked(names, b'!', n) && !has(n))
+            })
+        };
         // SAFETY: guaranteed by the caller.
         let of = match unsafe { heap.kind_of(source) } {
             ValueKind::Object(t) => prog.class_of_type(t, first_class).filter(|c| plain(c))?,
+            _ if lacks_given(&order, &|_| false) => return None,
             _ => continue,
         };
         // SAFETY: guaranteed by the caller.
         let list = unsafe { heap.own_list(source) };
         if list.is_some_and(|l| l.contains(&OWN_ADDED)) {
+            return None;
+        }
+        let has = |name: &str| {
+            listed(of, list).into_iter().any(|(i, certain)| {
+                let (field, off, elem, _) = &of.fields[i as usize];
+                // SAFETY: guaranteed by the caller; a field of its class.
+                let v = || unsafe { crate::interp::read::read(source, *off, *elem) };
+                property_of(field) == Some(name)
+                    && (certain || by_values && !is_undefined(*elem, v()))
+            })
+        };
+        if lacks_given(&order, &has) {
             return None;
         }
         for (i, mut certain) in listed(of, list) {
@@ -765,7 +786,7 @@ unsafe fn spread_order(
                 continue;
             }
             marked(names).find(|n| n.1 == name)?;
-            add(name, certain)?;
+            add(&mut order, name, certain)?;
         }
     }
     Some(order)

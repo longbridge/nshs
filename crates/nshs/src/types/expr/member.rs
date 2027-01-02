@@ -808,7 +808,21 @@ impl Checker<'_> {
             Some(other) => (other, keys),
             None => {
                 let (last, rest) = keys.split_last().expect("a key");
-                (prop(last), rest)
+                // (A key that is missing, `undefined as K`, names nothing.)
+                let (ty, _) = self.speculate(|c| c.check_expr(ctx, &prop(last), None).ty);
+                let value = match ty.holds_missing() {
+                    true => ex(ast::ExprKind::Cond {
+                        cond: Box::new(ex(ast::ExprKind::Binary {
+                            op: ast::BinaryOp::LooseEq,
+                            lhs: Box::new(i.clone()),
+                            rhs: Box::new(ex(ast::ExprKind::Null)),
+                        })),
+                        then: Box::new(run_time_property(&o, &i, ty, span)),
+                        else_: Box::new(prop(last)),
+                    }),
+                    false => prop(last),
+                };
+                (value, rest)
             }
         };
         let chain = rest.iter().rev().fold(last, |chain, k| {

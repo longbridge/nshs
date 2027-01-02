@@ -134,9 +134,10 @@ pub(crate) fn makes_non_null(inst: &Inst, known: &dyn Fn(Var) -> bool) -> bool {
         | Inst::NewObject { .. }
         | Inst::BoxNew { .. }
         | Inst::NewClosure { .. }
-        | Inst::BoxPrim { .. }
         | Inst::DictNew { .. }
         | Inst::DictKeys { .. } => true,
+        // (A `number` or `boolean` may be `undefined` in its representation.)
+        Inst::BoxPrim { kind, .. } => !kind.holds_missing(),
         // Formatting makes a string.
         Inst::Convert { op, .. } => matches!(
             op,

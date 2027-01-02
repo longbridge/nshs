@@ -75,6 +75,19 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
     const src = sources[n++];
     own.push(src === null || src === undefined ? [] : __fieldNames(src).concat(__symbolNames(src)));
   }
+  // (What the last source whose type has `key` lacks, source `i` gives, when
+  // nothing after it does.)
+  const gives = (i: number, key: string): boolean => {
+    let lost = false;
+    for (let k = i + 1; k < parts.length; k++) {
+      const later = own[k];
+      if (later === undefined ? parts[k] === "." + key : later.includes(key)) {
+        return false;
+      }
+      lost = lost || told[k].includes("!" + key);
+    }
+    return lost;
+  };
   n = 0;
   for (let i = 0; i < parts.length; i++) {
     const names = own[i];
@@ -102,7 +115,7 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
         const later = own[k];
         has = later === undefined ? parts[k] === "." + key : later.includes(key) && tells(told[k]);
       }
-      if (has) {
+      if (has && !gives(i, key)) {
         continue;
       }
       const value: any = src[key];
