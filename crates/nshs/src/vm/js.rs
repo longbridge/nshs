@@ -8,6 +8,7 @@ use std::{
 pub use crate::js::{Jsx, RUNTIME as JS_RUNTIME};
 use crate::{
     diagnostics::{codes, Diagnostic, Diagnostics, Span},
+    driver::slashed,
     js::Program,
     vm::{Error, Result, Vm},
 };
@@ -78,17 +79,6 @@ impl JsProgram {
         }
         write(&self.runtime, JS_RUNTIME)?;
         Ok(dir.join(&self.modules[0].file))
-    }
-}
-
-/// Path `path` with `/` separators and without the prefix of a Windows
-/// verbatim path (`\\?\C:\...`, what `fs::canonicalize` returns; the
-/// loader resolves imports to the plain `C:/...` form).
-fn slashed(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    match path.strip_prefix("//?/") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
-        _ => path,
     }
 }
 

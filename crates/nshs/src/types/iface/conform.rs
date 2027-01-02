@@ -25,10 +25,6 @@ pub(crate) fn optional_field(t: Ty) -> bool {
 /// optional, and each of `have`'s members one of its (`number` for `number
 /// | undefined`).
 fn by_name_fits(have: Ty, want: Ty) -> bool {
-    // (A property of type `unknown`: of any.)
-    if want == Ty::Unknown {
-        return have.is_value();
-    }
     let members = want.members();
     // (A function of the parameters of one among them, returning one of
     // the values it returns in its representation: `() => "a"` for `() =>

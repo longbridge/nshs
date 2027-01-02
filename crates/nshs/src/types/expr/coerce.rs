@@ -102,40 +102,28 @@ impl Checker<'_> {
         e: &ast::Expr,
         target: Ty,
     ) -> hir::Expr {
-        self.check_expr_given(ctx, e, target).0
-    }
-
-    /// [`Self::check_expr_coerce`], with the type `e` had before it was
-    /// converted (`target` where that is not known).
-    pub(crate) fn check_expr_given(
-        &mut self,
-        ctx: &mut FnCtx,
-        e: &ast::Expr,
-        target: Ty,
-    ) -> (hir::Expr, Ty) {
         // (`{ ... } as any` for a class type: as said to be of that.)
         if matches!(e.kind, ast::ExprKind::As { .. }) && !target.is_dynamic() {
             if let Some(literal) = self.literal_in_cast(ctx, e) {
                 if let Some(object) = self.literal_cast(ctx, literal, target) {
-                    return (object, target);
+                    return object;
                 }
             }
         }
         let x = self.check_expr_for(ctx, e, target);
-        let given = x.ty;
         self.note_any_use(e.span, x.ty, target);
         self.note_evolving_use(ctx, &x, target);
         let x = self.assumed_for(ctx, x, target);
         let x = match self.convert_fresh_array(ctx, e, x, target) {
-            Ok(converted) => return (converted, given),
+            Ok(converted) => return converted,
             Err(x) => x,
         };
         let x = match self.normalized_to_member(ctx, x, target) {
-            Ok(converted) => return (converted, given),
+            Ok(converted) => return converted,
             Err(x) => x,
         };
         let x = match self.methods_as_fields(ctx, x, target) {
-            Ok(converted) => return (converted, given),
+            Ok(converted) => return converted,
             Err(x) => x,
         };
         // An object literal constant that does not fit `target` is created
@@ -167,7 +155,7 @@ impl Checker<'_> {
                     self.no_implicit_open = true;
                     let y = self.coerce(x, target);
                     self.no_implicit_open = false;
-                    return (y, given);
+                    return y;
                 }
             }
         }
@@ -176,7 +164,7 @@ impl Checker<'_> {
         if self.has_errors_since(mark) {
             self.note_literal_layout(ctx, e, target);
         }
-        (y, given)
+        y
     }
 
     /// A value with methods (a class instance, an interface value, a
