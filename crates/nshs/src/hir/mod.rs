@@ -1042,6 +1042,21 @@ pub enum Intrinsic {
     HashStr,
     HashRef,
     HashValue,
+    /// Whether the interpreter runs this (see `interp::hash_table`): native
+    /// code is faster in the loops of the prelude than in calls.
+    Interpreted,
+    /// The entry of a key in a `Map`, or -1 less the place for it:
+    /// `HashFind(slots, keys, live, key)`, `HashFindNum` of a number.
+    HashFind,
+    HashFindNum,
+    /// The same of a `WeakMap`, whose `keys` are its ephemerons.
+    HashFindWeak,
+    /// Adds the items from `from` on that are no keys yet, until the table
+    /// is full; the first one left: `HashAdd(slots, keys, live, items,
+    /// from)`.
+    HashAdd,
+    /// Makes the table of the keys: `HashFill(slots, keys, places)`.
+    HashFill,
     /// `JSON.stringify(value, indent, allowlist)` (`native:json`).
     JsonStringify,
     /// `parse<T>(text, type)` (`native:json`): `text` parsed straight
@@ -1294,7 +1309,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 109] = {
+    pub const ALL: [Intrinsic; 115] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1335,6 +1350,12 @@ impl Intrinsic {
             HashStr,
             HashRef,
             HashValue,
+            Interpreted,
+            HashFind,
+            HashFindNum,
+            HashFindWeak,
+            HashAdd,
+            HashFill,
             JsonStringify,
             JsonParse,
             AnyKeys,

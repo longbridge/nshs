@@ -128,6 +128,29 @@ pub(crate) unsafe fn program_intrinsic(
                 let alike = elems_alike(heap, prog, a[0]);
                 Ok(u64::from(alike && heap.array_sort_text(a[0])))
             }
+            Intrinsic::Interpreted => Ok(1),
+            Intrinsic::HashFind => {
+                let at = super::hash_table::find_value(heap, [a[0], a[1], a[2]], a[3]);
+                Ok(at as u32 as u64)
+            }
+            Intrinsic::HashFindNum => {
+                let key = f64::from_bits(a[3]);
+                let at = super::hash_table::find_num(heap, [a[0], a[1], a[2]], key);
+                Ok(at as u32 as u64)
+            }
+            Intrinsic::HashFindWeak => {
+                let at = super::hash_table::find_weak(heap, [a[0], a[1], a[2]], a[3]);
+                Ok(at as u32 as u64)
+            }
+            Intrinsic::HashAdd => {
+                let table = [a[0], a[1], a[2]];
+                let left = super::hash_table::add_all(heap, table, a[3], a[4] as u32 as i32);
+                left.map(|i| i as u32 as u64)
+            }
+            Intrinsic::HashFill => {
+                super::hash_table::fill(heap, a[0], a[1], a[2] as u32);
+                Ok(0)
+            }
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
                 let alike = elems_alike(heap, prog, array);

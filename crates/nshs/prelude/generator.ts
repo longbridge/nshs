@@ -188,6 +188,11 @@ interface AsyncIterableIterator<T, TReturn = void, TNext = undefined> {
   [Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
 }
 
+/** The array {@link Generator.__all} wants all the values in, for a step of
+ * an iterator of the library with the mode 4: it may push them there and end
+ * instead of giving the next one. */
+let __wanted: unknown = null;
+
 /**
  * A synchronous generator object returned by calling a `function*` generator
  * function.
@@ -237,7 +242,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
   sent: TNext | undefined = undefined;
   /** `true` once the generator has finished executing or been closed. */
   done: boolean = false;
-  /** Resume mode used by the compiled generator state machine (`0`: next, `1`: return, `2`: throw, `3`: close). */
+  /** Resume mode used by the compiled generator state machine (`0`: next, `1`: return, `2`: throw, `3`: close, `4`: all at once, see {@link __all}). */
   mode: i32 = 0;
   /** Error injected by {@link throw} to be raised at the current suspension point. */
   thrown: Error | null = null;
@@ -275,6 +280,23 @@ class Generator<T, TReturn = void, TNext = undefined> {
     }
     this.done = true;
     return false;
+  }
+  /** Pushes all the values there are to `out`. */
+  __all(out: T[]): void {
+    if (!this.started && this.kind !== "") {
+      __wanted = out;
+      this.mode = 4;
+      const more = this.advance();
+      this.mode = 0;
+      __wanted = null;
+      if (!more) {
+        return;
+      }
+      out.push(this.value);
+    }
+    while (this.advance()) {
+      out.push(this.value);
+    }
   }
   /**
    * Resumes execution of the generator until the next `yield` or completion.
@@ -386,7 +408,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * ```
    */
   throw(e: any): IteratorResult<T, TReturn> {
-    if (this.done || !this.started) {
+    if (this.done || !this.started || this.kind !== "") {
       this.done = true;
       throw e;
     }

@@ -469,6 +469,41 @@ impl Checker<'_> {
         })
     }
 
+    /// Pushes the values of `iterable` to `array`, of `elem`s, when they come
+    /// from a generator of these: by its `__all`, which has the library's
+    /// iterators give them at once. False when they do not.
+    pub(crate) fn spread_generator(
+        &mut self,
+        ctx: &mut FnCtx,
+        iterable: &ast::Expr,
+        array: ast::Expr,
+        elem: Ty,
+        out: &mut Vec<hir::Stmt>,
+    ) -> bool {
+        let span = iterable.span;
+        let iterator = || call(iterable, "@@iterator", Vec::new(), span);
+        let of = |this: &mut Self, ctx: &mut FnCtx, e: &ast::Expr| {
+            this.speculate(|c| c.check_expr(ctx, e, None).ty).0
+        };
+        let ty = of(self, ctx, iterable);
+        let generator = if self.generator_elem(ty).is_some() {
+            iterable.clone()
+        } else if self.has_method(ty, "@@iterator") {
+            iterator()
+        } else {
+            return false;
+        };
+        let ty = of(self, ctx, &generator);
+        if self.generator_elem(ty) != Some(elem) {
+            return false;
+        }
+        let generator = self.check_expr(ctx, &generator, None);
+        let generator = self.bind_temp(ctx, generator, out);
+        let all = expr_stmt(call(&generator, "__all", vec![array], span));
+        self.check_stmt(ctx, &all, out);
+        true
+    }
+
     /// The type of `value` in the not-done members of iterator result type
     /// `result`.
     fn yielded_value(&mut self, result: Ty) -> Option<Ty> {
@@ -926,7 +961,7 @@ impl Checker<'_> {
             };
             self.check_expr(ctx, &e(test, span), None)
         };
-        let (is_return, is_throw, is_close) = (is(1.0), is(2.0), is(3.0));
+        let [is_next, is_return, is_throw, is_close] = [0.0, 1.0, 2.0, 3.0].map(&mut is);
         let clear = ast::ExprKind::Assign {
             op: None,
             target: Box::new(mode.clone()),
@@ -938,6 +973,7 @@ impl Checker<'_> {
         let thrown = ast::ExprKind::NonNull(Box::new(member(&g, "thrown", span)));
         let throw_err = hir::Stmt::Throw(self.check_expr(ctx, &e(thrown, span), None));
         GenResume {
+            is_next,
             is_return,
             is_close,
             is_throw,
