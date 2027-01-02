@@ -108,8 +108,10 @@ impl Step {
                 .any(|k| matches!(k, hir::Lit::Str(s) if s == name)),
             Some(TyKind::Literal(Ty::F64, keys)) => array_index(name)
                 .is_some_and(|i| keys.binary_search(&hir::Lit::num(f64::from(i))).is_ok()),
-            // A key not restricted to a finite set may select this field.
-            _ => true,
+            // A key not restricted to a finite set of names is left alone by
+            // named property writes, as on `main`; the read is checked at run
+            // time after the write.
+            _ => false,
         }
     }
 }
@@ -124,6 +126,11 @@ impl FnCtx {
     /// The type `key` is narrowed to here.
     pub(crate) fn known(&self, key: &NKey) -> Option<Ty> {
         self.narrow.get(key).or(self.inherited.get(key)).copied()
+    }
+
+    /// Whether any narrowing fact is recorded for a field or element path.
+    pub(crate) fn has_field_fact(&self) -> bool {
+        (self.narrow.keys().chain(self.inherited.keys())).any(|k| matches!(k, NKey::Field(..)))
     }
 
     /// Keeps of what is known what also holds in `other`: the state when an
@@ -916,6 +923,33 @@ impl Checker<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The narrowing key and type of an index read `object[index]` when there
+    /// is a fact for it, without recomputing the element's declared type.
+    pub(crate) fn narrowed_index(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        object: &ast::Expr,
+        index: &ast::Expr,
+    ) -> Option<(NKey, Ty)> {
+        if !ctx.has_field_fact() {
+            return None;
+        }
+        if self.is_global_this(ctx, plain(object)) {
+            let (key @ NKey::Field(..), _) = self.path_of(ctx, e)? else {
+                return None;
+            };
+            let ty = self.narrowed(ctx, &key)?;
+            return Some((key, ty));
+        }
+        let step = self.element_key(ctx, index)?;
+        let (base, mut path, _) = self.path_base(ctx, object)?;
+        path.push(step);
+        let key = NKey::Field(base, path);
+        let ty = self.narrowed(ctx, &key)?;
+        Some((key, ty))
     }
 
     /// What is known here of the properties of `object`, by their paths in

@@ -39,12 +39,6 @@ function reset(mixed: { a?: number; b?: string }, key: Key) {
     use(mixed[key]);
   }
 }
-function byName(obj: { a?: number; [k: string]: number | undefined }, key: string) {
-  if (obj[key] !== undefined) {
-    obj.a = undefined;
-    use(obj[key]);
-  }
-}
 function byAlias(obj: Pair, key: Key) {
   const alias: any = obj;
   if (obj[key] !== undefined) {
