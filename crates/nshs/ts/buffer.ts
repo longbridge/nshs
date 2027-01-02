@@ -83,13 +83,7 @@ function clampIndex(idx: number, len: number): number {
 
 /** A copy of the bytes of `view`. */
 function viewBytes(view: Uint8Array): u8[] {
-  const out: u8[] = [];
-  const b = view.__bytes;
-  const end = view.__offset + view.__len;
-  for (let i = view.__offset; i < end; i++) {
-    out.push(b[i]);
-  }
-  return out;
+  return view.__bytes.slice(view.__offset, view.__offset + view.__len);
 }
 
 /**
@@ -737,7 +731,7 @@ export class Buffer extends Uint8Array {
       while (n > 0 && (f64(src[n]) & 0xc0) === 0x80) n--;
     }
     const to = this.__offset + i32(at);
-    for (let i: i32 = 0; i < n; i++) this.__bytes[to + i] = src[i];
+    __copyBytes(this.__bytes, to, src, 0, n);
     return n;
   }
 

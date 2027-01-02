@@ -107,6 +107,33 @@ pub unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
     }
 }
 
+/// Copies `count` bytes of the `u8[]` `source` from `from` on to `to` in
+/// `bytes` (`BytesCopy`); the ranges may overlap.
+///
+/// # Safety
+///
+/// `bytes` and `source` must be live `u8[]`s, or one of them both.
+pub unsafe fn copy(bytes: Raw, source: Raw, at: [i32; 3]) -> Result<(), RuntimeError> {
+    let [to, from, count] = at.map(i64::from);
+    // SAFETY: guaranteed by the caller.
+    let (len, source_len) = unsafe { (array_len(bytes), array_len(source)) };
+    let fits = |at: i64, len: u32| at >= 0 && count >= 0 && at + count <= i64::from(len);
+    if !fits(to, len) || !fits(from, source_len) {
+        return Err(RuntimeError::range("offset is out of bounds"));
+    }
+    if count > 0 {
+        // SAFETY: in bounds (a non-empty array has a buffer).
+        unsafe {
+            let byte = |array: Raw, i: i64| {
+                let buffer = *(array as *const Raw).add(1) as *mut u8;
+                buffer.add(HEADER_SIZE + i as usize)
+            };
+            std::ptr::copy(byte(source, from), byte(bytes, to), count as usize);
+        }
+    }
+    Ok(())
+}
+
 /// The half-precision number of these bits.
 fn half(bits: u16) -> f64 {
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };

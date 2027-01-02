@@ -1198,6 +1198,13 @@ pub enum Intrinsic {
     BytesSetI64,
     BytesElemIndex,
     BytesElemSlot,
+    /// Whole ranges of byte memory: `BytesCopy(bytes, to, source, from,
+    /// count)` copies `count` bytes of the `u8[]` `source` from `from` on to
+    /// `to` in `bytes`, which may be `source` (the ranges may overlap); one
+    /// outside either is a `RangeError`. `BytesGrow(bytes, count)` appends
+    /// `count` zeros.
+    BytesCopy,
+    BytesGrow,
     /// `SetLength(target, length)`: assigns the `length` of an array or a
     /// string (`Heap::set_length`: shortens an array; a `RangeError` for a
     /// greater or invalid length, a `TypeError` for a string).
@@ -1261,7 +1268,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 99] = {
+    pub const ALL: [Intrinsic; 101] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1362,6 +1369,8 @@ impl Intrinsic {
             BytesSetI64,
             BytesElemIndex,
             BytesElemSlot,
+            BytesCopy,
+            BytesGrow,
             SetLength,
         ]
     };
