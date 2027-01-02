@@ -797,16 +797,32 @@ fn existing_module(path: &str, project: &Project) -> Option<String> {
     .find(|p| is_file(p))
 }
 
+/// `path` without the prefix of a Windows verbatim path (`\\?\C:\...`,
+/// `\\?\UNC\server\share\...`, what `fs::canonicalize` returns), which takes
+/// no `/` separators; the plain forms (`C:/...`, `//server/share/...`) do.
+pub(crate) fn plain_path(path: &str) -> Cow<'_, str> {
+    let (slashes, share) = match path.get(..4) {
+        Some(r"\\?\") => (r"\\", r"UNC\"),
+        Some("//?/") => ("//", "UNC/"),
+        _ => return path.into(),
+    };
+    let rest = &path[4..];
+    match rest.strip_prefix(share) {
+        Some(share) => format!("{slashes}{share}").into(),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        None => path.into(),
+    }
+}
+
+/// [`plain_path`] with `/` separators.
+pub(crate) fn slashed(path: &str) -> String {
+    plain_path(path).replace('\\', "/")
+}
+
 /// The path of `spec` (`./x`, `../y/z`) imported from the file `from`,
 /// normalized, with `.ts` added when it has no extension.
 fn resolve_path(from: &str, spec: &str) -> String {
-    let from = from.replace('\\', "/");
-    // A Windows verbatim path (`\\?\C:\...`, what `fs::canonicalize`
-    // returns) takes no `/` separators; the plain `C:/...` form does.
-    let from = match from.strip_prefix("//?/") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
-        _ => from,
-    };
+    let from = slashed(from);
     let dir = match from.rfind('/') {
         Some(i) => &from[..i],
         None => "",
@@ -815,7 +831,12 @@ fn resolve_path(from: &str, spec: &str) -> String {
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
-    let absolute = from.starts_with('/');
+    // (`//server/share/...` is a path on a Windows network share.)
+    let root = match from.strip_prefix('/') {
+        None => "",
+        Some(rest) if rest.starts_with('/') && !rest.starts_with("//") => "//",
+        Some(_) => "/",
+    };
     for p in spec.split('/') {
         match p {
             "" | "." => {}
@@ -830,8 +851,8 @@ fn resolve_path(from: &str, spec: &str) -> String {
         }
     }
     let mut out = parts.join("/");
-    if absolute {
-        out.insert(0, '/');
+    if !root.is_empty() {
+        out.insert_str(0, root);
     }
     let last = out.rsplit('/').next().unwrap_or("");
     if !last.contains('.') || last.ends_with(".js") {
@@ -855,5 +876,18 @@ mod tests {
         );
         assert_eq!(resolve_path(r"C:\a\b\x.ts", "../c"), "C:/a/c.ts");
         assert_eq!(resolve_path("/a/b/x.ts", "./c.js"), "/a/b/c.ts");
+    }
+
+    #[test]
+    fn imports_from_a_windows_network_share() {
+        for from in [
+            r"\\?\UNC\server\share\app\x.ts",
+            r"\\server\share\app\x.ts",
+            "//server/share/app/x.ts",
+        ] {
+            assert_eq!(resolve_path(from, "./y"), "//server/share/app/y.ts");
+            assert_eq!(resolve_path(from, "../z/y.tsx"), "//server/share/z/y.tsx");
+        }
+        assert_eq!(resolve_path("x.ts", "./y"), "y.ts");
     }
 }
