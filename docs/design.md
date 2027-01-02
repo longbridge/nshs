@@ -1935,14 +1935,15 @@ these types compile to the same code.
 | TypeScript | Here | Where the difference counts |
 |---|---|---|
 | `T[] & { p?: U }` | `TyKind::Ext(T[], [p: U])`: the array, and properties read and written by name and checked | `a.p`; everything else takes the array |
-| `[A, ...T[]]` | `TyKind::Ext((A \| T)[], ["0": A])`: the array of the common type, and the types of the elements it always has | `a[0]`, destructuring, what may be assigned to it |
+| `[A, ...T[]]` | `TyKind::Ext((A \| T)[], ["0": A])`: the array of the common type, and the types of the elements it always has; also `"...": T` where `T` is less than the common type | `a[0]`, destructuring (`[a, ...rest]`: `rest` is a `T[]`), what may be assigned to it |
 | `{ x?: T }` beside `{ x: T \| undefined }` | one type; `ObjectKind::Optional` only as the type argument of a function that gives `__ValueOf<O>` | `Object.values`, `Object.entries` |
 | `({ x: A; y?: undefined } \| { y: B; x?: undefined })[]` | the array of `{ x: A \| undefined; y: B \| undefined }`; `Checker::merged_literals` has the types of the literals | use as an array of a union that takes each literal |
 
 **Arrays with properties and fixed elements.** An array is converted to such a type as to the plain array, and then seen as
 of it, so that what is recorded for arrays used as others (`note_array_upcast`, the itables) is recorded. A fixed
 element is stored as the others are and checked when it is read, as another reference to the array may have put something
-else there (`reverse` does). One whose type cannot be checked is read as of the common type. `for...in` lists the
+else there (`reverse` does). One whose type cannot be checked is read as of the common type. The rest of a
+pattern is a copy, of `T` with each element checked; `a[1]` and `a.slice(1)` are of the common type. `for...in` lists the
 properties too, whatever type the array is used as.
 
 **Optional properties.** Making `{ x?: T }` a type of its own would make each pair of types that has it inside (arrays,

@@ -31,14 +31,21 @@ const DEPTH: u32 = 16;
 /// Whether the values of an object of type `ty` may have `undefined` because
 /// some of its properties are optional.
 fn may_be_optional(ty: Ty) -> bool {
-    let of = |t: &Ty| match t.kind() {
-        TyKind::Object(fields, kind) => {
-            !kind.is_tuple()
-                && (fields.iter()).any(|f| f.1.has_member(Ty::Undefined) || may_be_optional(f.1))
+    // (`seen`: a type may have itself inside, `{ head: number; tail: List }`.)
+    fn has(ty: Ty, seen: &mut Vec<Ty>) -> bool {
+        let mut of = |t: Ty| match t.kind() {
+            TyKind::Object(fields, kind) if !kind.is_tuple() && !seen.contains(&t) => {
+                seen.push(t);
+                (fields.iter()).any(|f| f.1.has_member(Ty::Undefined) || has(f.1, seen))
+            }
+            _ => false,
+        };
+        match ty.is_union() {
+            true => ty.members().into_iter().any(of),
+            false => of(ty),
         }
-        _ => false,
-    };
-    ty.members().iter().any(of)
+    }
+    has(ty, &mut Vec::new())
 }
 
 impl FnCtx {

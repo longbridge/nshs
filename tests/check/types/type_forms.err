@@ -4,13 +4,13 @@ error[NSHS2001]: expected `string`, found `number`
 3 | const a: Key = [1, 2];
   |                 ^
 
-error[NSHS2001]: expected `unknown[] & { 0: string }`, found `unknown[]`
+error[NSHS2001]: expected `[string, ...unknown[]]`, found `unknown[]`
  --> type_forms.ts:4:16
   |
 4 | const b: Key = [];
   |                ^^
 
-error[NSHS2001]: expected `unknown[] & { 0: string }`, found `unknown[]`
+error[NSHS2001]: expected `[string, ...unknown[]]`, found `unknown[]`
  --> type_forms.ts:6:16
   |
 6 | const c: Key = u;
@@ -28,7 +28,7 @@ error[NSHS2001]: expected `string[] & { id: number }`, found `string[]`
 9 | const n: string[] & { id: number } = ["a"];
   |                                      ^^^^^
 
-error[NSHS2001]: expected `unknown[] & { 0: number }`, found `[string, number]`
+error[NSHS2001]: expected `[number, ...unknown[]]`, found `[string, number]`
   --> type_forms.ts:10:35
    |
 10 | const f: [number, ...unknown[]] = ["x", 1] as [string, number];

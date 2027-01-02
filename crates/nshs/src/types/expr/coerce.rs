@@ -1417,10 +1417,18 @@ impl Checker<'_> {
         let dynamic = |fe: Ty, te: Ty| {
             te.is_dynamic() && fe.is_reference() && (fe.is_dynamic() || self.castable(array))
         };
+        // (Literals are stored as the others of their type are: `"a" | 1` as
+        // `string | number`, both holding references.)
+        let literals = |fe: Ty, te: Ty| {
+            let within = |m: Ty| te.members().iter().any(|&t| m == t || m.lit_within(t));
+            fe.is_reference() && te.is_reference() && fe.flat().members().into_iter().all(within)
+        };
         let fits = match (array.elem(), base.elem()) {
             (Some(fe), Some(te)) => {
-                // (Literals are stored as the others of their type are.)
-                fe.flat() == te.flat() || dynamic(fe, te) || self.upcasts_to(array, base)
+                fe.flat() == te.flat()
+                    || literals(fe, te)
+                    || dynamic(fe, te)
+                    || self.upcasts_to(array, base)
             }
             _ => false,
         };
@@ -1429,7 +1437,22 @@ impl Checker<'_> {
         }
         let elems = from.tuple_fields().unwrap_or_default();
         let least = from.tuple_required().unwrap_or_default();
+        let fixed = want.iter().filter(|w| w.0.parse::<usize>().is_ok());
+        let fixed = fixed.count();
         want.iter().all(|(name, ty)| {
+            if name == hir::REST {
+                // (Each element after the fixed ones.)
+                let rest = match elems.is_empty() {
+                    true => vec![from.rest_elem(fixed).or(array.elem()).unwrap_or(Ty::Error)],
+                    false => elems[fixed.min(elems.len())..].to_vec(),
+                };
+                let of = |t: Ty| {
+                    (ty.members().iter()).any(|&m| t == m || t.lit_within(m))
+                        || Self::prim_in(t, *ty)
+                        || self.same_repr_subtype(t, *ty)
+                };
+                return (rest.into_iter()).all(|t| of(t) || t.flat().members().into_iter().all(of));
+            }
             let have = match name.parse::<usize>() {
                 Ok(i) => elems[..least].get(i).copied().or(from.fixed_elem(i)),
                 Err(_) => {

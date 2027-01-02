@@ -1233,8 +1233,9 @@ impl Checker<'_> {
         let (array, fields) = t.array_ext()?;
         let fixed = t.fixed_elems();
         let spread = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::Spread(_));
-        let lacks =
-            |f: &(String, Ty)| f.0.parse::<usize>().is_err() && !f.1.has_member(Ty::Undefined);
+        let lacks = |f: &(String, Ty)| {
+            f.0 != hir::REST && f.0.parse::<usize>().is_err() && !f.1.has_member(Ty::Undefined)
+        };
         if items.len() < fixed || items[..fixed].iter().any(spread) || fields.iter().any(lacks) {
             return None;
         }
@@ -1257,7 +1258,7 @@ impl Checker<'_> {
         }
         let mut out = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let x = match t.fixed_elem(i) {
+            let x = match t.fixed_elem(i).or(t.rest_elem(i)) {
                 Some(own) => {
                     let x = self.check_expr_coerce(ctx, item, own);
                     self.coerce(x, elem)

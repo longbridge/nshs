@@ -16,7 +16,7 @@ use crate::{
         names::{array_index, getter, number_text, sort_index_names, MemberName},
         Span,
     },
-    hir::{Const, FuncId, Lit, Ty, TyKind},
+    hir::{self, Const, FuncId, Lit, Ty, TyKind},
     syntax::ast,
     types::{
         class::{ResolveState, StaticMember},
@@ -818,9 +818,12 @@ impl Checker<'_> {
                     let leading = elems.iter().take_while(|e| !rest(e)).count();
                     let known = required.unwrap_or(leading).min(leading);
                     let fixed_types = fixed[..known].to_vec();
-                    let common = fixed
-                        .into_iter()
-                        .chain(rest_elems)
+                    // (What may be after those: less than the array's own
+                    // type, where that tells more.)
+                    let after = (fixed[known..].iter().copied().chain(rest_elems))
+                        .reduce(common_type)
+                        .unwrap_or(Ty::Error);
+                    let common = (fixed[..known].iter().copied().chain([after]))
                         .reduce(common_type)
                         .unwrap_or(Ty::Error);
                     let array = Ty::array(common);
@@ -829,7 +832,11 @@ impl Checker<'_> {
                         return array;
                     }
                     let fields = fixed_types.into_iter().enumerate();
-                    let ty = Ty::ext(array, fields.map(|(i, t)| (i.to_string(), t)).collect());
+                    let mut fields: Vec<_> = fields.map(|(i, t)| (i.to_string(), t)).collect();
+                    if after != common {
+                        fields.push((hir::REST.to_string(), after));
+                    }
+                    let ty = Ty::ext(array, fields);
                     self.variadic_tuples.insert(ty);
                     return ty;
                 }

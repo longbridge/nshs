@@ -15,6 +15,10 @@ use std::{
 
 use crate::diagnostics::map::HashMap;
 
+/// The name of `T` among the properties of a [`TyKind::Ext`] that is
+/// `[A, ...T[]]` (see [`Ty::rest_elem`]).
+pub const REST: &str = "...";
+
 /// An nshs type.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ty(u32);
@@ -139,7 +143,8 @@ pub enum TyKind {
     /// Or `T[] & { p?: U, ... }`, an array with such properties. Those named
     /// by an index are the elements it always has: `[A, ...T[]]` is the array
     /// of the common type with the property `0: A`, its elements read from
-    /// the array and checked likewise.
+    /// the array and checked likewise, and `T` under the name [`REST`] where
+    /// it is less than the common type.
     Ext(Ty, Vec<(String, Ty)>),
     /// `object`: any non-primitive value (not `null` / `undefined`); the
     /// representation of `unknown`, and like it must be narrowed before
@@ -1008,6 +1013,16 @@ impl Ty {
         fields.iter().find(|f| f.0.parse() == Ok(i)).map(|f| f.1)
     }
 
+    /// The type of the elements of this array type from `from` on: `T` of
+    /// `[A, ...T[]]` where that is less than the array's own (`A | T`), with
+    /// the types of fixed elements that are among them.
+    pub fn rest_elem(self, from: usize) -> Option<Ty> {
+        let (_, fields) = self.array_ext()?;
+        let rest = fields.iter().find(|f| f.0 == REST)?.1;
+        let fixed = (from..).map_while(|i| self.fixed_elem(i));
+        Some(Ty::union(fixed.chain([rest])))
+    }
+
     /// How many elements [`Ty::fixed_elem`] gives: those from the first on.
     pub fn fixed_elems(self) -> usize {
         (0..).take_while(|&i| self.fixed_elem(i).is_some()).count()
@@ -1203,7 +1218,28 @@ impl fmt::Display for Ty {
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();
                 f.write_str(&name)
             }
-            TyKind::Ext(base, fields) => write!(f, "{base} & {}", Ty::object(fields.clone())),
+            TyKind::Ext(base, fields) => {
+                let fixed = self.fixed_elems();
+                if fixed == 0 {
+                    return write!(f, "{base} & {}", Ty::object(fields.clone()));
+                }
+                // (`[A, ...T[]]`.)
+                if base.is_readonly_array() {
+                    f.write_str("readonly ")?;
+                }
+                f.write_str("[")?;
+                for elem in (0..fixed).filter_map(|i| self.fixed_elem(i)) {
+                    write!(f, "{elem}, ")?;
+                }
+                let rest = self.rest_elem(fixed).or(base.elem());
+                write!(f, "...{}]", Ty::array(rest.unwrap_or(Ty::Error)))?;
+                let named = |n: &str| n != REST && n.parse::<usize>().is_err();
+                let named: Vec<_> = fields.iter().filter(|x| named(&x.0)).cloned().collect();
+                match named.is_empty() {
+                    true => Ok(()),
+                    false => write!(f, " & {}", Ty::object(named)),
+                }
+            }
             TyKind::Func(params, ret, rest) => {
                 f.write_str("(")?;
                 for (i, p) in params.iter().enumerate() {
