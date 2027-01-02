@@ -291,7 +291,7 @@ impl Checker<'_> {
                 optional: Some(true),
                 ..
             } => all(),
-            ast::TypeExpr::Union(..) => match self.one_of(w) {
+            ast::TypeExpr::Union(..) => match self.one_member(w) {
                 Some(one) => self.optional_of(&one, fields, depth),
                 None => Vec::new(),
             },
@@ -314,7 +314,7 @@ impl Checker<'_> {
                 ..w.clone()
             }),
             ast::TypeExpr::Union(..) => {
-                let one = self.one_of(w)?;
+                let one = self.one_member(w)?;
                 self.declared_property(&one, name, depth)
             }
             _ => {
@@ -325,7 +325,7 @@ impl Checker<'_> {
     }
 
     /// The one member of union `w` that is not `null` or `undefined`.
-    fn one_of(&mut self, w: &Written) -> Option<Written> {
+    fn one_member(&mut self, w: &Written) -> Option<Written> {
         let ast::TypeExpr::Union(members, _) = &w.te else {
             return None;
         };
