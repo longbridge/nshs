@@ -187,6 +187,9 @@ impl Checker<'_> {
             );
         let hint = expected.or_else(|| {
             let left = lhs.ty.non_null();
+            if !and && crate::types::narrow::empty_beside_tuple(r, left) {
+                return Some(Ty::array(Ty::Never));
+            }
             (left.is_value() && !own).then_some(left)
         });
         let rhs = self.check_expr(ctx, r, hint);
@@ -232,13 +235,21 @@ impl Checker<'_> {
             if !and || !tmp.ty.is_reference() {
                 return seq(stmts, rhs, ty, span);
             }
-            let test = self.truthy(tmp);
-            if ty.is_reference() {
-                let none = crate::types::stmt::zero_value(ty, span);
-                return seq(stmts, when(test, rhs, none, span), ty, span);
+            // Only absence can short-circuit an object. Test it directly:
+            // the branch also proves the reference safe to read on the RHS.
+            // Preserve the missing value even in a number or boolean slot.
+            if ty.holds_missing() {
+                let none = self.missing_value(ty, span);
+                let value = if tmp.ty.is_union() || tmp.ty.widened() == Ty::Str {
+                    when(self.truthy(tmp), rhs, none, span)
+                } else {
+                    let missing = self.null_compare(tmp, hir::TypeTest::Nullish, true, span);
+                    when(missing, none, rhs, span)
+                };
+                return seq(stmts, value, ty, span);
             }
-            // (A number or boolean is never `undefined`: with one where
-            // that is taken, else an error.)
+            // Integer extensions and f32 need a union to hold undefined.
+            let test = self.truthy(tmp);
             let or_none = Ty::union([ty, Ty::Undefined]);
             let taken = expected
                 .is_some_and(|t| t == Ty::Void || self.can_coerce_to(Ty::Undefined, t))
@@ -262,7 +273,17 @@ impl Checker<'_> {
         }
         let test = self.truthy(tmp.clone());
         let left = self.narrow_expr(tmp, kept);
-        let (a, b, ty) = match self.unify_branches(left, rhs, span) {
+        // (The falsy values of the left operand stay those, `false | string`
+        // for `b && s`: they are no fresh literals, which would widen.)
+        let falsy = (and && wants_literal(Some(kept)))
+            .then(|| Ty::union([kept, rhs.ty]))
+            .filter(|u| !u.is_dynamic() && rhs.ty.is_value());
+        let joined = falsy.and_then(|u| {
+            let a = self.coerce_to_union(left.clone(), u).ok()?;
+            let b = self.coerce_to_union(rhs.clone(), u).ok()?;
+            Some((a, b, u))
+        });
+        let (a, b, ty) = match joined.or_else(|| self.unify_branches(left, rhs, span)) {
             Some(v) => v,
             None => return error_expr(span),
         };
@@ -320,7 +341,9 @@ impl Checker<'_> {
             }
         }
         let union = Ty::union([ty, other.ty]);
-        let value = if expected.is_some_and(|t| self.can_coerce_to(union, t)) {
+        // (`pair || []` of a tuple: a `never[]` beside it, as for `??`.)
+        let empty = expected.is_none() && ty.is_tuple() && other.ty == Ty::array(Ty::Never);
+        let value = if empty || expected.is_some_and(|t| self.can_coerce_to(union, t)) {
             let other = self.coerce(other, union);
             let value = seq(more, other, union, span);
             when(test, self.coerce(tmp, union), value, span)
@@ -421,13 +444,14 @@ impl Checker<'_> {
         let (t, f) = self.cond_facts(ctx, c);
         let cond = self.converting(false, |this| this.check_cond(ctx, c));
         let saved = ctx.narrow.clone();
+        let tuple = self.tuple_ret_hint.filter(|h| h.span == span);
         // An empty array in one branch (`wide ? xs.map(f) : []`): an array
         // of the other branch's type, as TypeScript's `never[]` joins it.
         let empty =
             |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Array(items) if items.is_empty());
         let then_expected = if expected.is_none() && empty(then) && !empty(else_) {
             self.apply_facts(ctx, &f);
-            let (other, _) = self.speculate(|c| c.check_expr(ctx, else_, None));
+            let (other, _) = self.speculate(|c| c.check_tuple_result(ctx, else_, None, tuple));
             ctx.narrow = saved.clone();
             // (Of a tuple, `["quote"] as const`, the array of its elements.)
             Some(other.ty.tuple_array().unwrap_or(other.ty)).filter(|t| t.elem().is_some())
@@ -437,7 +461,7 @@ impl Checker<'_> {
         self.apply_facts(ctx, &t);
         self.keep_literals = keep;
         let (then_ast, else_ast) = (then, else_);
-        let then = self.check_expr(ctx, then, then_expected);
+        let then = self.check_tuple_result(ctx, then, then_expected, tuple);
         let then_state = std::mem::replace(&mut ctx.narrow, saved.clone());
         self.apply_facts(ctx, &f);
         let hint = if then.ty.is_numeric() && !(keep && wants_literal(expected)) {
@@ -451,7 +475,7 @@ impl Checker<'_> {
             expected
         };
         self.keep_literals = keep;
-        let else_ = self.check_expr(ctx, else_, hint);
+        let else_ = self.check_tuple_result(ctx, else_, hint, tuple);
         // (The tuple of the other branch as the array the empty one is.)
         let (then, else_) = match (then.ty.tuple_array(), else_.ty.tuple_array()) {
             (Some(a), None) if empty(else_ast) && else_.ty == a => (self.coerce(then, a), else_),
@@ -523,6 +547,30 @@ impl Checker<'_> {
                         else_: Box::new(b),
                     },
                     n,
+                    span,
+                );
+            }
+        }
+        // An object literal beside an object of a type with more properties
+        // that may be missing (`c ? { nodes } : full`): made as one of that
+        // type, so that they can be read of either.
+        if expected.is_none() {
+            let (a, b) = (is_object_literal(then_ast), is_object_literal(else_ast));
+            let (literal, facts, other) = match (a, b) {
+                (true, false) => (then_ast, &t, bt),
+                (false, true) => (else_ast, &f, at),
+                _ => (then_ast, &t, Ty::Error),
+            };
+            if let Some(made) = self.literal_as(ctx, literal, facts, if a { at } else { bt }, other)
+            {
+                let (x, y) = if a { (made, else_) } else { (then, made) };
+                return mk(
+                    ExprKind::Cond {
+                        cond: Box::new(cond),
+                        then: Box::new(x),
+                        else_: Box::new(y),
+                    },
+                    other,
                     span,
                 );
             }
@@ -656,6 +704,34 @@ impl Checker<'_> {
                 error_expr(span)
             }
         }
+    }
+
+    /// Object literal `literal`, of type `own` by itself, made as a value of
+    /// object type `other`, which has more properties than it, all of them
+    /// optional. `facts` hold where it is evaluated.
+    fn literal_as(
+        &mut self,
+        ctx: &mut FnCtx,
+        literal: &ast::Expr,
+        facts: &crate::types::narrow::Facts,
+        own: Ty,
+        other: Ty,
+    ) -> Option<hir::Expr> {
+        if own == other || !other.is_structural() || other.is_union() {
+            return None;
+        }
+        let (have, want) = (self.members_of(own)?, self.members_of(other)?);
+        if want.fields.len() <= have.fields.len() {
+            return None;
+        }
+        let saved = ctx.narrow.clone();
+        self.apply_facts(ctx, facts);
+        let (e, d) = self.speculate(|c| c.check_expr_coerce(ctx, literal, other));
+        ctx.narrow = saved;
+        (!d.has_errors() && e.ty == other).then(|| {
+            self.diags.extend(d);
+            e
+        })
     }
 
     /// The normalized type of conditional branches `a` / `b` (see
@@ -2476,4 +2552,9 @@ fn truthy_part(ty: Ty) -> Ty {
             .collect();
         (!truthy.is_empty()).then(|| Ty::literal(base, truthy))
     }))
+}
+
+/// Whether `e` is an object literal with properties written in it.
+fn is_object_literal(e: &ast::Expr) -> bool {
+    matches!(&e.kind, ast::ExprKind::Object(props) if !props.is_empty())
 }

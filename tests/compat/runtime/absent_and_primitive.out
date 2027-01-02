@@ -1,0 +1,9 @@
+1
+no true true
+false false false
+on boolean true 1
+gone undefined undefined 42
+off boolean false 0
+3 2
+3 2
+missing 1:0 changed

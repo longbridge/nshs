@@ -1089,7 +1089,26 @@ impl Checker<'_> {
                     // theirs.
                     t if self.tuple_union_elem(t, index).is_some() => {
                         let (ty, arr) = self.tuple_union_elem(t, index).expect("checked");
-                        let mut obj = obj;
+                        // (An empty one, of `pair ?? []`, is not stored as the
+                        // others are: nothing is read from it.)
+                        let mut stmts = Vec::new();
+                        let (mut obj, mut idx, mut there) = (obj, idx, None);
+                        if t.members().contains(&Ty::array(Ty::Never)) {
+                            let of = self.bind_temp(ctx, obj, &mut stmts);
+                            let at = self.bind_temp(ctx, idx, &mut stmts);
+                            let len = crate::types::destructure::member(&of, "length", span);
+                            let test = ast::Expr {
+                                kind: ast::ExprKind::Binary {
+                                    op: ast::BinaryOp::Lt,
+                                    lhs: Box::new(at.clone()),
+                                    rhs: Box::new(len),
+                                },
+                                span,
+                            };
+                            there = Some(self.check_cond(ctx, &test));
+                            obj = self.check_expr(ctx, &of, None);
+                            idx = self.check_expr(ctx, &at, None);
+                        }
                         obj.ty = arr;
                         let elem = arr.elem().expect("array type");
                         let same = self.same_repr_subtype(ty, elem);
@@ -1101,7 +1120,16 @@ impl Checker<'_> {
                             if same { ty } else { elem },
                             span,
                         ));
-                        self.narrow_expr(read, ty)
+                        let read = self.narrow_expr(read, ty);
+                        let Some(there) = there else {
+                            return read;
+                        };
+                        let value = ExprKind::Cond {
+                            cond: Box::new(there),
+                            then: Box::new(read),
+                            else_: Box::new(self.missing_value(ty, span)),
+                        };
+                        seq(stmts, mk(value, ty, span), ty, span)
                     }
                     t => {
                         self.error(
@@ -1268,7 +1296,9 @@ impl Checker<'_> {
         let members = t.members();
         let mut all = Vec::new();
         for &m in &members {
-            all.push(m.tuple_array()?.elem()?);
+            if m != Ty::array(Ty::Never) {
+                all.push(m.tuple_array()?.elem()?);
+            }
         }
         let u = Ty::union(all.iter().copied());
         if !all.iter().all(|&e| self.elem_repr_within(e, u)) {
@@ -1277,8 +1307,8 @@ impl Checker<'_> {
         if let ast::ExprKind::Number { value, .. } = index.kind {
             let k = value as usize;
             if value >= 0.0 && value.fract() == 0.0 {
-                let at: Option<Vec<Ty>> = members
-                    .iter()
+                let at: Option<Vec<Ty>> = (members.iter())
+                    .filter(|m| **m != Ty::array(Ty::Never))
                     .map(|m| m.tuple_fields().and_then(|es| es.get(k).copied()))
                     .collect();
                 if let Some(at) = at {

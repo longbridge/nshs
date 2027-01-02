@@ -143,6 +143,27 @@ fn other_literal(v: &ast::Expr, t: Ty) -> bool {
     }
 }
 
+/// Whether `v` is an object literal, or one is a branch of it.
+fn has_object_literal(v: &ast::Expr) -> bool {
+    match &v.kind {
+        ast::ExprKind::Cond { then, else_, .. } => {
+            has_object_literal(then) || has_object_literal(else_)
+        }
+        ast::ExprKind::Object(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a property of object type `t` is of a literal type.
+fn has_literal_types(t: Ty) -> bool {
+    let hir::TyKind::Object(fields, _) = t.kind() else {
+        return false;
+    };
+    fields
+        .iter()
+        .any(|f| f.1.members().iter().any(|m| m.is_literal()))
+}
+
 /// What holds in a clause of a `switch` that the cases `entries` enter, whose
 /// facts are `of`: for what each says something of, one of the types.
 fn entered_facts(of: &[narrow::Facts], entries: &[usize]) -> narrow::Facts {
@@ -1557,6 +1578,11 @@ impl<'a> Checker<'a> {
                         // an object literal of other properties returned
                         // now, also as a branch of a conditional.)
                         let other = other_literal(v, t);
+                        // (One whose literal types may differ, `{ tone:
+                        // "muted" as const }` after `{ tone: "primary" as
+                        // const }`, is of its own type: checked with `t`
+                        // first, functions in it would be checked twice.)
+                        let own = other || has_literal_types(t) && has_object_literal(v);
                         // (`o.name ?? "none"` of an `any` value is one too.)
                         let either = matches!(
                             v.kind,
@@ -1565,11 +1591,22 @@ impl<'a> Checker<'a> {
                         let any = either
                             && t != Ty::Any
                             && self.speculate(|c| c.check_expr(ctx, v, None).ty).0 == Ty::Any;
-                        let e = if other || any {
+                        let before = self.diags.len();
+                        let mut e = if own || any {
                             self.check_expr(ctx, v, None)
                         } else {
                             self.check_expr_for(ctx, v, t)
                         };
+                        // (One of the same properties whose values are of
+                        // other types: its own type.)
+                        if !own && !any && self.has_errors_since(before) && has_object_literal(v) {
+                            let (own, d) = self.speculate(|c| c.check_expr(ctx, v, None));
+                            if !d.has_errors() && own.ty != Ty::Error {
+                                self.diags.truncate(before);
+                                self.diags.extend(d);
+                                e = own;
+                            }
+                        }
                         let mark = self.diags.len();
                         let y = self.coerce(e.clone(), t);
                         // (Such a literal widens the type even when it

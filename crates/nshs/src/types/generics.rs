@@ -7,7 +7,7 @@ use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::{getter, method_field},
+        names::{getter, method_field, MemberName},
         Diagnostic, Span,
     },
     hir::{self as hir, ExprKind, FuncId, Lit, Ty, TyKind},
@@ -50,16 +50,19 @@ pub(crate) fn shown_name(name: String) -> String {
         return name;
     }
     let mut out = String::new();
-    let mut open: Vec<usize> = Vec::new();
+    let mut open = Vec::new();
     let mut before = '\0';
     for c in name.chars() {
         let arrow = before == '=' && c == '>';
         before = c;
         out.push(c);
         match c {
-            '{' | '<' | '(' | '[' => open.push(out.len()),
+            '{' => open.push((out.len(), '}')),
+            '<' => open.push((out.len(), '>')),
+            '(' => open.push((out.len(), ')')),
+            '[' => open.push((out.len(), ']')),
             '}' | '>' | ')' | ']' if !arrow => {
-                if let Some(from) = open.pop() {
+                if let Some((from, _)) = open.pop() {
                     if open.is_empty() && out.len() - from > LONG / 2 {
                         out.truncate(from);
                         out.push('…');
@@ -69,6 +72,14 @@ pub(crate) fn shown_name(name: String) -> String {
             }
             _ => {}
         }
+    }
+    // A shortened type can end before its closing bracket. Elide the
+    // group as usual so a symbol key in it cannot hide the method name
+    // that follows (see `diagnostics::names::own_part`).
+    if let Some(&(from, close)) = open.first().filter(|_| name.ends_with("...")) {
+        out.truncate(from);
+        out.push('…');
+        out.push(close);
     }
     out
 }
@@ -767,7 +778,12 @@ impl Checker<'_> {
                 let ns = sig.ns.clone();
                 self.speculate(|c| {
                     c.infer_literals = true;
-                    let e = c.check_expr(ctx, a, None);
+                    let mut e = c.check_expr(ctx, a, None);
+                    // (Functions whose parameters need the type argument give
+                    // nothing yet: inferred from the other properties.)
+                    if let (Ty::Error, Some(rest)) = (e.ty, without_untyped_functions(a)) {
+                        e = c.check_expr(ctx, &rest, None);
+                    }
                     c.infer_literals = false;
                     c.with_ns(ns, |c| c.unify_te(te, e.ty, &lit_vars, &mut found));
                 });
@@ -997,13 +1013,9 @@ impl Checker<'_> {
                     continue;
                 }
             }
-            // A call or an array literal for a parameter whose type has a
-            // tuple in it (`fromEntries(groups.map((g) => [g.id, g.label]))`
-            // for `[string, V][]`): its type without the tuple's context
-            // (`string[][]`) infers the type parameters, and it is checked
-            // against the parameter type once known (`finish_call`), which
-            // gives its arrays the tuple's shape, as TypeScript's contextual
-            // typing does.
+            // Infer by position where the parameter asks for tuples. A
+            // callback can know the tuple's shape before we know its element
+            // types; `finish_call` checks the argument against the latter.
             if let Some(te) = param_te.filter(|te| {
                 mentions_unbound(te, &vars, &HashMap::default())
                     && deep_tuple(te)
@@ -1013,11 +1025,8 @@ impl Checker<'_> {
                 if self.unify_tuples(ctx, te, a, ns, &vars, &mut bindings) {
                     continue;
                 }
-                // (A callback's array literal is the tuple: `[g.id, g.label]`
-                // is `[string, string]`, not `string[]`.)
-                self.tuple_ret_hint = tuple_len(te);
-                let (e, diags) = self.speculate(|c| c.check_expr(ctx, a, None));
-                self.tuple_ret_hint = None;
+                let hint = tuple_hint(te, a.span);
+                let (e, diags) = self.speculate(|c| c.check_tuple_result(ctx, a, None, hint));
                 if !diags.has_errors() && e.ty != Ty::Error {
                     self.with_ns(sig.ns.clone(), |this| {
                         this.unify_te(te, e.ty, &vars, &mut bindings)
@@ -1423,27 +1432,25 @@ impl Checker<'_> {
             }
             let unbound = param_te.is_some_and(|t| mentions_unbound(t, &vars, &bindings));
             let e = match (&a.kind, plain) {
-                // Parameter types not all known yet: checked for inference
-                // only, and again once the type arguments are known.
-                (ast::ExprKind::Lambda(lam), Some(context)) if unbound => {
-                    retry.push(i);
-                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, Some(context)));
-                    count_outcome("lambda trial", &d);
-                    if !d.has_errors() {
-                        tried.insert(i, (e.clone(), d));
-                    }
-                    self.note_own_type(a.span, e.ty);
-                    e
-                }
-                (ast::ExprKind::Lambda(lam), Some(context)) => {
+                (ast::ExprKind::Lambda(lam), Some(context)) if !unbound => {
                     self.check_lambda_in(ctx, lam, Some(context))
                 }
-                // No context yet: checked for inference only, and again
-                // once the type arguments are known.
-                (ast::ExprKind::Lambda(lam), None) => {
+                // Checked for inference only, and again once the type
+                // arguments are known.
+                (ast::ExprKind::Lambda(lam), context) => {
                     retry.push(i);
-                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, None));
-                    count_outcome("lambda trial without context", &d);
+                    let trial = if context.is_some() {
+                        "lambda trial"
+                    } else {
+                        "lambda trial without context"
+                    };
+                    let saved = self.tuple_ret_hint;
+                    self.tuple_ret_hint = saved
+                        .filter(|h| h.span == span && lam.ret.is_none())
+                        .and_then(|h| h.callback(sig.ret?, param_te?, lam));
+                    let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, context));
+                    self.tuple_ret_hint = saved;
+                    count_outcome(trial, &d);
                     if !d.has_errors() {
                         tried.insert(i, (e.clone(), d));
                     }
@@ -1529,6 +1536,54 @@ impl Checker<'_> {
                 for i in made.into_iter().flatten() {
                     checked[i] = None;
                 }
+            }
+        }
+        // `T | R` with `R` what a lambda gives, an empty array or an object
+        // with one: `never[]` in TypeScript, which the arrays of `T` absorb.
+        // Here `R` is `T` when the lambda gives one, whose array is then made
+        // as `T`'s (`items().catch(() => [])`).
+        for &i in &retry {
+            let (ast::ExprKind::Lambda(lam), Some(ast::TypeExpr::Func { ret: gives, .. })) =
+                (&args[i].kind, self.arg_type_expr(sig.params, i + offset))
+            else {
+                continue;
+            };
+            let (ast::TypeExpr::Named(r), None) = (&**gives, &lam.ret) else {
+                continue;
+            };
+            let found = bindings.get(&r.name).copied();
+            if !vars.contains(&r.name) || found.is_some_and(|t| !self.has_open_array(t)) {
+                continue;
+            }
+            let Some(others) = sig.ret.and_then(|t| joined_with(t, &r.name)) else {
+                continue;
+            };
+            if others.iter().any(|t| mentions_unbound(t, &vars, &bindings)) {
+                continue;
+            }
+            let types: Vec<Ty> = (others.iter())
+                .map(|t| self.type_with(sig, &bindings, t))
+                .collect();
+            let other = Ty::union(types);
+            if other == Ty::Error || other.is_dynamic() {
+                continue;
+            }
+            let promise = found.is_some_and(|t| self.promise_elem(t).is_some());
+            let other = match lam.is_async || promise {
+                true => self.promise_of(other, span),
+                false => other,
+            };
+            let mut with = bindings.clone();
+            with.insert(r.name.clone(), other);
+            let context = self.arg_type_expr(sig.params, i + offset).and_then(|t| {
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.partial_signature(t, &vars, &with, &sig.outer)
+                })
+            });
+            let (e, d) = self.speculate(|c| c.check_lambda_in(ctx, lam, context));
+            if !d.has_errors() && e.ty != Ty::Error {
+                bindings = with;
+                tried.insert(i, (e, d));
             }
         }
         // Type parameters not inferred from the arguments: from the
@@ -2480,7 +2535,9 @@ impl Checker<'_> {
                         self.unify_te(a, t, vars, bindings);
                     }
                 } else if let Some(Binding::Interface(i)) = self.type_get(&name.name) {
-                    self.unify_iface_props(i, args, ty, vars, bindings);
+                    for m in ty.members() {
+                        self.unify_iface_props(i, args, m, vars, bindings);
+                    }
                 } else if let Some(Binding::Alias(item)) = self.type_get(&name.name) {
                     // A generic alias (`Live<T>` = `T | (() => T)`): its
                     // body unified with its own parameters, whose types
@@ -2508,6 +2565,13 @@ impl Checker<'_> {
                             }
                         }
                     }
+                }
+            }
+            // (Objects of several types, `{ value: "a" } | { value: "b" }`
+            // of an array's: each.)
+            ast::TypeExpr::Object(..) if ty.is_union() => {
+                for m in ty.members() {
+                    self.unify_te(te, m, vars, bindings);
                 }
             }
             ast::TypeExpr::Object(members, _) => {
@@ -2746,7 +2810,7 @@ impl Checker<'_> {
             return None;
         }
         let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
-        let name = format!("{}<{}>", decl.name.name, type_list(&args));
+        let name = Ty::instance_name(&decl.name.name, &args);
         let idx = self.classes.len();
         self.classes.push(ClassInfo {
             ty: Ty::new_class(&name),
@@ -2825,8 +2889,26 @@ impl Checker<'_> {
                 Some(args) => args,
                 None => self.infer_from_members(template, exp, &vars),
             };
+            // (Also where the arguments alone give other types, but are of
+            // the expected ones: `new Set(["a"])` for a `Set<"a" | "b">`.)
+            // (Values of type `any` stay of that, whatever is expected.)
+            let mut with = bindings.clone();
             for (name, t) in inst {
-                bindings.entry(name).or_insert(t);
+                let any = (bindings.get(&name))
+                    .is_some_and(|&b| b.is_dynamic() || crate::types::builtin_args::holds_any(b));
+                if t != Ty::Error && !t.is_dynamic() && !any {
+                    with.insert(name, t);
+                } else {
+                    with.entry(name).or_insert(t);
+                }
+            }
+            let differs = bindings.iter().any(|(k, t)| with[k] != *t);
+            if differs && !self.ctor_takes(ctx, template, args, &vars, &with) {
+                for (name, t) in with {
+                    bindings.entry(name).or_insert(t);
+                }
+            } else {
+                bindings = with;
             }
         }
         let mut tys = Vec::new();
@@ -2863,6 +2945,46 @@ impl Checker<'_> {
             }
         }
         Some(tys)
+    }
+
+    /// Whether the constructor of class `template` takes `args` when its type
+    /// parameters `vars` are `bindings`.
+    fn ctor_takes(
+        &mut self,
+        ctx: &mut FnCtx,
+        template: usize,
+        args: &[ast::Expr],
+        vars: &HashSet<String>,
+        bindings: &HashMap<String, Ty>,
+    ) -> bool {
+        let Some(ctor) = &self.class_decl(template).ctor else {
+            return false;
+        };
+        let env: Vec<(String, Ty)> = bindings.iter().map(|(k, &t)| (k.clone(), t)).collect();
+        let params = ctor_params(ctor, args.len());
+        args.len() <= params.len()
+            && args.iter().zip(params).all(|(a, te)| {
+                let Some(te) = te.filter(|te| !mentions_unbound(te, vars, bindings)) else {
+                    return false;
+                };
+                let t = self.with_ns(self.class_ns(template), |c| {
+                    c.with_type_env(&env, |c| c.resolve_type(&te))
+                });
+                let (_, d) = self.speculate(|c| c.check_expr_coerce(ctx, a, t));
+                !d.has_errors()
+            })
+    }
+
+    /// Whether `t` is the type an empty array gets where nothing says what
+    /// is in it, or an object or promise with one.
+    fn has_open_array(&self, t: Ty) -> bool {
+        if let Some(t) = self.promise_elem(t) {
+            return self.has_open_array(t);
+        }
+        match t.kind() {
+            TyKind::Object(fields, _) => fields.iter().any(|f| self.has_open_array(f.1)),
+            _ => t.elem().is_some_and(|e| matches!(e, Ty::Any | Ty::Never)),
+        }
     }
 
     /// The type parameters `vars` of class `template` that make its methods
@@ -2911,32 +3033,7 @@ impl Checker<'_> {
         vars: &HashSet<String>,
         bindings: &mut HashMap<String, Ty>,
     ) {
-        // When the constructor has overloads, prefer inferring from the first
-        // overload matching the argument count before falling back to the
-        // implementation parameters.
-        let infer_params: Vec<Option<ast::TypeExpr>> = if !ctor.overloads.is_empty() {
-            ctor.overloads
-                .iter()
-                .find(|o| {
-                    let has_rest = o.params.last().is_some_and(|p| p.rest);
-                    let fixed = if has_rest {
-                        o.params.len().saturating_sub(1)
-                    } else {
-                        o.params.len()
-                    };
-                    let req = o
-                        .params
-                        .iter()
-                        .take(fixed)
-                        .filter(|p| !p.optional && p.default.is_none())
-                        .count();
-                    args.len() >= req && (has_rest || args.len() <= fixed)
-                })
-                .map(|o| o.params.iter().map(|p| p.ty.clone()).collect())
-                .unwrap_or_else(|| ctor.params.iter().map(|p| p.param.ty.clone()).collect())
-        } else {
-            ctor.params.iter().map(|p| p.param.ty.clone()).collect()
-        };
+        let infer_params = ctor_params(ctor, args.len());
         for (a, p_ty) in args.iter().zip(&infer_params) {
             if matches!(a.kind, ast::ExprKind::Lambda(_)) {
                 continue;
@@ -2947,11 +3044,8 @@ impl Checker<'_> {
                 }
             }
             // Checked again later with the instance's parameter types.
-            // (A callback's array literal for a parameter with a tuple in
-            // it is the tuple: `new Map(xs.map((x) => [x.id, x]))`.)
-            self.tuple_ret_hint = p_ty.as_ref().filter(|t| deep_tuple(t)).and_then(tuple_len);
-            let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
-            self.tuple_ret_hint = None;
+            let hint = p_ty.as_ref().and_then(|t| tuple_hint(t, a.span));
+            let (e, _) = self.speculate(|c| c.check_tuple_result(ctx, a, None, hint));
             if let Some(t) = p_ty {
                 self.unify_te(t, e.ty, vars, bindings);
             }
@@ -3062,7 +3156,7 @@ impl Checker<'_> {
             return None;
         }
         let env = self.type_arguments(&params, &args, &base, span)?;
-        let name = format!("{base}<{}>", type_list(&args));
+        let name = Ty::instance_name(&base, &args);
         let ty = Ty::new_interface(&name);
         let idx = self.ifaces.len();
         self.ifaces.push(IfaceInfo {
@@ -3119,8 +3213,7 @@ impl Checker<'_> {
             // A union that refers to itself with the same arguments
             // (`type S<T> = T | S<T>[]`): a recursive type, defined once
             // the body is resolved.
-            let shown = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-            let display = format!("{}<{}>", name.name, shown.join(", "));
+            let display = Ty::instance_name(&name.name, &args);
             return Some(
                 *self
                     .recursive_generic_unions
@@ -3130,7 +3223,7 @@ impl Checker<'_> {
         }
         if self.resolving_generic_aliases.contains(&key) {
             let named = type_params.iter().map(|p| p.name.name.clone());
-            let shown = format!("{}<{}>", name.name, type_list(&args));
+            let shown = Ty::instance_name(&name.name, &args);
             let env = named.zip(args.iter().copied()).collect();
             if let Some(t) = self.recursive_object(item, &shown, env) {
                 return Some(t);
@@ -3410,6 +3503,90 @@ fn mentions_unbound(
     }
 }
 
+/// The other members of the union in `te`, or in its type arguments, that
+/// type parameter `name` is a member of (also as `Awaited<name>`).
+fn joined_with<'t>(te: &'t ast::TypeExpr, name: &str) -> Option<Vec<&'t ast::TypeExpr>> {
+    fn is(te: &ast::TypeExpr, name: &str) -> bool {
+        match te {
+            ast::TypeExpr::Named(id) => id.name == name,
+            ast::TypeExpr::Generic { name: g, args, .. } => {
+                g.name.strip_prefix(ast::PRELUDE_REF).unwrap_or(&g.name) == "Awaited"
+                    && args.len() == 1
+                    && is(&args[0], name)
+            }
+            _ => false,
+        }
+    }
+    match te {
+        ast::TypeExpr::Union(members, _) if members.iter().any(|m| is(m, name)) => {
+            Some(members.iter().filter(|m| !is(m, name)).collect())
+        }
+        ast::TypeExpr::Generic { args, .. } => args.iter().find_map(|a| joined_with(a, name)),
+        _ => None,
+    }
+}
+
+/// The types of the parameters of `ctor` that a call with `n` arguments
+/// infers from.
+fn ctor_params(ctor: &ast::CtorDecl, n: usize) -> Vec<Option<ast::TypeExpr>> {
+    // When the constructor has overloads, prefer inferring from the first
+    // overload matching the argument count before falling back to the
+    // implementation parameters.
+    if !ctor.overloads.is_empty() {
+        ctor.overloads
+            .iter()
+            .find(|o| {
+                let has_rest = o.params.last().is_some_and(|p| p.rest);
+                let fixed = if has_rest {
+                    o.params.len().saturating_sub(1)
+                } else {
+                    o.params.len()
+                };
+                let req = o
+                    .params
+                    .iter()
+                    .take(fixed)
+                    .filter(|p| !p.optional && p.default.is_none())
+                    .count();
+                n >= req && (has_rest || n <= fixed)
+            })
+            .map(|o| o.params.iter().map(|p| p.ty.clone()).collect())
+            .unwrap_or_else(|| ctor.params.iter().map(|p| p.param.ty.clone()).collect())
+    } else {
+        ctor.params.iter().map(|p| p.param.ty.clone()).collect()
+    }
+}
+
+/// Object literal `a` without its properties (also in the objects in it)
+/// that are functions with parameters without a type. `None` when it has
+/// none.
+fn without_untyped_functions(a: &ast::Expr) -> Option<ast::Expr> {
+    let ast::ExprKind::Object(props) = &a.kind else {
+        return None;
+    };
+    let mut changed = false;
+    let mut kept = Vec::new();
+    for (k, v) in props {
+        let untyped = match &v.kind {
+            ast::ExprKind::Lambda(l) => {
+                k.name.getter_of().is_none() && l.params.iter().any(|p| p.ty.is_none())
+            }
+            _ => false,
+        };
+        if untyped {
+            changed = true;
+            continue;
+        }
+        let inner = without_untyped_functions(v);
+        changed |= inner.is_some();
+        kept.push((k.clone(), inner.unwrap_or_else(|| v.clone())));
+    }
+    changed.then(|| ast::Expr {
+        kind: ast::ExprKind::Object(kept),
+        ..a.clone()
+    })
+}
+
 /// Whether type expression `te` has a tuple type in it (`[string, V][]`).
 fn deep_tuple(te: &ast::TypeExpr) -> bool {
     match te {
@@ -3440,18 +3617,87 @@ fn row_tuple(te: &ast::TypeExpr) -> Option<&[ast::TupleElem]> {
     }
 }
 
-/// The length of the first tuple type in `te` (see `deep_tuple`), when it
-/// has no rest or optional elements.
-fn tuple_len(te: &ast::TypeExpr) -> Option<usize> {
-    match te {
-        ast::TypeExpr::Tuple(elems, _) => elems
-            .iter()
-            .all(|e| matches!(e, ast::TupleElem::Required(_)))
-            .then_some(elems.len()),
-        ast::TypeExpr::Union(members, _) => members.iter().find_map(tuple_len),
-        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => tuple_len(e),
-        ast::TypeExpr::Generic { args, .. } => args.iter().find_map(tuple_len),
-        _ => None,
+/// A fixed tuple, possibly under arrays, whose elements are still unknown.
+/// Only the expression at `span` gets this context, not e.g. a callback
+/// checked while evaluating its receiver.
+#[derive(Clone, Copy)]
+pub(super) struct TupleHint {
+    pub(super) span: Span,
+    pub(super) len: usize,
+    pub(super) depth: usize,
+}
+
+fn tuple_hint(te: &ast::TypeExpr, span: Span) -> Option<TupleHint> {
+    use ast::TypeExpr as T;
+    let mut hint = match te {
+        T::Tuple(elems, _) => {
+            return elems
+                .iter()
+                .all(|e| matches!(e, ast::TupleElem::Required(_)))
+                .then_some(TupleHint {
+                    span,
+                    len: elems.len(),
+                    depth: 0,
+                });
+        }
+        T::Union(members, _) => return members.iter().find_map(|t| tuple_hint(t, span)),
+        T::Array(e, _) | T::ReadonlyArray(e, _) => tuple_hint(e, span)?,
+        T::Generic { args, .. } => args.iter().find_map(|t| tuple_hint(t, span))?,
+        _ => return None,
+    };
+    hint.depth += 1;
+    Some(hint)
+}
+
+impl TupleHint {
+    /// For a call returning `U[]` in a context `[K, V][]`, a callback
+    /// returning `U` gives a tuple; one returning `U[]` gives rows of them.
+    fn callback(
+        mut self,
+        result: &ast::TypeExpr,
+        param: &ast::TypeExpr,
+        lam: &ast::Lambda,
+    ) -> Option<Self> {
+        use ast::TypeExpr as T;
+        fn element(t: &ast::TypeExpr) -> Option<(&str, usize)> {
+            match t {
+                T::Named(id) => Some((&id.name, 0)),
+                T::Array(e, _) | T::ReadonlyArray(e, _) => {
+                    let (name, depth) = element(e)?;
+                    Some((name, depth + 1))
+                }
+                T::Generic { args, .. } if args.len() == 1 => {
+                    let (name, depth) = element(&args[0])?;
+                    Some((name, depth + 1))
+                }
+                _ => None,
+            }
+        }
+        let T::Func { ret, .. } = param else {
+            return None;
+        };
+        let (name, depth) = element(result)?;
+        let of = |t: &ast::TypeExpr| {
+            let (var, n) = element(t)?;
+            (var == name).then_some(n)
+        };
+        let nested = match &**ret {
+            T::Union(parts, _) => parts.iter().filter_map(of).max()?,
+            t => of(t)?,
+        };
+        self.depth = self.depth.checked_sub(depth)? + nested;
+        let body = match &lam.body {
+            ast::LambdaBody::Expr(e) => e.as_ref(),
+            ast::LambdaBody::Block(b) => match &b.stmts.last()?.kind {
+                ast::StmtKind::Return(Some(e)) => e,
+                _ => return None,
+            },
+        };
+        self.span = match &body.kind {
+            ast::ExprKind::Comma(items) => items.last()?.span,
+            _ => body.span,
+        };
+        Some(self)
     }
 }
 

@@ -1500,8 +1500,10 @@ impl Checker<'_> {
         expected_params: Option<Vec<Ty>>,
         expected_ret: Option<Ty>,
     ) -> hir::Expr {
-        // (A lambda's body widens its literals as usual.)
-        if std::mem::take(&mut self.infer_literals) {
+        // (A lambda's body widens its literals as usual, but one a transform
+        // made for an expression of the source: see `Module::narrowing_fns`.)
+        if self.infer_literals && !self.module.narrowing_fns.contains(&lam.span) {
+            self.infer_literals = false;
             let e = self.check_lambda_with(ctx, lam, expected_params, expected_ret);
             self.infer_literals = true;
             return e;
@@ -1891,37 +1893,10 @@ impl Checker<'_> {
                     Some(Ty::Bool) => Some(self.check_condition_result(ctx, e)),
                     Some(t) => Some(self.check_expr_coerce(ctx, e, t)),
                     None => {
-                        // An array literal of the length of the tuple the
-                        // enclosing call's parameter has (see
-                        // `infer_call_inner`): a tuple of its elements' types.
-                        let hint = self.tuple_ret_hint.take();
-                        let tuple = match (&e.kind, hint) {
-                            (ast::ExprKind::Array(items), Some(n))
-                                if items.len() == n
-                                    && !items
-                                        .iter()
-                                        .any(|x| matches!(x.kind, ast::ExprKind::Spread(_))) =>
-                            {
-                                let (tys, d) = self.speculate(|c| -> Vec<Ty> {
-                                    items
-                                        .iter()
-                                        .map(|x| c.check_expr(ctx, x, None).ty.widened())
-                                        .collect()
-                                });
-                                (!d.has_errors() && !tys.contains(&Ty::Error)).then(|| {
-                                    let t = crate::types::typeops::tuple_type(tys);
-                                    self.check_tuple_literal(ctx, items, Some(t), e.span)
-                                })
-                            }
-                            _ => None,
-                        };
                         // (A union of literals is the result type, as for
                         // `return`.)
                         self.keep_literal_unions = true;
-                        let v = match tuple {
-                            Some(v) => v,
-                            None => self.check_expr(ctx, e, None),
-                        };
+                        let v = self.check_expr(ctx, e, None);
                         if v.ty == Ty::Void {
                             body.push(hir::Stmt::Expr(v));
                             None

@@ -20,6 +20,12 @@ pub(crate) fn optional_field(t: Ty) -> bool {
     t.has_member(Ty::Undefined)
 }
 
+/// Any stored value can be read as `unknown`. Unlike `Ty::within`, this
+/// does not imply that the interface and field share a representation.
+fn fits_unknown(have: Ty, want: Ty) -> bool {
+    want == Ty::Unknown && have.is_value()
+}
+
 /// Whether a class field of type `have`, not of interface field type
 /// `want`'s representation, is read and written by name as it: `want` is
 /// optional, and each of `have`'s members one of its (`number` for `number
@@ -324,7 +330,7 @@ impl Checker<'_> {
                     continue;
                 }
                 let m = m.clone();
-                if !self.method_fits(class, &m, &members.signature(i)) {
+                if !self.method_fits(class, &m, &members.implementation_signature(i)) {
                     return Some(why!(self, "method `{name}` has a different signature"));
                 }
                 continue;
@@ -533,7 +539,7 @@ impl Checker<'_> {
     /// Whether a class field of type `have` is the interface member of type
     /// `want` it is matched with by name.
     fn field_type_fits(&mut self, have: Ty, want: Ty, used: FieldUse) -> bool {
-        if have == want {
+        if have == want || fits_unknown(have, want) {
             return true;
         }
         let key = (have, want, used, self.absent_ok);
@@ -645,7 +651,7 @@ impl Checker<'_> {
         }
         for (name, ty, _) in &want.fields {
             match have.property(name) {
-                Some(t) if t.within(*ty) => {}
+                Some(t) if fits_unknown(t, *ty) || t.within(*ty) => {}
                 // (An object type, array or function for `object`: the same
                 // reference.)
                 Some(t) if self.is_any_of(t, *ty) => {}
@@ -681,12 +687,14 @@ impl Checker<'_> {
                 let fits = match (have_param, params.first()) {
                     (None, None) => {
                         have_ret == *ret
+                            || fits_unknown(have_ret, *ret)
                             || self.same_repr_subtype(have_ret, *ret)
                             || self.field_retypes(have_ret, *ret)
                             || self.fn_field_converts(have_ret, *ret)
                     }
                     (Some(h), Some(&w)) => {
                         h == w
+                            || fits_unknown(h, w)
                             || self.same_repr_subtype(w, h)
                             || self.field_retypes(h, w)
                             || fn_like(h) && fn_like(w)

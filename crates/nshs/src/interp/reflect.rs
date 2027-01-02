@@ -514,7 +514,7 @@ unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -
     // SAFETY: guaranteed by the caller; `pair` was just allocated with this
     // length, and allocating it moves nothing.
     unsafe {
-        let name = str_ref(key).into_owned();
+        let name = str_ref(key);
         let area = match heap.kind_of(raw) {
             ValueKind::Object(_) if heap.is_dyn(raw) => Some(raw),
             ValueKind::Object(_) if heap.is_dict(raw) => None,
@@ -534,12 +534,23 @@ unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -
                 let Some(class) = class else {
                     return UNDEFINED;
                 };
-                let has = |of: String| {
-                    let is = |f: &Field| f.0.method_of().is_some_and(|m| *m == of);
-                    let field = class.fields.iter().position(is);
-                    field.is_some_and(|i| has_own_field(heap, class, raw, i))
-                };
-                let (get, set) = (has(getter(&name)), has(setter(&name)));
+                // Compare the borrowed names instead of building both
+                // `get#name` and `set#name` even for ordinary data fields.
+                let (mut get, mut set) = (false, false);
+                for (i, field) in class.fields.iter().enumerate() {
+                    let Some(method) = field.0.method_of() else {
+                        continue;
+                    };
+                    if method.accessor_of() == Some(name.as_ref())
+                        && has_own_field(heap, class, raw, i)
+                    {
+                        get |= method.is_getter();
+                        set |= method.is_setter();
+                        if get && set {
+                            break;
+                        }
+                    }
+                }
                 if !get && !set {
                     return UNDEFINED;
                 }
