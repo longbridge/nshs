@@ -2342,13 +2342,14 @@ impl Checker<'_> {
             // An interface's declaration order need not be the order of the
             // object's own properties. Snapshot these in enumeration order
             // before projecting the values back onto the declared fields.
-            // Classes have their own field layout (including method slots);
-            // their prototype getters are not spread.
+            // Instances have method slots and constructors expose static
+            // fields through live accessors, not ordinary record fields.
             if let ([fields], [owner]) = (&per[..], &objs[..]) {
                 if has_accessors
                     && fields.len() > 1
                     && !literal
-                    && self.class_index(*owner).is_none()
+                    && owner.is_structural()
+                    && !self.is_ctor_type(*owner)
                 {
                     if quiet {
                         self.evaluate_before(ctx, &mut plain, false, expected, out);
