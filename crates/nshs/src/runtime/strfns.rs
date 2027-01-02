@@ -1046,6 +1046,15 @@ impl Heap {
                 | I::BigNumber
                 | I::BigFrom
                 | I::BigParse => self.bigint_op(op, a)?,
+                I::DatePart => {
+                    let (t, local) = (f(a[0]), a[2] != 0);
+                    let t = if local { t + self.local_offset(t) } else { t };
+                    ret_f(crate::runtime::date::part(t, a[1] as u32))
+                }
+                I::DateIsoText => {
+                    let text = crate::runtime::date::iso_text(f(a[0]));
+                    self.alloc_str(text)
+                }
                 I::BytesGrow => {
                     self.bytes_grow(a[0], a[1] as u32 as i32)?;
                     0

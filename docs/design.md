@@ -1957,7 +1957,7 @@ long. These are single operations of the runtime now:
 - Spreading an `any` array, and `for...of` over one (`ArrayAppendAny`, `ArrayAtAny`).
 
 Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
-it. Still slow without native code: the parts of a `Date`.
+it.
 
 ### 11.23 Maps, iterators and state machines in the interpreter (2027-01-03)
 
@@ -2000,6 +2000,12 @@ did not find a `bigint` it had.
 
 What is left in the interpreter is a call of the method and an object for each result; QuickJS keeps small integers in
 the value.
+
+### 11.25 Dates in the runtime (2027-01-03)
+
+The parts of a `Date` and `toISOString()` were computed in the prelude, with an array for each: nine divisions and ten
+strings. `DatePart` takes the time and adds the offset of local time itself, `DateIsoText` writes the text
+(`runtime/date.rs`). The setters and the other formats still use `__civil`.
 
 ## 12. 主要风险与对策
 
