@@ -184,8 +184,7 @@ impl Checker<'_> {
         let o = self.bind_temp(ctx, o, &mut stmts);
         let k = self.check_expr(ctx, index, None);
         let k = self.bind_temp(ctx, k, &mut stmts);
-        let given = self.given_type(ctx, value, t);
-        let v = self.check_expr_coerce(ctx, value, t);
+        let (v, given) = self.check_expr_given(ctx, value, t);
         let v = self.bind_temp(ctx, v, &mut stmts);
         let ex = |kind| ast::Expr { kind, span };
         let store = |key: &str| {
@@ -953,8 +952,8 @@ impl Checker<'_> {
                     e(ast::ExprKind::Logical { op, lhs, rhs }, value.span)
                 }
                 (_, Some(ty)) => {
-                    given = self.given_type(ctx, value, ty);
-                    let value = self.check_expr_coerce(ctx, value, ty);
+                    let (value, own) = self.check_expr_given(ctx, value, ty);
+                    given = own;
                     self.bind_temp(ctx, value, &mut stmts)
                 }
                 _ => value.clone(),
@@ -1386,15 +1385,6 @@ impl Checker<'_> {
                 ctx.narrow.insert(key, value);
             }
         }
-    }
-
-    /// The type of `value`, for a place of type `ty`, before it is converted.
-    fn given_type(&mut self, ctx: &mut FnCtx, value: &ast::Expr, ty: Ty) -> Ty {
-        // (Only a union is narrowed.)
-        if !ty.is_union() {
-            return ty;
-        }
-        self.speculate(|c| c.check_expr_for(ctx, value, ty).ty).0
     }
 
     /// `target`, an `o[k]` with `k` one of several names, got a value of type

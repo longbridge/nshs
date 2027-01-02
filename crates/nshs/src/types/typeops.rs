@@ -1171,13 +1171,9 @@ impl Checker<'_> {
                         _ => self.indexed_object(fields, v),
                     };
                 }
-                let ty = match source {
+                match source {
                     Some(t) => t.object_like(fields),
                     None => Ty::object(fields),
-                };
-                match optional {
-                    Some(true) => self.all_optional(ty),
-                    _ => ty,
                 }
             }
             _ => unreachable!("not a type operator"),
@@ -2167,32 +2163,9 @@ impl Checker<'_> {
             return Ty::Str;
         }
         match t.kind() {
-            // (Those of an optional property are of its type: one that is
-            // not there is not listed. `undefined` given to it is as a
-            // missing element of an array is, see `entries` in the prelude.)
-            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|(name, f)| {
-                let there = f.without(Ty::Undefined);
-                let optional = f.has_member(Ty::Undefined)
-                    && there != Ty::Never
-                    && there.holds_missing()
-                    && self.optional_props.contains(&(t, name.clone()));
-                if optional {
-                    there
-                } else {
-                    *f
-                }
-            })),
+            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|f| f.1)),
             _ => Ty::Any,
         }
-    }
-
-    /// Notes that the properties of object type `ty` are all optional.
-    fn all_optional(&mut self, ty: Ty) -> Ty {
-        if let TyKind::Object(fields, _) = ty.kind() {
-            let props = fields.iter().map(|f| (ty, f.0.clone()));
-            self.optional_props.extend(props);
-        }
-        ty
     }
 
     /// Built-in generic types; `None` when `name` is not one of them (or is
@@ -2302,14 +2275,13 @@ impl Checker<'_> {
                 if let Some(e) = one(self) {
                     return Some(e);
                 }
-                let t = map_fields(self, &|t| {
+                map_fields(self, &|t| {
                     if t == Ty::Error {
                         t
                     } else {
                         Ty::union([t, Ty::Undefined])
                     }
-                });
-                self.all_optional(t)
+                })
             }
             "Required" => {
                 if let Some(e) = one(self) {

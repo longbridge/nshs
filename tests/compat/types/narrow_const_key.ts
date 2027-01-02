@@ -45,3 +45,13 @@ function inc(k: AB): number { if (n[k] === undefined) n[k] = 0; n[k]++; n[k] += 
 console.log(inc("a"), inc("b"), n);
 }
 export {};
+
+// (Each value is checked once, however many assignments it goes through.)
+{
+  const u: { a?: number; b?: number } = {};
+  const through = (k: "a" | "b") => {
+    u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = 1;
+    return u[k] + 1;
+  };
+  console.log(through("b"), u.a, u.b);
+}

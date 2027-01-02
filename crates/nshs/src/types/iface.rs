@@ -326,16 +326,6 @@ impl Checker<'_> {
                 }
             }
             let ty = Ty::object(fields);
-            for s in sigs {
-                if let ast::MemberSig::Property {
-                    name,
-                    optional: true,
-                    ..
-                } = s
-                {
-                    self.optional_props.insert((ty, name.name.clone()));
-                }
-            }
             self.record_sig_discriminants(ty, sigs);
             return ty;
         }

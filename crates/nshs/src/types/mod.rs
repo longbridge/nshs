@@ -1016,10 +1016,6 @@ struct Checker<'a> {
     /// types do not tell `b?: T` from `b: T | undefined`: all of them where
     /// a program has both of the same types.)
     pub(crate) required_params: HashMap<Vec<Ty>, usize>,
-    /// The optional properties of object types, as written (`b?: T`), by
-    /// type and name. (Object types do not tell `b?: T` from `b: T |
-    /// undefined`: optional where a program has both of the same type.)
-    optional_props: HashSet<(Ty, String)>,
     /// The array types that tuple types with rest elements are.
     variadic_tuples: HashSet<Ty>,
     /// The types of namespaces as values (`None`: not known, or being found).
@@ -1532,7 +1528,6 @@ impl<'a> Checker<'a> {
             any_instances: HashSet::default(),
             global_aliases: stdlib::global_aliases(module),
             required_params: HashMap::default(),
-            optional_props: HashSet::default(),
             variadic_tuples: HashSet::default(),
             namespace_types: HashMap::default(),
             mapped_keys: Vec::new(),
