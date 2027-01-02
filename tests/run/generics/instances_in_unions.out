@@ -1,0 +1,12 @@
+console.log: 2 a a 1 object 1 a1a
+console.log: 2 b b false boolean 1 bfalseb
+console.log: 1 c c two string 1 ctwoc
+console.log: 1 d d true boolean 1 dtrued
+console.log: 2 e e true boolean 1 etruee
+console.log: 2 f f 4 number 1 f4f
+console.log: a221
+console.log: b22false
+console.log: c12two
+console.log: d12true
+console.log: e22true
+console.log: f224

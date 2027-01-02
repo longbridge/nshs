@@ -16,6 +16,11 @@
 //! [`ConvOp::NullSafeAddr`], which stands a zeroed object in for a missing
 //! one, and its value is used only where the check has passed.
 //!
+//! A variable non-null because of a check in the loop (the receiver of an
+//! inlined method, a copy of the object checked before the call) is not known
+//! to be when its copy has moved ahead of that check. The loop then reads what
+//! it is a copy of, which the check is of.
+//!
 //! This mostly helps the interpreter: the field reads of a typed array
 //! (`__bytes`, `__offset`, `__len`) and the loop bound in a module
 //! variable leave the loop, and the bound can then narrow the loop
@@ -25,7 +30,10 @@ use crate::{
     diagnostics::map::HashSet,
     mir::{
         cfg::{def_counts, dominators, goes_back, preds},
-        par, BinOp, ConvOp, Function, Inst, MTy, Program, Terminator, Var, NULL_SAFE_BYTES,
+        nullcheck::makes_non_null,
+        par,
+        small::SmallMap,
+        BinOp, ConvOp, Function, Inst, MTy, Program, Terminator, Var, NULL_SAFE_BYTES,
     },
 };
 
@@ -126,6 +134,8 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
         }
     }
     let mut moved = false;
+    // What the variables set by the copies that moved are copies of.
+    let mut copies: SmallMap<Var, Var> = SmallMap::default();
     // The `NullSafeAddr` of each object whose reads moved, in `pre`.
     let mut addrs: crate::diagnostics::map::HashMap<Var, Var> =
         crate::diagnostics::map::HashMap::default();
@@ -134,8 +144,14 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
         for &b in &blocks {
             let mut i = 0;
             while i < f.blocks[b].insts.len() {
+                // (Each is seen again after the last one moved.)
+                if !copies.is_empty() {
+                    f.blocks[b].insts[i].uses_mut(|v| *v = copies.get(*v).unwrap_or(*v));
+                }
                 let inst = &f.blocks[b].insts[i];
-                let invariant = inst.def().is_some_and(|d| defs[d.0 as usize] == 1)
+                // (The addresses made here are not in `defs`.)
+                let once = |d: Var| defs.get(d.0 as usize) == Some(&1);
+                let invariant = inst.def().is_some_and(once)
                     && {
                         let mut ok = true;
                         inst.uses(|v| ok &= !in_loop.contains(&v));
@@ -161,10 +177,18 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                     i += 1;
                     continue;
                 }
-                let block = &mut f.blocks[b];
-                let (mut inst, loc) = block.remove(i);
+                let non_null = makes_non_null(inst, &|v| f.is_non_null(v));
+                let (mut inst, loc) = f.blocks[b].remove(i);
                 if let Some(d) = inst.def() {
                     in_loop.remove(&d);
+                    if !non_null && f.is_non_null(d) {
+                        f.non_null[d.0 as usize] = false;
+                    }
+                }
+                if let Inst::Copy { dst, src } = inst {
+                    if f.vars[dst.0 as usize] == f.vars[src.0 as usize] {
+                        copies.insert(dst, src);
+                    }
                 }
                 if let Inst::FieldGet { object, .. } = &mut inst {
                     if !f.is_non_null(*object) {
@@ -191,6 +215,12 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
             }
         }
         if !progress {
+            if !copies.is_empty() {
+                for &b in &blocks {
+                    let of = |v: &mut Var| *v = copies.get(*v).unwrap_or(*v);
+                    f.blocks[b].term.uses_mut(of);
+                }
+            }
             return moved;
         }
     }

@@ -482,7 +482,9 @@ impl Checker<'_> {
     /// as: of a class with none of its properties, all optional, or of a
     /// subclass whose own property of that name has another type (`class
     /// HttpError extends Error { code = 42 }`, an `Error` used as `{ code?:
-    /// string }`), or with a function property to adapt.
+    /// string }`), of another instance of a generic class whose property has
+    /// another type (a `Cell<boolean>` used as a `Cell<any>`), or with a
+    /// function property to adapt.
     fn open_partial_ifaces(&mut self) {
         let mut uses: Vec<(usize, Ty)> = self.partial_uses.iter().copied().collect();
         uses.retain(|(_, t)| self.used_iface_ids.contains_key(t));
@@ -498,7 +500,10 @@ impl Checker<'_> {
                 classes.iter().map(|c| c.0).collect()
             });
             let lacks = |c: &usize| !with_itable.contains(c) && !self.classes[*c].is_abstract;
-            if self.subclasses(class).iter().any(lacks) {
+            // (Those of other instances used as the class's too.)
+            let viewed = self.viewed_as(class).into_iter().map(|c| c.0 as usize);
+            let mut of = std::iter::once(class).chain(viewed);
+            if of.any(|c| self.subclasses(c).iter().any(lacks)) {
                 self.opened_ifaces.push(t);
             }
         }

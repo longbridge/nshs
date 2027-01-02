@@ -252,7 +252,8 @@ export class Buffer extends Uint8Array {
    * values.
    *
    * - When `value` is a `string`, it is encoded using `encoding` (default `"utf8"`).
-   * - When `value` is a `Buffer` or `Uint8Array`, its bytes are copied into a new independent `Buffer`.
+   * - When `value` is a `Buffer` or another typed array, its elements are copied into a new
+   *   independent `Buffer`, each as a byte (`value & 0xff`).
    * - When `value` is an `ArrayBuffer`, the new `Buffer` shares its memory
    *   (`length` bytes from offset `encodingOrOffset`).
    * - When `value` is a `number[]` or `u8[]`, each element is truncated and masked
@@ -282,17 +283,23 @@ export class Buffer extends Uint8Array {
     if (value instanceof Buffer) {
       return new Buffer(viewBytes(value));
     }
+    if (ArrayBuffer.isView(value)) {
+      // (A `DataView` has no elements.)
+      if (value instanceof DataView) return new Buffer([]);
+      const { bytes, offset, length: size } = bytesOf(value);
+      if (size === lengthOf(value)) return new Buffer(bytes.slice(offset, offset + size));
+      return new Buffer(new Uint8Array(value as any).buffer);
+    }
     const from = typeof encodingOrOffset === "number" ? Math.trunc(encodingOrOffset) : 0;
     if (from < 0 || (length !== undefined && length < 0)) {
       throw _rangeError('"offset" is outside of buffer bounds', "ERR_BUFFER_OUT_OF_BOUNDS");
     }
-    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    if (value instanceof ArrayBuffer) {
       // A view of the same memory, of what there is of the range.
-      const buffer = value instanceof ArrayBuffer ? value : value.buffer;
-      const { offset, length: all } = bytesOf(value);
+      const all = value.byteLength;
       const start = Math.min(from, all);
       const count = length === undefined ? all - start : Math.min(Math.trunc(length), all - start);
-      return new Buffer(buffer, offset + start, count);
+      return new Buffer(value, start, count);
     }
     if (Array.isArray(value)) {
       const all = lengthOf(value) as number;

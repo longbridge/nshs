@@ -315,6 +315,7 @@ impl Checker<'_> {
                 // A field common to all members of a union of objects.
                 if let Some(common) = self.union_common(obj.ty) {
                     let shared = self.fields_of(common).unwrap_or_default();
+                    self.note_common_use(obj.ty, common);
                     if shared.iter().any(|f| f.0 == property.name) {
                         let obj = self.narrow_expr(obj, common);
                         if let Some(e) = self.iface_field_read(obj, property, span) {

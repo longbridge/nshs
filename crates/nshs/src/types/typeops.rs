@@ -2105,6 +2105,20 @@ impl Checker<'_> {
         (!common.is_empty()).then(|| Ty::object(common))
     }
 
+    /// Records that values of union type `ty` are used as `common`, its
+    /// [`Self::union_common`]. Objects of other instances may be used as
+    /// those of a generic class among its members (a `Cell<boolean>` as a
+    /// `Cell<any>`) without matching `common`.
+    pub(crate) fn note_common_use(&mut self, ty: Ty, common: Ty) {
+        for m in ty.members() {
+            if let Some(class) = self.class_index(m) {
+                if self.classes[class].template.is_some() {
+                    self.partial_uses.insert((class, common));
+                }
+            }
+        }
+    }
+
     /// Whether `name` is the builtin type `builtin`: spelled so with no
     /// declaration in scope (a module binding or a type parameter)
     /// shadowing it, or the compiler's `#prelude.` reference to it.

@@ -552,9 +552,9 @@ assert.strictEqual(
 );
 assert.strictEqual(failure(() => btoa("中")), "InvalidCharacterError: String contains an invalid character");
 
-// Memory: shared with a typed array or an `ArrayBuffer`, not with a `Buffer`.
+// Memory: shared with an `ArrayBuffer`, not with a typed array or a `Buffer`.
 const bytes = new Uint8Array([1, 2, 3, 4]);
-const shared = Buffer.from(bytes, 1, 2);
+const shared = Buffer.from(bytes.buffer, 1, 2);
 shared[0] = 9;
 assert.strictEqual(bytes[1], 9);
 assert.strictEqual(shared.length, 2);

@@ -295,6 +295,7 @@ The methods and accessors of the prototypes of built-in classes can be read (`Ob
 | `path.extname(".x.y")` | `""` | `".y"` |
 | `path.basename("a.b.c", ".b")`（后缀不在末尾） | `"a"` | `"a.b.c"` |
 | `url.format(new URL("mailto:a@b.c"))` | `"mailto://a@b.c"` | `"mailto:a@b.c"` |
+| `Buffer.from(typedArray)` | Shares the memory of the typed array | Copies its elements, each as a byte. Only an `ArrayBuffer` is shared |
 
 ## 4. 类型规则差异
 
