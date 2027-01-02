@@ -415,16 +415,16 @@ impl Checker<'_> {
         seq(stmts, value, ty, span)
     }
 
-    /// The arguments of `then`, `catch` or `finally` of a promise where some
-    /// may be missing (`undefined` or `null`): with functions that do what
-    /// is done without one. `None` when none may.
+    /// Arguments for `then` when a promise handler is missing. Even without
+    /// handlers a call creates a new promise and queues a reaction. Also
+    /// reports whether both handlers are absent.
     fn settled_args(
         &mut self,
         ctx: &mut FnCtx,
         (promise, method): (Ty, &str),
         args: &[ast::Expr],
         span: Span,
-    ) -> Option<Vec<ast::Expr>> {
+    ) -> Option<(Vec<ast::Expr>, bool)> {
         let mut missing = |i: usize| {
             let Some(arg) = args.get(i) else {
                 return Some(Ty::Undefined);
@@ -438,26 +438,19 @@ impl Checker<'_> {
             let (ty, _) = self.speculate(|c| c.check_expr(ctx, arg, None).ty);
             (ty.is_nullish() || (!ty.is_dynamic() && ty.non_null() != ty)).then_some(ty)
         };
+        let absent = |t: Ty| t.non_null() == Ty::Never;
         let first = missing(0);
-        let e = |kind| ast::Expr { kind, span };
-        let or = |arg: &ast::Expr, other: ast::Expr| {
-            e(ast::ExprKind::Logical {
-                op: ast::LogicalOp::Coalesce,
-                lhs: Box::new(arg.clone()),
-                rhs: Box::new(other),
-            })
-        };
-        if method != "then" {
-            // (One that may be missing: not given then.)
-            return match first {
-                Some(t) if t.is_nullish() => Some(Vec::new()),
-                _ => None,
-            };
+        if method != "then" && !first.is_some_and(absent) {
+            return None;
         }
-        let second = missing(1).filter(|_| args.len() > 1);
+        let second = missing(1);
+        let pass_through = first.is_some_and(absent) && second.is_some_and(absent);
+        // The rejection handler is optional and already accepts `undefined`.
+        let second = second.filter(|t| t.has_member(Ty::Null));
         if first.is_none() && second.is_none() {
             return None;
         }
+        let e = |kind| ast::Expr { kind, span };
         let name = |name: &str| crate::types::destructure::name_expr(name, span);
         let lambda = |param: &str, ty: Option<Ty>, value: ast::Expr| {
             e(ast::ExprKind::Lambda(Box::new(ast::Lambda {
@@ -492,7 +485,14 @@ impl Checker<'_> {
             })
         };
         let on_value = match first {
-            Some(t) if t.is_nullish() => lambda("#v", None, name("#v")),
+            Some(t) if absent(t) => {
+                // A missing handler can still have side effects.
+                let identity = lambda("#v", self.promise_elem(promise), name("#v"));
+                match args.first() {
+                    Some(arg) => e(ast::ExprKind::Comma(vec![arg.clone(), identity])),
+                    None => identity,
+                }
+            }
             // `((f) => (v) => f ? f(v) : v)(given)`.
             Some(t) => {
                 let of = self.promise_elem(promise);
@@ -509,19 +509,21 @@ impl Checker<'_> {
         let mut out = vec![on_value];
         match (args.get(1), second) {
             (None, _) => {}
-            (Some(_), Some(t)) if t.is_nullish() => {}
-            (Some(arg), Some(_)) => out.push(or(
-                arg,
-                crate::types::destructure::name_expr("undefined", span),
-            )),
+            (Some(arg), Some(_)) => {
+                // Use `void 0` in case a local shadows `undefined`.
+                let undef = e(ast::ExprKind::Unary {
+                    op: ast::UnaryOp::Void,
+                    expr: Box::new(crate::types::destructure::number(0, span)),
+                });
+                out.push(e(ast::ExprKind::Logical {
+                    op: ast::LogicalOp::Coalesce,
+                    lhs: Box::new(arg.clone()),
+                    rhs: Box::new(undef),
+                }));
+            }
             (Some(arg), None) => out.push(arg.clone()),
         }
-        // (Both missing: the same promise.)
-        let none = |t: Option<Ty>, i: usize| args.len() <= i || t.is_some_and(Ty::is_nullish);
-        if none(first, 0) && none(second, 1) {
-            return Some(Vec::new());
-        }
-        Some(out)
+        Some((out, pass_through))
     }
 
     /// `array.pop()`: the last element, or `undefined` when the array is
@@ -866,12 +868,17 @@ impl Checker<'_> {
         if matches!(method.name.as_str(), "then" | "catch" | "finally")
             && self.promise_elem(obj.ty).is_some()
         {
-            match self.settled_args(ctx, (obj.ty, &method.name), args, span) {
-                Some(args) if args.is_empty() => return obj,
-                Some(args) => {
-                    return self.method_call_on(ctx, obj, method, type_args, &args, span);
-                }
-                None => {}
+            if let Some((args, pass_through)) =
+                self.settled_args(ctx, (obj.ty, &method.name), args, span)
+            {
+                let then = crate::types::destructure::ident("then", method.span);
+                // With no callbacks, no result type can change the value.
+                let types = if method.name == "then" && !pass_through {
+                    type_args
+                } else {
+                    &[]
+                };
+                return self.method_call_on(ctx, obj, &then, types, &args, span);
             }
         }
         let obj = match self.generic_class_method_call(ctx, obj, method, type_args, args, span) {
