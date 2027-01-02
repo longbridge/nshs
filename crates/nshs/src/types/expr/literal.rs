@@ -427,15 +427,8 @@ impl Checker<'_> {
         else {
             return error_expr(span);
         };
-        let mut value = self.object_literal(ctx, &plain, expected, span);
-        self.order_properties(&mut value, &names);
-        let mut ty = value.ty;
-        if spreads.open && matches!(ty.kind(), hir::TyKind::Object(..)) {
-            // (Its type tells that it has others: `Object.values` gives them.)
-            let fields = self.fields_of(ty).unwrap_or_default();
-            ty = self.indexed_object(fields, Ty::Any);
-        }
-        let value = self.settled(ctx, value, &spreads, ty, span);
+        let value = self.spread_literal(ctx, plain, &names, spreads, expected, span);
+        let ty = value.ty;
         seq(stmts, value, ty, span)
     }
 

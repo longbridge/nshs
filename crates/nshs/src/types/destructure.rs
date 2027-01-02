@@ -2175,7 +2175,8 @@ impl Checker<'_> {
             }
             let rewritten = and_to_cond(value);
             let value = rewritten.as_ref().unwrap_or(value);
-            self.evaluate_before(ctx, &mut plain, value, expected, out);
+            let quiet = changes_nothing(self, value);
+            self.evaluate_before(ctx, &mut plain, quiet, expected, out);
             // Object literals spread (`...(c ? {} : { s: "solid" })`) take
             // the properties they give from the enclosing literal's
             // expected type, as in TypeScript (literal types kept).
@@ -2240,7 +2241,7 @@ impl Checker<'_> {
                     value.kind,
                     ast::ExprKind::Object(_) | ast::ExprKind::ObjectComputed(_)
                 );
-                if !made && !props[i + 1..].iter().all(|(_, x)| changes_nothing(x)) {
+                if !made && !props[i + 1..].iter().all(|(_, x)| changes_nothing(self, x)) {
                     let copy = prelude_call("__asRecord", vec![src], value.span);
                     src = self.object_temp(ctx, &copy, None, out).0;
                 }
@@ -2348,6 +2349,75 @@ impl Checker<'_> {
                 }
             }
             let mut given = Vec::with_capacity(names.len());
+            let literal = literals(value);
+            // An unrelated accessor (e.g. a collection's `size`) must not
+            // turn data reads into own-key lookups.
+            let mut required = None;
+            let mut accessor = |checker: &Self, f: &str| {
+                checker.accessors.any(f)
+                    && match &per[..] {
+                        [fields] => {
+                            let required = required.get_or_insert_with(|| {
+                                fields
+                                    .iter()
+                                    .filter(|(_, t)| {
+                                        !t.is_dynamic() && !t.has_member(Ty::Undefined)
+                                    })
+                                    .map(|(n, _)| n.clone())
+                                    .collect::<Vec<_>>()
+                            });
+                            checker.accessors.may_have(f, required)
+                        }
+                        _ => true,
+                    }
+            };
+            let has_accessors = names.iter().any(|n| accessor(self, n));
+            // An interface's declaration order need not be the order of the
+            // object's own properties. Snapshot these in enumeration order
+            // before projecting the values back onto the declared fields.
+            // Instances have method slots and constructors expose static
+            // fields through live accessors, not ordinary record fields.
+            if let ([fields], [owner]) = (&per[..], &objs[..]) {
+                if has_accessors
+                    && fields.len() > 1
+                    && !literal
+                    && owner.is_structural()
+                    && !self.is_ctor_type(*owner)
+                {
+                    if quiet {
+                        self.evaluate_before(ctx, &mut plain, false, expected, out);
+                    }
+                    // Methods listed for key ordering have no field type
+                    // there. On the snapshot they are function values.
+                    let mut projected = fields.clone();
+                    if let Some(members) = self.members_of(*owner) {
+                        for (name, params, ret) in &members.methods {
+                            if let Some((_, ty)) = projected.iter_mut().find(|(n, _)| n == name) {
+                                let rest = members.rest_methods.contains(name);
+                                *ty = Ty::func_rest(params.clone(), *ret, rest);
+                            }
+                        }
+                    }
+                    let copy = prelude_call("__asRecord", vec![src], value.span);
+                    let record = as_type(copy, Ty::object(projected));
+                    src = self.object_temp(ctx, &record, None, out).0;
+                }
+            }
+            // Only the last data source can defer choosing a value until
+            // the shape test. A getter or call could change either object.
+            let defer = !spreads.open
+                && !plain.is_empty()
+                && props[i + 1..]
+                    .iter()
+                    .all(|(k, x)| k.name != "..." && is_constant(x))
+                && !has_accessors
+                && props.iter().all(|(k, x)| {
+                    k.name == "..."
+                        || !k.name.is_compiler_field()
+                            && !k.name.is_accessor()
+                            && !matches!(x.kind, ast::ExprKind::Lambda(_))
+                });
+            let mut evaluated = if quiet { 0 } else { plain.len() };
             let sp = value.span;
             let undef = || e(ast::ExprKind::Ident(ident("undefined", sp)), sp);
             let has = |f: &str| match mixed {
@@ -2411,9 +2481,42 @@ impl Checker<'_> {
                 // ...options }`).
                 let maybe = optional || own.is_some() || !everywhere || nullable;
                 let prior = plain.iter().position(|(k, _)| k.name == f);
-                let read = match prior {
-                    Some(i) if maybe => {
-                        let (_, p) = plain.remove(i);
+                // Choosing an override can run a getter now. Read the
+                // preceding properties first, including earlier getters
+                // of this same source, even if their values will be lost.
+                let accessor = accessor(self, &f);
+                if accessor {
+                    self.evaluate_before(ctx, &mut plain[evaluated..], false, expected, out);
+                    evaluated = plain.len();
+                }
+                let previous = prior.map(|i| {
+                    if i < evaluated {
+                        evaluated -= 1;
+                    }
+                    plain.remove(i).1
+                });
+                // An own getter is observable even when another source wins.
+                // A getter inherited from the prototype is never copied.
+                let read = if accessor && (literal || maybe || previous.is_none()) {
+                    let value = self.check_expr(ctx, &read, None);
+                    let ty = value.ty;
+                    let value = if ty.holds_missing() {
+                        let own = has_own(&src, &f, nullable, sp);
+                        let kind = ExprKind::Cond {
+                            cond: Box::new(self.check_expr(ctx, &own, None)),
+                            then: Box::new(value),
+                            else_: Box::new(self.missing_value(ty, sp)),
+                        };
+                        mk(kind, ty, sp)
+                    } else {
+                        value
+                    };
+                    self.bind_temp(ctx, value, out)
+                } else {
+                    read
+                };
+                let read = match previous {
+                    Some(p) if maybe => {
                         // (Neither may have it.)
                         let (p, absent) = match p.kind {
                             ast::ExprKind::IfDefined(p) => (*p, true),
@@ -2440,7 +2543,11 @@ impl Checker<'_> {
                                     ast::ExprKind::Logical {
                                         op: ast::LogicalOp::Or,
                                         lhs: Box::new(defined),
-                                        rhs: Box::new(has(&f)),
+                                        rhs: Box::new(if accessor {
+                                            has_own(&src, &f, nullable, sp)
+                                        } else {
+                                            has(&f)
+                                        }),
                                     },
                                     sp,
                                 ),
@@ -2480,9 +2587,39 @@ impl Checker<'_> {
                         }
                     }
                     _ if maybe => e(ast::ExprKind::IfDefined(Box::new(read)), sp),
+                    // A required field can still be absent at run time, e.g.
+                    // in a parsed object. Settling the keys cannot restore a
+                    // value that was already overwritten here. A class always
+                    // sets its own non-internal fields on its instances.
+                    Some(previous)
+                        if !literal
+                            && !(!accessor
+                                && matches!(objs[..], [m] if self.class_index(m).is_some_and(|c| {
+                                    self.known_error(c).is_none()
+                                        && self.classes[c]
+                                            .field(&f)
+                                            .is_some_and(|(_, fi)| !self.is_internal(fi))
+                                }))) =>
+                    {
+                        if defer {
+                            if !props[i + 1..].iter().any(|(k, _)| k.name == f) {
+                                let fallback = self.spread_override(
+                                    ctx,
+                                    &src,
+                                    (&f, false),
+                                    previous,
+                                    read.clone(),
+                                    &mut spreads.on_miss,
+                                );
+                                spreads.overrides.push((f.clone(), fallback));
+                            }
+                            read
+                        } else {
+                            self.spread_override(ctx, &src, (&f, accessor), previous, read, out)
+                        }
+                    }
                     _ => read,
                 };
-                plain.retain(|(k, _)| k.name != f);
                 plain.push((ident(&f, sp), read));
                 given.push((f, maybe));
             }
@@ -2490,7 +2627,7 @@ impl Checker<'_> {
                 src,
                 names: given,
                 except: Vec::new(),
-                literal: literals(value),
+                literal,
             });
         }
         let names = spreads.names();
@@ -2499,20 +2636,133 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
-    /// Evaluates those of the properties `plain`, written before the spread
-    /// of `value`, that must be evaluated before it: one of them or `value`
-    /// may change what the other reads.
+    /// Most records have exactly the properties their types tell. In that
+    /// case a required field always wins. On a miss, select the values of
+    /// overlapping fields before settling the keys, still using typed reads.
+    pub(super) fn spread_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        mut plain: Properties,
+        names: &[String],
+        spreads: Spreads,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let mut value = self.object_literal(ctx, &plain, expected, span);
+        self.order_properties(&mut value, names);
+        let mut ty = value.ty;
+        if spreads.open && matches!(ty.kind(), hir::TyKind::Object(..)) {
+            // (Its type tells that it has others: `Object.values` gives them.)
+            let fields = self.fields_of(ty).unwrap_or_default();
+            ty = self.indexed_object(fields, Ty::Any);
+        }
+        if spreads.overrides.is_empty() || ty == Ty::Error {
+            return self.settled(ctx, value, &spreads, ty, span);
+        }
+        let are = spreads.are(span).expect("overlapping properties");
+        let cond = self.check_cond(ctx, &are);
+        let mut slow = spreads.on_miss;
+        let mut fields = plain.iter_mut();
+        for (name, fallback) in spreads.overrides {
+            let (_, read) = fields
+                .find(|(k, _)| k.name == name)
+                .expect("overridden field");
+            *read = fallback;
+        }
+        let mut fallback = self.object_literal(ctx, &plain, expected, span);
+        self.order_properties(&mut fallback, names);
+        let object = self.bind_temp(ctx, fallback, &mut slow);
+        let all = Spreads::all(&spreads.parts, false, &object, span);
+        slow.push(hir::Stmt::Expr(self.check_expr(ctx, &all, None)));
+        let object = self.check_expr(ctx, &object, None);
+        let kind = ExprKind::Cond {
+            cond: Box::new(cond),
+            then: Box::new(value),
+            else_: Box::new(seq(slow, object, ty, span)),
+        };
+        mk(kind, ty, span)
+    }
+
+    /// The later spread determines the field type, but only supplies its
+    /// value if the property is its own. An explicit `undefined` counts.
+    fn spread_override(
+        &mut self,
+        ctx: &mut FnCtx,
+        src: &ast::Expr,
+        (name, accessor): (&str, bool),
+        previous: ast::Expr,
+        read: ast::Expr,
+        out: &mut Vec<hir::Stmt>,
+    ) -> ast::Expr {
+        let span = read.span;
+        let value = self.check_expr(ctx, &read, None);
+        let ty = value.ty;
+        let inherited = accessor
+            || (ty.is_dynamic() || ty.non_null().signature().is_some())
+                && self.accessors.is_class_method(name);
+        if !inherited && !ty.holds_missing() {
+            return self.bind_temp(ctx, value, out);
+        }
+        let previous = self.check_expr(ctx, &previous, None);
+        // A differently typed property is normally overwritten. If it is
+        // kept instead, leave the slot as `undefined` when the value does
+        // not fit rather than throwing on a merge whose field may go unread.
+        let previous = if previous.ty == ty {
+            previous
+        } else if ty.holds_missing() && previous.ty == Ty::Undefined {
+            self.missing_value(ty, span)
+        } else if ty.holds_missing()
+            && !previous.ty.is_dynamic()
+            && previous.ty.has_member(Ty::Undefined)
+        {
+            // Convert the present members before dropping optionality. A
+            // number, for example, needs boxing for a number | string slot.
+            let optional = Ty::union([ty, Ty::Undefined]);
+            if self.can_coerce_to(previous.ty, optional) {
+                let converted = self.coerce(previous, optional);
+                self.narrow_expr(converted, ty)
+            } else {
+                self.missing_value(ty, span)
+            }
+        } else if !previous.ty.is_dynamic() && self.can_coerce_to(previous.ty, ty) {
+            self.coerce(previous, ty)
+        } else {
+            self.missing_value(ty, span)
+        };
+        let own = has_own(src, name, false, span);
+        let own = self.check_expr(ctx, &own, None);
+        let choose = |cond, then, else_| {
+            let kind = ExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                else_: Box::new(else_),
+            };
+            mk(kind, ty, span)
+        };
+        // A defined data field is always present. Methods and getters may
+        // belong to the prototype, so check before reading them.
+        let choice = if inherited {
+            choose(own, value, previous)
+        } else {
+            let value = self.temp(ctx, value, out);
+            let missing = self.null_compare(value.clone(), hir::TypeTest::Undefined, true, span);
+            choose(missing, choose(own, value.clone(), previous), value)
+        };
+        self.bind_temp(ctx, choice, out)
+    }
+
+    /// Evaluates the properties that must precede a spread or a getter.
+    /// When `quiet`, only the properties themselves can have side effects.
     fn evaluate_before(
         &mut self,
         ctx: &mut FnCtx,
-        plain: &mut Properties,
-        value: &ast::Expr,
+        plain: &mut [(ast::Ident, ast::Expr)],
+        quiet: bool,
         expected: Option<Ty>,
         out: &mut Vec<hir::Stmt>,
     ) {
-        let quiet = changes_nothing(value);
         for (key, x) in plain {
-            if is_constant(x) || quiet && changes_nothing(x) || key.name.is_accessor() {
+            if is_constant(x) || quiet && changes_nothing(self, x) || key.name.is_accessor() {
                 continue;
             }
             let read = match &mut x.kind {
@@ -2626,10 +2876,11 @@ fn spread_into(dict: &str, src: &ast::Expr, span: Span) -> ast::Expr {
     prelude_call("__spreadInto", args, span)
 }
 
-/// Whether evaluating `e` runs no code that may change a variable or an
-/// object (a getter is not expected to).
-fn changes_nothing(e: &ast::Expr) -> bool {
+/// Whether evaluating `e` can move past another read. A getter can mutate
+/// even a different source of the spread.
+fn changes_nothing(checker: &Checker<'_>, e: &ast::Expr) -> bool {
     use ast::ExprKind as E;
+    let changes_nothing = |x: &ast::Expr| changes_nothing(checker, x);
     match &e.kind {
         E::Number { .. }
         | E::Bool(_)
@@ -2639,8 +2890,10 @@ fn changes_nothing(e: &ast::Expr) -> bool {
         | E::Ident(_)
         | E::This
         | E::Lambda(_) => true,
-        E::Member { object: x, .. }
-        | E::As { expr: x, .. }
+        E::Member {
+            object, property, ..
+        } => !checker.accessors.any(&property.name) && changes_nothing(object),
+        E::As { expr: x, .. }
         | E::Satisfies { expr: x, .. }
         | E::Instantiation { expr: x, .. }
         | E::ConstAssert(x)
@@ -2649,13 +2902,9 @@ fn changes_nothing(e: &ast::Expr) -> bool {
         | E::Spread(x)
         | E::IfDefined(x) => changes_nothing(x),
         E::Unary { op, expr } => *op != ast::UnaryOp::Delete && changes_nothing(expr),
-        E::Index {
-            object: a,
-            index: b,
-            ..
+        E::Binary { lhs: a, rhs: b, .. } | E::Logical { lhs: a, rhs: b, .. } => {
+            changes_nothing(a) && changes_nothing(b)
         }
-        | E::Binary { lhs: a, rhs: b, .. }
-        | E::Logical { lhs: a, rhs: b, .. } => changes_nothing(a) && changes_nothing(b),
         E::Cond { cond, then, else_ } => {
             [cond, then, else_].into_iter().all(|x| changes_nothing(x))
         }
@@ -2696,6 +2945,9 @@ fn may_lack<'a>(
 #[derive(Default)]
 pub(crate) struct Spreads {
     parts: Vec<SpreadPart>,
+    /// Field selections needed only when a required key might be absent.
+    on_miss: Vec<hir::Stmt>,
+    overrides: Vec<(String, ast::Expr)>,
     /// Whether a value may be of a type that does not tell all properties,
     /// which may give those of the others values of any type.
     pub(crate) open: bool,
@@ -2737,7 +2989,7 @@ impl Spreads {
         };
         Self {
             parts: vec![rest],
-            open: false,
+            ..Self::default()
         }
     }
 
@@ -2760,16 +3012,33 @@ impl Spreads {
 
     /// The marked names of a value spread (see `Intrinsic::AnyOwnAre`), and
     /// whether no other part gives them.
-    fn marked(&self, names: &[(String, bool)], except: &[String]) -> (String, bool) {
+    fn marked(
+        parts: &[SpreadPart],
+        names: &[(String, bool)],
+        except: &[String],
+        earlier: &[SpreadPart],
+    ) -> (String, bool) {
         let mut marked = String::new();
         let mut alone = true;
         for (name, maybe) in names {
-            let writers = self.parts.iter().filter(|p| p.gives(name)).count();
-            alone &= writers == 1;
-            marked.push(match (*maybe, writers) {
-                (false, _) => '!',
-                (true, 1) => '?',
-                (true, _) => '*',
+            let alone_here = parts.iter().filter(|p| p.gives(name)).nth(1).is_none();
+            alone &= alone_here;
+            // If an earlier part guarantees the key, an optional override
+            // cannot affect key order or presence. The field selection has
+            // already distinguished an absent key from an own undefined.
+            let overwrite = *maybe
+                && earlier.iter().any(|p| match p {
+                    SpreadPart::Name(n) => n == name,
+                    SpreadPart::Source { names, .. } => names.iter().any(|(n, m)| n == name && !m),
+                });
+            marked.push(if overwrite {
+                '-'
+            } else if !maybe {
+                '!'
+            } else if alone_here {
+                '?'
+            } else {
+                '*'
             });
             marked.push_str(name);
             marked.push('\0');
@@ -2785,7 +3054,7 @@ impl Spreads {
     /// Whether the values have at run time just the properties that their
     /// types tell; `None` when they do for sure.
     fn are(&self, span: Span) -> Option<ast::Expr> {
-        let test = |part: &SpreadPart| {
+        let test = |(i, part): (usize, &SpreadPart)| {
             let SpreadPart::Source {
                 src,
                 names,
@@ -2795,15 +3064,35 @@ impl Spreads {
             else {
                 return None;
             };
-            let (marked, alone) = self.marked(names, except);
+            let (marked, alone) = Self::marked(&self.parts, names, except, &self.parts[..i]);
             let args = vec![src.clone(), e(ast::ExprKind::Str(marked), span)];
             (!(*literal && alone)).then(|| prelude_call("__spreadIs", args, span))
         };
-        (self.parts.iter().filter_map(test)).reduce(|a, b| {
+        (self.parts.iter().enumerate().filter_map(test)).reduce(|a, b| {
             let (lhs, rhs) = (Box::new(a), Box::new(b));
             let op = ast::LogicalOp::And;
             e(ast::ExprKind::Logical { op, lhs, rhs }, span)
         })
+    }
+
+    fn all(entries: &[SpreadPart], open: bool, object: &ast::Expr, span: Span) -> ast::Expr {
+        let (mut sources, mut parts) = (Vec::new(), Vec::new());
+        for part in entries {
+            let text = match part {
+                SpreadPart::Name(n) => format!(".{n}"),
+                SpreadPart::Source {
+                    src, names, except, ..
+                } => {
+                    sources.push(src.clone());
+                    format!("*{}", Self::marked(entries, names, except, &[]).0)
+                }
+            };
+            parts.push(e(ast::ExprKind::Str(text), span));
+        }
+        let array = |items| e(ast::ExprKind::Array(items), span);
+        let open = e(ast::ExprKind::Bool(open), span);
+        let args = vec![object.clone(), array(sources), array(parts), open];
+        prelude_call("__spreadAll", args, span)
     }
 
     /// What gives `object` of type `ty`, made of what the types of the values
@@ -2811,23 +3100,7 @@ impl Spreads {
     /// use when `open`); `None` when it has them.
     fn settle(&self, object: &ast::Expr, ty: Ty, span: Span) -> Option<ast::Expr> {
         let are = self.are(span)?;
-        let (mut sources, mut parts) = (Vec::new(), Vec::new());
-        for part in &self.parts {
-            let text = match part {
-                SpreadPart::Name(n) => format!(".{n}"),
-                SpreadPart::Source {
-                    src, names, except, ..
-                } => {
-                    sources.push(src.clone());
-                    format!("*{}", self.marked(names, except).0)
-                }
-            };
-            parts.push(e(ast::ExprKind::Str(text), span));
-        }
-        let array = |items| e(ast::ExprKind::Array(items), span);
-        let open = e(ast::ExprKind::Bool(self.open), span);
-        let args = vec![object.clone(), array(sources), array(parts), open];
-        let all = prelude_call("__spreadAll", args, span);
+        let all = Self::all(&self.parts, self.open, object, span);
         if self.open {
             let cond = ast::ExprKind::Cond {
                 cond: Box::new(are),
