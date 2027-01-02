@@ -72,3 +72,57 @@ console.log(JSON.stringify({ ...info, ...rotated }));
 console.log(JSON.stringify({ ...info, ...named }));
 const subset: { width: number } = { ...info, ...rotated };
 console.log(subset.width);
+
+// Earlier value of another type must not throw when a later spread lacks the key.
+const conf = { port: 80, host: "h" };
+const load = (): { port: string; host: string } => JSON.parse('{"host":"z"}');
+const mergedConf = { ...conf, ...load() };
+console.log(mergedConf.host);
+const dynConf: { port: any; host: string } = { port: 80, host: "h" };
+const mergedDyn = { ...dynConf, ...load() };
+console.log(mergedDyn.host);
+
+// Record merge with named properties, arrays/objects, class instances, JSON.parse, and optionals.
+const withNamed = { ...info, ...rotated, duration: 99 };
+const withNamedMiss = { ...info, ...file, duration: 99 };
+const withNamedType = { ...info, ...rotated, duration: "long" };
+console.log(JSON.stringify(withNamed), JSON.stringify(withNamedMiss), JSON.stringify(withNamedType));
+
+interface Complex { items: number[]; meta: { tag: string }; }
+const c1: Complex = { items: [1, 2], meta: { tag: "a" } };
+const c2: Complex = { items: [3], meta: { tag: "b" } };
+const cMiss = JSON.parse('{"items":[4]}') as Complex;
+console.log(JSON.stringify({ ...c1, ...c2 }), JSON.stringify({ ...c1, ...cMiss }));
+
+class Point {
+  x: number;
+  y: number;
+  constructor(x: number, y: number) { this.x = x; this.y = y; }
+  get sum(): number { return this.x + this.y; }
+}
+class Point3 extends Point {
+  z: number;
+  constructor(x: number, y: number, z: number) { super(x, y); this.z = z; }
+}
+const p1 = new Point(1, 2);
+const p2 = new Point(3, 4);
+const p3: Point = new Point3(5, 6, 7);
+console.log(JSON.stringify({ ...p1, ...p2 }), JSON.stringify({ ...p1, ...p3 }));
+
+const jsonComplete = '{"width":800,"duration":12}';
+const jsonPartial = '{"width":900}';
+console.log(
+  JSON.stringify({ ...info, ...(JSON.parse(jsonComplete) as Video) }),
+  JSON.stringify({ ...info, ...(JSON.parse(jsonPartial) as Video) }),
+);
+
+interface OptVideo { width?: number; duration?: number; }
+const optFull: OptVideo = { width: 10, duration: 20 };
+const optPart: OptVideo = { width: 10 };
+const optUndef: OptVideo = { width: 10, duration: undefined };
+console.log(
+  JSON.stringify({ ...info, ...optFull }),
+  JSON.stringify({ ...info, ...optPart }),
+  JSON.stringify({ ...info, ...optUndef }),
+  "duration" in { ...info, ...optUndef },
+);

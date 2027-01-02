@@ -1086,7 +1086,8 @@ pub enum Intrinsic {
     /// gives just what its static type says. Each name follows a mark and
     /// ends with `\0`: `!`, the object must have it; `*`, and not
     /// `undefined`; `?`, it may lack it; `-`, it does not matter. A list
-    /// of `=` and `+` requires data fields, `+` in any position (overwrites).
+    /// of `=`, `+` and `@` requires data fields, `+` and `@` in any
+    /// position (overwrites), `@` also not `undefined`.
     AnyOwnAre,
     /// `FnBound(f)` (`native:object`): the object that function `f`, the
     /// method of a class, was read from and uses; `undefined` for other

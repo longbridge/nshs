@@ -2492,8 +2492,18 @@ impl Checker<'_> {
                     _ if maybe => e(ast::ExprKind::IfDefined(Box::new(read)), sp),
                     // A required field can still be absent at run time, e.g.
                     // in a parsed object. Settling the keys cannot restore a
-                    // value that was already overwritten here.
-                    Some(previous) if !literal => {
+                    // value that was already overwritten here. A class always
+                    // sets its own non-internal fields on its instances.
+                    Some(previous)
+                        if !literal
+                            && !(!accessor
+                                && matches!(objs[..], [m] if self.class_index(m).is_some_and(|c| {
+                                    self.known_error(c).is_none()
+                                        && self.classes[c]
+                                            .field(&f)
+                                            .is_some_and(|(_, fi)| !self.is_internal(fi))
+                                }))) =>
+                    {
                         self.spread_override(ctx, &src, (&f, accessor), previous, read, out)
                     }
                     _ => read,
@@ -2514,9 +2524,10 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
-    /// For closed records of required data fields, the existing shape tests
-    /// prove which source supplies each value. The first writer sets the key
-    /// order, the last supplies the value. Copy by name only on a shape miss.
+    /// For closed records and class instances of known data fields, the
+    /// existing shape tests prove which source supplies each value. The first
+    /// writer sets the key order, the last supplies the value. Copy by name
+    /// only on a shape miss.
     pub(super) fn merge_records(
         &mut self,
         ctx: &mut FnCtx,
@@ -2525,94 +2536,274 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> Option<hir::Expr> {
-        if !props
-            .iter()
-            .all(|(_, v)| matches!(v.kind, ast::ExprKind::Ident(_)))
-            || !types.iter().all(|t| t.is_structural())
-        {
-            return None;
+        enum Writer {
+            Spread { index: usize, unwrap: bool },
+            Named { prop_index: usize },
         }
-        // A contextual type can select a subset of the spread fields.
-        if expected.is_some_and(|t| types.iter().any(|&src| src != t)) {
-            return None;
+        struct Field {
+            name: String,
+            ty: Ty,
+            writer: Writer,
         }
-        let mut fields: Vec<(String, Ty, &ast::Expr)> = Vec::new();
-        let mut checks = Vec::with_capacity(types.len());
+
+        let mut spread_i = 0;
+        let mut fields: Vec<Field> = Vec::new();
+        let mut marks: Vec<String> = Vec::with_capacity(types.len());
         let mut overlap = false;
-        for ((_, src), &ty) in props.iter().zip(types) {
+        let mut has_json_parse = false;
+        let mut had_spread = false;
+        for (prop_index, (key, value)) in props.iter().enumerate() {
+            if key.name != "..." {
+                if key.name == ast::CALL_MEMBER
+                    || key.name.is_accessor()
+                    || key.name.is_compiler_field()
+                    || !changes_nothing(value)
+                {
+                    return None;
+                }
+                if let Some(prior) = fields.iter_mut().find(|f| f.name == key.name) {
+                    if matches!(prior.writer, Writer::Named { .. }) {
+                        return None;
+                    }
+                    overlap = true;
+                    prior.ty = Ty::Error;
+                    prior.writer = Writer::Named { prop_index };
+                } else {
+                    fields.push(Field {
+                        name: key.name.clone(),
+                        ty: Ty::Error,
+                        writer: Writer::Named { prop_index },
+                    });
+                }
+                continue;
+            }
+            let ty = *types.get(spread_i)?;
+            if !changes_nothing(value) {
+                if is_json_parse_expr(ctx, self, value) {
+                    has_json_parse = true;
+                } else if had_spread || prop_index > 0 {
+                    return None;
+                }
+            }
+            had_spread = true;
+            if let Some(c) = self.class_index(ty) {
+                if self.known_error(c).is_some()
+                    || self.classes[c].fields.iter().any(|fi| {
+                        fi.access != ast::Access::Public
+                            || self.is_internal(fi)
+                            || fi.name.is_compiler_field()
+                            || fi.name.own_method_of().is_some()
+                            || fi.name == ast::CALL_MEMBER
+                    })
+                {
+                    return None;
+                }
+            } else if !ty.is_structural() {
+                return None;
+            }
             if self.index_type(ty).is_some() || !self.interface_methods(ty).is_empty() {
                 return None;
             }
             let mut data = self.fields_of(ty)?;
             if data.is_empty()
-                || data.iter().any(|(name, t)| {
-                    name.is_compiler_field() || !matches!(*t, Ty::Str | Ty::F64 | Ty::Bool)
-                })
+                || data
+                    .iter()
+                    .any(|(name, t)| name.is_compiler_field() || !is_merge_field_ty(*t))
             {
                 return None;
             }
-            // Interface accessors are listed after fields, not necessarily
-            // in the order of a literal implementing the interface.
-            self.in_source_order(Ty::object(data.clone()), &mut data, |f| &f.0);
+            if ty.is_structural() {
+                // Interface accessors are listed after fields, not necessarily
+                // in the order of a literal implementing the interface.
+                self.in_source_order(Ty::object(data.clone()), &mut data, |f| &f.0);
+            }
             let mut names = String::new();
             for (name, t) in data {
-                let prior = fields.iter_mut().find(|f| f.0 == name);
-                names.push(if prior.is_some() { '+' } else { '=' });
-                names.push_str(&name);
-                names.push('\0');
-                if let Some((_, old, writer)) = prior {
-                    if *old != t {
+                let optional = t.has_member(Ty::Undefined);
+                let prior = fields.iter_mut().find(|f| f.name == name);
+                if let Some(f) = prior {
+                    // Keep named properties overwritten by a later spread on
+                    // the general path so slow-path slot types stay exact.
+                    if matches!(f.writer, Writer::Named { .. }) {
                         return None;
                     }
-                    *writer = src;
+                    let unwrap = if optional {
+                        if f.ty == t {
+                            false
+                        } else if f.ty == t.without(Ty::Undefined) {
+                            true
+                        } else {
+                            return None;
+                        }
+                    } else if f.ty == t {
+                        false
+                    } else {
+                        return None;
+                    };
+                    names.push(if unwrap { '@' } else { '+' });
+                    names.push_str(&name);
+                    names.push('\0');
+                    f.writer = Writer::Spread {
+                        index: spread_i,
+                        unwrap,
+                    };
                     overlap = true;
                 } else {
-                    fields.push((name, t, src));
+                    if optional {
+                        return None;
+                    }
+                    names.push('=');
+                    names.push_str(&name);
+                    names.push('\0');
+                    fields.push(Field {
+                        name,
+                        ty: t,
+                        writer: Writer::Spread {
+                            index: spread_i,
+                            unwrap: false,
+                        },
+                    });
                 }
             }
-            let names = e(ast::ExprKind::Str(names), span);
-            checks.push(prelude_call("__spreadIs", vec![src.clone(), names], span));
+            marks.push(names);
+            spread_i += 1;
         }
         if !overlap {
             return None;
         }
+        // If JSON.parse throws, an earlier spread with a getter would have run
+        // before it; bail out if any earlier field name has an accessor.
+        if has_json_parse && fields.iter().any(|f| self.accessors.any(&f.name)) {
+            return None;
+        }
+        // A contextual type can select a subset of the spread fields.
+        if let Some(t) = expected {
+            if !types.iter().all(|&src| src == t)
+                || fields
+                    .iter()
+                    .any(|f| matches!(f.writer, Writer::Named { .. }))
+            {
+                if !t.is_structural() || self.index_type(t).is_some() {
+                    return None;
+                }
+                let ef = self.fields_of(t)?;
+                if ef.len() != fields.len()
+                    || !fields.iter().all(|f| ef.iter().any(|(n, _)| *n == f.name))
+                {
+                    return None;
+                }
+            }
+        }
+        // All bail-out checks passed: bind non-trivial expressions in source order.
+        let mut stmts = Vec::new();
+        let mut spread_refs: Vec<ast::Expr> = Vec::with_capacity(types.len());
+        let mut named_refs: Vec<(usize, ast::Expr)> = Vec::new();
+        for (prop_index, (key, value)) in props.iter().enumerate() {
+            if key.name == "..." {
+                let src = if matches!(value.kind, ast::ExprKind::Ident(_)) {
+                    value.clone()
+                } else {
+                    self.object_temp(ctx, value, None, &mut stmts).0
+                };
+                spread_refs.push(src);
+            } else if is_constant(value) {
+                named_refs.push((prop_index, value.clone()));
+            } else {
+                let context = expected.and_then(|t| self.property_context(t, &key.name));
+                let expr = self.check_expr(ctx, value, context);
+                let tmp = self.bind_temp(ctx, expr, &mut stmts);
+                named_refs.push((prop_index, tmp));
+            }
+        }
         let plain: Vec<_> = fields
             .iter()
-            .map(|(name, _, src)| (ident(name, span), member(src, name, span)))
+            .map(|f| match f.writer {
+                Writer::Spread { index, unwrap } => {
+                    let read = member(&spread_refs[index], &f.name, span);
+                    let read = if unwrap {
+                        e(ast::ExprKind::NonNull(Box::new(read)), span)
+                    } else {
+                        read
+                    };
+                    (ident(&f.name, span), read)
+                }
+                Writer::Named { prop_index } => {
+                    let val = named_refs
+                        .iter()
+                        .find(|(i, _)| *i == prop_index)
+                        .expect("named ref")
+                        .1
+                        .clone();
+                    (ident(&f.name, span), val)
+                }
+            })
             .collect();
         let value = self.object_literal(ctx, &plain, expected, span);
         if value.ty == Ty::Error {
-            return Some(value);
+            return Some(if stmts.is_empty() {
+                value
+            } else {
+                seq(stmts, value, Ty::Error, span)
+            });
         }
-        let ExprKind::ObjectLit { class, .. } = value.kind else {
+        let ExprKind::ObjectLit {
+            class,
+            fields: ref fast_fields,
+            ..
+        } = value.kind
+        else {
             return None;
         };
         let ty = value.ty;
-        let are = checks.into_iter().reduce(|a, b| {
-            e(
-                ast::ExprKind::Logical {
-                    op: ast::LogicalOp::And,
-                    lhs: Box::new(a),
-                    rhs: Box::new(b),
-                },
-                span,
-            )
-        })?;
+        let are = spread_refs
+            .iter()
+            .zip(marks)
+            .map(|(src, names)| {
+                let names = e(ast::ExprKind::Str(names), span);
+                prelude_call("__spreadIs", vec![src.clone(), names], span)
+            })
+            .reduce(|a, b| {
+                e(
+                    ast::ExprKind::Logical {
+                        op: ast::LogicalOp::And,
+                        lhs: Box::new(a),
+                        rhs: Box::new(b),
+                    },
+                    span,
+                )
+            })?;
         let cond = self.check_cond(ctx, &are);
         let mut slow = Vec::new();
+        let mut slow_fields = Vec::new();
+        let mut slow_own = Vec::new();
+        for (i, f) in fields.iter().enumerate() {
+            if matches!(f.writer, Writer::Named { .. }) {
+                if let Some((slot, expr)) = fast_fields.get(i) {
+                    slow_fields.push((*slot, expr.clone()));
+                    slow_own.push(*slot);
+                }
+            }
+        }
         let empty = ExprKind::ObjectLit {
             class,
-            fields: Vec::new(),
-            own: Vec::new(),
+            fields: slow_fields,
+            own: slow_own,
         };
         let object = self.bind_temp(ctx, mk(empty, ty, span), &mut slow);
-        // No fields have been copied yet: tell __spreadAll to copy them all.
+        // No spread fields have been copied yet: tell __spreadAll to copy them all.
         let array = |items| e(ast::ExprKind::Array(items), span);
-        let sources = array(props.iter().map(|(_, x)| x.clone()).collect());
+        let sources = array(spread_refs);
         let parts = array(
             props
                 .iter()
-                .map(|_| e(ast::ExprKind::Str("*".into()), span))
+                .map(|(k, _)| {
+                    let s = if k.name == "..." {
+                        "*".into()
+                    } else {
+                        format!(".{}", k.name)
+                    };
+                    e(ast::ExprKind::Str(s), span)
+                })
                 .collect(),
         );
         let args = vec![
@@ -2624,7 +2815,7 @@ impl Checker<'_> {
         let all = prelude_call("__spreadAll", args, span);
         slow.push(hir::Stmt::Expr(self.check_expr(ctx, &all, None)));
         let object = self.check_expr(ctx, &object, None);
-        Some(mk(
+        let merged = mk(
             ExprKind::Cond {
                 cond: Box::new(cond),
                 then: Box::new(value),
@@ -2632,7 +2823,12 @@ impl Checker<'_> {
             },
             ty,
             span,
-        ))
+        );
+        Some(if stmts.is_empty() {
+            merged
+        } else {
+            seq(stmts, merged, ty, span)
+        })
     }
     /// The later spread determines the field type, but only supplies its
     /// value if the property is its own. An explicit `undefined` counts.
@@ -2656,18 +2852,18 @@ impl Checker<'_> {
         }
         let previous = self.check_expr(ctx, &previous, None);
         // A differently typed property is normally overwritten. If it is
-        // kept instead, check it before putting it into the typed slot.
+        // kept instead, leave the slot as `undefined` when the value does
+        // not fit rather than throwing on a merge whose field may go unread.
         let previous = if previous.ty == ty {
             previous
         } else if ty.holds_missing() && previous.ty == Ty::Undefined {
             self.missing_value(ty, span)
         } else if ty.holds_missing() && previous.ty.without(Ty::Undefined) == ty {
             self.narrow_expr(previous, ty)
-        } else if self.can_coerce_to(previous.ty, ty) {
+        } else if !previous.ty.is_dynamic() && self.can_coerce_to(previous.ty, ty) {
             self.coerce(previous, ty)
         } else {
-            let previous = self.coerce(previous, Ty::Unknown);
-            self.as_cast(previous, ty, span)
+            self.missing_value(ty, span)
         };
         let own = has_own(src, name, false, span);
         let own = self.check_expr(ctx, &own, None);
@@ -2814,6 +3010,56 @@ fn spread_into(dict: &str, src: &ast::Expr, span: Span) -> ast::Expr {
     let none = e(ast::ExprKind::Array(Vec::new()), span);
     let args = vec![name_expr(dict, span), src.clone(), none];
     prelude_call("__spreadInto", args, span)
+}
+
+/// Whether a field of type `t` can be written on the slow path of
+/// `merge_records` (`__spreadAll`), including with an explicit `undefined`.
+fn is_merge_field_ty(t: Ty) -> bool {
+    let base = t.without(Ty::Undefined);
+    matches!(
+        base.kind(),
+        hir::TyKind::Str
+            | hir::TyKind::F64
+            | hir::TyKind::Bool
+            | hir::TyKind::Array(_)
+            | hir::TyKind::ReadonlyArray(_)
+            | hir::TyKind::Object(..)
+            | hir::TyKind::Interface(_)
+            | hir::TyKind::Class(_)
+            | hir::TyKind::Dict(_)
+    )
+}
+
+/// Whether `e` is a one-argument `JSON.parse(arg)` (optionally cast) with a
+/// side-effect-free argument and unshadowed `JSON`, which cannot mutate any
+/// existing object.
+fn is_json_parse_expr(ctx: &FnCtx, checker: &Checker<'_>, e: &ast::Expr) -> bool {
+    use ast::ExprKind as E;
+    match &e.kind {
+        E::As { expr, .. }
+        | E::Satisfies { expr, .. }
+        | E::NonNull(expr)
+        | E::ConstAssert(expr) => is_json_parse_expr(ctx, checker, expr),
+        E::Call {
+            callee,
+            args,
+            optional: false,
+            ..
+        } if args.len() == 1 && changes_nothing(&args[0]) => {
+            let E::Member {
+                object,
+                property,
+                optional: false,
+            } = &callee.kind
+            else {
+                return false;
+            };
+            property.name == "parse"
+                && matches!(&object.kind, E::Ident(id) if id.name == "JSON")
+                && checker.lookup(ctx, "JSON").is_none()
+        }
+        _ => false,
+    }
 }
 
 /// Whether evaluating `e` runs no code that may change a variable or an

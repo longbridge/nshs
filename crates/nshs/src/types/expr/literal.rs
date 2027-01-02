@@ -398,7 +398,7 @@ impl Checker<'_> {
         if let ([ty], false, None) = (&spreads[..], named, expected) {
             expected = self.index_type(*ty).map(|_| *ty);
         }
-        if !named && spreads.len() > 1 {
+        if spreads.len() > 1 || named && !spreads.is_empty() {
             if let Some(merged) = self.merge_records(ctx, props, &spreads, expected, span) {
                 return merged;
             }

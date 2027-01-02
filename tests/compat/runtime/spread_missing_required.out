@@ -19,3 +19,10 @@ LARGE
 {"width":1,"duration":0}
 {"width":4,"duration":8,"name":"next","enabled":false}
 1
+z
+z
+{"width":1,"duration":99} {"width":640,"duration":99} {"width":1,"duration":"long"}
+{"items":[3],"meta":{"tag":"b"}} {"items":[4],"meta":{"tag":"a"}}
+{"x":3,"y":4} {"x":5,"y":6,"z":7}
+{"width":800,"duration":12} {"width":900,"duration":45}
+{"width":10,"duration":20} {"width":10,"duration":45} {"width":10} true
