@@ -202,16 +202,21 @@ impl Checker<'_> {
         };
         let (last, rest) = keys.split_last()?;
         // (A key that is missing, `undefined as K`, is not the last one: the
-        // property it names is written.)
+        // property it names is written. Without a place, as the program has
+        // no write of an `any` value there to warn of.)
+        let made = |kind| ast::Expr {
+            kind,
+            span: Span::default(),
+        };
         let as_type = |x, ty: Ty| {
-            ex(ast::ExprKind::As {
+            made(ast::ExprKind::As {
                 expr: Box::new(x),
-                ty: ast::TypeExpr::Internal(ty.to_raw(), span),
+                ty: ast::TypeExpr::Internal(ty.to_raw(), Span::default()),
             })
         };
-        let other = ex(ast::ExprKind::Assign {
+        let other = made(ast::ExprKind::Assign {
             op: None,
-            target: Box::new(ex(ast::ExprKind::Index {
+            target: Box::new(made(ast::ExprKind::Index {
                 object: Box::new(as_type(o.clone(), Ty::Any)),
                 index: Box::new(k.clone()),
                 optional: false,
