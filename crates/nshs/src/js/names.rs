@@ -383,9 +383,14 @@ fn enum_values(e: &ast::TSEnumDeclaration<'_>) -> HashMap<String, String> {
             Some(e) => number(e),
         };
         if let Some(n) = value {
-            // A following dot may start a property access, as in
-            // E.Ok.toString().
-            out.insert(member_name(member), format!("({n})"));
+            let text = if n.is_sign_negative() {
+                format!("({n})")
+            } else {
+                // Separate the number from a following dot. A leading '('
+                // could turn the previous line into a call.
+                format!("{n} ")
+            };
+            out.insert(member_name(member), text);
         }
         next = value.map(|n| n + 1.0);
     }
