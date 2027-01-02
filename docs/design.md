@@ -1942,6 +1942,24 @@ one.
 Rule: a loop over bytes or array elements in the prelude that only moves them belongs in the runtime. Measure it with
 `--no-jit`, where it costs 100 to 1000 times as much as a `memmove`.
 
+### 11.22 Searches, sorting and conversions in the runtime (2027-01-02)
+
+A comparison of about 85 built-ins with QuickJS, without native code, found prelude loops that took 2 to 27 times as
+long. These are single operations of the runtime now:
+
+- `indexOf` and `includes` of an array with more than 16 elements left, for a string or a number (`ArrayFind`). Shorter
+  arrays keep the loop: in native code it is faster than a call.
+- `sort()` of strings without a comparator (`ArraySortText`).
+- `indexOf` in strings of UTF-16 units looks for the first unit in blocks of 32, which compiles to vector instructions.
+- `encodeURI`, `decodeURI` and the `Component` ones (`runtime/uri.rs`).
+- `Date.parse` and `new Date(text)` of the common ISO formats with a zone (`runtime/iso_date.rs`). `__parseDate` reads
+  the rest.
+- Spreading an `any` array, and `for...of` over one (`ArrayAppendAny`, `ArrayAtAny`).
+
+Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
+it. Still slow without native code: `bigint` (decimal digits in the prelude), iterators of `Map` and `Set`, `Date`
+parts.
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
