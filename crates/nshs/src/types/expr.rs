@@ -600,7 +600,7 @@ impl Checker<'_> {
                 // Only resolve the element path for a read when there
                 // are field facts it might use.
                 if !optional {
-                    if let Some((key, t)) = self.narrowed_index(ctx, e, object, index) {
+                    if let Some((key, t)) = self.narrowed_index(ctx, e, object, index, x.ty) {
                         return self.narrow_path_read(ctx, &key, x, t);
                     }
                 }

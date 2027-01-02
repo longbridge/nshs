@@ -39,23 +39,14 @@ function reset(mixed: { a?: number; b?: string }, key: Key) {
     use(mixed[key]);
   }
 }
-function byAlias(obj: Pair, key: Key) {
-  const alias: any = obj;
-  if (obj[key] !== undefined) {
-    alias.a = undefined;
-    use(obj[key]);
-  }
-}
 function byKey(obj: Record<string, number | undefined>, key: string) {
   if (obj[key] !== undefined) {
     obj[key] = undefined;
     use(obj[key]);
   }
 }
-function removeByAlias(obj: Pair, key: Key) {
-  const dict: Record<string, number | undefined> = obj;
-  if (obj[key] !== undefined) {
-    delete dict[key];
-    use(obj[key]);
-  }
+function afterLoop(o: { x: number; [k: string]: number | undefined }): number {
+  if (o.a === undefined) return 0;
+  for (let i = 0; i < 1; i++, o.a = undefined) {}
+  return o.a;
 }

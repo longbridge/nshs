@@ -1885,7 +1885,7 @@ impl Checker<'_> {
             // (`if (o.f) o.f()` with an optional `f`), or a static one.
             if let Some((key @ NKey::Field(base, path), ty)) = &self.path_of(ctx, callee) {
                 let is_static = matches!((base, &path[..]), (Base::Class(c), [Step::Name(name)])
-                    if !matches!(self.classes[*c].statics.get(name), Some(StaticMember::Method { .. })));
+                    if !matches!(self.classes[*c].statics.get(&**name), Some(StaticMember::Method { .. })));
                 let ty = self.narrowed(ctx, key).or(is_static.then_some(*ty));
                 if ty.is_some_and(is_callable) {
                     if let Some(object) = self.receiver_of_field(ctx, callee, object) {

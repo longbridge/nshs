@@ -58,3 +58,18 @@ if (box.f) {
     console.log("global f: " + e.message);
   }
 }
+
+// The named check proves presence, not that the old string survived.
+const entries: Record<string, number | string | undefined> = { a: "old" };
+function changeEntry() { entries.a = 5; }
+function readEntry(key: string): string {
+  if (typeof entries[key] !== "string") return "";
+  changeEntry();
+  if (key === "a" && entries.a !== undefined) return entries[key];
+  return "";
+}
+try {
+  console.log(readEntry("a"));
+} catch (e) {
+  console.log("entry: " + e.message);
+}

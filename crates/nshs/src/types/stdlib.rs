@@ -233,7 +233,7 @@ impl Checker<'_> {
         let Some(Binding::Global { id, .. }) = self.module_get(&object.name) else {
             return None;
         };
-        let key = NKey::Field(Base::Global(id), vec![Step::Name(name.to_owned())]);
+        let key = NKey::Field(Base::Global(id), vec![Step::Name(name.into())]);
         let ty = self.narrowed(ctx, &key).unwrap_or(declared);
         Some((key, ty))
     }

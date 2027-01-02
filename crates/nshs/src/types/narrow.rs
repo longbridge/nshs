@@ -6,6 +6,11 @@
 //! join points; a branch that cannot complete (return, break, ...) does
 //! not contribute. Loops drop the facts about paths assigned in the loop.
 
+use std::{
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
+
 use crate::{
     diagnostics::{
         codes,
@@ -80,27 +85,69 @@ pub(crate) struct Parts {
 /// What `assigned_paths` gives for the assignment of an element.
 pub(crate) const ANY_ELEMENT: &str = "[]";
 
-/// An element at a variable is identified by its binding, not a property
-/// name. Its type says which named writes can change it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum Step {
-    Name(String),
-    Local(LocalId, Ty),
-    Global(hir::GlobalId, Ty),
-    Capture(u32, Ty),
+/// Flow paths share names across branch copies. Static property resolution
+/// also uses this with `String`, for use directly in the syntax tree.
+#[derive(Debug, Clone)]
+pub(crate) enum Step<N = Rc<str>> {
+    Name(N),
+    /// The type says which properties the key may select. Narrowing it
+    /// does not change the binding, hence not the identity of the path.
+    Variable(Base, Ty),
+}
+
+impl PartialEq for Step {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Name(a), Self::Name(b)) => a == b,
+            (Self::Variable(a, _), Self::Variable(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Step {}
+
+impl Hash for Step {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Name(name) => name.hash(state),
+            Self::Variable(binding, _) => binding.hash(state),
+        }
+    }
+}
+
+impl<N: From<String> + for<'s> From<&'s str>> Step<N> {
+    pub(super) fn literal(ty: Ty) -> Option<Self> {
+        let TyKind::Literal(_, values) = ty.kind() else {
+            return None;
+        };
+        match values.as_slice() {
+            [hir::Lit::Str(s)] => Some(Self::Name(s.as_str().into())),
+            [hir::Lit::Num(bits)] => Some(Self::Name(number_text(f64::from_bits(*bits)).into())),
+            _ => None,
+        }
+    }
 }
 
 impl Step {
     pub(super) fn key_type(&self) -> Option<Ty> {
         match self {
             Self::Name(_) => None,
-            Self::Local(_, t) | Self::Global(_, t) | Self::Capture(_, t) => Some(*t),
+            Self::Variable(_, t) => Some(*t),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Name(n), step) | (step, Self::Name(n)) => step.may_name(n),
+            _ => self == other,
         }
     }
 
     fn may_name(&self, name: &str) -> bool {
         if let Self::Name(n) = self {
-            return n == name;
+            return &**n == name;
         }
         match self.key_type().map(Ty::kind) {
             Some(TyKind::Literal(Ty::Str, keys)) => keys
@@ -125,7 +172,10 @@ pub(crate) fn is_boxed_in_union(t: Ty) -> bool {
 impl FnCtx {
     /// The type `key` is narrowed to here.
     pub(crate) fn known(&self, key: &NKey) -> Option<Ty> {
-        self.narrow.get(key).or(self.inherited.get(key)).copied()
+        self.narrow
+            .get(key)
+            .or_else(|| self.inherited.get(key))
+            .copied()
     }
 
     /// Whether any narrowing fact is recorded for a field or element path.
@@ -624,7 +674,7 @@ impl Checker<'_> {
                 *b != Base::Local(l)
                     && !path
                         .iter()
-                        .any(|s| matches!(s, Step::Local(x, _) if *x == l))
+                        .any(|s| matches!(s, Step::Variable(Base::Local(x), _) if *x == l))
             }
             NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
         });
@@ -638,7 +688,7 @@ impl Checker<'_> {
                 *b != Base::Global(g)
                     && !path
                         .iter()
-                        .any(|s| matches!(s, Step::Global(x, _) if *x == g))
+                        .any(|s| matches!(s, Step::Variable(Base::Global(x), _) if *x == g))
             }
             _ => true,
         });
@@ -655,6 +705,38 @@ impl Checker<'_> {
     /// including any deeper path that traverses `name`.
     pub(crate) fn forget_field(&self, ctx: &mut FnCtx, name: &str) {
         ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f.may_name(name))));
+    }
+
+    /// A dictionary or dynamic write changes only the entry at this path
+    /// and paths through it. Reads through other aliases are checked at
+    /// run time. Use the original object even for `o[k]` lowered to
+    /// `(o as any)[k]` when the properties have different types.
+    pub(super) fn forget_entry(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
+        let (object, step) = match &target.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } => (object, Step::Name(property.name.as_str().into())),
+            ast::ExprKind::Index { object, index, .. } => {
+                let Some(step) = self.element_key(ctx, index) else {
+                    return;
+                };
+                (object, step)
+            }
+            _ => return,
+        };
+        let Some((base, mut path, _)) = self.path_base(ctx, plain(object)) else {
+            return;
+        };
+        ctx.forget(|key| match key {
+            NKey::Field(b, p) if *b == base => !p
+                .strip_prefix(&path[..])
+                .is_some_and(|rest| rest.first().is_some_and(|s| s.overlaps(&step))),
+            _ => true,
+        });
+        // The loop pass temporarily drops assigned facts, including while
+        // checking a `for` update. Record the write even if none was live.
+        path.push(step);
+        ctx.given.add(NKey::Field(base, path), None);
     }
 
     /// The class `object` names, and the type of its static field or
@@ -868,19 +950,30 @@ impl Checker<'_> {
                 optional: false,
             } => {
                 if let Some((c, declared)) = self.static_property(ctx, object, &property.name) {
-                    let key = NKey::Field(Base::Class(c), vec![Step::Name(property.name.clone())]);
+                    let key = NKey::Field(
+                        Base::Class(c),
+                        vec![Step::Name(property.name.as_str().into())],
+                    );
                     let ty = self.narrowed(ctx, &key).unwrap_or(declared);
                     return Some((key, ty));
                 }
                 let (base, mut path, owner_ty) = self.path_base(ctx, object)?;
-                let types = (owner_ty.members().into_iter())
-                    .map(|m| {
-                        (self.property_type(m, &property.name))
-                            .or_else(|| m.dict_value().or(self.index_type(m)))
-                    })
-                    .collect::<Option<Vec<Ty>>>()?;
-                let field_ty = Ty::union(types);
-                path.push(Step::Name(property.name.clone()));
+                let mut field = |m: Ty| {
+                    self.property_type(m, &property.name)
+                        .or_else(|| m.dict_value())
+                        .or_else(|| self.index_type(m))
+                };
+                let field_ty = match &*owner_ty.members() {
+                    [only] => field(*only)?,
+                    members => Ty::union(
+                        members
+                            .iter()
+                            .copied()
+                            .map(field)
+                            .collect::<Option<Vec<_>>>()?,
+                    ),
+                };
+                path.push(Step::Name(property.name.as_str().into()));
                 let key = NKey::Field(base, path);
                 let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
                 Some((key, ty))
@@ -894,12 +987,15 @@ impl Checker<'_> {
             } => {
                 let step = self.element_key(ctx, index)?;
                 let (base, mut path, owner) = self.path_base(ctx, object)?;
+                // A guard after `k === "a"` also guards `o.a` (and `t[0]`
+                // after `i === 0` for a tuple).
+                let step = step.key_type().and_then(Step::literal).unwrap_or(step);
                 let elem = match (&step, crate::types::typeops::tuple_elems(owner)) {
                     (Step::Name(n), Some(elems)) => *elems.get(n.parse::<usize>().ok()?)?,
                     (_, Some(_)) => return None,
                     // (The match itself is a `string`.)
                     (Step::Name(n), _)
-                        if n == "0" && matches!(owner.kind(), TyKind::MatchArray(_)) =>
+                        if &**n == "0" && matches!(owner.kind(), TyKind::MatchArray(_)) =>
                     {
                         return None;
                     }
@@ -933,6 +1029,7 @@ impl Checker<'_> {
         e: &ast::Expr,
         object: &ast::Expr,
         index: &ast::Expr,
+        read: Ty,
     ) -> Option<(NKey, Ty)> {
         if !ctx.has_field_fact() {
             return None;
@@ -946,10 +1043,69 @@ impl Checker<'_> {
         }
         let step = self.element_key(ctx, index)?;
         let (base, mut path, _) = self.path_base(ctx, object)?;
+        let name = step.key_type().and_then(Step::literal);
         path.push(step);
-        let key = NKey::Field(base, path);
-        let ty = self.narrowed(ctx, &key)?;
-        Some((key, ty))
+        let mut key = NKey::Field(base, path);
+        let variable = self.narrowed(ctx, &key);
+        let read = variable.map_or(read, |ty| self.refine_element(read, ty));
+        // Once `k` names one property, both the earlier guard on `o[k]`
+        // and a later guard on `o.a` can be in force.
+        if let Some(mut name) = name {
+            let swap = |key: &mut NKey, step: &mut Step| {
+                if let NKey::Field(_, path) = key {
+                    std::mem::swap(path.last_mut().expect("element path"), step);
+                }
+            };
+            // A fresh guard on the name cannot vouch for an older fact
+            // about the variable. Check the combined type after effects.
+            let stale = variable.is_some() && ctx.fresh.get(&key) != Some(&ctx.effects);
+            swap(&mut key, &mut name);
+            if let Some(ty) = self.narrowed(ctx, &key) {
+                if stale {
+                    swap(&mut key, &mut name);
+                }
+                return Some((key, self.refine_element(read, ty)));
+            }
+            swap(&mut key, &mut name);
+        }
+        variable.map(|_| (key, read))
+    }
+
+    /// A guard can remove possibilities, but cannot widen the selected
+    /// field (in particular, from an unboxed number to a boxed union).
+    fn refine_element(&mut self, read: Ty, fact: Ty) -> Ty {
+        if read == fact || read.is_dynamic() || read.has_member(fact) {
+            return fact;
+        }
+        if fact.is_dynamic() || fact.has_member(read) {
+            return read;
+        }
+        // Either side may supply the more specific member, e.g. `"x"`
+        // in a fact about a `string` field.
+        let mut common = Vec::new();
+        for a in read.members() {
+            for b in fact.members() {
+                if self.extends_ty(a, b) {
+                    common.push(a);
+                } else if self.extends_ty(b, a) {
+                    common.push(b);
+                } else if let (TyKind::Literal(base, left), TyKind::Literal(other, right)) =
+                    (a.kind(), b.kind())
+                {
+                    if base == other {
+                        let values = left
+                            .iter()
+                            .filter(|x| right.contains(x))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if !values.is_empty() {
+                            common.push(Ty::literal(*base, values));
+                        }
+                    }
+                }
+            }
+        }
+        Ty::union(common)
     }
 
     /// What is known here of the properties of `object`, by their paths in

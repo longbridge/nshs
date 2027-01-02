@@ -768,9 +768,7 @@ impl Checker<'_> {
                         };
                         let value = dict.ty.dict_value().unwrap_or(Ty::Any);
                         let by_name = self.entry_fn(PreludeFn::EntryDelete, value, span);
-                        if !ctx.narrow.is_empty() || !ctx.inherited.is_empty() {
-                            self.forget_target(ctx, expr);
-                        }
+                        self.forget_entry(ctx, expr);
                         return mk(
                             ExprKind::DictDelete {
                                 dict: Box::new(dict),
@@ -789,7 +787,6 @@ impl Checker<'_> {
                     let element = index.is_some() && of.is_some_and(|t| t.elem().is_some());
                     if of == Some(Ty::Any) || element {
                         let obj = self.check_expr(ctx, object, None);
-                        self.forget_target(ctx, expr);
                         let key = match (index, property) {
                             (Some(i), _) => {
                                 let key = self.check_expr(ctx, i, None);
@@ -799,6 +796,7 @@ impl Checker<'_> {
                             (_, Some(p)) => Self::str_const(&p.name, p.span),
                             _ => unreachable!(),
                         };
+                        self.forget_entry(ctx, expr);
                         return self.intrinsic(
                             hir::Intrinsic::AnyDelete,
                             vec![obj, key],

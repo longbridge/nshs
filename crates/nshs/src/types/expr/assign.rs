@@ -1066,9 +1066,7 @@ impl Checker<'_> {
                     let value = self.check_expr_coerce(ctx, value, v);
                     self.perf(codes::PERF_DICT, "dictionary update".into(), span, "");
                     let by_name = self.entry_fn(PreludeFn::EntrySet, v, span);
-                    if !ctx.narrow.is_empty() || !ctx.inherited.is_empty() {
-                        self.forget_target(ctx, target);
-                    }
+                    self.forget_entry(ctx, target);
                     return mk(
                         ExprKind::DictSet {
                             dict: Box::new(dict),
@@ -1130,10 +1128,7 @@ impl Checker<'_> {
                         span,
                         "give the value a type",
                     );
-                    // An `any` can alias the object of a guarded read.
-                    if !ctx.narrow.is_empty() || !ctx.inherited.is_empty() {
-                        self.forget_target(ctx, target);
-                    }
+                    self.forget_entry(ctx, target);
                     return self.any_prim(hir::InstPrim::ReflectSet, vec![obj, key, value], span);
                 }
             }
