@@ -1947,7 +1947,8 @@ Rule: a loop over bytes or array elements in the prelude that only moves them be
 A comparison of about 85 built-ins with QuickJS, without native code, found prelude loops that took 2 to 27 times as
 long. These are single operations of the runtime now:
 
-- `indexOf` and `includes` of an array with more than 48 elements left (`ArrayFind`), after a loop over the first 24. A
+- `indexOf` and `includes` of an array with more than 48 elements left (`ArrayFind`, and `ArrayFindNumber`,
+  which needs no box), after a loop over the first 24. A
   call costs as much as 10 to 20 steps of the loop, so a short array or a match near the start would take longer with it.
 - `sort()` of strings without a comparator (`ArraySortText`).
 - `indexOf` in strings of UTF-16 units looks for the first unit in blocks of 32, which compiles to vector instructions.

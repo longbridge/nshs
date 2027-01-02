@@ -943,6 +943,10 @@ impl Heap {
                 I::ArrayFind => {
                     self.array_find(a[0], a[1], a[2] as u32, a[3] & 1 == 1) as u32 as Raw
                 }
+                I::ArrayFindNumber => {
+                    let (from, nan) = (a[2] as u32, a[3] & 1 == 1);
+                    self.array_find_number(a[0], f(a[1]), from, nan) as u32 as Raw
+                }
                 I::DateIso => {
                     let time = match self.units(a[0]) {
                         Units::One(text) => self.parse_iso_date(text),

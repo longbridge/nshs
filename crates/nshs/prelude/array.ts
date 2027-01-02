@@ -51,6 +51,8 @@ declare module "native:array" {
    * `NaN` is found if `nan` says so. -2: they have to be compared one by one.
    */
   export function find<T>(array: readonly T[], value: unknown, from: i32, nan: boolean): i32;
+  /** `find` of a number, which needs no box. */
+  export function findNumber<T>(array: readonly T[], value: number, from: i32, nan: boolean): i32;
   /** The elements' strings joined by `separator`; `undefined` when it takes
    * code of the program to make them. */
   export function joined<T>(array: readonly T[], separator: string): unknown;
@@ -61,6 +63,7 @@ import {
   appendAny as __arrayAppendAny,
   atAny as __arrayAtAny,
   find as __arrayFind,
+  findNumber as __arrayFindNumber,
   joined as __arrayJoined,
   lengthAny as __arrayLengthAny,
   move as __arrayMove,
@@ -424,7 +427,10 @@ Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fro
     if (end === this.length) {
       return -1;
     }
-    const at = __arrayFind(this, searchElement, i, false);
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, i, false)
+        : __arrayFind(this, searchElement, i, false);
     if (at > -2) {
       return at;
     }
@@ -474,7 +480,10 @@ Array.prototype.includes = function <T>(
     if (end === this.length) {
       return false;
     }
-    const at = __arrayFind(this, searchElement, i, true);
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, i, true)
+        : __arrayFind(this, searchElement, i, true);
     if (at > -2) {
       return at >= 0;
     }

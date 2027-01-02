@@ -1172,8 +1172,10 @@ pub enum Intrinsic {
     ArraySortText,
     /// The first index from `from` on of an element that is `value`,
     /// or -1: `ArrayFind(array, value, from, nan)`; `nan`: NaN is found. -2
-    /// when they have to be compared one by one.
+    /// when they have to be compared one by one. `ArrayFindNumber`: `value`
+    /// is a number, not in a box.
     ArrayFind,
+    ArrayFindNumber,
     /// The elements' strings joined: `ArrayJoined(array, separator)`;
     /// `undefined` when code of the program may have to make them.
     ArrayJoined,
@@ -1294,7 +1296,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 109] = {
+    pub const ALL: [Intrinsic; 110] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1376,6 +1378,7 @@ impl Intrinsic {
             ArrayAtAny,
             ArraySortText,
             ArrayFind,
+            ArrayFindNumber,
             ArrayJoined,
             ArrayExtra,
             ArraySetExtra,

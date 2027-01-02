@@ -796,22 +796,20 @@ impl Heap {
     /// `arr` must be a live array of this heap, `value` any live value.
     pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: u32, nan: bool) -> i32 {
         use crate::runtime::ValueKind as Kind;
-        use crate::runtime::{missing_value, prim_missing, str_eq, PRIM_BOOL, PRIM_F64};
+        use crate::runtime::{missing_value, str_eq, PRIM_BOOL, PRIM_F64};
         // SAFETY: guaranteed by the caller; the elements are within the
         // length, and a box has its value at 8.
         unsafe {
+            let kind = self.kind_of(value);
+            let boxed = |x: Raw| *((x as *const u8).add(8) as *const u64);
+            if kind == Kind::Prim(PRIM_F64) {
+                return self.array_find_number(arr, f64::from_bits(boxed(value)), from, nan);
+            }
             let layout = layout_of(arr);
             let len = array_len(arr).saturating_sub(from) as usize;
             if len == 0 {
                 return -1;
             }
-            let boxed = |x: Raw| *((x as *const u8).add(8) as *const u64);
-            let same = |x: u64, y: u64| {
-                let (x, y) = (f64::from_bits(x), f64::from_bits(y));
-                let is_nan = |x: f64| x.is_nan() && prim_missing(PRIM_F64, x.to_bits()).is_none();
-                x == y || nan && is_nan(x) && is_nan(y)
-            };
-            let kind = self.kind_of(value);
             let found = if layout == ElemLayout::REFS {
                 let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
                 let mut elems = elems.iter();
@@ -819,22 +817,6 @@ impl Heap {
                     Kind::Str => elems.position(|&x| {
                         x == value || self.kind_of(x) == Kind::Str && str_eq(x, value)
                     }),
-                    Kind::Prim(PRIM_F64) => {
-                        let value = boxed(value);
-                        let mut other = false;
-                        let at = elems.position(|&x| match self.kind_of(x) {
-                            Kind::Prim(PRIM_F64) => same(boxed(x), value),
-                            Kind::Prim(kind) => {
-                                other = kind != PRIM_BOOL;
-                                other
-                            }
-                            _ => false,
-                        });
-                        if other {
-                            return -2;
-                        }
-                        at
-                    }
                     Kind::Object(t) if !self.is_closure_type(t) => elems.position(|&x| {
                         x == value || self.kind_of(x) == kind && self.same_bigint(t, x, value)
                     }),
@@ -843,32 +825,73 @@ impl Heap {
                 }
             } else {
                 // (`undefined` and `null` are values of the elements' slots.)
-                let (raw, missing) = match kind {
-                    Kind::Prim(prim) if prim == layout.prim => (Some(boxed(value)), false),
-                    Kind::Undefined => (missing_value(layout.prim, false), true),
-                    Kind::Null => (missing_value(layout.prim, true), true),
-                    _ => (None, false),
+                let raw = match kind {
+                    Kind::Prim(PRIM_BOOL) if layout.prim == PRIM_BOOL => Some(boxed(value)),
+                    Kind::Undefined => missing_value(layout.prim, false),
+                    Kind::Null => missing_value(layout.prim, true),
+                    _ => None,
                 };
-                let Some(raw) = raw else { return -2 };
                 let elems = slot(arr, from);
-                match layout.size {
-                    1 => {
+                match (raw, layout.size) {
+                    (Some(raw), 1) => {
                         let elems = std::slice::from_raw_parts(elems as *const u8, len);
                         elems.iter().position(|&x| x == raw as u8)
                     }
-                    8 => {
+                    (Some(raw), 8) => {
                         let elems = std::slice::from_raw_parts(elems as *const u64, len);
-                        let number = f64::from_bits(raw);
-                        if missing || layout.prim != PRIM_F64 {
-                            elems.iter().position(|&x| x == raw)
-                        } else if number.is_nan() {
-                            elems.iter().position(|&x| same(x, raw))
-                        } else {
-                            elems.iter().position(|&x| f64::from_bits(x) == number)
-                        }
+                        elems.iter().position(|&x| x == raw)
                     }
                     _ => return -2,
                 }
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
+    /// [`Heap::array_find`] of a number (`ArrayFindNumber`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_find_number(&self, arr: Raw, value: f64, from: u32, nan: bool) -> i32 {
+        use crate::runtime::{prim_missing, ValueKind, PRIM_BOOL, PRIM_F64};
+        let is_nan = |x: f64| x.is_nan() && prim_missing(PRIM_F64, x.to_bits()).is_none();
+        let nan = nan && is_nan(value);
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length, and a box has its value at 8.
+        unsafe {
+            let layout = layout_of(arr);
+            let len = array_len(arr).saturating_sub(from) as usize;
+            if len == 0 {
+                return -1;
+            }
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                let mut other = false;
+                let found = elems.iter().position(|&x| match self.kind_of(x) {
+                    ValueKind::Prim(PRIM_F64) => {
+                        let x = *((x as *const u8).add(8) as *const f64);
+                        x == value || nan && is_nan(x)
+                    }
+                    ValueKind::Prim(kind) => {
+                        other = kind != PRIM_BOOL;
+                        other
+                    }
+                    _ => false,
+                });
+                if other {
+                    return -2;
+                }
+                found
+            } else if layout.prim == PRIM_F64 {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const f64, len);
+                if nan {
+                    elems.iter().position(|&x| is_nan(x))
+                } else {
+                    elems.iter().position(|&x| x == value)
+                }
+            } else {
+                return -2;
             };
             found.map_or(-1, |i| (i + from as usize) as i32)
         }
