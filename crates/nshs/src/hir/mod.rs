@@ -1147,6 +1147,11 @@ pub enum Intrinsic {
     /// `DateIso(text)`: the time of a date written in the common ISO
     /// formats, NaN for others.
     DateIso,
+    /// `DatePart(time, part, local)`: the year, the month (from 0), the day,
+    /// the day of the week or the milliseconds of the day (0 to 4) of a time,
+    /// NaN of none. `DateIsoText(time)`: as `toISOString` writes it.
+    DatePart,
+    DateIsoText,
     /// `UriEncode(text, kept)`, `UriDecode(text, reserved)`: with the other
     /// characters as `%XX` escapes, and back; `undefined` when malformed.
     UriEncode,
@@ -1306,6 +1311,7 @@ impl Intrinsic {
                 | ArrayJoined
                 | UriEncode
                 | UriDecode
+                | DateIsoText
                 | BigText
                 | ArraySetExtra
                 | WeakRefNew
@@ -1317,7 +1323,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 121] = {
+    pub const ALL: [Intrinsic; 123] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1393,6 +1399,8 @@ impl Intrinsic {
             PerfNow,
             DateLocalOffset,
             DateIso,
+            DatePart,
+            DateIsoText,
             UriEncode,
             UriDecode,
             Intl,
