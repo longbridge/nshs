@@ -195,6 +195,12 @@ function __added(x: unknown): unknown {
  * strings (and objects, as their strings) concatenated, otherwise numbers
  * added. */
 function __anyAdd(a: unknown, b: unknown): unknown {
+  if (typeof a === "number" && typeof b === "number") {
+    return a + b;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return a + b;
+  }
   a = __added(a);
   b = __added(b);
   const text = (x: unknown): boolean => typeof x === "string" || (typeof x === "object" && x !== null);

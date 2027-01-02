@@ -2007,6 +2007,11 @@ The parts of a `Date` and `toISOString()` were computed in the prelude, with an 
 strings. `DatePart` takes the time and adds the offset of local time itself, `DateIsoText` writes the text
 (`runtime/date.rs`). The setters and the other formats still use `__civil`.
 
+### 11.26 Reading `any` values (2027-01-03)
+
+`a + b` of `any` values asks first whether both are numbers or both texts; before, each was made a primitive and tested
+by five calls.
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
