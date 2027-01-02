@@ -202,7 +202,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "lengthAny"(UNKNOWN) -> I32, I::ArrayLenAny;
             "atAny"(UNKNOWN, I32) -> UNKNOWN, I::ArrayAtAny;
             "sortText"(UNKNOWN) -> BOOL, I::ArraySortText;
-            "find"(UNKNOWN, UNKNOWN, I32) -> I32, I::ArrayFind;
+            "find"(UNKNOWN, UNKNOWN, I32, BOOL) -> I32, I::ArrayFind;
             "joined"(UNKNOWN, STR) -> UNKNOWN, I::ArrayJoined;
             "templateStrings"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
         }
