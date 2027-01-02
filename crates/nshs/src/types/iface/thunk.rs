@@ -75,8 +75,8 @@ impl Checker<'_> {
     }
 
     /// The itable entry reading (or, `is_setter`, writing) field
-    /// `field_idx` of `class`, of function type `field_ty`, as interface
-    /// property type `want`: the value converted (a function adapter). A
+    /// `field_idx` of `class`, of type `field_ty`, as interface property
+    /// type `want`: the value converted at the property boundary. A
     /// written function whose result is wider than the field's has it
     /// narrowed as `as` does (`undefined` passes); `None` when a written
     /// value cannot be converted.
@@ -99,8 +99,8 @@ impl Checker<'_> {
             let v = entry.arg(0);
             let value = if self.fn_field_converts(want, field_ty) {
                 self.coerce(v, field_ty)
-            } else if self.by_name_fits_deep(field_ty, want) {
-                // (`number | undefined` for `number`: as `as` converts.)
+            } else if want == Ty::Unknown || self.by_name_fits_deep(field_ty, want) {
+                // Check a wider value before writing the narrower field.
                 self.as_cast(v, field_ty, Span::default())
             } else if field_ty.within(want) {
                 // (`false` for a field of type `true`: written, as in

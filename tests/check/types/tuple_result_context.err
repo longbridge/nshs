@@ -1,0 +1,19 @@
+error[NSHS2001]: expected `"card" | "currency"`, found `"other"`
+ --> tuple_result_context.ts:4:21
+  |
+4 | byName.set("cards", "other");
+  |                     ^^^^^^^
+
+error[NSHS2001]: expected `string`, found `number`
+ --> tuple_result_context.ts:7:23
+  |
+7 | const wrong: string = first(kinds.flatMap((kind) => kind === "card" ? [[kind, 1]] : []));
+  |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[NSHS2001]: expected `number`, found `number | "card" | "currency"`
+  --> tuple_result_context.ts:10:27
+   |
+10 | const notATuple: number = ordinary[0][1];
+   |                           ^^^^^^^^^^^^^^
+   |
+   = help: narrow the value first, e.g. with `typeof` or `instanceof`
