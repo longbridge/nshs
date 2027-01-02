@@ -795,8 +795,7 @@ impl Heap {
     ///
     /// `arr` must be a live array of this heap, `value` any live value.
     pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: u32, nan: bool) -> i32 {
-        use crate::runtime::ValueKind as Kind;
-        use crate::runtime::{missing_value, str_eq, PRIM_BOOL, PRIM_F64};
+        use crate::runtime::{missing_value, str_eq, ValueKind as Kind, PRIM_BOOL, PRIM_F64};
         // SAFETY: guaranteed by the caller; the elements are within the
         // length, and a box has its value at 8.
         unsafe {
