@@ -1509,6 +1509,9 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **模块（M7.8）**：编译仍然产出一个程序。驱动在解析入口文件后，按相对路径（相对于导入方的文件名，缺省补 `.ts`）找到被导入的文件：先在已登记的源码中找（`Vm::add_source`），否则从磁盘读取；每个文件只加载一次，其声明放进专属命名空间 `#mK`（复用 M7.6 的命名空间机制，因此文件内部按原名互相引用），被导入文件按依赖的拓扑顺序排在导入方之前，顶层语句也就按这个顺序执行一次。检查器在声明完类型（第一遍）与函数、变量（第二遍）之后把导入的名字登记为别名：具名导入指向 `#mK.x`，默认导入指向记录下来的 `export default` 名字，`import * as M` 绑定到命名空间 `#mK`。`import type` 与普通导入相同。宿主模块（`host:x`）的导入不变。
 
+When a dependency imports the entry, the loader links it to the entry's existing exports in the empty
+namespace. The entry runs once, after its dependencies, even when an import cycle leads back to it.
+
 **生成器（M7.9）**：生成器函数检查两遍。第一遍按原样检查函数体（`yield` 只能作为语句），报告错误并得到各变量的类型；第二遍检查改写后的函数体：跨越 `yield` 的变量提升为外层函数的局部变量（被闭包捕获，装箱），函数返回 `new Generator<T>(step)`，`step` 是一个闭包，内部为 `#dispatch: while (true) { if (#s === 0) {...} else if ... }` 的状态机。含 `yield` 的语句被拆成状态：`if`、`while`、`do...while`、`for`、`for...of`（数组按下标、生成器按 `advance()`）、块与带标签语句都变成状态之间的跳转（`#s = k; continue #dispatch;`），`yield v` 把值写入 `#g.value`、设置下一个状态并返回 `true`，`return` 与结束把状态设为 -1 并返回 `false`；不含 `yield` 的语句原样保留，只改写跳出它的 `break` / `continue` / `return`。`yield* xs` 就是 `for (const v of xs) yield v;`。前导库中的 `Generator<T>` 提供 `advance()`（`for...of` 使用）与 `next()`。只有生成器本身承担状态机与装箱的开销，其他代码不受影响。（C7b 起改为只检查一遍、在 HIR 上改写，见 C7b。）
 
 ### 11.10 M6 实现记录

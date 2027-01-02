@@ -626,6 +626,9 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let ns = &self.module.namespaces[i];
+        if ns.is_empty() {
+            return self.module_namespace_value(ctx, "", expected, span);
+        }
         let whole = expected.is_none_or(|t| t.is_dynamic());
         // (As a type with some of its functions: a new object, unless these
         // are variables.)
@@ -889,18 +892,11 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let prefix = format!("{ns}.");
         let mut members: Vec<String> = self
-            .module_scope
-            .keys()
-            .filter_map(|k| k.strip_prefix(&prefix))
-            .filter(|m| !m.contains('.') && !m.starts_with('#'))
+            .exported_members(ns)
+            .into_iter()
+            .map(|(name, _)| name)
             // (Nor what a module of the standard library keeps to itself.)
-            .filter(|m| ns.starts_with("#m") || !m.starts_with('_'))
-            .filter(|m| {
-                let q = format!("{prefix}{m}");
-                !self.imported_locals.contains(&q)
-                    && (self.module_scope.get(&q)).is_none_or(|&b| self.is_exported(ns, &q, b))
-            })
-            .map(str::to_string)
+            .filter(|m| ns.is_empty() || ns.starts_with("#m") || !m.starts_with('_'))
             .collect();
         for (t, n) in self.module_exports.keys() {
             if t == ns && !members.contains(n) {
