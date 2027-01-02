@@ -71,6 +71,11 @@ pub(crate) unsafe fn program_intrinsic(
                 let mut inspector = Inspector::new(&mut *heap, prog, first_class);
                 Ok(inspector.deep_equal(a[0], a[1], strict) as u64)
             }
+            Intrinsic::AnyKeys
+                if heap.kind_of(a[0]) == ValueKind::Array && heap.ext_area(a[0]).is_none() =>
+            {
+                Ok(heap.index_names(array_len(a[0])))
+            }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
                 let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);
                 let symbols = op == Intrinsic::AnySymbols;

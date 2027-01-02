@@ -42,7 +42,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             mir::par::map(batch, |_, f| crate::bytecode::regalloc::allocate(f))
         });
         for (f, alloc) in batch.iter().zip(allocs) {
-            let (func, info) = gen_function(f, alloc, &mut consts)?;
+            let (func, info) = gen_function(f, alloc, &mut consts, &prog.casts)?;
             funcs.push(func);
             infos.push(info);
         }
@@ -206,6 +206,7 @@ fn gen_function(
     f: &mir::Function,
     alloc: crate::bytecode::regalloc::RegAlloc,
     consts: &mut Consts,
+    casts: &[mir::CastTarget],
 ) -> Result<(Function, FunctionInfo), CodegenError> {
     if alloc.n_regs >= NO_REG as u32 {
         return Err(CodegenError(format!(
@@ -237,6 +238,7 @@ fn gen_function(
         map: &alloc.map,
         known: &known,
         consts,
+        casts,
         code: Vec::new(),
         ext: Vec::new(),
         arg_pool: Vec::new(),
@@ -634,6 +636,8 @@ struct Emitter<'a> {
     known: &'a HashMap<mir::Var, Const>,
     /// The constant pool of the program.
     consts: &'a mut Consts,
+    /// See [`mir::Program::casts`].
+    casts: &'a [mir::CastTarget],
     code: Vec<Op>,
     ext: Vec<ExtOp>,
     arg_pool: Vec<Reg>,
@@ -1396,14 +1400,14 @@ impl Emitter<'_> {
                     aux,
                 })
             }
-            Inst::CheckedCast { dst, src, target } => code.push(push_ext(
-                ext,
-                ExtOp::CheckedCast {
-                    d: reg(*dst),
-                    s: reg(*src),
-                    t: *target,
-                },
-            )),
+            Inst::CheckedCast { dst, src, target } => {
+                let (d, s, t) = (reg(*dst), reg(*src), *target);
+                let str = matches!(self.casts[t as usize], mir::CastTarget::Str);
+                code.push(match u16::try_from(t) {
+                    Ok(t) if str => Op::CastStr { d, s, t },
+                    _ => push_ext(ext, ExtOp::CheckedCast { d, s, t }),
+                })
+            }
             Inst::DynGet {
                 dst,
                 object,

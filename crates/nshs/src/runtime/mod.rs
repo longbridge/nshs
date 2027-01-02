@@ -421,6 +421,8 @@ pub struct Heap {
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
     single_chars: Box<[Raw; 257]>,
+    /// The list [`Heap::index_names`] has not finished, and how far it is.
+    unlisted: Option<(Raw, u32)>,
     /// A reused buffer for building strings ([`Heap::concat`]).
     scratch: StrBuilder,
     /// Dynamic areas (design doc 11.17): per object with properties beyond
@@ -638,6 +640,7 @@ impl Heap {
             fn_identities: Box::default(),
             fn_seeds: Default::default(),
             single_chars: Box::new([0; 257]),
+            unlisted: None,
             scratch: StrBuilder::new(),
             ext: crate::diagnostics::map::HashMap::default(),
             ext_pruned: 0,
