@@ -48,6 +48,12 @@ namespace Reflect {
     thisArgument: T,
     argumentsList: Readonly<A>,
   ): R;
+  /** Methods represented by their `call` and `apply` members, as on `Object.prototype`. */
+  export function apply<T, A extends readonly unknown[], R>(
+    target: { apply(thisArgument: T, argumentsList: A): R },
+    thisArgument: T,
+    argumentsList: Readonly<A>,
+  ): R;
   export function apply(target: Function, thisArgument: any, argumentsList: any): any;
   export function apply(target: any, thisArgument: any, argumentsList: any): any {
     return target.apply(thisArgument, __argumentList(argumentsList));

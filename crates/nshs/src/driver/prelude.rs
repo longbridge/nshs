@@ -42,6 +42,7 @@ pub(crate) const PRELUDES: &[Prelude] = preludes! {
     "array";
     "collections";
     "object";
+    "object_prototype";
     "console";
     "modules" if |text| text.contains("import(");
     // Binary data uses `bigint` (`BigInt64Array`, `DataView.getBigInt64`), and
@@ -240,6 +241,30 @@ fn uses_float16(text: &str) -> bool {
 
 fn uses_disposable(text: &str) -> bool {
     text.contains("DisposableStack") || text.contains("SuppressedError")
+}
+
+/// A constructor and the read of its prototype may be in separate files.
+/// Keep the methods for computed keys and escaped identifiers too.
+pub(super) fn uses_object_prototype<'a>(mut texts: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // `{}.m.call(...)` and `{}.m.apply(...)` are rewritten to read the
+    // prototype. Allow whitespace and comments inside the empty literal.
+    let borrowed = |t: &str| {
+        (t.contains("call") || t.contains("apply"))
+            && t.split('{')
+                .skip(1)
+                .any(|s| s.trim_start().starts_with(['}', '/']))
+    };
+    texts.clone().any(|t| {
+        t.contains("Prototype")
+            || t.contains("__proto__")
+            || t.contains("\\u")
+            || t.contains("\\x")
+            || borrowed(t)
+    }) || texts
+        .clone()
+        .any(|t| t.contains("Object") || t.contains("constructor") || t.contains("globalThis"))
+        // A computed read can also use `get` destructured from `Reflect`.
+        && texts.any(|t| t.contains("prototype") || t.contains('[') || t.contains("get"))
 }
 
 /// Whether `text` mentions `bigint`, `BigInt` or a bigint literal (`12n`).
