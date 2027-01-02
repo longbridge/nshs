@@ -11,6 +11,7 @@ use crate::{
     syntax::ast,
     types::{
         destructure::{e, Spreads},
+        generics::TupleHint,
         hir_build::{error_expr, mk, seq},
         Binding, Checker, FnCtx,
     },
@@ -187,6 +188,25 @@ impl Checker<'_> {
             },
             span: call.span,
         })
+    }
+
+    /// Pass an inferred tuple shape only to expressions contributing to the
+    /// result. A concrete expected type already gives the full context.
+    pub(in crate::types) fn check_tuple_result(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        expected: Option<Ty>,
+        hint: Option<TupleHint>,
+    ) -> hir::Expr {
+        let Some(mut hint) = hint.filter(|_| expected.is_none()) else {
+            return self.check_expr(ctx, expr, expected);
+        };
+        hint.span = expr.span;
+        let saved = self.tuple_ret_hint.replace(hint);
+        let value = self.check_expr(ctx, expr, None);
+        self.tuple_ret_hint = saved;
+        value
     }
 
     /// Checks an array literal as a tuple: of the tuple type expected, or
@@ -1097,6 +1117,18 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        let tuple = self
+            .tuple_ret_hint
+            .filter(|h| expected.is_none() && h.span == span);
+        if tuple.is_some_and(|h| h.depth == 0 && h.len == items.len() && !items.is_empty()) {
+            return self.check_tuple_literal(ctx, items, None, span);
+        }
+        let row = tuple.and_then(|h| {
+            Some(TupleHint {
+                depth: h.depth.checked_sub(1)?,
+                ..h
+            })
+        });
         let expected = expected.map(|t| self.array_expected(t));
         if expected == Some(Ty::Error) {
             // The annotation was already reported.
@@ -1162,7 +1194,7 @@ impl Checker<'_> {
                             ast::ExprKind::Array(_) | ast::ExprKind::Object(_)
                         )
                     }));
-                    let x = self.check_expr(ctx, item, hint);
+                    let x = self.check_tuple_result(ctx, item, hint, row);
                     let x = self.storable(x);
                     ty = Some(match ty {
                         None => x.ty,

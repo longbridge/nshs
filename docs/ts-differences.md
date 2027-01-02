@@ -337,7 +337,7 @@ The methods and accessors of the prototypes of built-in classes can be read (`Ob
 - `Array.isArray(x)` 是前导库的泛型类型谓词 `x is (unknown extends T ? T : Extract<T, readonly unknown[]>)`：`x` 的类型中没有数组成员时，为真的分支里 `x` 为 `never`（TS 为 `any[]`）；`unknown` / `object` / `any` 收窄为 `any[]`（同 TS）。类型谓词判定整个类型都满足时，为假的分支为 `never`。`instanceof` 同理（泛型实例中原始类型的值 `instanceof C` 为 `false`，而非报错，同 tsc 对类型参数的处理）。`for...of` 遍历 `never` 不执行循环体。
 - `for (const k in d)` 遍历字典变量 `d` 时，循环体中的 `d[k]` 为值类型 `V`（同 tsc）。
 - `for (const k in o)` 遍历字段静态已知的对象变量（循环体中没有 `break` / `continue`）时，循环体按字段逐个展开，`k` 为字段名的字面量类型，`o[k]` 是字段访问（tsc 中 `k` 为 `Extract<keyof O, string>`，`o[k]` 为 `O[Extract<keyof O, string>]`）。
-- 泛型调用中，参数类型含元组（`fromEntries<V>(entries: [string, V][])`）而实参是调用或数组字面量时，先按实参自身的类型推断类型参数（`string[][]` 中的元素给出 `V`），再按推断出的参数类型重新检查实参，使其中的数组字面量成为元组（`groups.map((g) => [g.id, g.label])` 得到 `[string, string][]`），效果同 TS 的上下文类型推断。
+- A generic parameter such as `entries: [string, V][]` gives array literals their tuple shape, including in `groups.map(g => [g.id, g.label])` and `groups.flatMap(g => g.visible ? [[g.id, g.label]] : [])`. As in TypeScript, only the second position gives `V`, and a declared union of literal types there stays a union.
 - 箭头函数的期望类型是含多个函数类型的联合（如 JSX 子元素 `Element | ((value: () => T) => Element)`，`Element` 中有 `() => Element`）时，同 tsc，只保留参数个数不少于箭头函数必需参数个数的签名，剩一个时按它给参数定型。
 - 剩余参数推断为元组时，实参 `[]` 推断为 `never[]`（同 tsc）。
 - 推断类型谓词（同 TS 5.5）：没有返回类型注解、体为单个表达式（或单个 `return`）的箭头函数，若为真的分支把参数收窄为 `T`、为假的分支恰好收窄为其余部分，则它是 `x is T` 谓词（`xs.filter((x) => x !== null)`、`find((n) => n.kind === "a")`）；`find` / `findLast` 有谓词重载，返回 `S | undefined`。
