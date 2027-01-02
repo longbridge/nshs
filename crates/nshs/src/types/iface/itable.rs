@@ -1214,7 +1214,7 @@ impl Checker<'_> {
     fn make_itable_entry(&mut self, class: usize, members: &Members, i: usize) -> hir::FuncId {
         let (n, params, ret) = &members.methods[i];
         if let Some(m) = self.classes[class].method(n).cloned() {
-            self.method_thunk(class, &m, &members.signature(i))
+            self.method_thunk(class, &m, &members.implementation_signature(i))
         } else if let Some(prop) = n.getter_of() {
             if let Some((fi, f)) = self.classes[class].field(prop) {
                 let fty = f.ty;
@@ -1233,7 +1233,11 @@ impl Checker<'_> {
                     let fty = f.ty;
                     self.make_field_accessor_thunk(class, prop, fi, fty, true)
                 }
-                Some((_, f)) if f.ty.within(params[0]) && self.is_tag(class, prop) => {
+                // A tag needs the exact literal check even through `unknown`.
+                Some((_, f))
+                    if (params[0] == Ty::Unknown || f.ty.within(params[0]))
+                        && self.is_tag(class, prop) =>
+                {
                     self.dyn_setter_thunk(class, prop, params[0])
                 }
                 Some((fi, f)) => {
