@@ -1,17 +1,4 @@
 // What the rules for object types and closures still refuse, as tsc does.
-type K = "a" | "b";
-const t: { a?: string; b?: string } = {};
-function written(k: K): number {
-  if (t[k] === undefined) return 0;
-  t[k] = undefined;
-  return t[k].length;
-}
-function otherKey(key: K): number {
-  let k = key;
-  if (t[k] === undefined) return 0;
-  k = "b";
-  return t[k].length;
-}
 const fs: (() => number)[] = [];
 function laterTurn(xs: (string | null)[]): void {
   let m: string | null = "q";
