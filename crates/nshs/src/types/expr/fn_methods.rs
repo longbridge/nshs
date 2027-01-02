@@ -537,7 +537,8 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether `ty` is an object type with a callable `#call` member (an expando).
+    /// Whether `ty` is an object type with a callable `#call` member (an
+    /// expando).
     fn has_call_member(&self, ty: Ty) -> bool {
         if let Some(c) = self.class_index(ty) {
             return self.classes[c].field(ast::CALL_MEMBER).is_some();
@@ -549,9 +550,9 @@ impl Checker<'_> {
         )
     }
 
-    /// Whether `name` of `ty` is a prelude callable expando (such as a method of
-    /// `Object.prototype`), which expects its receiver via `__giveReceiver` even
-    /// when user code declares no `this`-parameter functions.
+    /// Whether `name` of `ty` is a prelude callable expando (such as a method
+    /// of `Object.prototype`), which expects its receiver via `__giveReceiver`
+    /// even when user code declares no `this`-parameter functions.
     pub(super) fn prelude_callable_field(&self, ty: Ty, name: &str) -> bool {
         if matches!(
             self.prelude_get("Object.prototype"),
