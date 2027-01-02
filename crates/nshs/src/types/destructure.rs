@@ -2142,7 +2142,8 @@ impl Checker<'_> {
             }
             let rewritten = and_to_cond(value);
             let value = rewritten.as_ref().unwrap_or(value);
-            self.evaluate_before(ctx, &mut plain, value, expected, out);
+            let quiet = changes_nothing(value);
+            self.evaluate_before(ctx, &mut plain, quiet, expected, out);
             // Object literals spread (`...(c ? {} : { s: "solid" })`) take
             // the properties they give from the enclosing literal's
             // expected type, as in TypeScript (literal types kept).
@@ -2315,6 +2316,9 @@ impl Checker<'_> {
                 }
             }
             let mut given = Vec::with_capacity(names.len());
+            let literal = literals(value);
+            let mut evaluated = if quiet { 0 } else { plain.len() };
+            let mut required = None;
             let sp = value.span;
             let undef = || e(ast::ExprKind::Ident(ident("undefined", sp)), sp);
             let has = |f: &str| match mixed {
@@ -2378,9 +2382,40 @@ impl Checker<'_> {
                 // ...options }`).
                 let maybe = optional || own.is_some() || !everywhere || nullable;
                 let prior = plain.iter().position(|(k, _)| k.name == f);
-                let read = match prior {
-                    Some(i) if maybe => {
-                        let (_, p) = plain.remove(i);
+                // Choosing an override can run a getter now. Read the
+                // preceding properties first, including earlier getters
+                // of this same source, even if their values will be lost.
+                // An accessor on an unrelated type (e.g. the `size` of a
+                // collection) must not turn data reads into own-key lookups.
+                let accessor = prior.is_some()
+                    && self.accessors.any(&f)
+                    && match &per[..] {
+                        [fields] => {
+                            let required = required.get_or_insert_with(|| {
+                                fields
+                                    .iter()
+                                    .filter(|(_, t)| {
+                                        !t.is_dynamic() && !t.has_member(Ty::Undefined)
+                                    })
+                                    .map(|(n, _)| n.clone())
+                                    .collect::<Vec<_>>()
+                            });
+                            self.accessors.may_have(&f, required)
+                        }
+                        _ => true,
+                    };
+                if accessor {
+                    self.evaluate_before(ctx, &mut plain[evaluated..], false, expected, out);
+                    evaluated = plain.len();
+                }
+                let previous = prior.map(|i| {
+                    if i < evaluated {
+                        evaluated -= 1;
+                    }
+                    plain.remove(i).1
+                });
+                let read = match previous {
+                    Some(p) if maybe => {
                         // (Neither may have it.)
                         let (p, absent) = match p.kind {
                             ast::ExprKind::IfDefined(p) => (*p, true),
@@ -2392,6 +2427,14 @@ impl Checker<'_> {
                         let given = optional
                             && !matches!(p.kind, ast::ExprKind::Ident(ref n) if n.name == "undefined");
                         let merged = if has_null || given {
+                            // Both the test and its result use the value.
+                            // A getter must run only once.
+                            let read = if accessor {
+                                let value = self.check_expr(ctx, &read, None);
+                                self.bind_temp(ctx, value, out)
+                            } else {
+                                read
+                            };
                             // (`null` is a value: only `undefined` keeps
                             // the earlier one.)
                             let defined = e(
@@ -2447,9 +2490,14 @@ impl Checker<'_> {
                         }
                     }
                     _ if maybe => e(ast::ExprKind::IfDefined(Box::new(read)), sp),
+                    // A required field can still be absent at run time, e.g.
+                    // in a parsed object. Settling the keys cannot restore a
+                    // value that was already overwritten here.
+                    Some(previous) if !literal => {
+                        self.spread_override(ctx, &src, (&f, accessor), previous, read, out)
+                    }
                     _ => read,
                 };
-                plain.retain(|(k, _)| k.name != f);
                 plain.push((ident(&f, sp), read));
                 given.push((f, maybe));
             }
@@ -2457,7 +2505,7 @@ impl Checker<'_> {
                 src,
                 names: given,
                 except: Vec::new(),
-                literal: literals(value),
+                literal,
             });
         }
         let names = spreads.names();
@@ -2466,18 +2514,193 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
-    /// Evaluates those of the properties `plain`, written before the spread
-    /// of `value`, that must be evaluated before it: one of them or `value`
-    /// may change what the other reads.
+    /// For closed records of required data fields, the existing shape tests
+    /// prove which source supplies each value. The first writer sets the key
+    /// order, the last supplies the value. Copy by name only on a shape miss.
+    pub(super) fn merge_records(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        types: &[Ty],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        if !props
+            .iter()
+            .all(|(_, v)| matches!(v.kind, ast::ExprKind::Ident(_)))
+            || !types.iter().all(|t| t.is_structural())
+        {
+            return None;
+        }
+        // A contextual type can select a subset of the spread fields.
+        if expected.is_some_and(|t| types.iter().any(|&src| src != t)) {
+            return None;
+        }
+        let mut fields: Vec<(String, Ty, &ast::Expr)> = Vec::new();
+        let mut checks = Vec::with_capacity(types.len());
+        let mut overlap = false;
+        for ((_, src), &ty) in props.iter().zip(types) {
+            if self.index_type(ty).is_some() || !self.interface_methods(ty).is_empty() {
+                return None;
+            }
+            let mut data = self.fields_of(ty)?;
+            if data.is_empty()
+                || data.iter().any(|(name, t)| {
+                    name.is_compiler_field() || !matches!(*t, Ty::Str | Ty::F64 | Ty::Bool)
+                })
+            {
+                return None;
+            }
+            // Interface accessors are listed after fields, not necessarily
+            // in the order of a literal implementing the interface.
+            self.in_source_order(Ty::object(data.clone()), &mut data, |f| &f.0);
+            let mut names = String::new();
+            for (name, t) in data {
+                let prior = fields.iter_mut().find(|f| f.0 == name);
+                names.push(if prior.is_some() { '+' } else { '=' });
+                names.push_str(&name);
+                names.push('\0');
+                if let Some((_, old, writer)) = prior {
+                    if *old != t {
+                        return None;
+                    }
+                    *writer = src;
+                    overlap = true;
+                } else {
+                    fields.push((name, t, src));
+                }
+            }
+            let names = e(ast::ExprKind::Str(names), span);
+            checks.push(prelude_call("__spreadIs", vec![src.clone(), names], span));
+        }
+        if !overlap {
+            return None;
+        }
+        let plain: Vec<_> = fields
+            .iter()
+            .map(|(name, _, src)| (ident(name, span), member(src, name, span)))
+            .collect();
+        let value = self.object_literal(ctx, &plain, expected, span);
+        if value.ty == Ty::Error {
+            return Some(value);
+        }
+        let ExprKind::ObjectLit { class, .. } = value.kind else {
+            return None;
+        };
+        let ty = value.ty;
+        let are = checks.into_iter().reduce(|a, b| {
+            e(
+                ast::ExprKind::Logical {
+                    op: ast::LogicalOp::And,
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                },
+                span,
+            )
+        })?;
+        let cond = self.check_cond(ctx, &are);
+        let mut slow = Vec::new();
+        let empty = ExprKind::ObjectLit {
+            class,
+            fields: Vec::new(),
+            own: Vec::new(),
+        };
+        let object = self.bind_temp(ctx, mk(empty, ty, span), &mut slow);
+        // No fields have been copied yet: tell __spreadAll to copy them all.
+        let array = |items| e(ast::ExprKind::Array(items), span);
+        let sources = array(props.iter().map(|(_, x)| x.clone()).collect());
+        let parts = array(
+            props
+                .iter()
+                .map(|_| e(ast::ExprKind::Str("*".into()), span))
+                .collect(),
+        );
+        let args = vec![
+            object.clone(),
+            sources,
+            parts,
+            e(ast::ExprKind::Bool(false), span),
+        ];
+        let all = prelude_call("__spreadAll", args, span);
+        slow.push(hir::Stmt::Expr(self.check_expr(ctx, &all, None)));
+        let object = self.check_expr(ctx, &object, None);
+        Some(mk(
+            ExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(value),
+                else_: Box::new(seq(slow, object, ty, span)),
+            },
+            ty,
+            span,
+        ))
+    }
+    /// The later spread determines the field type, but only supplies its
+    /// value if the property is its own. An explicit `undefined` counts.
+    fn spread_override(
+        &mut self,
+        ctx: &mut FnCtx,
+        src: &ast::Expr,
+        (name, accessor): (&str, bool),
+        previous: ast::Expr,
+        read: ast::Expr,
+        out: &mut Vec<hir::Stmt>,
+    ) -> ast::Expr {
+        let span = read.span;
+        let value = self.check_expr(ctx, &read, None);
+        let ty = value.ty;
+        let inherited = accessor
+            || (ty.is_dynamic() || ty.non_null().signature().is_some())
+                && self.accessors.is_class_method(name);
+        if !inherited && !ty.holds_missing() {
+            return self.bind_temp(ctx, value, out);
+        }
+        let previous = self.check_expr(ctx, &previous, None);
+        // A differently typed property is normally overwritten. If it is
+        // kept instead, check it before putting it into the typed slot.
+        let previous = if previous.ty == ty {
+            previous
+        } else if ty.holds_missing() && previous.ty == Ty::Undefined {
+            self.missing_value(ty, span)
+        } else if ty.holds_missing() && previous.ty.without(Ty::Undefined) == ty {
+            self.narrow_expr(previous, ty)
+        } else if self.can_coerce_to(previous.ty, ty) {
+            self.coerce(previous, ty)
+        } else {
+            let previous = self.coerce(previous, Ty::Unknown);
+            self.as_cast(previous, ty, span)
+        };
+        let own = has_own(src, name, false, span);
+        let own = self.check_expr(ctx, &own, None);
+        let choose = |cond, then, else_| {
+            let kind = ExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                else_: Box::new(else_),
+            };
+            mk(kind, ty, span)
+        };
+        // A defined data field is always present. Methods and getters may
+        // belong to the prototype, so check before reading them.
+        let choice = if inherited {
+            choose(own, value, previous)
+        } else {
+            let value = self.temp(ctx, value, out);
+            let missing = self.null_compare(value.clone(), hir::TypeTest::Undefined, true, span);
+            choose(missing, choose(own, value.clone(), previous), value)
+        };
+        self.bind_temp(ctx, choice, out)
+    }
+
+    /// Evaluates the properties that must precede a spread or a getter.
+    /// When `quiet`, only the properties themselves can have side effects.
     fn evaluate_before(
         &mut self,
         ctx: &mut FnCtx,
-        plain: &mut Properties,
-        value: &ast::Expr,
+        plain: &mut [(ast::Ident, ast::Expr)],
+        quiet: bool,
         expected: Option<Ty>,
         out: &mut Vec<hir::Stmt>,
     ) {
-        let quiet = changes_nothing(value);
         for (key, x) in plain {
             if is_constant(x) || quiet && changes_nothing(x) || key.name.is_accessor() {
                 continue;
