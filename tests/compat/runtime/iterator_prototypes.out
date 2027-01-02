@@ -1,0 +1,13 @@
+true true
+true false false false
+[ 'next' ] true false false
+true true true false undefined
+[ 'next' ] true false false
+true true true false undefined
+[ 'next' ] true false false
+true true true false undefined
+{ value: 1, done: false } { value: 2, done: false } { value: undefined, done: true }
+{ value: [ 3, 3 ], done: false } { value: 0, done: false }
+true true true
+true true true
+true { value: 7, done: false }

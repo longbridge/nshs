@@ -14,7 +14,7 @@ import {
   ownAre as __ownAre,
   symbolNames as __symbolNames,
 } from "native:object";
-import { fieldNames as __fieldNames } from "reflect";
+import { callMethod0 as __callIterator, fieldNames as __fieldNames, getField as __field } from "reflect";
 
 /**
  * `{ ...src }` for a value of a type without known properties (`object`,
@@ -298,6 +298,27 @@ function __prototypeProperty(o: __Prototype, name: string): PropertyDescriptor {
   };
 }
 
+// Built-in iterators share the Generator representation but not the
+// prototype or the receivers that its `next` accepts.
+const __iteratorPrototypes: Record<string, object> = {};
+
+function __iteratorPrototype(kind: string): object {
+  const known = __iteratorPrototypes[kind];
+  if (known !== undefined) return known;
+  const next = function (this: unknown): unknown {
+    if (!(this instanceof Generator) || __field(this, "kind") !== kind) {
+      throw new TypeError(`incompatible receiver for ${kind}.next`);
+    }
+    return __callIterator(this, "next");
+  };
+  // A non-enumerable data slot gives `in`, descriptors and own names
+  // the same answer without exposing the rest of Generator.prototype.
+  const made = {};
+  __objectDefine(made, "next", next, undefined, undefined, i32(0));
+  __iteratorPrototypes[kind] = made;
+  return made;
+}
+
 /** `Object.getPrototypeOf(o)`, for comparing only: what is read from it is not looked for in its class. */
 function __above(o: any): any {
   if (o === null || o === undefined) {
@@ -308,6 +329,10 @@ function __above(o: any): any {
     return base === null ? null : base.prototype;
   }
   if (o === Object.prototype) return null;
+  if (o instanceof Generator) {
+    const kind = __field(o, "kind");
+    if (typeof kind === "string" && kind !== "") return __iteratorPrototype(kind);
+  }
   __asked = o;
   return __constructorOf(o).prototype;
 }
