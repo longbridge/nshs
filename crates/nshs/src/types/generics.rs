@@ -2317,7 +2317,10 @@ impl Checker<'_> {
             // (`T[] & { note?: string }`: from the array.)
             ast::TypeExpr::Intersection(parts, _) if ty.elem().is_some() => {
                 for p in parts {
-                    if matches!(p, ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..)) {
+                    if matches!(
+                        p,
+                        ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..)
+                    ) {
                         self.unify_te(p, ty, vars, bindings);
                     }
                 }

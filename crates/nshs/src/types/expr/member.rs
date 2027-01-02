@@ -1022,10 +1022,11 @@ impl Checker<'_> {
                         }
                     }
                     t if t.elem().is_some() => {
-                        let fixed = match index.kind {
-                            ast::ExprKind::Number { value, .. } => t.fixed_elem(value as usize),
-                            _ => None,
-                        };
+                        // (Checked, as another reference to the array may have
+                        // put something else there; of the common type where
+                        // it cannot be.)
+                        let fixed = fixed_elem_at(t, index)
+                            .filter(|&own| t.elem().unwrap().is_reference() && self.castable(own));
                         let read = checked_elem(mk(
                             ExprKind::Load(Place::Elem {
                                 array: Box::new(obj),
@@ -1035,7 +1036,7 @@ impl Checker<'_> {
                             span,
                         ));
                         match fixed {
-                            Some(ty) => self.narrow_expr(read, ty),
+                            Some(ty) => self.narrow_checked(read, ty),
                             None => read,
                         }
                     }
@@ -1696,4 +1697,15 @@ fn union_of_lists(t: Ty) -> Option<Ty> {
         None => crate::types::typeops::tuple_elems(m).map(Ty::union),
     });
     Some(Ty::union(elems.collect::<Option<Vec<Ty>>>()?))
+}
+
+/// The type of its own that the element of array type `array` at `index` has,
+/// written as a number (see [`Ty::fixed_elem`]).
+pub(super) fn fixed_elem_at(array: Ty, index: &ast::Expr) -> Option<Ty> {
+    match index.kind {
+        ast::ExprKind::Number { value, .. } if value >= 0.0 && value.fract() == 0.0 => {
+            array.fixed_elem(value as usize)
+        }
+        _ => None,
+    }
 }

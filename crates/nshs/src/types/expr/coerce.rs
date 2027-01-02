@@ -796,7 +796,8 @@ impl Checker<'_> {
                 |c: &Self, m: Ty| m.elem().is_some_and(|x| c.merged_literals.contains_key(&x));
             let members = e.ty.members();
             if let Some(m) = members.iter().copied().find(|&m| of_literals(self, m)) {
-                if let Some((arr, opened)) = self.array_view(m, target) {
+                let view = self.array_view(m, target).filter(|v| v.0 != m);
+                if let Some((arr, opened)) = view {
                     self.note_array_upcast(m, arr);
                     self.open_ifaces_of(&opened);
                     let rest = members.iter().copied().filter(|&x| x != m);
@@ -1418,7 +1419,8 @@ impl Checker<'_> {
         };
         let fits = match (array.elem(), base.elem()) {
             (Some(fe), Some(te)) => {
-                array == base || dynamic(fe, te) || self.upcasts_to(array, base)
+                // (Literals are stored as the others of their type are.)
+                fe.flat() == te.flat() || dynamic(fe, te) || self.upcasts_to(array, base)
             }
             _ => false,
         };

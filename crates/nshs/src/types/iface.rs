@@ -723,7 +723,9 @@ impl Checker<'_> {
                 let own = name == "length"
                     || name.parse::<usize>().is_ok()
                     || matches!(&*name, "push" | "pop")
-                    || self.proto_methods.contains_key(&("Array".to_string(), name.clone()));
+                    || self
+                        .proto_methods
+                        .contains_key(&("Array".to_string(), name.clone()));
                 match extra.iter().find(|f| f.0 == name) {
                     _ if own => return None,
                     Some(f) if f.1 == ty => {}

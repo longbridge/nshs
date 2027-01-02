@@ -449,6 +449,10 @@ impl Ty {
             // `type F = () => F | null`, `type L = [number, L | null]`.
             TyKind::Func(..) => true,
             TyKind::Object(_, kind) => kind.is_tuple(),
+            // `type Tree = [string, ...Tree[]]`.
+            TyKind::Ext(array, _) => array
+                .elem()
+                .is_some_and(|e| matches!(e.kind(), TyKind::Union(_))),
             _ => false,
         };
         if body == self || !shape {
@@ -1420,9 +1424,7 @@ impl TypeTable {
             Shape::TemplateStrings => Ty::template_strings(),
             Shape::Class(name) => class(name).unwrap_or_else(|| Ty::new_class(name)),
             Shape::Interface(name) => Ty::new_interface(name),
-            Shape::Object(list, kind) => {
-                Ty::intern(TyKind::Object(fields(list, &mut at)?, *kind))
-            }
+            Shape::Object(list, kind) => Ty::intern(TyKind::Object(fields(list, &mut at)?, *kind)),
             Shape::Tuple(elems, kind) => Ty::tuple_of(all(elems, &mut at)?, *kind),
             Shape::Ext(base, list) => Ty::ext(at(*base)?, fields(list, &mut at)?),
             Shape::Func(params, ret, rest) => {

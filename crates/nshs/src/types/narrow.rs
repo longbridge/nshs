@@ -856,7 +856,10 @@ impl Checker<'_> {
                     None if name == "0" && matches!(owner.kind(), hir::TyKind::MatchArray(_)) => {
                         return None;
                     }
-                    None if owner.array_ext().is_some_and(|x| x.1.iter().any(|f| f.0 == name)) => {
+                    None if owner
+                        .array_ext()
+                        .is_some_and(|x| x.1.iter().any(|f| f.0 == name)) =>
+                    {
                         self.property_type(owner, &name)?
                     }
                     // (Nothing is found out about a `number`.)

@@ -1233,7 +1233,8 @@ impl Checker<'_> {
         let (array, fields) = t.array_ext()?;
         let fixed = t.fixed_elems();
         let spread = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::Spread(_));
-        let lacks = |f: &(String, Ty)| f.0.parse::<usize>().is_err() && !f.1.has_member(Ty::Undefined);
+        let lacks =
+            |f: &(String, Ty)| f.0.parse::<usize>().is_err() && !f.1.has_member(Ty::Undefined);
         if items.len() < fixed || items[..fixed].iter().any(spread) || fields.iter().any(lacks) {
             return None;
         }

@@ -2178,12 +2178,15 @@ impl Checker<'_> {
         match t.kind() {
             // (An optional property that is not there is not listed.)
             TyKind::Object(fields, kind) => {
-                Ty::union(fields.iter().enumerate().map(|(i, f)| {
-                    match kind.is_optional(i) {
-                        true if f.1 != Ty::Undefined => f.1.without(Ty::Undefined),
-                        _ => f.1,
-                    }
-                }))
+                Ty::union(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| match kind.is_optional(i) {
+                            true if f.1 != Ty::Undefined => f.1.without(Ty::Undefined),
+                            _ => f.1,
+                        }),
+                )
             }
             _ => Ty::Any,
         }

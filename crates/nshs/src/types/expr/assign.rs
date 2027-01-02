@@ -1213,10 +1213,7 @@ impl Checker<'_> {
             // (An element `[A, ...T[]]` always has: of its own type.)
             let fixed = match (&place, &target.kind) {
                 (Place::Elem { array, .. }, ast::ExprKind::Index { index, .. }) => {
-                    match index.kind {
-                        ast::ExprKind::Number { value, .. } => array.ty.fixed_elem(value as usize),
-                        _ => None,
-                    }
+                    super::member::fixed_elem_at(array.ty, index)
                 }
                 _ => None,
             };
