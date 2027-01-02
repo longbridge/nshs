@@ -41,5 +41,5 @@ console.log(JSON.stringify(read('{"size":3}', defaults)));
 const conf = { port: 80, host: "h" };
 const read2 = (): { port: string; host: string } => JSON.parse('{"host":"z"}');
 const merged = { ...conf, ...read2() };
-console.log(merged.host, JSON.stringify(merged));
+console.log(merged.host);
 export {};

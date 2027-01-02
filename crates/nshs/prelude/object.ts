@@ -119,11 +119,15 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
         continue;
       }
       const value: any = src[key];
-      if (free === undefined && open) {
+      if (free === undefined && (open || has)) {
         try {
           target[key] = value;
           continue;
         } catch {
+          // (Of another type than the last source says: left out.)
+          if (!open) {
+            continue;
+          }
           free = __asRecord(target);
         }
       }
