@@ -237,8 +237,8 @@ impl Checker<'_> {
                 let none = crate::types::stmt::zero_value(ty, span);
                 return seq(stmts, when(test, rhs, none, span), ty, span);
             }
-            // (Of a number or boolean: a union with `undefined` where that is
-            // taken, else its own `undefined`, which integers do not have.)
+            // (A number or boolean is never `undefined`: with one where
+            // that is taken, else an error.)
             let or_none = Ty::union([ty, Ty::Undefined]);
             let taken = expected
                 .is_some_and(|t| t == Ty::Void || self.can_coerce_to(Ty::Undefined, t))
@@ -251,12 +251,6 @@ impl Checker<'_> {
                     self.coerce(none, or_none),
                     span,
                 )
-            } else if ty.holds_missing() {
-                // (As `list[i].done` of an element that is not there.)
-                let none = mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span);
-                let none = self.coerce(none, or_none);
-                let none = self.as_cast(none, ty, span);
-                when(test, rhs, none, span)
             } else {
                 let none = mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span);
                 let message = format!("`&&` gives `undefined` where a `{ty}` is expected");

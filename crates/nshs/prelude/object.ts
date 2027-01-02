@@ -14,7 +14,7 @@ import {
   ownAre as __ownAre,
   symbolNames as __symbolNames,
 } from "native:object";
-import { fieldNames as __fieldNames } from "reflect";
+import { callMethod0 as __callIterator, fieldNames as __fieldNames, getField as __field } from "reflect";
 
 /**
  * `{ ...src }` for a value of a type without known properties (`object`,
@@ -57,11 +57,9 @@ function __spreadIs(src: unknown, names: string): boolean {
  * source gives it (`{ a: 1, ...record }` of a record of strings) and `open`.
  */
 function __spreadAll(target: any, sources: unknown[], parts: string[], open: boolean): any {
-  return __arrangeAs(target, sources, parts) ? target : __spreadEach(target, sources, parts, open);
-}
-
-/** {@link __spreadAll}, property by property (apart: most spreads end there, without what this needs). */
-function __spreadEach(target: any, sources: unknown[], parts: string[], open: boolean): any {
+  if (__arrangeAs(target, sources, parts)) {
+    return target;
+  }
   const order: string[] = [];
   let free: Record<string, any> | undefined;
   const own: (string[] | undefined)[] = [];
@@ -77,19 +75,6 @@ function __spreadEach(target: any, sources: unknown[], parts: string[], open: bo
     const src = sources[n++];
     own.push(src === null || src === undefined ? [] : __fieldNames(src).concat(__symbolNames(src)));
   }
-  // (What the last source whose type has `key` lacks, source `i` gives, when
-  // nothing after it does.)
-  const gives = (i: number, key: string): boolean => {
-    let lost = false;
-    for (let k = i + 1; k < parts.length; k++) {
-      const later = own[k];
-      if (later === undefined ? parts[k] === "." + key : later.includes(key)) {
-        return false;
-      }
-      lost = lost || told[k].includes("!" + key);
-    }
-    return lost;
-  };
   n = 0;
   for (let i = 0; i < parts.length; i++) {
     const names = own[i];
@@ -117,19 +102,15 @@ function __spreadEach(target: any, sources: unknown[], parts: string[], open: bo
         const later = own[k];
         has = later === undefined ? parts[k] === "." + key : later.includes(key) && tells(told[k]);
       }
-      if (has && !gives(i, key)) {
+      if (has) {
         continue;
       }
       const value: any = src[key];
-      if (free === undefined && (open || has)) {
+      if (free === undefined && open) {
         try {
           target[key] = value;
           continue;
         } catch {
-          // (Of another type than the last source says: left out.)
-          if (!open) {
-            continue;
-          }
           free = __asRecord(target);
         }
       }
@@ -317,6 +298,27 @@ function __prototypeProperty(o: __Prototype, name: string): PropertyDescriptor {
   };
 }
 
+// Built-in iterators share the Generator representation but not the
+// prototype or the receivers that its `next` accepts.
+const __iteratorPrototypes: Record<string, object> = {};
+
+function __iteratorPrototype(kind: string): object {
+  const known = __iteratorPrototypes[kind];
+  if (known !== undefined) return known;
+  const next = function (this: unknown): unknown {
+    if (!(this instanceof Generator) || __field(this, "kind") !== kind) {
+      throw new TypeError(`incompatible receiver for ${kind}.next`);
+    }
+    return __callIterator(this, "next");
+  };
+  // A non-enumerable data slot gives `in`, descriptors and own names
+  // the same answer without exposing the rest of Generator.prototype.
+  const made = {};
+  __objectDefine(made, "next", next, undefined, undefined, i32(0));
+  __iteratorPrototypes[kind] = made;
+  return made;
+}
+
 /** `Object.getPrototypeOf(o)`, for comparing only: what is read from it is not looked for in its class. */
 function __above(o: any): any {
   if (o === null || o === undefined) {
@@ -327,6 +329,10 @@ function __above(o: any): any {
     return base === null ? null : base.prototype;
   }
   if (o === Object.prototype) return null;
+  if (o instanceof Generator) {
+    const kind = __field(o, "kind");
+    if (typeof kind === "string" && kind !== "") return __iteratorPrototype(kind);
+  }
   __asked = o;
   return __constructorOf(o).prototype;
 }

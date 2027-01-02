@@ -22,7 +22,8 @@
 //! the program is known non-null after it is assigned a known one.
 
 use crate::mir::{
-    cfg, par, BlockId, Function, Inst, MTy, NullKey, NullOp, Program, Terminator, TypeTest, Var,
+    cfg, par, BlockId, CmpOp, Function, Inst, MTy, NullKey, NullOp, Program, Terminator, TypeTest,
+    Var,
 };
 
 /// Completes the null checks of every function and removes redundant ones.
@@ -556,6 +557,24 @@ fn always_non_null(f: &Function) -> Vec<bool> {
     }
     for (o, a) in out.iter_mut().zip(assigned) {
         *o &= a;
+    }
+    // Nor those read where nothing may have been assigned yet (a `var` of a
+    // block that did not run). Asked only where comparing strings relies on it,
+    // as finding out takes a pass of its own.
+    let relies = |inst: &Inst| match inst {
+        Inst::Compare {
+            op: CmpOp::Eq | CmpOp::Ne,
+            ty: MTy::Str,
+            lhs,
+            rhs,
+            ..
+        } => out[lhs.0 as usize] || out[rhs.0 as usize],
+        _ => false,
+    };
+    if f.blocks.iter().any(|b| b.insts.iter().any(relies)) {
+        for v in crate::mir::live::liveness(f).live_in.of(0).iter() {
+            out[v.0 as usize] &= f.params.contains(&v);
+        }
     }
     out
 }
