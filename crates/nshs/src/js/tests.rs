@@ -90,6 +90,22 @@ fn names_that_are_types_elsewhere_are_not_imported() {
 }
 
 #[test]
+fn numeric_enum_members_can_receive_method_calls() {
+    let source =
+        "declare enum Http { Ok = 200, Created }\nexport const label = Http.Created.toString();";
+    let kept = js_of(
+        &[("a.ts", source)],
+        &Options {
+            keep_types: true,
+            ..options()
+        },
+    );
+    assert!(kept.contains("(201).toString()"), "{kept}");
+    let out = js(source);
+    assert!(out.contains("201") && out.contains(".toString()"), "{out}");
+}
+
+#[test]
 fn specifiers_are_replaced() {
     let place = |s: &str| (s == "./b").then(|| "./b.js".to_owned());
     let out = js_of(
