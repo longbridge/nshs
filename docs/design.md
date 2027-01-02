@@ -1947,6 +1947,9 @@ type are checked against the array's own type as those through `T[]` are (`store
 pattern is a copy, of `T` with each element checked; `a[1]` and `a.slice(1)` are of the common type. `for...in` lists the
 properties too, whatever type the array is used as.
 
+A union of such types of one array type is one of them, with the union of each fixed element (`Ty::merge_fixed`): `[string,
+...unknown[]] | [number, ...unknown[]]` is `[string | number, ...unknown[]]`, and is used as an array is.
+
 **Optional properties.** Making `{ x?: T }` a type of its own would make each pair of types that has it inside (arrays,
 functions, type arguments) two types, for one place that asks. Recording by type which properties are optional does not
 work, as types are shared: one declaration would change another with the same properties. So the declaration of the

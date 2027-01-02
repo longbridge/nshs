@@ -826,6 +826,9 @@ impl Ty {
             return Ty::Unknown;
         }
         flat.retain(|t| *t != Ty::Never);
+        if flat.iter().any(|t| matches!(t.kind(), TyKind::Ext(..))) {
+            Ty::merge_fixed(&mut flat);
+        }
         flat.sort_by_key(|t| t.0);
         flat.dedup();
         match flat.len() {
@@ -833,6 +836,48 @@ impl Ty {
             1 => flat[0],
             _ => Ty::intern(TyKind::Union(flat)),
         }
+    }
+
+    /// Makes those of `types` that are one array type but for the types of
+    /// their fixed elements one: `[A, ...T[]] | [B, ...T[]]` is `[A | B,
+    /// ...T[]]`, and with `T[]` just that, so that it is used as an array.
+    fn merge_fixed(types: &mut Vec<Ty>) {
+        let positional = |t: &Ty| match t.array_ext() {
+            Some((_, fields)) => {
+                (fields.iter()).all(|f| f.0 == REST || f.0.parse::<usize>().is_ok())
+            }
+            None => t.elem().is_some(),
+        };
+        let mut i = 0;
+        while i < types.len() {
+            let base = types[i].without_ext();
+            let alike = |t: &Ty| t.without_ext() == base && positional(t);
+            let same: Vec<Ty> = types.iter().copied().filter(alike).collect();
+            if same.len() > 1 && same.iter().any(|&t| t != same[0]) {
+                types.retain(|t| !alike(t));
+                types.insert(i.min(types.len()), Ty::with_fixed_of(base, &same));
+            }
+            i += 1;
+        }
+    }
+
+    /// The array type `base` with the fixed elements that all of `types`, of
+    /// that array type, have.
+    fn with_fixed_of(base: Ty, types: &[Ty]) -> Ty {
+        let n = types.iter().map(|t| t.fixed_elems()).min().unwrap_or(0);
+        let common = base.elem().unwrap_or(Ty::Error);
+        let of =
+            |f: &dyn Fn(Ty) -> Option<Ty>| Ty::union(types.iter().map(|&t| f(t).unwrap_or(common)));
+        let fixed = (0..n).map(|i| (i.to_string(), of(&|t| t.fixed_elem(i))));
+        let mut fields: Vec<(String, Ty)> = fixed.collect();
+        if fields.iter().all(|f| f.1 == common) {
+            return base;
+        }
+        let rest = of(&|t| t.rest_elem(n));
+        if rest != common {
+            fields.push((REST.to_string(), rest));
+        }
+        Ty::ext(base, fields)
     }
 
     /// The members of a union, or the type itself.

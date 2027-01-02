@@ -4,7 +4,7 @@ const tree: Tree = ["root", ["a", ["a1"], ["a2"]], ["b"]];
 const names = ([name, ...children]: Tree): string =>
   children.length ? name + "(" + children.map(names).join() + ")" : name;
 console.log(names(tree), tree[0].toUpperCase(), tree.length);
-const depth = (t: Tree): number => 1 + Math.max(0, ...(t.slice(1) as Tree[]).map(depth));
+const depth = ([, ...rest]: Tree): number => 1 + Math.max(0, ...rest.map(depth));
 console.log(depth(tree), depth(["x"]));
 tree.push(["c", ["c1"]]);
 console.log(names(tree), JSON.stringify(tree));
