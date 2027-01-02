@@ -232,13 +232,21 @@ impl Checker<'_> {
             if !and || !tmp.ty.is_reference() {
                 return seq(stmts, rhs, ty, span);
             }
-            let test = self.truthy(tmp);
-            if ty.is_reference() {
-                let none = crate::types::stmt::zero_value(ty, span);
-                return seq(stmts, when(test, rhs, none, span), ty, span);
+            // Only absence can short-circuit an object. Test it directly:
+            // the branch also proves the reference safe to read on the RHS.
+            // Preserve the missing value even in a number or boolean slot.
+            if ty.holds_missing() {
+                let none = self.missing_value(ty, span);
+                let value = if tmp.ty.is_union() || tmp.ty.widened() == Ty::Str {
+                    when(self.truthy(tmp), rhs, none, span)
+                } else {
+                    let missing = self.null_compare(tmp, hir::TypeTest::Nullish, true, span);
+                    when(missing, none, rhs, span)
+                };
+                return seq(stmts, value, ty, span);
             }
-            // (A number or boolean is never `undefined`: with one where
-            // that is taken, else an error.)
+            // Integer extensions and f32 need a union to hold undefined.
+            let test = self.truthy(tmp);
             let or_none = Ty::union([ty, Ty::Undefined]);
             let taken = expected
                 .is_some_and(|t| t == Ty::Void || self.can_coerce_to(Ty::Undefined, t))
