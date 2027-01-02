@@ -87,7 +87,9 @@ pub(crate) fn instance_of(
 #[inline]
 pub(crate) unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
     if a == b {
-        return true;
+        // (A number that is not one is not equal to itself.)
+        // SAFETY: guaranteed by the caller.
+        return !unsafe { heap.is_boxed_nan(a) };
     }
     // SAFETY: guaranteed by the caller.
     unsafe {

@@ -1054,6 +1054,21 @@ impl Heap {
         }
     }
 
+    /// Whether `value` is the number NaN in a box.
+    ///
+    /// # Safety
+    ///
+    /// It must be 0 or a live object of this heap.
+    #[inline]
+    pub(crate) unsafe fn is_boxed_nan(&self, value: Raw) -> bool {
+        // SAFETY: guaranteed by the caller; such a box has a number.
+        unsafe {
+            !is_nullish(value)
+                && type_id_of(value) == self.prim_tys[0].0
+                && f64::from_bits(*((value as *const u8).add(8) as *const u64)).is_nan()
+        }
+    }
+
     /// Whether the caller should collect at its next safepoint.
     pub fn should_collect(&self) -> bool {
         self.gc.should_collect()
