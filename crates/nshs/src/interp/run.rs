@@ -1183,11 +1183,26 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                                 continue;
                             }
                         }
-                        let argv: Vec<Raw> = match op {
-                            ExtOp::DynCall { args, n, .. } => (0..n as usize)
-                                .map(|i| r!(func.arg_pool[args as usize + i]))
-                                .collect(),
-                            ExtOp::DynGet { o, .. } => vec![r!(o)],
+                        // (Few need no memory of their own.)
+                        let mut few = [0 as Raw; 6];
+                        let mut many = Vec::new();
+                        let argv: &[Raw] = match op {
+                            ExtOp::DynCall { args, n, .. } => {
+                                let args = &func.arg_pool[args as usize..][..n as usize];
+                                if let Some(few) = few.get_mut(..args.len()) {
+                                    for (to, &from) in few.iter_mut().zip(args) {
+                                        *to = r!(from);
+                                    }
+                                    few
+                                } else {
+                                    many.extend(args.iter().map(|&from| r!(from)));
+                                    &many
+                                }
+                            }
+                            ExtOp::DynGet { o, .. } => {
+                                few[0] = r!(o);
+                                &few[..1]
+                            }
                             _ => unreachable!(),
                         };
                         let r = in_native!(match op {
@@ -1197,7 +1212,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                             }
                             ExtOp::DynCall { name, .. } => {
                                 let name = (name != u32::MAX).then(|| &prog.strings[name as usize]);
-                                native::dynamic::dyn_call(ctx, name, &argv)
+                                native::dynamic::dyn_call(ctx, name, argv)
                             }
                             _ => unreachable!(),
                         });

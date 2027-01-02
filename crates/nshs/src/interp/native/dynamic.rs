@@ -421,6 +421,9 @@ fn class_has_member(prog: &Program, first_class: u32, kind: ValueKind, n: &str) 
 /// class: reading it gives `undefined`.
 const NO_MEMBER: u32 = u32::MAX;
 
+/// The names of the first elements of a tuple.
+const FEW: [&str; 4] = ["0", "1", "2", "3"];
+
 /// `obj[key]` on `any` values as JavaScript reads it (design doc 11.17):
 /// array elements, fields, getters of classes, properties of dynamic
 /// objects and of dynamic areas (an accessor calls its getter). Errors
@@ -471,7 +474,11 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
                     raise(ctx, err);
                     return 0;
                 }
-                None => i.to_string(),
+                // (Of a tuple, mostly.)
+                None => match FEW.get(i as usize) {
+                    Some(&name) => return dyn_get_ic(ctx, obj, name, NO_IC),
+                    None => i.to_string(),
+                },
             },
             PropertyKey::Name(name) => name,
         };

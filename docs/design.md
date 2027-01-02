@@ -2012,6 +2012,10 @@ strings. `DatePart` takes the time and adds the offset of local time itself, `Da
 `a + b` of `any` values asks first whether both are numbers or both texts; before, each was made a primitive and tested
 by five calls.
 
+`{ ...o }` of an `any` value read and set each property by its name in two calls. `AnySpread` does it in the runtime as
+far as no getter or setter has to run, and says where it stopped. `o[0]` of a tuple looks the field up without making
+the text `"0"`, and a call of a function in an `any` value needs no memory for its arguments when there are few.
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
