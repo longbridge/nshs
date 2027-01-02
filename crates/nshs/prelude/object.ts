@@ -96,6 +96,11 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
       }
       // (The object has those its type says, or what is written after it.
       // One that a later source has besides is given its place here.)
+      // Required fields are already in the typed literal. Avoid slicing
+      // every preceding name for each of them on a shape miss.
+      if (given.includes("!" + key)) {
+        continue;
+      }
       const tells = (names: string[]) => names.some((n) => n.length > key.length && n.slice(1) === key);
       let has = tells(given);
       for (let k = i + 1; k < parts.length && !has; k++) {

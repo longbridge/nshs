@@ -126,3 +126,50 @@ console.log(
   JSON.stringify({ ...info, ...optUndef }),
   "duration" in { ...info, ...optUndef },
 );
+
+// A call can change an earlier source before returning an incomplete record.
+const snapshot: Video = { width: 100, duration: 15 };
+function revise(): Video {
+  snapshot.duration = 30;
+  return file;
+}
+console.log(JSON.stringify({ id: "v", ...snapshot, ...revise() }), snapshot.duration);
+
+// A prototype getter must not turn an omitted option into an override.
+const inherited: OptVideo = new Track();
+console.log(JSON.stringify({ ...info, ...inherited }), log);
+
+// An extra key changes the shape, but not how declared fields are copied.
+interface Row { value: number | string; label: string | null; apply: (x: number) => number }
+const row: Row = { value: 3, label: "old", apply: (x: number) => x };
+const extended = { label: null, extra: true, value: "new", apply: (x: number) => x + 1 };
+const update: Row = extended;
+const changed = { ...row, ...update };
+console.log(changed.apply(2), JSON.stringify(changed), Object.keys(changed).join());
+
+// A narrower optional value still fits the later field's union.
+const optional: { value?: number } = { value: 42 };
+const wider: { value: number | string } = JSON.parse("{}");
+console.log(({ ...optional, ...wider }).value);
+
+// Read the getter even when another writer supplies the final value.
+let count = 0;
+const replaced = { ...row, ...{ get value() { count++; return 1; } }, value: 2 };
+console.log(replaced.value, count);
+
+// A named getter read precedes the spread, including on a shape miss.
+const source: { a: number } = JSON.parse('{"a":2,"extra":3}');
+const trigger = { get first() { source.a = 99; return 0; } };
+console.log(({ first: trigger.first, ...{ a: 1 }, ...source }).a);
+
+// The declared order is not necessarily the order in which getters run.
+interface Pair { a: number; b: number }
+let visits = 0;
+const reverse: Pair = { get b() { visits++; return 6; }, get a() { return visits; } };
+const ordered = { ...reverse, b: 8 };
+console.log(ordered.a, ordered.b, visits);
+
+interface WithMethod { a: number; m(): number }
+const withMethod: WithMethod = { get a() { return 1; }, m() { return 2; } };
+const copied = { ...withMethod };
+console.log(copied.m(), copied.a);
