@@ -383,10 +383,12 @@ fn enum_values(e: &ast::TSEnumDeclaration<'_>) -> HashMap<String, String> {
             Some(e) => number(e),
         };
         if let Some(n) = value {
-            let text = if n < 0.0 {
+            let text = if n.is_sign_negative() {
                 format!("({n})")
             } else {
-                n.to_string()
+                // Separate the number from a following dot. A leading '('
+                // could turn the previous line into a call.
+                format!("{n} ")
             };
             out.insert(member_name(member), text);
         }

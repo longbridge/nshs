@@ -89,6 +89,40 @@ fn names_that_are_types_elsewhere_are_not_imported() {
     assert!(!out.contains('T') && !out.contains('E'), "{out}");
 }
 
+fn js_with_types(source: &str) -> String {
+    js_of(
+        &[("a.ts", source)],
+        &Options {
+            keep_types: true,
+            ..options()
+        },
+    )
+}
+
+#[test]
+fn numeric_enum_members_can_receive_method_calls() {
+    let source =
+        "declare enum Http { Ok = 200, Created }\nexport const label = Http.Created.toString();";
+    let kept = js_with_types(source);
+    assert!(kept.contains("201 .toString()"), "{kept}");
+    let out = js(source);
+    assert!(out.contains("201") && out.contains(".toString()"), "{out}");
+}
+
+#[test]
+fn inlined_enum_members_can_start_a_statement() {
+    let source = "declare enum Http { Ok = 200 }
+declare function g(n: number): number;
+declare const s: number;
+declare function go(): void;
+let f = g
+Http.Ok === s && go()";
+    let kept = js_with_types(source);
+    assert!(kept.contains("let f = g\n200"), "{kept}");
+    let out = js(source);
+    assert!(out.contains("let f = g;\n200 === s && go();"), "{out}");
+}
+
 #[test]
 fn specifiers_are_replaced() {
     let place = |s: &str| (s == "./b").then(|| "./b.js".to_owned());
