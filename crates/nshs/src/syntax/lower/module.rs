@@ -372,7 +372,17 @@ impl Lowerer {
         };
         // Declarations in ambient modules and namespaces are exported.
         let exported = matches!(stmt, o::Statement::ExportDeclaration(_)) || self.declare_depth > 0;
-        if self.ns.is_empty() || nested {
+        if self.ns.is_empty() && !exported {
+            return;
+        }
+        // The entry has no prefix, but another module can import its exports.
+        let ns = self.ns.clone();
+        let prefix = if ns.is_empty() {
+            String::new()
+        } else {
+            format!("{ns}.")
+        };
+        if nested {
             let inner = match stmt {
                 o::Statement::ExportDeclaration(e) => match &e.declaration {
                     o::Declaration::TSNamespaceDeclaration(d) => Some(d),
@@ -382,15 +392,12 @@ impl Lowerer {
                 _ => None,
             };
             if let Some(d) = inner {
-                if !self.ns.is_empty() {
-                    self.ns_exports.push(format!("{}.{}", self.ns, d.id.name));
-                }
+                self.ns_exports.push(format!("{prefix}{}", d.id.name));
             }
             return;
         }
         // Inside a namespace: qualify the declared names.
-        let ns = self.ns.clone();
-        let q = |n: &mut Ident| n.name = format!("{ns}.{}", n.name);
+        let q = |n: &mut Ident| n.name.insert_str(0, &prefix);
         for (k, item) in items.iter_mut().enumerate().skip(start) {
             match item {
                 Item::Function(f) => {
@@ -405,8 +412,12 @@ impl Lowerer {
                         self.ns_exports.push(c.name.name.clone());
                     }
                 }
-                Item::Interface(i) => q(&mut i.name),
-                Item::TypeAlias { name, .. } => q(name),
+                Item::Interface(InterfaceDecl { name, .. }) | Item::TypeAlias { name, .. } => {
+                    q(name);
+                    if exported && ns.is_empty() {
+                        self.ns_exports.push(name.name.clone());
+                    }
+                }
                 Item::Enum(d) => {
                     q(&mut d.name);
                     if exported {
@@ -424,13 +435,17 @@ impl Lowerer {
                         // (Its names are qualified where they are declared.)
                         StmtKind::LetPattern { pattern, .. } if exported => {
                             pattern.each_name(&mut |name| {
-                                self.ns_exports.push(format!("{ns}.{}", name.name));
+                                self.ns_exports.push(format!("{prefix}{}", name.name));
                             });
                         }
                         _ => {}
                     }
-                    self.stmt_ns.push((k, ns.clone()));
+                    if !ns.is_empty() {
+                        self.stmt_ns.push((k, ns.clone()));
+                    }
                 }
+                // Keep the entry's imports and exports unqualified.
+                Item::Import(_) | Item::Export(_) if ns.is_empty() => {}
                 // Imports and exports at the top level of an imported file.
                 Item::Import(i) if is_module_ns(&ns) => {
                     i.ns = ns.clone();
@@ -862,7 +877,7 @@ impl Lowerer {
         } else {
             format!("{ns}.{}", d.id.name)
         };
-        if !ns.is_empty() && (exported || self.declare_depth > 0) {
+        if exported || self.declare_depth > 0 {
             self.ns_exports.push(name.clone());
         }
         self.name_aliases.push(NameAlias {

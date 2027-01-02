@@ -17,6 +17,7 @@ pub struct Module {
     pub stmt_ns: Vec<(usize, String)>,
     /// The qualified names of the values a namespace exports (`N.f` for
     /// `namespace N { export function f() {} }`, nested namespaces too).
+    /// The entry's exported declarations have no prefix.
     pub ns_exports: Vec<String>,
     /// `export default name`: namespace (empty at the top level), name.
     pub default_exports: Vec<(String, String)>,

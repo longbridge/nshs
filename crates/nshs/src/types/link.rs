@@ -330,6 +330,10 @@ impl<'a> Checker<'a> {
     /// `export` (functions, variables and classes of imported files: what
     /// else a file declares is not told apart).
     pub(crate) fn is_exported(&self, target: &str, q: &str, b: Binding) -> bool {
+        if target.is_empty() {
+            // The entry shares its scope with the prelude and global files.
+            return self.ns_exports.contains(q);
+        }
         let told = matches!(
             b,
             Binding::Func(_) | Binding::Class(_) | Binding::Global { .. }
@@ -402,6 +406,29 @@ impl<'a> Checker<'a> {
             return None;
         }
         self.resolve_export(&ns, name)
+    }
+
+    /// Declared names visible through both `import * as` and `export * from`.
+    pub(super) fn exported_members(&self, ns: &str) -> Vec<(String, Binding)> {
+        let prefix = if ns.is_empty() {
+            String::new()
+        } else {
+            format!("{ns}.")
+        };
+        let mut members = Vec::new();
+        for (q, &b) in self.module_scope.iter() {
+            let Some(name) = q.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !name.contains('.')
+                && !name.starts_with('#')
+                && !self.imported_locals.contains(q)
+                && self.is_exported(ns, q, b)
+            {
+                members.push((name.to_string(), b));
+            }
+        }
+        members
     }
 
     /// Links module exports, re-exports, and imports to a fixpoint (first
@@ -480,24 +507,13 @@ impl<'a> Checker<'a> {
                 // `export * from "./mod"` (all named exports except `default`).
                 (Some(_), Some(None)) => {
                     let target = d.module_ns.clone().expect("TS re-export");
-                    let prefix = format!("{target}.");
                     let mut entries: Vec<(String, Binding)> = self
                         .module_exports
                         .iter()
                         .filter(|((ns, name), _)| ns == &target && name != "default")
                         .map(|((_, name), &b)| (name.clone(), b))
                         .collect();
-                    for (q, &b) in self.module_scope.iter() {
-                        if let Some(rest) = q.strip_prefix(&prefix) {
-                            if !rest.contains('.')
-                                && !rest.starts_with('#')
-                                && !self.imported_locals.contains(q)
-                                && self.is_exported(&target, q, b)
-                            {
-                                entries.push((rest.to_string(), b));
-                            }
-                        }
-                    }
+                    entries.extend(self.exported_members(&target));
                     for (name, b) in entries {
                         let own_q = if d.ns.is_empty() {
                             name.clone()

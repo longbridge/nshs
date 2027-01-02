@@ -38,6 +38,9 @@ pub(crate) fn parse_with_prelude(
     diags.extend(user_diags);
     // Imported TS files, dependencies first.
     let mut loader = Loader {
+        // Normalize a file name, not an import specifier: an embedder's
+        // entry called `app` can import a distinct `app.ts`.
+        entry: resolve_file("", &root.replace('\\', "/")),
         loaded: Vec::new(),
         numbers: Vec::new(),
         modules: Vec::new(),
@@ -220,6 +223,10 @@ pub(crate) fn parse_with_prelude(
                 merged.namespaces.push(ns);
             }
         }
+        if m.file == file {
+            // Only the entry's unqualified exports can be imported.
+            merged.ns_exports.retain(|name| name.contains('.'));
+        }
         merged.ns_exports.extend(m.ns_exports);
         merged.name_aliases.extend(m.name_aliases);
         merged.replaced.extend(m.replaced);
@@ -336,6 +343,8 @@ struct Waiting {
 /// Loads the TS files imported (transitively) by a module.
 struct Loader<'p> {
     project: &'p Project,
+    /// The entry, already parsed and run separately from the numbered modules.
+    entry: String,
     /// Resolved paths and the namespaces their declarations are in.
     loaded: Vec<(String, String)>,
     /// Their numbers.
@@ -459,12 +468,23 @@ impl Loader<'_> {
             if let Some(version) = link.and_then(|l| l.version(path, &target)) {
                 target = version.clone();
             }
+            let entry = &sources.file(self.files[0]).name;
+            if target == self.entry {
+                target.clone_from(entry);
+            }
             self.links.push(Link {
                 from: path.to_owned(),
                 specifier: source.to_owned(),
                 to: target.clone(),
                 registered: is_virtual,
             });
+            if target == *entry {
+                // A cycle names the entry's own namespace. It runs once,
+                // after its dependencies, so there is no run edge to add.
+                *module_ns = Some(String::new());
+                module.namespaces.push(String::new());
+                continue;
+            }
             if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
                 *module_ns = Some(ns.clone());
                 if !type_only {
