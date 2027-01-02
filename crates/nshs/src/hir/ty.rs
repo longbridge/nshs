@@ -1087,19 +1087,16 @@ impl Ty {
 
     /// The name written in source code, shortened for large types.
     pub fn name(self) -> String {
-        let mut name = TypeName(String::new());
-        // The only error this writer returns is that the name is full.
-        let _ = self.write_name(&mut name, 0);
-        name.0
+        self.to_string()
     }
 
     /// Generic instances can themselves be arguments to another instance.
     /// Bound their names before storing them, sharing the budget across
     /// all arguments.
     pub(crate) fn instance_name(base: &str, args: &[Ty]) -> String {
-        let mut name = TypeName(String::new());
+        let mut name = TypeName::new();
         let _ = name.write_instance(base, args);
-        name.0
+        name.as_str().to_owned()
     }
 
     /// Stop before expanding a shared type once for every path to it.
@@ -1253,9 +1250,28 @@ impl Ty {
 
 /// All parts of a type, including the text of literals, share one budget.
 /// Returning an error stops the traversal as soon as the name is full.
-struct TypeName(String);
+struct TypeName {
+    bytes: [u8; Ty::MAX_NAME_BYTES],
+    len: usize,
+}
 
 impl TypeName {
+    fn new() -> Self {
+        Self {
+            bytes: [0; Ty::MAX_NAME_BYTES],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.bytes[..self.len]).expect("type name is UTF-8")
+    }
+
+    fn push(&mut self, s: &str) {
+        self.bytes[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len();
+    }
+
     fn write_instance(&mut self, base: &str, args: &[Ty]) -> fmt::Result {
         write!(self, "{base}<")?;
         for (i, arg) in args.iter().enumerate() {
@@ -1270,22 +1286,24 @@ impl TypeName {
 
 impl fmt::Write for TypeName {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let left = Ty::MAX_NAME_BYTES - self.0.len();
+        let left = self.bytes.len() - self.len;
         if s.len() <= left {
-            self.0.push_str(s);
+            self.push(s);
             return Ok(());
         }
-        self.0.push_str(&s[..s.floor_char_boundary(left)]);
-        self.0
-            .truncate(self.0.floor_char_boundary(Ty::MAX_NAME_BYTES - 3));
-        self.0.push_str("...");
+        self.push(&s[..s.floor_char_boundary(left)]);
+        self.len = self.as_str().floor_char_boundary(Ty::MAX_NAME_BYTES - 3);
+        self.push("...");
         Err(fmt::Error)
     }
 }
 
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.name())
+        let mut name = TypeName::new();
+        // The only error this writer returns is that the name is full.
+        let _ = self.write_name(&mut name, 0);
+        f.write_str(name.as_str())
     }
 }
 
