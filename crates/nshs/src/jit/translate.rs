@@ -195,6 +195,12 @@ pub(crate) fn function(
                 }
                 c.b.ins().jump(c.blocks[t.0 as usize], NO_ARGS);
             }
+            Terminator::Branch { cond, else_, .. }
+                if matches!(c.known_const.get(cond), Some(Const::Bool(false)))
+                    && else_.0 as usize > bi =>
+            {
+                c.b.ins().jump(c.blocks[else_.0 as usize], NO_ARGS);
+            }
             Terminator::Branch { cond, then, else_ } => {
                 if (then.0 as usize) <= bi || (else_.0 as usize) <= bi {
                     c.tick();
@@ -339,6 +345,16 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             } else {
                 c.known_const.remove(dst);
             }
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::Interpreted,
+            ..
+        } => {
+            let no = Const::Bool(false);
+            let x = constant(c, no);
+            c.set(*d, x);
+            c.known_const.insert(*d, no);
         }
         Inst::Intrinsic {
             dst: Some(d),
@@ -1536,7 +1552,11 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.b.ins().store(mem(), raw, e, (8 + 8 * index) as i32);
         }
     }
-    if !matches!(inst, Inst::Const { .. } | Inst::Copy { .. }) {
+    let constant = match inst {
+        Inst::Intrinsic { op, .. } => matches!(op, mir::Intrinsic::Interpreted),
+        _ => matches!(inst, Inst::Const { .. } | Inst::Copy { .. }),
+    };
+    if !constant {
         if let Some(d) = inst.def() {
             c.known_const.remove(&d);
         }

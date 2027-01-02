@@ -869,6 +869,11 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::HashStr
         | I::HashRef
         | I::HashValue
+        | I::Interpreted
+        | I::HashFind
+        | I::HashFindNum
+        | I::HashFindWeak
+        | I::HashFill
         | I::FnName
         | I::FnLength
         | I::DateNow

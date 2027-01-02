@@ -346,6 +346,8 @@ enum Test {
     None,
     Compare(CmpOp, MTy, mir::Var, mir::Var),
     CompareImm(CmpOp, mir::Var, i16),
+    /// Nothing either: the condition holds ([`mir::Intrinsic::Interpreted`]).
+    Always,
     /// A `test` of [`Op::NullTest`].
     Null(u8, mir::Var),
 }
@@ -386,6 +388,10 @@ fn fuse_branch_test(
     };
     let last = (block.insts.last()).filter(|i| i.def() == Some(*cond) && !live_out.contains(*cond));
     match last {
+        Some(Inst::Intrinsic {
+            op: mir::Intrinsic::Interpreted,
+            ..
+        }) => (Test::Always, n - 1),
         Some(Inst::TypeTest { src, test, .. }) if f.vars[src.0 as usize].prim().is_none() => {
             match null_test(test) {
                 Some(test) => (Test::Null(test, *src), n - 1),
@@ -494,6 +500,11 @@ fn gen_term(
         code.push(op);
     };
     match term {
+        Terminator::Branch { then: t, .. } if matches!(test, Test::Always) => {
+            if t.0 as usize != next {
+                jump(code, Op::Jmp { t: 0 }, *t);
+            }
+        }
         Terminator::Jump(t) => {
             if t.0 as usize != next {
                 jump(code, Op::Jmp { t: 0 }, *t);
@@ -502,6 +513,7 @@ fn gen_term(
         Terminator::Branch { cond, then, else_ } => {
             // The jump when the condition is `when`.
             let op = |when: bool| match test {
+                Test::Always => unreachable!("a jump"),
                 Test::None if when => Op::JmpIf {
                     c: reg(*cond),
                     t: 0,

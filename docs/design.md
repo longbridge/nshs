@@ -1957,8 +1957,31 @@ long. These are single operations of the runtime now:
 - Spreading an `any` array, and `for...of` over one (`ArrayAppendAny`, `ArrayAtAny`).
 
 Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
-it. Still slow without native code: `bigint` (decimal digits in the prelude), iterators of `Map` and `Set`, `Date`
-parts.
+it. Still slow without native code: `bigint` (decimal digits in the prelude) and the parts of a `Date`.
+
+### 11.23 Maps, iterators and state machines in the interpreter (2027-01-03)
+
+**Looking keys up.** `Map.find` in the prelude (hash, probe, compare) is about ten instructions of the interpreter for
+each place it looks at. With `native:hash.interpreted()` the prelude asks who runs it: the bytecode generator takes the
+branch as always true and native code as never, so neither has an instruction for it. In the interpreter a lookup is one
+call (`HashFind`, `HashFindNum`, `HashFindWeak` of a `WeakMap`, in `interp/hash_table.rs`), and so is adding the
+elements of an array to a `Set` until the table is full (`HashAdd`). Native code keeps the loops, where a hash of a
+number and a comparison are inline. Use `interpreted()` only where both sides were measured and each loses on the other.
+Both make the table with `HashFill`. What `HashFind` takes for the same key and the same hash must be what `__sameKey`
+and `__hash` do: `NaN`, and `undefined` and `null` stored as numbers or booleans, have cases in
+`tests/compat/runtime/map_set_iteration.ts`.
+
+**Iterators.** Those of `Map` and `Set` are step closures written by hand, not `function*`: no state to look up.
+`[...x]` of what gives a `Generator` calls `Generator.__all(array)`, which asks an iterator of the library that has not
+begun for all values at once (mode 4, the array in `__wanted`). The step may push them and end. One that knows nothing of
+the mode gives its first value as always.
+
+**State machines.** A step function (`types/resumable.rs`) is a loop over `if (#s === k)`. `mir/states.rs` makes the
+code that sets a constant state go to that state directly, compares the states the function can be left with first,
+drops the others when no state is computed (a `catch` computes one), and drops stores of the state that another one
+follows before the function returns or calls code. Loop-invariant code is not moved out of that loop: each call goes
+round it once or so, and had run the constants of every state. A `yield` that is resumed compares `#g.mode` with 0
+before the other modes.
 
 ## 12. 主要风险与对策
 
