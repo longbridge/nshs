@@ -248,15 +248,106 @@ impl Checker<'_> {
         x: hir::Expr,
         target: Ty,
     ) -> Result<hir::Expr, hir::Expr> {
-        let crate::hir::TyKind::Object(have, _) = x.ty.kind() else {
+        let plans = self.normalized_members(x.ty, target);
+        if plans.is_empty() {
             return Err(x);
+        }
+        let span = x.span;
+        let ex = |kind| ast::Expr { kind, span };
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, x, &mut stmts);
+        let read = |n: &str| {
+            ex(ast::ExprKind::Member {
+                object: Box::new(tmp.clone()),
+                property: ast::Ident {
+                    name: n.to_string(),
+                    span,
+                },
+                optional: false,
+            })
+        };
+        let undef = || {
+            ex(ast::ExprKind::Ident(ast::Ident {
+                name: "undefined".into(),
+                span,
+            }))
+        };
+        // The members' objects; a value that is none of them (of a type
+        // declared with optional properties) fails.
+        let value = self.check_expr(ctx, &tmp, None);
+        let message = format!("the value has the properties of no member of `{target}`");
+        let mut chain = self.fail_as(ctx, value, target, &message, span);
+        for (m, props) in plans.iter().rev() {
+            let object = ex(ast::ExprKind::Object(
+                props
+                    .iter()
+                    .map(|(n, required)| {
+                        let v = if *required {
+                            ex(ast::ExprKind::NonNull(Box::new(read(n))))
+                        } else {
+                            read(n)
+                        };
+                        (
+                            ast::Ident {
+                                name: n.clone(),
+                                span,
+                            },
+                            v,
+                        )
+                    })
+                    .collect(),
+            ));
+            let built = self.check_expr_coerce(ctx, &object, *m);
+            let built = self.coerce(built, target);
+            let test = props
+                .iter()
+                .filter(|p| p.1)
+                .map(|(n, _)| {
+                    ex(ast::ExprKind::Binary {
+                        op: ast::BinaryOp::Ne,
+                        lhs: Box::new(read(n)),
+                        rhs: Box::new(undef()),
+                    })
+                })
+                .reduce(|a, b| {
+                    ex(ast::ExprKind::Logical {
+                        op: ast::LogicalOp::And,
+                        lhs: Box::new(a),
+                        rhs: Box::new(b),
+                    })
+                });
+            chain = match test {
+                None => built,
+                Some(test) => {
+                    let cond = self.check_cond(ctx, &test);
+                    mk(
+                        ExprKind::Cond {
+                            cond: Box::new(cond),
+                            then: Box::new(built),
+                            else_: Box::new(chain),
+                        },
+                        target,
+                        span,
+                    )
+                }
+            };
+        }
+        Ok(seq(stmts, chain, target, span))
+    }
+
+    /// The members of union `target` a value of the normalized object type
+    /// `from` may be made as, each with its properties and whether they are
+    /// required. None when `from` is no such type, or converts by itself.
+    fn normalized_members(&mut self, from: Ty, target: Ty) -> Vec<(Ty, Vec<(String, bool)>)> {
+        let crate::hir::TyKind::Object(have, _) = from.kind() else {
+            return Vec::new();
         };
         if !target.is_union()
-            || crate::types::typeops::tuple_elems(x.ty).is_some()
+            || crate::types::typeops::tuple_elems(from).is_some()
             || !have.iter().any(|(_, t)| t.has_member(Ty::Undefined))
-            || self.can_coerce_to(x.ty, target)
+            || self.can_coerce_to(from, target)
         {
-            return Err(x);
+            return Vec::new();
         }
         // (Members with the value's properties only, each required one of
         // them maybe present in the value.)
@@ -286,100 +377,44 @@ impl Checker<'_> {
                     None => !required,
                 }
             });
-            if fits && props.iter().any(|p| p.1) {
+            if fits && !props.is_empty() {
                 plans.push((m, props));
             }
         }
-        if plans.is_empty() {
-            return Err(x);
+        // (One that requires nothing is what the others are not.)
+        plans.sort_by_key(|(_, props)| !props.iter().any(|p| p.1));
+        if plans.first().is_some_and(|(_, ps)| !ps.iter().any(|p| p.1)) {
+            plans.clear();
         }
-        let span = x.span;
-        let ex = |kind| ast::Expr { kind, span };
-        let mut stmts = Vec::new();
-        let tmp = self.bind_temp(ctx, x, &mut stmts);
-        let read = |n: &str| {
-            ex(ast::ExprKind::Member {
-                object: Box::new(tmp.clone()),
-                property: ast::Ident {
-                    name: n.to_string(),
-                    span,
-                },
-                optional: false,
-            })
-        };
-        let undef = || {
-            ex(ast::ExprKind::Ident(ast::Ident {
-                name: "undefined".into(),
-                span,
-            }))
-        };
-        // The members' objects, the last one taken when no other is.
-        let mut chain: Option<hir::Expr> = None;
-        for (i, (m, props)) in plans.iter().enumerate().rev() {
-            let object = ex(ast::ExprKind::Object(
-                props
-                    .iter()
-                    .map(|(n, required)| {
-                        let v = if *required {
-                            ex(ast::ExprKind::NonNull(Box::new(read(n))))
-                        } else {
-                            read(n)
-                        };
-                        (
-                            ast::Ident {
-                                name: n.clone(),
-                                span,
-                            },
-                            v,
-                        )
-                    })
-                    .collect(),
-            ));
-            let built = self.check_expr_coerce(ctx, &object, *m);
-            let built = self.coerce(built, target);
-            chain = Some(match chain {
-                None if i == plans.len() - 1 => built,
-                None => built,
-                Some(rest) => {
-                    let test = props
-                        .iter()
-                        .filter(|p| p.1)
-                        .map(|(n, _)| {
-                            ex(ast::ExprKind::Binary {
-                                op: ast::BinaryOp::Ne,
-                                lhs: Box::new(read(n)),
-                                rhs: Box::new(undef()),
-                            })
-                        })
-                        .reduce(|a, b| {
-                            ex(ast::ExprKind::Logical {
-                                op: ast::LogicalOp::And,
-                                lhs: Box::new(a),
-                                rhs: Box::new(b),
-                            })
-                        })
-                        .expect("a required property");
-                    let cond = self.check_cond(ctx, &test);
-                    mk(
-                        ExprKind::Cond {
-                            cond: Box::new(cond),
-                            then: Box::new(built),
-                            else_: Box::new(rest),
-                        },
-                        target,
-                        span,
-                    )
-                }
-            });
+        plans
+    }
+
+    /// `x`, the value of `e`, made as the array of `target` when it is a new
+    /// one that does not convert to it by itself (see `convert_fresh_array`).
+    pub(crate) fn fresh_array_as(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        x: hir::Expr,
+        target: Ty,
+    ) -> hir::Expr {
+        if target.is_dynamic()
+            || !x.ty.elem().is_some_and(Ty::is_structural)
+            || self.can_coerce_to(x.ty, target)
+        {
+            return x;
         }
-        Ok(seq(stmts, chain.expect("a member"), target, span))
+        self.convert_fresh_array(ctx, e, x, target)
+            .unwrap_or_else(|x| x)
     }
 
     /// A new array (not a variable's or a property's: a call's result, a
     /// literal) whose elements convert to those of the array type `target`
     /// but are represented differently (object literals for `Touchdown[]`):
     /// a new array of the converted elements, as nothing else refers to
-    /// the first one.
+    /// the first one. Also of a normalized object type for an array of a
+    /// union (`[{ x: 1 }, { y: 2 }]` for `({ x: number } | { y: number })[]`),
+    /// each element then as the member it is.
     fn convert_fresh_array(
         &mut self,
         ctx: &mut FnCtx,
@@ -409,8 +444,8 @@ impl Checker<'_> {
         if from == to
             || x.ty.within(want)
             || !from.is_structural()
-            || to.is_union()
-            || !self.can_coerce_to(from, to)
+            || to.is_union() && self.normalized_members(from, to).is_empty()
+            || !to.is_union() && !self.can_coerce_to(from, to)
         {
             return Err(x);
         }
@@ -445,7 +480,9 @@ impl Checker<'_> {
                     pattern: None,
                     span,
                 }],
-                ret: None,
+                // (For a union, which the items do not convert to themselves:
+                // see `normalized_to_member`.)
+                ret: (to.is_union()).then(|| ast::TypeExpr::Internal(to.to_raw(), span)),
                 body: ast::LambdaBody::Expr(Box::new(ex(E::Ident(item)))),
                 is_arrow: true,
                 is_async: false,
@@ -515,8 +552,13 @@ impl Checker<'_> {
             let e = self.convert(e, view);
             return self.convert(e, target);
         }
-        // (Strings all, as TypeScript has it.)
-        if e.ty.is_match()
+        // (Strings all, as TypeScript has it. Also one that may be a
+        // `string[]`, `s.match(re) ?? []`, which is stored alike.)
+        let matched = e.ty.is_match()
+            || e.ty.is_union()
+                && e.ty.members().iter().any(|m| m.is_match())
+                && (e.ty.members().iter()).all(|m| m.is_match() || *m == Ty::array(Ty::Str));
+        if matched
             && matches!(target.non_null().kind(), TyKind::Array(t) | TyKind::ReadonlyArray(t) if *t == Ty::Str)
         {
             let span = e.span;

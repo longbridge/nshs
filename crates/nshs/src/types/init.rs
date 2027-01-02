@@ -916,6 +916,7 @@ impl<'a> Checker<'a> {
             let value = match declared {
                 Some(t) => {
                     let e = self.check_expr_for(ctx, init, t);
+                    let e = self.fresh_array_as(ctx, init, e, t);
                     let it = e.ty;
                     let e = self.coerce_value(ctx, e, t);
                     // (Not to `null` / `undefined` alone when functions assign

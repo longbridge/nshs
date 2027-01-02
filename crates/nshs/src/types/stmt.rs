@@ -143,6 +143,17 @@ fn other_literal(v: &ast::Expr, t: Ty) -> bool {
     }
 }
 
+/// Whether `v` is an object literal, or one is a branch of it.
+fn has_object_literal(v: &ast::Expr) -> bool {
+    match &v.kind {
+        ast::ExprKind::Cond { then, else_, .. } => {
+            has_object_literal(then) || has_object_literal(else_)
+        }
+        ast::ExprKind::Object(_) => true,
+        _ => false,
+    }
+}
+
 /// What holds in a clause of a `switch` that the cases `entries` enter, whose
 /// facts are `of`: for what each says something of, one of the types.
 fn entered_facts(of: &[narrow::Facts], entries: &[usize]) -> narrow::Facts {
@@ -1034,6 +1045,7 @@ impl<'a> Checker<'a> {
         let value = match declared {
             Some(t) => {
                 let e = self.check_expr_for(ctx, init, t);
+                let e = self.fresh_array_as(ctx, init, e, t);
                 init_ty = Some(e.ty);
                 self.coerce_value(ctx, e, t)
             }
@@ -1565,11 +1577,23 @@ impl<'a> Checker<'a> {
                         let any = either
                             && t != Ty::Any
                             && self.speculate(|c| c.check_expr(ctx, v, None).ty).0 == Ty::Any;
-                        let e = if other || any {
+                        let before = self.diags.len();
+                        let mut e = if other || any {
                             self.check_expr(ctx, v, None)
                         } else {
                             self.check_expr_for(ctx, v, t)
                         };
+                        // (One of the same properties whose values are of
+                        // other types, `{ tone: "muted" as const }` after
+                        // `{ tone: "primary" as const }`: its own type.)
+                        if self.has_errors_since(before) && has_object_literal(v) {
+                            let (own, d) = self.speculate(|c| c.check_expr(ctx, v, None));
+                            if !d.has_errors() && own.ty != Ty::Error {
+                                self.diags.truncate(before);
+                                self.diags.extend(d);
+                                e = own;
+                            }
+                        }
                         let mark = self.diags.len();
                         let y = self.coerce(e.clone(), t);
                         // (Such a literal widens the type even when it
