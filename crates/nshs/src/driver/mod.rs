@@ -15,6 +15,9 @@ mod prototypes;
 mod statics;
 mod timings;
 
+pub(crate) use self::loader::plain_path;
+#[cfg(feature = "js")]
+pub(crate) use self::loader::slashed;
 pub use self::{
     hosts::{builtin_hosts, host_declarations, math_host},
     loader::Link,
