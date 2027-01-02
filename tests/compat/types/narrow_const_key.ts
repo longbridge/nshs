@@ -51,7 +51,7 @@ export {};
   const u: { a?: number; b?: number } = {};
   const through = (k: "a" | "b") => {
     u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = u[k] = 1;
-    return u[k] + 1;
+    return (u[k] ?? 0) + 1;
   };
   console.log(through("b"), u.a, u.b);
 }
