@@ -58,16 +58,15 @@ pub enum Units<'a> {
 /// The first index of `unit` in `text`.
 fn unit_position(text: &[u16], unit: u16) -> Option<usize> {
     const WIDTH: usize = 32;
-    let mut chunks = text.chunks_exact(WIDTH);
+    let (chunks, rest) = text.as_chunks::<WIDTH>();
     // (Without a way out in the middle, this is compiled to a few vector
     // instructions.)
-    let has = |c: &[u16]| c.iter().fold(false, |found, &u| found | (u == unit));
-    let at = match chunks.position(has) {
-        Some(i) => i * WIDTH,
-        None => text.len() - text.len() % WIDTH,
+    let has = |c: &[u16; WIDTH]| c.iter().fold(false, |found, &u| found | (u == unit));
+    let (at, units) = match chunks.iter().position(has) {
+        Some(i) => (i * WIDTH, &chunks[i][..]),
+        None => (chunks.len() * WIDTH, rest),
     };
-    let found = text[at..].iter().position(|&u| u == unit)?;
-    Some(at + found)
+    Some(at + units.iter().position(|&u| u == unit)?)
 }
 
 impl<'a> Units<'a> {
