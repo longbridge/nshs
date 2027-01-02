@@ -278,7 +278,7 @@ impl Checker<'_> {
         let args = vec![obj, key, value.clone()];
         let set = self.any_prim(hir::InstPrim::ReflectSet, args, span);
         stmts.push(hir::Stmt::Expr(set));
-        self.forget_target(ctx, target);
+        self.forget_entry(ctx, target);
         Some(seq(stmts, value, ty, span))
     }
 
@@ -306,7 +306,7 @@ impl Checker<'_> {
         let (object, key, _) = self.index_entry(ctx, target)?;
         let obj = self.check_expr(ctx, object, None);
         let key = self.index_key(ctx, key);
-        self.forget_target(ctx, target);
+        self.forget_entry(ctx, target);
         Some(self.intrinsic(hir::Intrinsic::AnyDelete, vec![obj, key], Ty::Bool, span))
     }
 

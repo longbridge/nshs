@@ -4,3 +4,4 @@ console.log: w: cannot convert a number to `string`
 console.log: f: b.f is not a function
 console.log: 3
 console.log: global f: box.f is not a function
+console.log: entry: cannot convert a number to `string`

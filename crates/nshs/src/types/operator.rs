@@ -426,7 +426,7 @@ impl Checker<'_> {
                 if self.class_op(ty, "[]=", 2).is_some() || self.class_op(ty, "[]", 1).is_some() {
                     return Some(self.write_index_op(ctx, tmp, index, write, stmts, span));
                 }
-                let target = e(
+                let place = e(
                     ast::ExprKind::Index {
                         object: Box::new(tmp),
                         index: index.clone(),
@@ -436,12 +436,15 @@ impl Checker<'_> {
                 );
                 let value = match write {
                     Write::Assign(op, v) => {
-                        self.assign(ctx, op.map(ast::AssignOp::Binary), &target, v, span)
+                        self.assign(ctx, op.map(ast::AssignOp::Binary), &place, v, span)
                     }
                     Write::Update { increment, prefix } => {
-                        self.update(ctx, &target, increment, prefix, span)
+                        self.update(ctx, &place, increment, prefix, span)
                     }
                 };
+                // Writing the temporary does not invalidate the source path,
+                // e.g. `o[k]` lowered to `(o as any)[k]` for a mixed record.
+                self.forget_entry(ctx, target);
                 let ty = value.ty;
                 return Some(seq(stmts, value, ty, span));
             }

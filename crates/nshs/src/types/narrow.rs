@@ -6,11 +6,16 @@
 //! join points; a branch that cannot complete (return, break, ...) does
 //! not contribute. Loops drop the facts about paths assigned in the loop.
 
+use std::{
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
+
 use crate::{
     diagnostics::{
         codes,
         map::{HashMap, HashSet},
-        names::{getter, setter},
+        names::{array_index, getter, number_text, setter},
         Diagnostic, Span,
     },
     hir::{self as hir, Const, ExprKind, LocalId, Place, Ty, TyKind, TypeTest},
@@ -37,9 +42,8 @@ pub(crate) enum NKey {
     Local(LocalId),
     Global(hir::GlobalId),
     Capture(u32),
-    /// `x.a.b...` (non-empty path of property names; an element by the
-    /// value of a variable, `x[i]`, as `[...]`, see `element_key`).
-    Field(Base, Vec<String>),
+    /// `x.a[i].b...` (non-empty path).
+    Field(Base, Vec<Step>),
     /// A variable declared without a value that may not be assigned yet (the
     /// type is unused). Unlike facts, these survive a merge if either
     /// branch has them.
@@ -81,14 +85,82 @@ pub(crate) struct Parts {
 /// What `assigned_paths` gives for the assignment of an element.
 pub(crate) const ANY_ELEMENT: &str = "[]";
 
-/// The name of the element at the value of variable `l` in a path.
-fn element_of_local(l: LocalId) -> String {
-    format!("[l{}]", l.0)
+/// Flow paths share names across branch copies. Static property resolution
+/// also uses this with `String`, for use directly in the syntax tree.
+#[derive(Debug, Clone)]
+pub(crate) enum Step<N = Rc<str>> {
+    Name(N),
+    /// The type says which properties the key may select. Narrowing it
+    /// does not change the binding, hence not the identity of the path.
+    Variable(Base, Ty),
 }
 
-/// [`element_of_local`], for a module variable.
-fn element_of_global(g: hir::GlobalId) -> String {
-    format!("[g{}]", g.0)
+impl PartialEq for Step {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Name(a), Self::Name(b)) => a == b,
+            (Self::Variable(a, _), Self::Variable(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Step {}
+
+impl Hash for Step {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Name(name) => name.hash(state),
+            Self::Variable(binding, _) => binding.hash(state),
+        }
+    }
+}
+
+impl<N: From<String> + for<'s> From<&'s str>> Step<N> {
+    pub(super) fn literal(ty: Ty) -> Option<Self> {
+        let TyKind::Literal(_, values) = ty.kind() else {
+            return None;
+        };
+        match values.as_slice() {
+            [hir::Lit::Str(s)] => Some(Self::Name(s.as_str().into())),
+            [hir::Lit::Num(bits)] => Some(Self::Name(number_text(f64::from_bits(*bits)).into())),
+            _ => None,
+        }
+    }
+}
+
+impl Step {
+    pub(super) fn key_type(&self) -> Option<Ty> {
+        match self {
+            Self::Name(_) => None,
+            Self::Variable(_, t) => Some(*t),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Name(n), step) | (step, Self::Name(n)) => step.may_name(n),
+            _ => self == other,
+        }
+    }
+
+    fn may_name(&self, name: &str) -> bool {
+        if let Self::Name(n) = self {
+            return &**n == name;
+        }
+        match self.key_type().map(Ty::kind) {
+            Some(TyKind::Literal(Ty::Str, keys)) => keys
+                .iter()
+                .any(|k| matches!(k, hir::Lit::Str(s) if s == name)),
+            Some(TyKind::Literal(Ty::F64, keys)) => array_index(name)
+                .is_some_and(|i| keys.binary_search(&hir::Lit::num(f64::from(i))).is_ok()),
+            // A key not restricted to a finite set of names is left alone by
+            // named property writes, as on `main`; the read is checked at run
+            // time after the write.
+            _ => false,
+        }
+    }
 }
 
 /// Whether values of the type are stored as they are in a union (all
@@ -100,7 +172,15 @@ pub(crate) fn is_boxed_in_union(t: Ty) -> bool {
 impl FnCtx {
     /// The type `key` is narrowed to here.
     pub(crate) fn known(&self, key: &NKey) -> Option<Ty> {
-        self.narrow.get(key).or(self.inherited.get(key)).copied()
+        self.narrow
+            .get(key)
+            .or_else(|| self.inherited.get(key))
+            .copied()
+    }
+
+    /// Whether any narrowing fact is recorded for a field or element path.
+    pub(crate) fn has_field_fact(&self) -> bool {
+        (self.narrow.keys().chain(self.inherited.keys())).any(|k| matches!(k, NKey::Field(..)))
     }
 
     /// Keeps of what is known what also holds in `other`: the state when an
@@ -588,28 +668,75 @@ impl Checker<'_> {
 
     /// Forgets facts about a local (after it is assigned).
     pub(crate) fn forget_local(&self, ctx: &mut FnCtx, l: LocalId) {
-        let element = element_of_local(l);
         ctx.forget(|k| match k {
             NKey::Local(x) | NKey::Assumed(x) => *x != l,
-            NKey::Field(b, path) => *b != Base::Local(l) && !path.contains(&element),
+            NKey::Field(b, path) => {
+                *b != Base::Local(l)
+                    && !path
+                        .iter()
+                        .any(|s| matches!(s, Step::Variable(Base::Local(x), _) if *x == l))
+            }
             NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
         });
     }
 
     /// Forgets facts about a module variable (after it is assigned).
     pub(crate) fn forget_global(&self, ctx: &mut FnCtx, g: hir::GlobalId) {
-        let element = element_of_global(g);
         ctx.forget(|k| match k {
             NKey::Global(x) => *x != g,
-            NKey::Field(b, path) => *b != Base::Global(g) && !path.contains(&element),
+            NKey::Field(b, path) => {
+                *b != Base::Global(g)
+                    && !path
+                        .iter()
+                        .any(|s| matches!(s, Step::Variable(Base::Global(x), _) if *x == g))
+            }
             _ => true,
         });
+    }
+
+    /// A captured variable was assigned. Only unboxed captures are keys.
+    pub(super) fn forget_capture(&self, ctx: &mut FnCtx, i: u32) {
+        ctx.forget(
+            |k| !matches!(k, NKey::Capture(x) | NKey::Field(Base::Capture(x), _) if *x == i),
+        );
     }
 
     /// Forgets facts about fields named `name` (after one is assigned),
     /// including any deeper path that traverses `name`.
     pub(crate) fn forget_field(&self, ctx: &mut FnCtx, name: &str) {
-        ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f == name)));
+        ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f.may_name(name))));
+    }
+
+    /// A dictionary or dynamic write changes only the entry at this path
+    /// and paths through it. Reads through other aliases are checked at
+    /// run time. Use the original object even for `o[k]` lowered to
+    /// `(o as any)[k]` when the properties have different types.
+    pub(super) fn forget_entry(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
+        let (object, step) = match &target.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } => (object, Step::Name(property.name.as_str().into())),
+            ast::ExprKind::Index { object, index, .. } => {
+                let Some(step) = self.element_key(ctx, index) else {
+                    return;
+                };
+                (object, step)
+            }
+            _ => return,
+        };
+        let Some((base, mut path, _)) = self.path_base(ctx, plain(object)) else {
+            return;
+        };
+        ctx.forget(|key| match key {
+            NKey::Field(b, p) if *b == base => !p
+                .strip_prefix(&path[..])
+                .is_some_and(|rest| rest.first().is_some_and(|s| s.overlaps(&step))),
+            _ => true,
+        });
+        // The loop pass temporarily drops assigned facts, including while
+        // checking a `for` update. Record the write even if none was live.
+        path.push(step);
+        ctx.given.add(NKey::Field(base, path), None);
     }
 
     /// The class `object` names, and the type of its static field or
@@ -638,8 +765,10 @@ impl Checker<'_> {
     /// Forgets facts about the elements of arrays and dictionaries (after
     /// one is assigned): all those that may be it.
     pub(crate) fn forget_elements(&self, ctx: &mut FnCtx) {
-        let element =
-            |f: &String| f.starts_with(['[', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+        let element = |f: &Step| match f {
+            Step::Name(n) => n.as_bytes().first().is_some_and(u8::is_ascii_digit),
+            _ => true,
+        };
         ctx.forget(|k| !matches!(k, NKey::Field(_, path) if path.iter().any(element)));
     }
 
@@ -821,19 +950,30 @@ impl Checker<'_> {
                 optional: false,
             } => {
                 if let Some((c, declared)) = self.static_property(ctx, object, &property.name) {
-                    let key = NKey::Field(Base::Class(c), vec![property.name.clone()]);
+                    let key = NKey::Field(
+                        Base::Class(c),
+                        vec![Step::Name(property.name.as_str().into())],
+                    );
                     let ty = self.narrowed(ctx, &key).unwrap_or(declared);
                     return Some((key, ty));
                 }
                 let (base, mut path, owner_ty) = self.path_base(ctx, object)?;
-                let types = (owner_ty.members().into_iter())
-                    .map(|m| {
-                        (self.property_type(m, &property.name))
-                            .or_else(|| m.dict_value().or(self.index_type(m)))
-                    })
-                    .collect::<Option<Vec<Ty>>>()?;
-                let field_ty = Ty::union(types);
-                path.push(property.name.clone());
+                let mut field = |m: Ty| {
+                    self.property_type(m, &property.name)
+                        .or_else(|| m.dict_value())
+                        .or_else(|| self.index_type(m))
+                };
+                let field_ty = match &*owner_ty.members() {
+                    [only] => field(*only)?,
+                    members => Ty::union(
+                        members
+                            .iter()
+                            .copied()
+                            .map(field)
+                            .collect::<Option<Vec<_>>>()?,
+                    ),
+                };
+                path.push(Step::Name(property.name.as_str().into()));
                 let key = NKey::Field(base, path);
                 let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
                 Some((key, ty))
@@ -845,26 +985,34 @@ impl Checker<'_> {
                 index,
                 optional: false,
             } => {
-                let name = self.element_key(ctx, index)?;
+                let step = self.element_key(ctx, index)?;
                 let (base, mut path, owner) = self.path_base(ctx, object)?;
-                let elem = match crate::types::typeops::tuple_elems(owner) {
-                    Some(elems) => *elems.get(name.parse::<usize>().ok()?)?,
+                // A guard after `k === "a"` also guards `o.a` (and `t[0]`
+                // after `i === 0` for a tuple).
+                let step = step.key_type().and_then(Step::literal).unwrap_or(step);
+                let elem = match (&step, crate::types::typeops::tuple_elems(owner)) {
+                    (Step::Name(n), Some(elems)) => *elems.get(n.parse::<usize>().ok()?)?,
+                    (_, Some(_)) => return None,
                     // (The match itself is a `string`.)
-                    None if name == "0" && matches!(owner.kind(), hir::TyKind::MatchArray(_)) => {
+                    (Step::Name(n), _)
+                        if &**n == "0" && matches!(owner.kind(), TyKind::MatchArray(_)) =>
+                    {
                         return None;
                     }
-                    // (Nothing is found out about a `number`.)
-                    // (A property an object type with an index signature
-                    // declares.)
-                    None if self.declares(owner, &name) => self.property_type(owner, &name)?,
-                    None => (owner
+                    (Step::Name(n), _) if self.declares(owner, n) => {
+                        self.property_type(owner, n)?
+                    }
+                    _ => owner
                         .elem()
-                        .or(owner.dict_value())
-                        .or(self.index_type(owner)))
-                    .filter(|t| t.is_union() || t.is_literal() || t.is_reference())
-                    .filter(|t| *t != Ty::Str)?,
+                        .or_else(|| owner.dict_value())
+                        // As in `index_access`, declared properties take
+                        // precedence over a wider index signature.
+                        .or_else(|| self.keyed_property_type(owner, step.key_type()?))
+                        .or_else(|| self.index_type(owner))
+                        .filter(|t| t.is_union() || t.is_literal() || t.is_reference())
+                        .filter(|t| *t != Ty::Str)?,
                 };
-                path.push(name);
+                path.push(step);
                 let key = NKey::Field(base, path);
                 let ty = self.narrowed(ctx, &key).unwrap_or(elem);
                 Some((key, ty))
@@ -873,13 +1021,100 @@ impl Checker<'_> {
         }
     }
 
+    /// The narrowing key and type of an index read `object[index]` when there
+    /// is a fact for it, without recomputing the element's declared type.
+    pub(crate) fn narrowed_index(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        object: &ast::Expr,
+        index: &ast::Expr,
+        read: Ty,
+    ) -> Option<(NKey, Ty)> {
+        if !ctx.has_field_fact() {
+            return None;
+        }
+        if self.is_global_this(ctx, plain(object)) {
+            let (key @ NKey::Field(..), _) = self.path_of(ctx, e)? else {
+                return None;
+            };
+            let ty = self.narrowed(ctx, &key)?;
+            return Some((key, ty));
+        }
+        let step = self.element_key(ctx, index)?;
+        let (base, mut path, _) = self.path_base(ctx, object)?;
+        let name = step.key_type().and_then(Step::literal);
+        path.push(step);
+        let mut key = NKey::Field(base, path);
+        let variable = self.narrowed(ctx, &key);
+        let read = variable.map_or(read, |ty| self.refine_element(read, ty));
+        // Once `k` names one property, both the earlier guard on `o[k]`
+        // and a later guard on `o.a` can be in force.
+        if let Some(mut name) = name {
+            let swap = |key: &mut NKey, step: &mut Step| {
+                if let NKey::Field(_, path) = key {
+                    std::mem::swap(path.last_mut().expect("element path"), step);
+                }
+            };
+            // A fresh guard on the name cannot vouch for an older fact
+            // about the variable. Check the combined type after effects.
+            let stale = variable.is_some() && ctx.fresh.get(&key) != Some(&ctx.effects);
+            swap(&mut key, &mut name);
+            if let Some(ty) = self.narrowed(ctx, &key) {
+                if stale {
+                    swap(&mut key, &mut name);
+                }
+                return Some((key, self.refine_element(read, ty)));
+            }
+            swap(&mut key, &mut name);
+        }
+        variable.map(|_| (key, read))
+    }
+
+    /// A guard can remove possibilities, but cannot widen the selected
+    /// field (in particular, from an unboxed number to a boxed union).
+    fn refine_element(&mut self, read: Ty, fact: Ty) -> Ty {
+        if read == fact || read.is_dynamic() || read.has_member(fact) {
+            return fact;
+        }
+        if fact.is_dynamic() || fact.has_member(read) {
+            return read;
+        }
+        // Either side may supply the more specific member, e.g. `"x"`
+        // in a fact about a `string` field.
+        let mut common = Vec::new();
+        for a in read.members() {
+            for b in fact.members() {
+                if self.extends_ty(a, b) {
+                    common.push(a);
+                } else if self.extends_ty(b, a) {
+                    common.push(b);
+                } else if let (TyKind::Literal(base, left), TyKind::Literal(other, right)) =
+                    (a.kind(), b.kind())
+                {
+                    if base == other {
+                        let values = left
+                            .iter()
+                            .filter(|x| right.contains(x))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if !values.is_empty() {
+                            common.push(Ty::literal(*base, values));
+                        }
+                    }
+                }
+            }
+        }
+        Ty::union(common)
+    }
+
     /// What is known here of the properties of `object`, by their paths in
     /// it.
     pub(crate) fn known_within(
         &mut self,
         ctx: &mut FnCtx,
         object: &ast::Expr,
-    ) -> Vec<(Vec<String>, Ty)> {
+    ) -> Vec<(Vec<Step>, Ty)> {
         let Some((base, path, _)) = self.path_base(ctx, object) else {
             return Vec::new();
         };
@@ -898,11 +1133,7 @@ impl Checker<'_> {
 
     /// The path of `object`, whose property or element is read, and its
     /// type.
-    fn path_base(
-        &mut self,
-        ctx: &mut FnCtx,
-        object: &ast::Expr,
-    ) -> Option<(Base, Vec<String>, Ty)> {
+    fn path_base(&mut self, ctx: &mut FnCtx, object: &ast::Expr) -> Option<(Base, Vec<Step>, Ty)> {
         Some(match &object.kind {
             ast::ExprKind::This if !ctx.is_lambda => {
                 (Base::This, Vec::new(), self.classes[ctx.this_class?].ty)
@@ -921,22 +1152,30 @@ impl Checker<'_> {
         })
     }
 
-    /// The name of the element `index` names in a path: that of a constant;
-    /// that of a variable stands for its value, until it is assigned.
-    fn element_key(&mut self, ctx: &mut FnCtx, index: &ast::Expr) -> Option<String> {
-        if let Some(name) = self.static_prop_key(ctx, index) {
-            return Some(name);
-        }
-        let ast::ExprKind::Ident(id) = &index.kind else {
+    /// The type read by `read_by_key_union` from a fixed set of properties.
+    /// Often all have the same type, so no union needs to be built.
+    fn keyed_property_type(&mut self, owner: Ty, key: Ty) -> Option<Ty> {
+        let TyKind::Literal(_, keys) = key.kind() else {
             return None;
         };
-        match self.resolve_name(ctx, &id.name)? {
-            Binding::Local { id: l, .. } if !ctx.assigned.by_closure(&id.name) => {
-                Some(element_of_local(l))
+        let mut types = keys.iter().map(|k| match k {
+            hir::Lit::Str(s) => self.property_type(owner, s),
+            hir::Lit::Num(n) => self.property_type(owner, &number_text(f64::from_bits(*n))),
+            hir::Lit::Bool(_) => None,
+        });
+        let first = types.next()??;
+        let mut others = Vec::new();
+        for t in types {
+            let t = t?;
+            if t != first {
+                others.push(t);
             }
-            Binding::Global { id: g, .. } => Some(element_of_global(g)),
-            _ => None,
         }
+        if others.is_empty() {
+            return Some(first);
+        }
+        others.push(first);
+        Some(Ty::union(others))
     }
 
     /// What holds when the optional chain of `x` (see `ast::ExprKind::Chain`)
@@ -2837,6 +3076,13 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                 expr(value, l, f);
             }
             E::Update { target: t, .. } => target(t, l, f),
+            E::Unary {
+                op: ast::UnaryOp::Delete,
+                expr: x,
+            } => {
+                target(x, l, f);
+                expr(x, l, f);
+            }
             E::Template { exprs, .. } => exprs.iter().for_each(|x| expr(x, l, f)),
             E::Unary { expr: x, .. }
             | E::NonNull(x)
