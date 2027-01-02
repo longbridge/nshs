@@ -306,7 +306,7 @@ The methods and accessors of the prototypes of built-in classes can be read (`Ob
 | 场景 | TS | nshs |
 |------|----|---------|
 | 类的兼容性 | 结构化：形状相同的两个类互相兼容，对象字面量可以赋给类类型 | 类之间是**名义**的：只有子类可以赋给父类。成员全为公有（且没有泛型方法）的类，其类型的位置可以写对象字面量（含展开、`Object.assign({}, x)`、`JSON.parse`）：与 JS 相同，它不是实例（`instanceof` 为假，打印为普通对象），缺少的方法调用时抛 `TypeError`；已有的对象变量、`any` 中的普通对象仍不能当作类类型 |
-| 结构化兼容时属性的类型 | 允许子类型（如属性类型是子类） | 必须**完全相同** |
+| Property types in structural assignments and `implements` | Allows subtypes | A typed property can stand for an `unknown` property. Reads and writes use the same object. Writing a value the original field cannot hold throws `TypeError` and leaves the field unchanged. Not all other property subtypes are accepted. |
 | 对象赋给可选属性更多或更宽的接口 / 对象类型（`const o = { width: 1 }; open(o)`，`width?: number \| null`） | 结构化兼容 | 兼容，与 TS 相同（不给警告）：对象缺少的可选属性、以及类型只是可选属性类型一部分的属性（`number` 当 `number \| null \| undefined`，`"small"` 当 `"small" \| "big" \| undefined`），经接口在运行时按名字读写（对象的动态区，design.md 11.17；缺少时读到 `undefined`，写入放进动态区）。经接口给这类字段写入它的类型放不下的值（`"small"` 字段写 `"big"`）抛 `TypeError`（JS 照常写入）。数组元素仍走下文的 P2005 规则 |
 | 函数类型的兼容性 | 参数双变/逆变、返回值协变，可以少写参数 | 可以少写参数（包装为接受全部参数的函数）；参数可以是期望参数的同表示超类型（`(e: Error & { code?: string }) => void` 当作 `(e: Error) => void`），返回值可以是同表示子类型，期望返回 `void` 时任意；期望参数为 `any` 时可以是任意类型（包装为在运行时检查实参的函数，不符抛 `TypeError`）；其余须完全相同 |
 | 数组下标的类型 | 任意 `number` | 读取同 JS（非整数下标得到 `undefined`）；写入须为非负整数，否则抛 `RangeError`（见 3.3） |
@@ -340,7 +340,7 @@ The methods and accessors of the prototypes of built-in classes can be read (`Ob
 - `Array.isArray(x)` 是前导库的泛型类型谓词 `x is (unknown extends T ? T : Extract<T, readonly unknown[]>)`：`x` 的类型中没有数组成员时，为真的分支里 `x` 为 `never`（TS 为 `any[]`）；`unknown` / `object` / `any` 收窄为 `any[]`（同 TS）。类型谓词判定整个类型都满足时，为假的分支为 `never`。`instanceof` 同理（泛型实例中原始类型的值 `instanceof C` 为 `false`，而非报错，同 tsc 对类型参数的处理）。`for...of` 遍历 `never` 不执行循环体。
 - `for (const k in d)` 遍历字典变量 `d` 时，循环体中的 `d[k]` 为值类型 `V`（同 tsc）。
 - `for (const k in o)` 遍历字段静态已知的对象变量（循环体中没有 `break` / `continue`）时，循环体按字段逐个展开，`k` 为字段名的字面量类型，`o[k]` 是字段访问（tsc 中 `k` 为 `Extract<keyof O, string>`，`o[k]` 为 `O[Extract<keyof O, string>]`）。
-- 泛型调用中，参数类型含元组（`fromEntries<V>(entries: [string, V][])`）而实参是调用或数组字面量时，先按实参自身的类型推断类型参数（`string[][]` 中的元素给出 `V`），再按推断出的参数类型重新检查实参，使其中的数组字面量成为元组（`groups.map((g) => [g.id, g.label])` 得到 `[string, string][]`），效果同 TS 的上下文类型推断。
+- A generic parameter such as `entries: [string, V][]` gives array literals their tuple shape, including in `groups.map(g => [g.id, g.label])` and `groups.flatMap(g => g.visible ? [[g.id, g.label]] : [])`. As in TypeScript, only the second position gives `V`, and a declared union of literal types there stays a union.
 - 箭头函数的期望类型是含多个函数类型的联合（如 JSX 子元素 `Element | ((value: () => T) => Element)`，`Element` 中有 `() => Element`）时，同 tsc，只保留参数个数不少于箭头函数必需参数个数的签名，剩一个时按它给参数定型。
 - 剩余参数推断为元组时，实参 `[]` 推断为 `never[]`（同 tsc）。
 - 推断类型谓词（同 TS 5.5）：没有返回类型注解、体为单个表达式（或单个 `return`）的箭头函数，若为真的分支把参数收窄为 `T`、为假的分支恰好收窄为其余部分，则它是 `x is T` 谓词（`xs.filter((x) => x !== null)`、`find((n) => n.kind === "a")`）；`find` / `findLast` 有谓词重载，返回 `S | undefined`。

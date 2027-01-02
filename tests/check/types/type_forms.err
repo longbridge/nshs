@@ -36,11 +36,11 @@ error[NSHS2001]: expected `[number, ...unknown[]]`, found `[string, number]`
    |
    = help: a tuple used as an array is the same array: its elements must be values of `unknown` with the same representation; copy it into an array with `[...t]`
 
-error[NSHS2001]: expected `({ x: number } | { y: number })[]`, found `{ x: number | undefined; z: number | undefined }[]`
-  --> type_forms.ts:12:46
+error[NSHS2001]: expected `(string | { y: number })[]`, found `{ x: number | undefined; z: number | undefined }[]`
+  --> type_forms.ts:12:39
    |
-12 | const g: ({ x: number } | { y: number })[] = mixed();
-   |                                              ^^^^^^^
+12 | const g: (string | { y: number })[] = mixed();
+   |                                       ^^^^^^^
 
 error[NSHS2001]: expected `{ x: number }[]`, found `{ x: number | undefined; z: number | undefined }[]`
   --> type_forms.ts:13:28
@@ -48,11 +48,11 @@ error[NSHS2001]: expected `{ x: number }[]`, found `{ x: number | undefined; z: 
 13 | const h: { x: number }[] = mixed();
    |                            ^^^^^^^
 
-error[NSHS2001]: expected `({ x: string } | { z: number })[]`, found `{ x: number | undefined; z: number | undefined }[]`
-  --> type_forms.ts:14:46
+error[NSHS2001]: expected `(string | { x: string })[]`, found `{ x: number | undefined; z: number | undefined }[]`
+  --> type_forms.ts:14:39
    |
-14 | const i: ({ x: string } | { z: number })[] = mixed();
-   |                                              ^^^^^^^
+14 | const i: (string | { x: string })[] = mixed();
+   |                                       ^^^^^^^
 
 error[NSHS2001]: expected `number[]`, found `(number | undefined)[]`
   --> type_forms.ts:16:21

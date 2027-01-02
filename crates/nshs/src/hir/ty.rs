@@ -6,7 +6,7 @@
 //! handles and are used like enum variants: `Ty::F64`, `Ty::Str`, ...
 
 use std::{
-    fmt,
+    fmt::{self, Write},
     sync::{
         atomic::{AtomicPtr, Ordering},
         OnceLock, RwLock,
@@ -1201,14 +1201,27 @@ impl Ty {
         )
     }
 
-    /// The name written in source code.
+    const MAX_NAME_BYTES: usize = 512;
+    const MAX_NAME_DEPTH: usize = 16;
+
+    /// The name written in source code, shortened for large types.
     pub fn name(self) -> String {
         self.to_string()
     }
-}
 
-impl fmt::Display for Ty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// Generic instances can themselves be arguments to another instance.
+    /// Bound their names before storing them, sharing the budget across
+    /// all arguments.
+    pub(crate) fn instance_name(base: &str, args: &[Ty]) -> String {
+        let mut name = TypeName::new();
+        let _ = name.write_instance(base, args);
+        name.as_str().to_owned()
+    }
+
+    /// Stop before expanding a shared type once for every path to it.
+    /// A depth limit also bounds recursion through arrays, whose brackets
+    /// are written after their elements.
+    fn write_name(self, f: &mut TypeName, depth: usize) -> fmt::Result {
         if let Some(name) = interner()
             .read()
             .expect("type interner")
@@ -1217,6 +1230,10 @@ impl fmt::Display for Ty {
         {
             return f.write_str(name);
         }
+        if depth == Self::MAX_NAME_DEPTH {
+            return f.write_str("...");
+        }
+        let child = |t: Ty, out: &mut TypeName| t.write_name(out, depth + 1);
         match self.kind() {
             TyKind::F64 => f.write_str("number"),
             TyKind::F32 => f.write_str("f32"),
@@ -1228,7 +1245,11 @@ impl fmt::Display for Ty {
             TyKind::Void => f.write_str("void"),
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
-            TyKind::Dict(v) => write!(f, "Record<string, {v}>"),
+            TyKind::Dict(v) => {
+                f.write_str("Record<string, ")?;
+                child(*v, f)?;
+                f.write_str(">")
+            }
             TyKind::Unknown => f.write_str("unknown"),
             TyKind::Any => f.write_str("any"),
             TyKind::AnyObject => f.write_str("object"),
@@ -1252,21 +1273,23 @@ impl fmt::Display for Ty {
                     TyKind::Literal(_, values) => values.len() > 1,
                     _ => false,
                 };
+                f.write_str(ro)?;
                 if compound {
-                    write!(f, "{ro}({e})[]")
-                } else {
-                    write!(f, "{ro}{e}[]")
+                    f.write_str("(")?;
                 }
+                child(*e, f)?;
+                f.write_str(if compound { ")[]" } else { "[]" })
             }
             TyKind::Class(c) | TyKind::Interface(c) => {
-                let name =
-                    interner().read().expect("type interner").class_names[c.0 as usize].clone();
-                f.write_str(&name)
+                let types = interner().read().expect("type interner");
+                f.write_str(&types.class_names[c.0 as usize])
             }
             TyKind::Ext(base, fields) => {
                 let fixed = self.fixed_elems();
                 if fixed == 0 {
-                    return write!(f, "{base} & {}", Ty::object(fields.clone()));
+                    child(*base, f)?;
+                    f.write_str(" & ")?;
+                    return child(Ty::object(fields.clone()), f);
                 }
                 // (`[A, ...T[]]`.)
                 if base.is_readonly_array() {
@@ -1274,15 +1297,21 @@ impl fmt::Display for Ty {
                 }
                 f.write_str("[")?;
                 for elem in (0..fixed).filter_map(|i| self.fixed_elem(i)) {
-                    write!(f, "{elem}, ")?;
+                    child(elem, f)?;
+                    f.write_str(", ")?;
                 }
                 let rest = self.rest_elem(fixed).or(base.elem());
-                write!(f, "...{}]", Ty::array(rest.unwrap_or(Ty::Error)))?;
+                f.write_str("...")?;
+                child(Ty::array(rest.unwrap_or(Ty::Error)), f)?;
+                f.write_str("]")?;
                 let named = |n: &str| n != REST && n.parse::<usize>().is_err();
                 let named: Vec<_> = fields.iter().filter(|x| named(&x.0)).cloned().collect();
                 match named.is_empty() {
                     true => Ok(()),
-                    false => write!(f, " & {}", Ty::object(named)),
+                    false => {
+                        f.write_str(" & ")?;
+                        child(Ty::object(named), f)
+                    }
                 }
             }
             TyKind::Func(params, ret, rest) => {
@@ -1294,9 +1323,10 @@ impl fmt::Display for Ty {
                     if *rest && i + 1 == params.len() {
                         f.write_str("...")?;
                     }
-                    write!(f, "{p}")?;
+                    child(*p, f)?;
                 }
-                write!(f, ") => {ret}")
+                f.write_str(") => ")?;
+                child(*ret, f)
             }
             TyKind::Null => f.write_str("null"),
             TyKind::Undefined => f.write_str("undefined"),
@@ -1322,9 +1352,11 @@ impl fmt::Display for Ty {
                         f.write_str(" | ")?;
                     }
                     if matches!(m.kind(), TyKind::Func(..)) {
-                        write!(f, "({m})")?;
+                        f.write_str("(")?;
+                        child(*m, f)?;
+                        f.write_str(")")?;
                     } else {
-                        write!(f, "{m}")?;
+                        child(*m, f)?;
                     }
                 }
                 Ok(())
@@ -1337,9 +1369,11 @@ impl fmt::Display for Ty {
                     }
                     match kind {
                         ObjectKind::OptionalTuple(n) if i >= *n as usize => {
-                            write!(f, "({ty})?")?;
+                            f.write_str("(")?;
+                            child(*ty, f)?;
+                            f.write_str(")?")?;
                         }
-                        _ => write!(f, "{ty}")?,
+                        _ => child(*ty, f)?,
                     }
                 }
                 f.write_str("]")
@@ -1350,11 +1384,71 @@ impl fmt::Display for Ty {
                     if i > 0 {
                         f.write_str("; ")?;
                     }
-                    write!(f, "{name}: {ty}")?;
+                    write!(f, "{name}: ")?;
+                    child(*ty, f)?;
                 }
                 f.write_str(" }")
             }
         }
+    }
+}
+
+/// All parts of a type, including the text of literals, share one budget.
+/// Returning an error stops the traversal as soon as the name is full.
+struct TypeName {
+    bytes: [u8; Ty::MAX_NAME_BYTES],
+    len: usize,
+}
+
+impl TypeName {
+    fn new() -> Self {
+        Self {
+            bytes: [0; Ty::MAX_NAME_BYTES],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.bytes[..self.len]).expect("type name is UTF-8")
+    }
+
+    fn push(&mut self, s: &str) {
+        self.bytes[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len();
+    }
+
+    fn write_instance(&mut self, base: &str, args: &[Ty]) -> fmt::Result {
+        write!(self, "{base}<")?;
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.write_str(", ")?;
+            }
+            arg.write_name(self, 0)?;
+        }
+        self.write_str(">")
+    }
+}
+
+impl fmt::Write for TypeName {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let left = self.bytes.len() - self.len;
+        if s.len() <= left {
+            self.push(s);
+            return Ok(());
+        }
+        self.push(&s[..s.floor_char_boundary(left)]);
+        self.len = self.as_str().floor_char_boundary(Ty::MAX_NAME_BYTES - 3);
+        self.push("...");
+        Err(fmt::Error)
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut name = TypeName::new();
+        // The only error this writer returns is that the name is full.
+        let _ = self.write_name(&mut name, 0);
+        f.write_str(name.as_str())
     }
 }
 
@@ -1581,6 +1675,50 @@ mod tests {
             Ty::object(vec![("b".into(), back[1]), ("a".into(), class)])
         );
         assert!(table.types([99], &known).is_none());
+    }
+
+    #[test]
+    fn shortens_shared_and_deep_types() {
+        let mut t = Ty::F64;
+        for _ in 0..8 {
+            t = Ty::object(["a", "b", "c", "d"].map(|n| (n.into(), t)).into());
+        }
+        let text = Ty::func(vec![t], t).to_string();
+        assert!(text.starts_with("({ a: { a: "));
+        assert!(text.ends_with("..."));
+        assert!(text.len() <= Ty::MAX_NAME_BYTES);
+
+        let deep = (0..100).fold(Ty::Str, |t, _| Ty::array(t));
+        assert_eq!(
+            deep.name(),
+            format!("...{}", "[]".repeat(Ty::MAX_NAME_DEPTH))
+        );
+    }
+
+    #[test]
+    fn bounds_nested_instance_names() {
+        let mut arg = Ty::F64;
+        for _ in 0..10 {
+            let name = Ty::instance_name("Box", &[arg; 4]);
+            assert!(name.len() <= Ty::MAX_NAME_BYTES);
+            arg = Ty::new_interface(&name);
+        }
+    }
+
+    #[test]
+    fn limits_names_at_character_boundaries() {
+        let exact = "x".repeat(Ty::MAX_NAME_BYTES);
+        assert_eq!(Ty::new_class(&exact).name(), exact);
+        let long = "界".repeat(Ty::MAX_NAME_BYTES);
+        for ty in [
+            Ty::new_interface(&long),
+            Ty::object(vec![(long.clone(), Ty::F64)]),
+            Ty::lit(Lit::Str(long)),
+        ] {
+            let text = ty.to_string();
+            assert!(text.len() <= Ty::MAX_NAME_BYTES);
+            assert!(text.ends_with("..."));
+        }
     }
 
     #[test]

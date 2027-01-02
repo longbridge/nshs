@@ -20,9 +20,9 @@ use crate::{
     },
     mir::{ClassKind, PrimKind},
     runtime::{
-        array_get, array_len, array_move, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap,
-        Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, LOCKED_KEY, NULL,
-        OWN_IF_DEFINED, READONLY_KEY, SETTER_KEY, UNDEFINED,
+        array_get, array_len, array_move, dyn_slots, str_ref, string::Units, type_id_of, DynProp,
+        ErrorKind, Heap, Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY,
+        LOCKED_KEY, NULL, OWN_IF_DEFINED, READONLY_KEY, SETTER_KEY, UNDEFINED,
     },
 };
 
@@ -70,6 +70,11 @@ pub(crate) unsafe fn program_intrinsic(
                 let strict = a[2] & 1 != 0;
                 let mut inspector = Inspector::new(&mut *heap, prog, first_class);
                 Ok(inspector.deep_equal(a[0], a[1], strict) as u64)
+            }
+            Intrinsic::AnyKeys
+                if heap.kind_of(a[0]) == ValueKind::Array && heap.ext_area(a[0]).is_none() =>
+            {
+                Ok(index_names(heap, array_len(a[0]) as u32))
             }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
                 let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);
@@ -296,6 +301,26 @@ fn string_array(heap: &mut Heap, items: Vec<String>) -> Raw {
     arr
 }
 
+/// A new `string[]` of `"0"` up to the one before `len`.
+fn index_names(heap: &mut Heap, len: u32) -> Raw {
+    let arr = heap.alloc_array(crate::runtime::ElemLayout::REFS, len);
+    // (The digits of the index, at the end: counted up in place.)
+    let (mut digits, mut from) = ([b'0'; 10], 9);
+    for i in 0..len {
+        let name = heap.alloc_units(Units::One(&digits[from..]));
+        // SAFETY: `arr` was just allocated with this length.
+        unsafe { crate::runtime::array_set(arr, i as i64, name) };
+        let mut at = 9;
+        while digits[at] == b'9' && at > 0 {
+            digits[at] = b'0';
+            at -= 1;
+        }
+        digits[at] += 1;
+        from = from.min(at);
+    }
+    arr
+}
+
 /// The properties of dynamic object `d`: accessors by their names, those
 /// that are not enumerable only with `hidden`.
 unsafe fn dyn_keys(heap: &Heap, d: Raw, hidden: bool) -> impl Iterator<Item = String> {
@@ -514,7 +539,7 @@ unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -
     // SAFETY: guaranteed by the caller; `pair` was just allocated with this
     // length, and allocating it moves nothing.
     unsafe {
-        let name = str_ref(key).into_owned();
+        let name = str_ref(key);
         let area = match heap.kind_of(raw) {
             ValueKind::Object(_) if heap.is_dyn(raw) => Some(raw),
             ValueKind::Object(_) if heap.is_dict(raw) => None,
@@ -534,12 +559,23 @@ unsafe fn accessor(heap: &mut Heap, class: Option<&Class>, raw: Raw, key: Raw) -
                 let Some(class) = class else {
                     return UNDEFINED;
                 };
-                let has = |of: String| {
-                    let is = |f: &Field| f.0.method_of().is_some_and(|m| *m == of);
-                    let field = class.fields.iter().position(is);
-                    field.is_some_and(|i| has_own_field(heap, class, raw, i))
-                };
-                let (get, set) = (has(getter(&name)), has(setter(&name)));
+                // Compare the borrowed names instead of building both
+                // `get#name` and `set#name` even for ordinary data fields.
+                let (mut get, mut set) = (false, false);
+                for (i, field) in class.fields.iter().enumerate() {
+                    let Some(method) = field.0.method_of() else {
+                        continue;
+                    };
+                    if method.accessor_of() == Some(name.as_ref())
+                        && has_own_field(heap, class, raw, i)
+                    {
+                        get |= method.is_getter();
+                        set |= method.is_setter();
+                        if get && set {
+                            break;
+                        }
+                    }
+                }
                 if !get && !set {
                     return UNDEFINED;
                 }

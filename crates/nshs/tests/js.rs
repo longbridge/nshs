@@ -107,6 +107,7 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/types/tuple_rest_checked.ts", CHECKS),
     ("run/types/tuple_rest_stored.ts", CHECKS),
     ("run/types/tuple_writes.ts", CHECKS),
+    ("run/types/unknown_interface_fields_checked.ts", CHECKS),
 ];
 
 /// What the test harness gives programs: `print`, and in `tests/run` a

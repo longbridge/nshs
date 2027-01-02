@@ -2,7 +2,7 @@
 //!
 //! Interface-like types (declared interfaces and object type literals) are
 //! structural: a value of a class type or another interface-like type is
-//! assignable when it has every member with exactly the same type.
+//! assignable when it has compatible members (see `conform`).
 //! Values stay plain object references; member access goes through the
 //! itable of the object's class for that interface.
 
@@ -110,6 +110,17 @@ impl Members {
             rest: self.rest_methods.contains(name),
             ret: *ret,
         }
+    }
+
+    /// The signature to match and call a class method with. A write through
+    /// an `unknown` property must check the value at a narrower setter, as
+    /// for an `any` argument. The interface itself still exposes `unknown`.
+    pub(super) fn implementation_signature(&self, i: usize) -> Signature {
+        let mut sig = self.signature(i);
+        if sig.params == [Ty::Unknown] && self.methods[i].0.is_setter() {
+            sig.params[0] = Ty::Any;
+        }
+        sig
     }
 
     /// Adds property `name` as accessors, `get#name` and, unless

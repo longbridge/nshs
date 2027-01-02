@@ -235,13 +235,21 @@ impl Checker<'_> {
             if !and || !tmp.ty.is_reference() {
                 return seq(stmts, rhs, ty, span);
             }
-            let test = self.truthy(tmp);
-            if ty.is_reference() {
-                let none = crate::types::stmt::zero_value(ty, span);
-                return seq(stmts, when(test, rhs, none, span), ty, span);
+            // Only absence can short-circuit an object. Test it directly:
+            // the branch also proves the reference safe to read on the RHS.
+            // Preserve the missing value even in a number or boolean slot.
+            if ty.holds_missing() {
+                let none = self.missing_value(ty, span);
+                let value = if tmp.ty.is_union() || tmp.ty.widened() == Ty::Str {
+                    when(self.truthy(tmp), rhs, none, span)
+                } else {
+                    let missing = self.null_compare(tmp, hir::TypeTest::Nullish, true, span);
+                    when(missing, none, rhs, span)
+                };
+                return seq(stmts, value, ty, span);
             }
-            // (A number or boolean is never `undefined`: with one where
-            // that is taken, else an error.)
+            // Integer extensions and f32 need a union to hold undefined.
+            let test = self.truthy(tmp);
             let or_none = Ty::union([ty, Ty::Undefined]);
             let taken = expected
                 .is_some_and(|t| t == Ty::Void || self.can_coerce_to(Ty::Undefined, t))
@@ -436,13 +444,14 @@ impl Checker<'_> {
         let (t, f) = self.cond_facts(ctx, c);
         let cond = self.converting(false, |this| this.check_cond(ctx, c));
         let saved = ctx.narrow.clone();
+        let tuple = self.tuple_ret_hint.filter(|h| h.span == span);
         // An empty array in one branch (`wide ? xs.map(f) : []`): an array
         // of the other branch's type, as TypeScript's `never[]` joins it.
         let empty =
             |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Array(items) if items.is_empty());
         let then_expected = if expected.is_none() && empty(then) && !empty(else_) {
             self.apply_facts(ctx, &f);
-            let (other, _) = self.speculate(|c| c.check_expr(ctx, else_, None));
+            let (other, _) = self.speculate(|c| c.check_tuple_result(ctx, else_, None, tuple));
             ctx.narrow = saved.clone();
             // (Of a tuple, `["quote"] as const`, the array of its elements.)
             Some(other.ty.tuple_array().unwrap_or(other.ty)).filter(|t| t.elem().is_some())
@@ -452,7 +461,7 @@ impl Checker<'_> {
         self.apply_facts(ctx, &t);
         self.keep_literals = keep;
         let (then_ast, else_ast) = (then, else_);
-        let then = self.check_expr(ctx, then, then_expected);
+        let then = self.check_tuple_result(ctx, then, then_expected, tuple);
         let then_state = std::mem::replace(&mut ctx.narrow, saved.clone());
         self.apply_facts(ctx, &f);
         let hint = if then.ty.is_numeric() && !(keep && wants_literal(expected)) {
@@ -466,7 +475,7 @@ impl Checker<'_> {
             expected
         };
         self.keep_literals = keep;
-        let else_ = self.check_expr(ctx, else_, hint);
+        let else_ = self.check_tuple_result(ctx, else_, hint, tuple);
         // (The tuple of the other branch as the array the empty one is.)
         let (then, else_) = match (then.ty.tuple_array(), else_.ty.tuple_array()) {
             (Some(a), None) if empty(else_ast) && else_.ty == a => (self.coerce(then, a), else_),
