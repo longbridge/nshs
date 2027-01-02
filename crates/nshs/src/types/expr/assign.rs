@@ -1202,7 +1202,6 @@ impl Checker<'_> {
         };
         let Some(op) = op else {
             let v = self.check_expr_for(ctx, value, ty);
-            let v = self.fresh_array_as(ctx, value, v, ty);
             let vt = v.ty;
             let value = self.coerce_value(ctx, v, ty);
             let key = match &place {

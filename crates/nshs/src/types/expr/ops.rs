@@ -566,13 +566,6 @@ impl Checker<'_> {
                 );
             }
         }
-        // A new array made as the expected type's (`c ? steps() : "none"`).
-        let (mut then, mut else_) = (then, else_);
-        if let Some(exp) = expected.filter(|_| at != bt) {
-            then = self.fresh_array_as(ctx, then_ast, then, exp);
-            else_ = self.fresh_array_as(ctx, else_ast, else_, exp);
-        }
-        let (at, bt) = (then.ty, else_.ty);
         // Branches each of the expected type whose union is not (`c ? 0 :
         // tip` for `number | { topLeft?: number; ... }`, `tip` an object
         // read by name as the member): each converted to it, as TypeScript

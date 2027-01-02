@@ -154,6 +154,16 @@ fn has_object_literal(v: &ast::Expr) -> bool {
     }
 }
 
+/// Whether a property of object type `t` is of a literal type.
+fn has_literal_types(t: Ty) -> bool {
+    let hir::TyKind::Object(fields, _) = t.kind() else {
+        return false;
+    };
+    fields
+        .iter()
+        .any(|f| f.1.members().iter().any(|m| m.is_literal()))
+}
+
 /// What holds in a clause of a `switch` that the cases `entries` enter, whose
 /// facts are `of`: for what each says something of, one of the types.
 fn entered_facts(of: &[narrow::Facts], entries: &[usize]) -> narrow::Facts {
@@ -1045,7 +1055,6 @@ impl<'a> Checker<'a> {
         let value = match declared {
             Some(t) => {
                 let e = self.check_expr_for(ctx, init, t);
-                let e = self.fresh_array_as(ctx, init, e, t);
                 init_ty = Some(e.ty);
                 self.coerce_value(ctx, e, t)
             }
@@ -1569,6 +1578,11 @@ impl<'a> Checker<'a> {
                         // an object literal of other properties returned
                         // now, also as a branch of a conditional.)
                         let other = other_literal(v, t);
+                        // (One whose literal types may differ, `{ tone:
+                        // "muted" as const }` after `{ tone: "primary" as
+                        // const }`, is of its own type: checked with `t`
+                        // first, functions in it would be checked twice.)
+                        let own = other || has_literal_types(t) && has_object_literal(v);
                         // (`o.name ?? "none"` of an `any` value is one too.)
                         let either = matches!(
                             v.kind,
@@ -1578,15 +1592,14 @@ impl<'a> Checker<'a> {
                             && t != Ty::Any
                             && self.speculate(|c| c.check_expr(ctx, v, None).ty).0 == Ty::Any;
                         let before = self.diags.len();
-                        let mut e = if other || any {
+                        let mut e = if own || any {
                             self.check_expr(ctx, v, None)
                         } else {
                             self.check_expr_for(ctx, v, t)
                         };
                         // (One of the same properties whose values are of
-                        // other types, `{ tone: "muted" as const }` after
-                        // `{ tone: "primary" as const }`: its own type.)
-                        if self.has_errors_since(before) && has_object_literal(v) {
+                        // other types: its own type.)
+                        if !own && !any && self.has_errors_since(before) && has_object_literal(v) {
                             let (own, d) = self.speculate(|c| c.check_expr(ctx, v, None));
                             if !d.has_errors() && own.ty != Ty::Error {
                                 self.diags.truncate(before);
