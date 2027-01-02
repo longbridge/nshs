@@ -30,7 +30,9 @@ pub(super) fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
     let tuples: Vec<Ty> = t.members().into_iter().filter(|&m| nonempty(m)).collect();
     // (`never[]` is the empty tuple.)
     let array = |m: &Ty| m.elem().is_some_and(|e| e != Ty::Never);
-    if tuples.is_empty() || t.members().iter().any(array) {
+    let empty = |m: &Ty| *m == Ty::array(Ty::Never);
+    if tuples.is_empty() || t.members().iter().any(array) || n == 0 && t.members().iter().any(empty)
+    {
         return Vec::new();
     }
     let sized: Vec<Ty> = tuples

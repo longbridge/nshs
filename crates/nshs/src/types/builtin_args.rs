@@ -69,7 +69,7 @@ fn takes_primitive(ty: &ast::TypeExpr) -> bool {
 
 /// Whether some of what a value of type `ty` holds is of type `any`: of its
 /// elements, entries or properties.
-fn holds_any(ty: Ty) -> bool {
+pub(crate) fn holds_any(ty: Ty) -> bool {
     if let Some(e) = ty.elem().or(ty.dict_value()) {
         return e == Ty::Any || holds_any(e);
     }

@@ -527,8 +527,13 @@ impl Checker<'_> {
             let e = self.convert(e, view);
             return self.convert(e, target);
         }
-        // (Strings all, as TypeScript has it.)
-        if e.ty.is_match()
+        // (Strings all, as TypeScript has it. Also one that may be a
+        // `string[]`, `s.match(re) ?? []`, which is stored alike.)
+        let matched = e.ty.is_match()
+            || e.ty.is_union()
+                && e.ty.members().iter().any(|m| m.is_match())
+                && (e.ty.members().iter()).all(|m| m.is_match() || *m == Ty::array(Ty::Str));
+        if matched
             && matches!(target.non_null().kind(), TyKind::Array(t) | TyKind::ReadonlyArray(t) if *t == Ty::Str)
         {
             let span = e.span;
