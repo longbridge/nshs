@@ -1926,7 +1926,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **性能**（基准程序，best of 5，与改动前 ed39bc4 对比）：多数在噪声范围内；JIT 下 spectral_norm 慢约 8%（越界读改为得到 `undefined` 后多一个分支），解释器下 nbody 慢约 5%（每条字段指令判一次空）。
 
-### 11.20 One jump for a chain of class tests (2027-01-02)
+### 11.21 One jump for a chain of class tests (2027-01-02)
 
 Uses of an object through another instance of its generic class go to a function that tests the object's class
 (`types/views.rs`): a test and a branch for each instance whose objects may turn up there. A program has an instance of

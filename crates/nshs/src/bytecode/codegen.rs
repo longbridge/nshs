@@ -351,7 +351,7 @@ fn gen_function(
         }
     }
     fuse_loop_backedges(&mut em.code, &is_target);
-    let loops = loop_entries(&em.code, &block_start, &alloc);
+    let loops = loop_entries(&em.code, &block_start, &chains, &alloc);
     let info = FunctionInfo {
         name: f.name.clone(),
         param_tys: f.params.iter().map(|p| f.vars[p.0 as usize]).collect(),
@@ -1693,6 +1693,7 @@ fn fuse_loop_backedges(code: &mut [Op], is_target: &[bool]) {
 fn loop_entries(
     code: &[Op],
     block_start: &[u32],
+    chains: &Chains,
     alloc: &crate::bytecode::regalloc::RegAlloc,
 ) -> Items<LoopEntry> {
     let mut heads: Vec<u32> = Vec::new();
@@ -1704,9 +1705,12 @@ fn loop_entries(
     heads.sort_unstable();
     heads.dedup();
     let entry = |pc: u32| {
-        // (Blocks without code start where the next one does.)
-        let block = block_start.partition_point(|&s| s < pc);
-        (block_start.get(block) == Some(&pc)).then(|| LoopEntry {
+        // (Blocks without code start where the next one does, which they go
+        // on to, but for those nothing runs.)
+        let first = block_start.partition_point(|&s| s < pc);
+        let mut blocks = (first..block_start.len()).take_while(|&b| block_start[b] == pc);
+        let block = blocks.find(|&b| !chains.skips(b))?;
+        Some(LoopEntry {
             pc,
             block: block as u32,
             live: alloc
@@ -1938,4 +1942,109 @@ fn compare(op: CmpOp, ty: MTy, d: Reg, a: Reg, b: Reg) -> Option<Op> {
         (MTy::Str, Le) => Op::LeStr { d, a, b },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bytecode::class_target,
+        mir::{Block, DynRet, DynSig, SourceLoc, TypeTest, Var},
+    };
+
+    /// A chain of class tests whose third case starts with a loop, right
+    /// where the test before it, which has no code, is.
+    #[test]
+    fn a_loop_in_a_chain_of_class_tests() {
+        let (object, n, step, more) = (Var(0), Var(1), Var(2), Var(3));
+        let block = |insts: Vec<Inst>, term| Block {
+            locs: Vec::new(),
+            insts,
+            term,
+            term_loc: SourceLoc::NONE,
+            handler: None,
+        };
+        let test = |class: u32, then, else_| {
+            let dst = Var(4 + class);
+            let (src, test) = (object, TypeTest::Class(class));
+            let cond = dst;
+            let (then, else_) = (BlockId(then), BlockId(else_));
+            block(
+                vec![Inst::TypeTest { dst, src, test }],
+                Terminator::Branch { cond, then, else_ },
+            )
+        };
+        let back = vec![
+            Inst::Binary {
+                dst: n,
+                op: BinOp::Sub,
+                ty: MTy::I32,
+                lhs: n,
+                rhs: step,
+            },
+            Inst::Compare {
+                dst: more,
+                op: CmpOp::Lt,
+                ty: MTy::I32,
+                lhs: step,
+                rhs: n,
+            },
+        ];
+        let again = Terminator::Branch {
+            cond: more,
+            then: BlockId(5),
+            else_: BlockId(8),
+        };
+        let done = || block(Vec::new(), Terminator::Return(Some(n)));
+        let mut vars = vec![MTy::Ref, MTy::I32, MTy::I32, MTy::Bool];
+        vars.extend([MTy::Bool; 4]);
+        let f = mir::Function {
+            name: "f".into(),
+            params: vec![object, n, step],
+            ret: Some(MTy::I32),
+            vars,
+            blocks: vec![
+                test(0, 1, 2),
+                done(),
+                test(1, 3, 4),
+                done(),
+                test(2, 5, 6),
+                block(back, again),
+                test(3, 7, 8),
+                done(),
+                done(),
+            ],
+            captures: None,
+            dyn_sig: DynSig {
+                params: Vec::new(),
+                ret: DynRet::Void,
+                rest: false,
+                entry: None,
+                types: Vec::new(),
+                closure: Default::default(),
+            },
+            source: SourceLoc::NONE,
+            non_null: Vec::new(),
+        };
+        let instances = Lists::new([vec![0], vec![1, 9], vec![2, 7], vec![3]]);
+        let alloc = crate::bytecode::regalloc::allocate(&f);
+        let (func, _) = gen_function(&f, alloc, &instances, &mut Consts::default()).unwrap();
+        let Op::JmpClass { args, .. } = func.code[0] else {
+            panic!("one jump, not {:?}", func.code[0]);
+        };
+        assert!(!func.code.iter().any(|op| matches!(op, Op::Ext { .. })));
+        let table = &func.arg_pool[args as usize..];
+        let to = |class| class_target(table, class);
+        // Classes that extend a tested one go with it.
+        assert_eq!(to(Some(1)), to(Some(9)));
+        assert_eq!(to(Some(2)), to(Some(7)));
+        let different = [to(Some(0)), to(Some(1)), to(Some(2)), to(Some(3)), to(None)];
+        assert!(different.is_sorted_by(|a, b| a < b), "{different:?}");
+        assert_eq!([to(Some(5)), to(Some(100))], [to(None); 2]);
+        // The loop is entered at its own block, not at the test before it.
+        let [entry] = &func.loops[..] else {
+            panic!("one loop, not {:?}", func.loops);
+        };
+        assert_eq!((entry.pc, entry.block), (to(Some(2)), 5));
+    }
 }

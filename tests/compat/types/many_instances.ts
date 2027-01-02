@@ -76,6 +76,33 @@ for (const i of [10, 99]) {
 const maybe = (b: Box<any> | undefined): string => b?.describe() ?? "none";
 console.log(maybe(boxes[1]), maybe(undefined));
 
+// Loops long enough for native code to take over within them, of methods that
+// start with one.
+class Queue<T> {
+  constructor(public value: T, public left: number) {}
+  count(n: number): number {
+    while (n > 0) n -= 1;
+    return n;
+  }
+  drain(): number {
+    while (this.step()) {}
+    return typeof this.value === "string" ? 1 : 2;
+  }
+  step(): boolean {
+    this.left -= 1;
+    return this.left > 0;
+  }
+}
+const queues: Queue<any>[] = [
+  new Queue<any>(0, 1),
+  new Queue<number>(1, 100000),
+  new Queue<string>("x", 100000),
+  new Queue<boolean>(true, 100000),
+  new Queue<Point>({ x: 1 }, 100000),
+  new Queue<Pair>([1, "y"], 100000),
+];
+console.log(queues.map((q) => `${q.count(100000)} ${q.drain()} ${q.left}`).join(", "));
+
 // Generators of many types through one that takes any.
 function* numbers(n: number): Generator<number> {
   for (let i = 0; i < n; i++) yield i;

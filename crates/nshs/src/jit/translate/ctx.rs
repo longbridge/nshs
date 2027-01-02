@@ -523,6 +523,13 @@ impl Ctx<'_, '_> {
         let first = ctx_offset::FIRST_CLASS;
         let first = self.b.ins().load(types::I32, fixed(), self.ctx, first);
         let class = self.b.ins().isub(tid, first);
+        // (The one tested first is most expected.)
+        let (expected, to) = chain.cases[0];
+        let others = self.b.create_block();
+        let is = (self.b.ins()).icmp_imm_s(IntCC::Equal, class, i64::from(expected));
+        let to = self.blocks[to.0 as usize];
+        self.b.ins().brif(is, to, NO_ARGS, others, NO_ARGS);
+        self.b.switch_to_block(others);
         let instances = &self.h.prog.instances;
         let mut switch = Switch::new();
         for (class, to) in chain.targets(|c| &instances[c as usize]) {
