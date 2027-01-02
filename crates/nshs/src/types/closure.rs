@@ -1897,12 +1897,24 @@ impl Checker<'_> {
                         // enclosing call's parameter has (see
                         // `infer_call_inner`): a tuple of its elements' types.
                         let hint = self.tuple_ret_hint.take();
-                        let shape = hint.and_then(|n| self.tuples_in(ctx, e, n));
-                        let tuple = match (&e.kind, shape) {
-                            (ast::ExprKind::Array(items), Some(t)) if t.is_tuple() => {
-                                Some(self.check_tuple_literal(ctx, items, Some(t), e.span))
+                        let tuple = match (&e.kind, hint) {
+                            (ast::ExprKind::Array(items), Some(n))
+                                if items.len() == n
+                                    && !items
+                                        .iter()
+                                        .any(|x| matches!(x.kind, ast::ExprKind::Spread(_))) =>
+                            {
+                                let (tys, d) = self.speculate(|c| -> Vec<Ty> {
+                                    items
+                                        .iter()
+                                        .map(|x| c.check_expr(ctx, x, None).ty.widened())
+                                        .collect()
+                                });
+                                (!d.has_errors() && !tys.contains(&Ty::Error)).then(|| {
+                                    let t = crate::types::typeops::tuple_type(tys);
+                                    self.check_tuple_literal(ctx, items, Some(t), e.span)
+                                })
                             }
-                            (_, Some(t)) => Some(self.check_expr_coerce(ctx, e, t)),
                             _ => None,
                         };
                         // (A union of literals is the result type, as for
@@ -2107,55 +2119,6 @@ impl Checker<'_> {
             fty,
             spec.span,
         )
-    }
-
-    /// The type of `e`, what a callback gives, with its array literals of `n`
-    /// items as the tuples they are: `[string, number]` for `[x.id, 1]`, and
-    /// an array of them for `c ? [[x.id, 1]] : []`. `None` when it has none.
-    fn tuples_in(&mut self, ctx: &mut FnCtx, e: &ast::Expr, n: usize) -> Option<Ty> {
-        let items = match &e.kind {
-            ast::ExprKind::Array(items) => items,
-            // (In a conditional, rows beside none.)
-            ast::ExprKind::Cond { cond, then, else_ } => {
-                let empty =
-                    |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Array(l) if l.is_empty());
-                let (x, when) = match (empty(then), empty(else_)) {
-                    (false, true) => (then, true),
-                    (true, false) => (else_, false),
-                    _ => return None,
-                };
-                let (t, f) = self.cond_facts(ctx, cond);
-                let saved = ctx.narrow.clone();
-                self.apply_facts(ctx, if when { &t } else { &f });
-                let found = self.tuples_in(ctx, x, n);
-                ctx.narrow = saved;
-                return found.filter(|t| !t.is_tuple());
-            }
-            _ => return None,
-        };
-        if items
-            .iter()
-            .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
-        {
-            return None;
-        }
-        if items.len() == n {
-            let (tys, d) = self.speculate(|c| -> Vec<Ty> {
-                (items.iter())
-                    .map(|x| c.check_expr(ctx, x, None).ty)
-                    .collect()
-            });
-            let known = !d.has_errors() && !tys.contains(&Ty::Error);
-            return known.then(|| crate::types::typeops::tuple_type(tys));
-        }
-        let mut row = None;
-        for x in items {
-            let t = self.tuples_in(ctx, x, n).filter(|t| t.is_tuple())?;
-            if *row.get_or_insert(t) != t {
-                return None;
-            }
-        }
-        row.map(Ty::array)
     }
 
     /// A top-level function or host function used as a value: a closure
