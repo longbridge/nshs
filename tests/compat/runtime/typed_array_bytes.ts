@@ -48,6 +48,7 @@ const copy = new Uint8Array(middle);
 copy[0] = 99;
 show("copy", [list(copy), list(middle), copy.byteOffset, copy.buffer.byteLength]);
 show("from", list(Uint8Array.from(middle)));
+show("from another type", list(Uint8Array.from(new Float32Array([1.9, -1]))));
 show("mapped", list(Uint8Array.from(middle, (v, k) => v * k)));
 show("of another type", list(new Int16Array(new Uint8Array([200, 255]))));
 show("empty", [new Uint8Array(new Uint8Array(0)).length, new Float32Array(new Float32Array(0)).byteLength]);
@@ -67,6 +68,7 @@ console.log("copyWithin", i32.copyWithin(1, 0, 3).join(), i32.copyWithin(0, 2).j
 
 // `fill`, `slice` and buffers.
 console.log("fill", new Int16Array(7).fill(-2, 1, 6).join(), new Float32Array(3).fill(0.5).join());
+console.log("fill many", new Uint16Array(50).fill(513, 3, 45).join(""), new Float64Array(40).fill(-0.5).every((v) => v === -0.5));
 console.log("fill none", new Uint8Array(3).fill(7, 2, 1).join(), new Uint8Array(0).fill(1).length);
 console.log("fill bigint", new BigUint64Array(3).fill(5n, 1).join());
 console.log("slice", u8.slice(3, -2).join(), u8.slice(8, 2).length, i32.slice(-2).join(), middle.slice(1).join());

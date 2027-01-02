@@ -627,7 +627,12 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
   fill(value: E, start?: number, end?: number): Self {
     const from = __relIndex(start, this.__len, 0);
     const to = __relIndex(end, this.__len, this.__len);
-    if (from < to) {
+    // (For a few, the runtime is not worth calling.)
+    if (to - from <= 32) {
+      for (let i: i32 = from; i < to; i++) {
+        this.__put(i, value);
+      }
+    } else {
       const size = i32(this.BYTES_PER_ELEMENT);
       this.__put(from, value);
       __repeatBytes(this.__bytes, this.__offset + from * size, this.__offset + to * size, size);
@@ -992,6 +997,9 @@ class Int8Array extends __TypedArray<Int8Array, number> {
   static from(source: readonly number[] | Iterable<number>): Int8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Int8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Int8Array {
+    if (mapfn === undefined && source instanceof Int8Array) {
+      return new Int8Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Int8Array(xs as any as readonly number[]);
@@ -1060,6 +1068,9 @@ class Uint8Array extends __TypedArray<Uint8Array, number> {
   static from(source: readonly number[] | Iterable<number>): Uint8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint8Array {
+    if (mapfn === undefined && source instanceof Uint8Array) {
+      return new Uint8Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint8Array(xs as any as readonly number[]);
@@ -1128,6 +1139,9 @@ class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray, number> {
   static from(source: readonly number[] | Iterable<number>): Uint8ClampedArray;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint8ClampedArray;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint8ClampedArray {
+    if (mapfn === undefined && source instanceof Uint8ClampedArray) {
+      return new Uint8ClampedArray(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint8ClampedArray(xs as any as readonly number[]);
@@ -1196,6 +1210,9 @@ class Int16Array extends __TypedArray<Int16Array, number> {
   static from(source: readonly number[] | Iterable<number>): Int16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Int16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Int16Array {
+    if (mapfn === undefined && source instanceof Int16Array) {
+      return new Int16Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Int16Array(xs as any as readonly number[]);
@@ -1264,6 +1281,9 @@ class Uint16Array extends __TypedArray<Uint16Array, number> {
   static from(source: readonly number[] | Iterable<number>): Uint16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint16Array {
+    if (mapfn === undefined && source instanceof Uint16Array) {
+      return new Uint16Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint16Array(xs as any as readonly number[]);
@@ -1332,6 +1352,9 @@ class Int32Array extends __TypedArray<Int32Array, number> {
   static from(source: readonly number[] | Iterable<number>): Int32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Int32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Int32Array {
+    if (mapfn === undefined && source instanceof Int32Array) {
+      return new Int32Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Int32Array(xs as any as readonly number[]);
@@ -1400,6 +1423,9 @@ class Uint32Array extends __TypedArray<Uint32Array, number> {
   static from(source: readonly number[] | Iterable<number>): Uint32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint32Array {
+    if (mapfn === undefined && source instanceof Uint32Array) {
+      return new Uint32Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint32Array(xs as any as readonly number[]);
@@ -1468,6 +1494,9 @@ class Float32Array extends __TypedArray<Float32Array, number> {
   static from(source: readonly number[] | Iterable<number>): Float32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Float32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Float32Array {
+    if (mapfn === undefined && source instanceof Float32Array) {
+      return new Float32Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Float32Array(xs as any as readonly number[]);
@@ -1536,6 +1565,9 @@ class Float64Array extends __TypedArray<Float64Array, number> {
   static from(source: readonly number[] | Iterable<number>): Float64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Float64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Float64Array {
+    if (mapfn === undefined && source instanceof Float64Array) {
+      return new Float64Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Float64Array(xs as any as readonly number[]);
@@ -1605,6 +1637,9 @@ class BigInt64Array extends __TypedArray<BigInt64Array, bigint> {
   static from(source: readonly bigint[] | Iterable<bigint>): BigInt64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => bigint): BigInt64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => bigint): BigInt64Array {
+    if (mapfn === undefined && source instanceof BigInt64Array) {
+      return new BigInt64Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new BigInt64Array(xs as any as readonly bigint[]);
@@ -1673,6 +1708,9 @@ class BigUint64Array extends __TypedArray<BigUint64Array, bigint> {
   static from(source: readonly bigint[] | Iterable<bigint>): BigUint64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => bigint): BigUint64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => bigint): BigUint64Array {
+    if (mapfn === undefined && source instanceof BigUint64Array) {
+      return new BigUint64Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new BigUint64Array(xs as any as readonly bigint[]);

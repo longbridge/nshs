@@ -234,10 +234,7 @@ export class Buffer extends Uint8Array {
    * @returns A new `Buffer` owning a copy of the bytes.
    */
   static fromBytes(bytes: u8[]): Buffer {
-    const copy: u8[] = [];
-    for (let i: i32 = 0; i < bytes.length; i++) {
-      copy.push(bytes[i]);
-    }
+    const copy = bytes.slice();
     return new Buffer(copy);
   }
 
@@ -668,9 +665,7 @@ export class Buffer extends Uint8Array {
     if (s >= e) return this;
     if (typeof value === "number") {
       const byte = u8(Math.trunc(value) & 0xff);
-      for (let i = i32(s); i < i32(e); i++) {
-        this.__bytes[this.__offset + i] = byte;
-      }
+      super.fill(f64(byte), s, e);
       return this;
     }
     const pat: u8[] =
