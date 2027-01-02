@@ -4,11 +4,12 @@ use std::{collections::HashMap, fmt};
 
 use crate::{
     bytecode::{
-        Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITables, LoopEntry, Op,
-        Program, Reg, NO_REG,
+        class_table, Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITables,
+        LoopEntry, Op, Program, Reg, NO_REG,
     },
     mir::{
         self as mir,
+        class_tests::{Chains, ClassTests},
         items::Items,
         table::{Lists, Table, Texts, Words},
         BinOp, BlockId, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
@@ -37,12 +38,13 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     let mut funcs = Vec::with_capacity(prog.funcs.len());
     let mut infos = Vec::with_capacity(prog.funcs.len());
     // (Registers on several threads; the code in order, sharing constants.)
+    let instances = Lists::new(mir::instances(&prog.classes));
     for batch in prog.funcs.chunks(REGALLOC_BATCH) {
         let allocs = crate::diagnostics::timing::part("bytecode: regalloc", || {
             mir::par::map(batch, |_, f| crate::bytecode::regalloc::allocate(f))
         });
         for (f, alloc) in batch.iter().zip(allocs) {
-            let (func, info) = gen_function(f, alloc, &mut consts)?;
+            let (func, info) = gen_function(f, alloc, &instances, &mut consts)?;
             funcs.push(func);
             infos.push(info);
         }
@@ -112,7 +114,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         array_checks: Table::new(&array_checks),
         classes: Table::new(&classes),
         new_objects: Lists::new(prog.classes.iter().map(crate::bytecode::NewObject::list)),
-        instances: Lists::new(mir::instances(&prog.classes)),
+        instances,
         layouts: Lists::new(layouts.list),
         type_layouts: Words::new(type_layouts),
         closures: Lists::new(closures.iter().map(|(entry, _)| entry)),
@@ -205,6 +207,7 @@ fn fit<T: TryFrom<usize>>(f: &mir::Function, x: usize, what: &str) -> Result<T, 
 fn gen_function(
     f: &mir::Function,
     alloc: crate::bytecode::regalloc::RegAlloc,
+    instances: &Lists,
     consts: &mut Consts,
 ) -> Result<(Function, FunctionInfo), CodegenError> {
     if alloc.n_regs >= NO_REG as u32 {
@@ -242,15 +245,26 @@ fn gen_function(
         arg_pool: Vec::new(),
     };
 
+    let chains = Chains::of(f, Some(&alloc.live));
+    // (The tables of class tests to fill in: where, and of which chain.)
+    let mut tables: Vec<(usize, &ClassTests)> = Vec::new();
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = em.code.len() as u32;
-        let (test, end_inst) = fuse_branch_test(
-            f,
-            &known,
-            block,
-            alloc.live.live_out.of(bi),
-            allow_rel_jumps,
-        );
+        if chains.skips(bi) {
+            block_end[bi] = block_start[bi];
+            continue;
+        }
+        let chain = chains.at(bi);
+        let (test, end_inst) = match chain {
+            Some(_) => (Test::None, block.insts.len() - 1),
+            None => fuse_branch_test(
+                f,
+                &known,
+                block,
+                alloc.live.live_out.of(bi),
+                allow_rel_jumps,
+            ),
+        };
         let mut ii = 0usize;
         while ii < end_inst {
             // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` ->
@@ -300,14 +314,25 @@ fn gen_function(
         }
         let next = bi + 1;
         let term_pc = em.code.len() as u32;
-        gen_term(
-            &mut em.code,
-            &alloc.map,
-            &block.term,
-            next,
-            test,
-            &mut fixups,
-        );
+        if let Some(chain) = chain {
+            let args = em.arg_pool.len();
+            em.code.push(Op::JmpClass {
+                s: reg(chain.src),
+                args: args as u32,
+            });
+            tables.push((args, chain));
+            // (Of its size: the places are known once there is all code.)
+            em.arg_pool.extend(class_targets(chain, instances, &[]));
+        } else {
+            gen_term(
+                &mut em.code,
+                &alloc.map,
+                &block.term,
+                next,
+                test,
+                &mut fixups,
+            );
+        }
         if em.code.len() as u32 > term_pc {
             record_loc(term_pc, block.term_loc);
         }
@@ -315,7 +340,16 @@ fn gen_function(
     }
     let handlers = merge_handlers(f, &alloc.map, &block_start, &block_end);
     debug_assert!(null_sites.is_sorted_by_key(|s| s.0));
-    let is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
+    let mut is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
+    for (args, chain) in tables {
+        let table = class_targets(chain, instances, &block_start);
+        em.arg_pool[args..args + table.len()].copy_from_slice(&table);
+        for to in chain.cases.iter().map(|c| c.1).chain([chain.other]) {
+            if let Some(target) = is_target.get_mut(block_start[to.0 as usize] as usize) {
+                *target = true;
+            }
+        }
+    }
     fuse_loop_backedges(&mut em.code, &is_target);
     let loops = loop_entries(&em.code, &block_start, &alloc);
     let info = FunctionInfo {
@@ -338,6 +372,17 @@ fn gen_function(
         loops,
     };
     Ok((func, info))
+}
+
+/// The [`class_table`] of `chain`, with the blocks starting at
+/// `block_start` (0 for those not in it).
+fn class_targets(chain: &ClassTests, instances: &Lists, block_start: &[u32]) -> Vec<Reg> {
+    let at = |to: BlockId| block_start.get(to.0 as usize).copied().unwrap_or(0);
+    let targets: Vec<(u32, u32)> = (chain.targets(|c| &instances[c as usize]).iter())
+        .map(|&(class, to)| (class, at(to)))
+        .collect();
+    let (class, to) = chain.cases[0];
+    class_table(at(chain.other), (class, at(to)), &targets)
 }
 
 /// What a branch takes in of the instructions before it.
