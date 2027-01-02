@@ -55,7 +55,11 @@ pub(super) fn compare(
         MTy::Str if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
             // (Which of them may be `null` or `undefined`: no string literal.)
             let missing = (!c.f.is_non_null(x), !c.f.is_non_null(y));
-            let eq = c.str_equal(a, b, missing);
+            let eq = match (c.literal_len(x), c.literal_len(y)) {
+                (_, Some(len)) => c.is_literal(a, b, len, missing.0),
+                (Some(len), _) => c.is_literal(b, a, len, missing.1),
+                _ => c.str_equal(a, b, missing),
+            };
             if op == CmpOp::Eq {
                 eq
             } else {

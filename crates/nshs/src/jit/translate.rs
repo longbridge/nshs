@@ -134,6 +134,7 @@ pub(crate) fn function(
         roots,
         live_across: None,
         known_const: HashMap::default(),
+        literals: None,
         fresh_objs: HashSet::default(),
         cur_loc: func_loc,
         plain: mir::plain_bools(f),

@@ -560,18 +560,31 @@ fn always_non_null(f: &Function) -> Vec<bool> {
     }
     // Nor those read where nothing may have been assigned yet (a `var` of a
     // block that did not run). Asked only where comparing strings relies on it,
-    // as finding out takes a pass of its own.
-    let relies = |inst: &Inst| match inst {
+    // as finding out takes a pass of its own, and not for those assigned
+    // before in the same block or in the first one (most literals).
+    let assigns = |insts: &[Inst], v: Var| insts.iter().rev().any(|i| i.def() == Some(v));
+    let first = &f.blocks[0].insts;
+    let relies = |b: usize, i: usize, v: Var| {
+        out[v.0 as usize]
+            && !assigns(&f.blocks[b].insts[..i], v)
+            && (b == 0 || !assigns(first, v))
+            && !f.params.contains(&v)
+    };
+    let compares = |b: usize, i: usize, inst: &Inst| match *inst {
         Inst::Compare {
             op: CmpOp::Eq | CmpOp::Ne,
             ty: MTy::Str,
             lhs,
             rhs,
             ..
-        } => out[lhs.0 as usize] || out[rhs.0 as usize],
+        } => relies(b, i, lhs) || relies(b, i, rhs),
         _ => false,
     };
-    if f.blocks.iter().any(|b| b.insts.iter().any(relies)) {
+    let unsure =
+        f.blocks.iter().enumerate().any(|(b, block)| {
+            (block.insts.iter().enumerate()).any(|(i, inst)| compares(b, i, inst))
+        });
+    if unsure {
         for v in crate::mir::live::liveness(f).live_in.of(0).iter() {
             out[v.0 as usize] &= f.params.contains(&v);
         }

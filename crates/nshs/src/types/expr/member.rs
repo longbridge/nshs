@@ -42,7 +42,81 @@ pub(super) fn run_time_property(o: &ast::Expr, k: &ast::Expr, ty: Ty, span: Span
     as_type(read, ty)
 }
 
+/// `last` of `chain`, `k === "a" ? .. : k === "b" ? .. : last` with at most
+/// `tests` tests.
+fn last_read(chain: &mut hir::Expr, tests: usize) -> &mut hir::Expr {
+    if tests == 0 || !matches!(chain.kind, ExprKind::Cond { .. }) {
+        return chain;
+    }
+    match &mut chain.kind {
+        ExprKind::Cond { else_, .. } => last_read(else_, tests - 1),
+        _ => unreachable!("a conditional"),
+    }
+}
+
 impl Checker<'_> {
+    /// `value`, or `missing` (of the same type) for a `key` that is
+    /// `undefined` or `null`.
+    pub(super) fn unless_missing(
+        &mut self,
+        key: hir::Expr,
+        missing: hir::Expr,
+        value: hir::Expr,
+    ) -> hir::Expr {
+        let (ty, span) = (value.ty, value.span);
+        let test = self.null_compare(key, hir::TypeTest::Nullish, true, span);
+        let kind = ExprKind::Cond {
+            cond: Box::new(test),
+            then: Box::new(missing),
+            else_: Box::new(value),
+        };
+        mk(kind, ty, span)
+    }
+
+    /// Has `read`, of the last property `key` may name, give `undefined` for
+    /// a `key` that is missing (`undefined as K`) and names nothing. (Not read
+    /// by name, whose call would slow down the loop around it.)
+    fn read_unless_missing(&mut self, key: hir::Expr, read: &mut hir::Expr) {
+        let (ty, span) = (read.ty, read.span);
+        if !ty.holds_missing() {
+            return;
+        }
+        let none = mk(ExprKind::Const(Const::Undefined), ty, span);
+        let last = std::mem::replace(read, none);
+        let none = self.missing_value(ty, span);
+        *read = self.unless_missing(key, none, last);
+    }
+
+    /// The value of the first of `others` whose test holds, or `last`.
+    pub(super) fn one_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        others: Vec<(ast::Expr, hir::Expr)>,
+        last: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        let mut value = last;
+        for (test, then) in others.into_iter().rev() {
+            let cond = self.check_expr(ctx, &test, None);
+            let (then, else_, ty) = if then.ty == value.ty {
+                let ty = then.ty;
+                (then, value, ty)
+            } else {
+                match self.unify_branches(then, value, span) {
+                    Some(v) => v,
+                    None => return error_expr(span),
+                }
+            };
+            let kind = ExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                else_: Box::new(else_),
+            };
+            value = mk(kind, ty, span);
+        }
+        value
+    }
+
     /// Checks `object.property`.
     pub(super) fn check_member_expr(
         &mut self,
@@ -753,7 +827,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let idx = self.check_expr_coerce(ctx, index, key_ty);
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(2);
         let own_ty = obj.ty;
         let o = self.bind_temp(ctx, obj, &mut stmts);
         let i = self.bind_temp(ctx, idx, &mut stmts);
@@ -779,11 +853,11 @@ impl Checker<'_> {
                 },
                 Lit::Bool(b) => ast::ExprKind::Bool(*b),
             };
-            Box::new(ex(ast::ExprKind::Binary {
+            ex(ast::ExprKind::Binary {
                 op: ast::BinaryOp::Eq,
                 lhs: Box::new(i.clone()),
                 rhs: Box::new(ex(key)),
-            }))
+            })
         };
         // (`pick(k: keyof P) { return this[k]; }` may give `pick` itself, whose
         // result is not known yet: any value, as in TypeScript.)
@@ -803,45 +877,48 @@ impl Checker<'_> {
             let read = |k: &Lit| self.speculate(|c| c.check_expr(ctx, &prop(k), None).ty).0;
             keys.iter().map(read).collect()
         });
+        // (Otherwise one of its own properties is read, none of them a
+        // function: built here, without the chain of conditionals.)
+        let plain = !checked && {
+            let fields = self.fields_of(own_ty).unwrap_or_default();
+            keys.iter().all(|k| match k {
+                Lit::Str(s) => fields.iter().any(|(name, ty)| {
+                    name == s && ty.is_value() && !ty.is_dynamic() && ty.signature().is_none()
+                }),
+                _ => false,
+            })
+        };
         let any_other = types.map(|types| run_time_property(&o, &i, Ty::union(types), span));
         let (last, rest) = match any_other {
             Some(other) => (other, keys),
             None => {
                 let (last, rest) = keys.split_last().expect("a key");
-                // (A key that is missing, `undefined as K`, names nothing:
-                // `undefined`, no read by name, whose call would slow down
-                // the loop around it.)
-                let (ty, _) = self.speculate(|c| c.check_expr(ctx, &prop(last), None).ty);
-                let as_type = |x, ty: Ty| {
-                    ex(ast::ExprKind::As {
-                        expr: Box::new(x),
-                        ty: ast::TypeExpr::Internal(ty.to_raw(), span),
-                    })
-                };
-                let none = crate::types::destructure::name_expr("undefined", span);
-                let value = match ty.holds_missing() {
-                    true => ex(ast::ExprKind::Cond {
-                        cond: Box::new(ex(ast::ExprKind::Binary {
-                            op: ast::BinaryOp::LooseEq,
-                            lhs: Box::new(i.clone()),
-                            rhs: Box::new(ex(ast::ExprKind::Null)),
-                        })),
-                        then: Box::new(as_type(as_type(none, Ty::Unknown), ty)),
-                        else_: Box::new(prop(last)),
-                    }),
-                    false => prop(last),
-                };
-                (value, rest)
+                (prop(last), rest)
             }
         };
-        let chain = rest.iter().rev().fold(last, |chain, k| {
-            ex(ast::ExprKind::Cond {
-                cond: is_key(k),
-                then: Box::new(prop(k)),
-                else_: Box::new(chain),
-            })
-        });
-        let value = self.check_expr(ctx, &chain, None);
+        if !plain {
+            let chain = rest.iter().rev().fold(last, |chain, k| {
+                ex(ast::ExprKind::Cond {
+                    cond: Box::new(is_key(k)),
+                    then: Box::new(prop(k)),
+                    else_: Box::new(chain),
+                })
+            });
+            let mut value = self.check_expr(ctx, &chain, None);
+            if !checked {
+                let i = self.check_expr(ctx, &i, None);
+                self.read_unless_missing(i, last_read(&mut value, rest.len()));
+            }
+            let ty = value.ty;
+            return seq(stmts, value, ty, span);
+        }
+        let mut last = self.check_expr(ctx, &last, None);
+        let key = self.check_expr(ctx, &i, None);
+        self.read_unless_missing(key, &mut last);
+        let others = (rest.iter())
+            .map(|k| (is_key(k), self.check_expr(ctx, &prop(k), None)))
+            .collect();
+        let value = self.one_of(ctx, others, last, span);
         let ty = value.ty;
         seq(stmts, value, ty, span)
     }
