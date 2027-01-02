@@ -683,9 +683,11 @@ impl Checker<'_> {
                 && t.dict_value().is_none()
                 && crate::types::typeops::tuple_elems(t).is_none()
         };
-        let of = obj.ty.flat().members();
-        if of.is_empty() || !of.iter().all(|&m| object(self, m)) {
-            return Err(obj);
+        if !object(self, obj.ty) {
+            let of = obj.ty.is_union().then(|| obj.ty.flat().members());
+            if !of.is_some_and(|of| !of.is_empty() && of.iter().all(|&m| object(self, m))) {
+                return Err(obj);
+            }
         }
         // (A key that is `any` may name anything: so is the value.)
         if self.speculate(|c| c.check_expr(ctx, index, None).ty).0 == Ty::Any {
