@@ -491,12 +491,25 @@ Array.prototype.reverse = function <T>(this: T[]): T[] {
 
 /** Stable merge sort of `a` in place by `compare`. */
 function __arrayMergeSort<T>(a: T[], compare: (x: T, y: T) => number): T[] {
-  const n = a.length;
-  if (n < 2) {
+  const len = a.length;
+  if (len < 2) {
     return a;
   }
-  let src: T[] = a.slice(0, n);
-  let dst: T[] = a.slice(0, n);
+  let src: T[] = a.slice(0, len);
+  // Keep undefined at the end of both buffers, out of every comparison.
+  let n: i32 = 0;
+  while (n < len && src[n] !== undefined) {
+    n++;
+  }
+  for (let i = n; i < len; i++) {
+    const x = src[i];
+    if (x !== undefined) {
+      src[i] = src[n];
+      src[n] = x;
+      n++;
+    }
+  }
+  let dst: T[] = src.slice(0, len);
   for (let width: i32 = 1; width < n; width *= 2) {
     for (let lo: i32 = 0; lo < n; lo += 2 * width) {
       const mid = lo + width < n ? lo + width : n;
@@ -529,7 +542,7 @@ function __arrayMergeSort<T>(a: T[], compare: (x: T, y: T) => number): T[] {
     src = dst;
     dst = t;
   }
-  for (let i: i32 = 0; i < n; i++) {
+  for (let i: i32 = 0; i < len; i++) {
     a[i] = src[i];
   }
   return a;
