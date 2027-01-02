@@ -57,9 +57,11 @@ function __spreadIs(src: unknown, names: string): boolean {
  * source gives it (`{ a: 1, ...record }` of a record of strings) and `open`.
  */
 function __spreadAll(target: any, sources: unknown[], parts: string[], open: boolean): any {
-  if (__arrangeAs(target, sources, parts)) {
-    return target;
-  }
+  return __arrangeAs(target, sources, parts) ? target : __spreadEach(target, sources, parts, open);
+}
+
+/** {@link __spreadAll}, property by property (apart: most spreads end there, without what this needs). */
+function __spreadEach(target: any, sources: unknown[], parts: string[], open: boolean): any {
   const order: string[] = [];
   let free: Record<string, any> | undefined;
   const own: (string[] | undefined)[] = [];

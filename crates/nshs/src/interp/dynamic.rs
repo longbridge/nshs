@@ -260,7 +260,10 @@ fn takes_prim(t: &CastTarget, tag: u8) -> bool {
 }
 
 /// Whether interface `iface` is open and an object without any property is of
-/// it: all of its members are optional.
+/// it: all of its members are optional. (Asked of arrays only, apart from the
+/// path of the other values.)
+#[cold]
+#[inline(never)]
 fn all_optional(prog: &Program, iface: u32) -> bool {
     let optional = |p: &DynParam| match p {
         DynParam::Any => true,
@@ -287,7 +290,13 @@ fn takes_undefined(prog: &Program, t: &CastTarget) -> bool {
     }
 }
 
-/// Whether `t`, a member of a union, is a type of arrays.
+/// Whether one of `members`, of a union, is a type of arrays.
+#[cold]
+#[inline(never)]
+fn has_arrays(prog: &Program, members: &[CastTarget]) -> bool {
+    members.iter().any(|m| takes_arrays(prog, m))
+}
+
 fn takes_arrays(prog: &Program, t: &CastTarget) -> bool {
     match t {
         CastTarget::Array { .. } | CastTarget::ArrayTuple { .. } | CastTarget::Tuple { .. } => true,
@@ -384,14 +393,12 @@ pub(super) unsafe fn cast<'p>(
             if heap.is_function(v) && members.iter().any(|m| unsafe { called_as(prog, v, m) }) {
                 return Ok(v);
             }
+            let of_arrays = kind == ValueKind::Array && has_arrays(prog, members);
             for m in members {
                 if matches!(m, CastTarget::Dict(_)) && !object {
                     continue;
                 }
-                let of_arrays = || (members.iter()).any(|m| takes_arrays(prog, m));
-                if matches!(m, CastTarget::Iface(i, _) if kind == ValueKind::Array && all_optional(prog, *i))
-                    && of_arrays()
-                {
+                if of_arrays && matches!(m, CastTarget::Iface(i, _) if all_optional(prog, *i)) {
                     continue;
                 }
                 // SAFETY: as above.
@@ -568,10 +575,6 @@ pub(super) unsafe fn cast<'p>(
         {
             Ok(v)
         }
-        // (An array has none of an open interface's properties, which is fine
-        // when all are optional: what some JSON encoders make of an empty
-        // object.)
-        CastTarget::Iface(i, _) if kind == ValueKind::Array && all_optional(prog, *i) => Ok(v),
         CastTarget::OrNullish { null: true, .. } if v == NULL => Ok(v),
         CastTarget::OrNullish {
             undefined: true, ..
@@ -588,6 +591,10 @@ pub(super) unsafe fn cast<'p>(
                 _ => Ok(raw),
             }
         }
+        // (An array has none of an open interface's properties, which is fine
+        // when all are optional: what some JSON encoders make of an empty
+        // object.)
+        CastTarget::Iface(i, _) if kind == ValueKind::Array && all_optional(prog, *i) => Ok(v),
         _ => Err(fail()),
     }
 }
