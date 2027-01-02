@@ -74,7 +74,7 @@ pub(crate) unsafe fn program_intrinsic(
             Intrinsic::AnyKeys
                 if heap.kind_of(a[0]) == ValueKind::Array && heap.ext_area(a[0]).is_none() =>
             {
-                Ok(index_names(heap, array_len(a[0]) as u32))
+                Ok(index_names(heap, array_len(a[0])))
             }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
                 let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);

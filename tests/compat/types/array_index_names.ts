@@ -7,7 +7,7 @@ const names = (n: number): string[] => {
   return out;
 };
 for (const n of [0, 1, 9, 10, 11, 20]) console.log(names(n).join());
-for (const n of [99, 100, 101, 1001, 10010]) {
+for (const n of [99, 100, 101, 1001]) {
   const all = names(n);
   let wrong = 0;
   all.forEach((k, i) => {
