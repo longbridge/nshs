@@ -1,0 +1,17 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const a = [1, 2];
+const b = [];
+const u = ["a"];
+const c = u;
+const d = ["a"];
+d[0] = 5;
+const n = ["a"];
+const e = ["a", "b"];
+const f = ["x", 1];
+const mixed = () => [{ x: 1 }, { z: 2 }];
+const g = mixed();
+const h = mixed();
+const i = mixed();
+const maybe = { x: 1 };
+const j = Object.values(maybe);

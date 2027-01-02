@@ -32,11 +32,21 @@ pub enum ObjectKind {
     /// Those of a tuple whose elements from this one on may be missing
     /// (`[A, B?]`): always stored as an array, of the ones there are.
     OptionalTuple(u32),
+    /// The properties of an object type of which those with their bits set
+    /// are optional, `x?: T` (bit 31: all from there on). Only in what
+    /// `Object.values` takes (see `types::optional`): for anything else
+    /// optional ones are of a type with `undefined`, as any property may be.
+    Optional(u32),
 }
 
 impl ObjectKind {
     pub fn is_tuple(self) -> bool {
-        self != ObjectKind::Object
+        !matches!(self, ObjectKind::Object | ObjectKind::Optional(_))
+    }
+
+    /// Whether the property at `i` is optional (see [`Self::Optional`]).
+    pub fn is_optional(self, i: usize) -> bool {
+        matches!(self, ObjectKind::Optional(bits) if bits >> i.min(31) & 1 == 1)
     }
 
     /// A number for it, another for each kind.
@@ -46,6 +56,7 @@ impl ObjectKind {
             ObjectKind::Tuple => 1,
             ObjectKind::ArrayTuple => 2,
             ObjectKind::OptionalTuple(n) => 3 + u64::from(n),
+            ObjectKind::Optional(bits) => (1 << 40) + u64::from(bits),
         }
     }
 
@@ -124,6 +135,11 @@ pub enum TyKind {
     /// it is used as) with properties the class does not declare, read
     /// and written by name in the object (its dynamic area, design doc
     /// 11.17) and checked against their types. Properties sorted by name.
+    ///
+    /// Or `T[] & { p?: U, ... }`, an array with such properties. Those named
+    /// by an index are the elements it always has: `[A, ...T[]]` is the array
+    /// of the common type with the property `0: A`, its elements read from
+    /// the array and checked likewise.
     Ext(Ty, Vec<(String, Ty)>),
     /// `object`: any non-primitive value (not `null` / `undefined`); the
     /// representation of `unknown`, and like it must be narrowed before
@@ -520,6 +536,23 @@ impl Ty {
     pub fn object(mut fields: Vec<(String, Ty)>) -> Ty {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         Ty::intern(TyKind::Object(fields, ObjectKind::Object))
+    }
+
+    /// The object type with properties `fields` of which those in `names`
+    /// are optional (see [`ObjectKind::Optional`]).
+    pub fn optional_object(mut fields: Vec<(String, Ty)>, names: &[String]) -> Ty {
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        let is = |f: &(String, Ty)| names.contains(&f.0);
+        let first = (fields.iter().take(31).enumerate()).filter(|(_, f)| is(f));
+        let mut bits = first.fold(0, |bits, (i, _)| bits | 1 << i);
+        if fields.len() > 31 && fields[31..].iter().all(is) {
+            bits |= 1 << 31;
+        }
+        let kind = match bits {
+            0 => ObjectKind::Object,
+            _ => ObjectKind::Optional(bits),
+        };
+        Ty::intern(TyKind::Object(fields, kind))
     }
 
     /// The tuple type `[A, B]` of the element types `elems` (at least one),
@@ -950,8 +983,30 @@ impl Ty {
             }
             TyKind::MatchIndices(e) => Some(*e),
             TyKind::TemplateStrings => Some(Ty::Str),
+            TyKind::Ext(base, _) => base.elem(),
             _ => None,
         }
+    }
+
+    /// The array type and the properties of a [`TyKind::Ext`] type of an
+    /// array: `T[] & { p?: U }`, or `[A, ...T[]]` with its fixed elements.
+    pub fn array_ext(self) -> Option<(Ty, &'static [(String, Ty)])> {
+        match self.kind() {
+            TyKind::Ext(base, fields) if base.elem().is_some() => Some((*base, fields)),
+            _ => None,
+        }
+    }
+
+    /// The type of the element at `i` that an array of this type always has
+    /// (`A` of `[A, ...T[]]`).
+    pub fn fixed_elem(self, i: usize) -> Option<Ty> {
+        let (_, fields) = self.array_ext()?;
+        fields.iter().find(|f| f.0.parse() == Ok(i)).map(|f| f.1)
+    }
+
+    /// How many elements [`Ty::fixed_elem`] gives: those from the first on.
+    pub fn fixed_elems(self) -> usize {
+        (0..).take_while(|&i| self.fixed_elem(i).is_some()).count()
     }
 
     /// The element type of `T[]` and `readonly T[]`: arrays that are nothing
@@ -1250,7 +1305,7 @@ enum Shape {
     TemplateStrings,
     Class(String),
     Interface(String),
-    Object(Vec<(String, u32)>),
+    Object(Vec<(String, u32)>, ObjectKind),
     /// (And whether they are stored as arrays whatever their elements.)
     Tuple(Vec<u32>, ObjectKind),
     Ext(u32, Vec<(String, u32)>),
@@ -1290,9 +1345,10 @@ impl TypeTable {
                     let elems = ty.tuple_fields().unwrap_or_default();
                     Shape::Tuple(elems.iter().map(at).collect(), *kind)
                 }
-                TyKind::Object(fields, _) => {
-                    Shape::Object(fields.iter().map(|(n, t)| (n.clone(), at(t))).collect())
-                }
+                TyKind::Object(fields, kind) => Shape::Object(
+                    fields.iter().map(|(n, t)| (n.clone(), at(t))).collect(),
+                    *kind,
+                ),
                 TyKind::Ext(base, fields) => {
                     let base = at(base);
                     Shape::Ext(
@@ -1364,7 +1420,9 @@ impl TypeTable {
             Shape::TemplateStrings => Ty::template_strings(),
             Shape::Class(name) => class(name).unwrap_or_else(|| Ty::new_class(name)),
             Shape::Interface(name) => Ty::new_interface(name),
-            Shape::Object(list) => Ty::object(fields(list, &mut at)?),
+            Shape::Object(list, kind) => {
+                Ty::intern(TyKind::Object(fields(list, &mut at)?, *kind))
+            }
             Shape::Tuple(elems, kind) => Ty::tuple_of(all(elems, &mut at)?, *kind),
             Shape::Ext(base, list) => Ty::ext(at(*base)?, fields(list, &mut at)?),
             Shape::Func(params, ret, rest) => {

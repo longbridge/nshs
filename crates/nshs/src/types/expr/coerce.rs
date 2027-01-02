@@ -523,6 +523,34 @@ impl Checker<'_> {
                 self.views.as_ifaces.extend(ifaces.map(|m| (class, m)));
             }
         }
+        // (An argument of `Object.values`, see `optional`.)
+        if let hir::TyKind::Object(fields, hir::ObjectKind::Optional(_)) = target.kind() {
+            if matches!(e.ty.kind(), hir::TyKind::Object(own, _) if own == fields) {
+                return seen_as(e, target);
+            }
+        }
+        // An array with properties: converted as the array it is, then seen
+        // as of its type (see `array_has`).
+        let ext = |t: &Ty| t.array_ext().is_some();
+        let from = e.ty;
+        if (from.array_ext().is_some() || target.members().iter().any(ext))
+            && !target.members().contains(&from)
+        {
+            let to = target.members().into_iter().find(|t| {
+                (t.array_ext()).is_some_and(|(base, want)| self.array_has(from, base, want))
+            });
+            if let Some((t, (base, _))) = to.and_then(|t| Some((t, t.array_ext()?))) {
+                let own = e.ty.without_ext();
+                let array = self.coerce(seen_as(e, own), base);
+                if array.ty != base {
+                    return array;
+                }
+                return self.coerce(seen_as(array, t), target);
+            }
+            if from.array_ext().is_some() {
+                return self.coerce(seen_as(e, from.without_ext()), target);
+            }
+        }
         if let Some(view) = self.read_only_view(e.ty, target, e.span) {
             let e = self.convert(e, view);
             return self.convert(e, target);
@@ -761,6 +789,22 @@ impl Checker<'_> {
                 .iter()
                 .all(|m| target.members().contains(m)))
         .then(|| e.ty.nullish_part());
+        // (A union with an array of such literals, `on ? steps(1) : "none"`,
+        // see `literals_fit`: that member alike.)
+        if nullish.is_none() && e.ty.is_union() && !self.merged_literals.is_empty() {
+            let of_literals =
+                |c: &Self, m: Ty| m.elem().is_some_and(|x| c.merged_literals.contains_key(&x));
+            let members = e.ty.members();
+            if let Some(m) = members.iter().copied().find(|&m| of_literals(self, m)) {
+                if let Some((arr, opened)) = self.array_view(m, target) {
+                    self.note_array_upcast(m, arr);
+                    self.open_ifaces_of(&opened);
+                    let rest = members.iter().copied().filter(|&x| x != m);
+                    let ty = Ty::union(rest.chain([arr]));
+                    return self.coerce(seen_as(e, ty), target);
+                }
+            }
+        }
         let view_from = if nullish.is_some() {
             e.ty.non_null()
         } else {
@@ -1318,6 +1362,12 @@ impl Checker<'_> {
         if Self::match_array_upcast(from, to) || self.tuple_upcasts(from, to) {
             return true;
         }
+        if let Some((base, want)) = to.array_ext() {
+            return self.array_has(from, base, want);
+        }
+        if let Some((base, _)) = from.array_ext() {
+            return base == to || self.upcasts_to(base, to);
+        }
         // An array of numbers as an array of more types (see
         // `hir::ViewFns`).
         if let (Some(fe), Some(te)) = (from.elem(), to.elem()) {
@@ -1353,6 +1403,47 @@ impl Checker<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether an array or tuple of type `from` is a `base` array that has the
+    /// properties `want` (see [`hir::TyKind::Ext`]), as it is.
+    fn array_has(&self, from: Ty, base: Ty, want: &[(String, Ty)]) -> bool {
+        let array = match from.array_ext() {
+            Some((array, _)) => array,
+            None => from.tuple_array().unwrap_or(from),
+        };
+        // (Values of any type are references, those of a tuple boxed.)
+        let dynamic = |fe: Ty, te: Ty| {
+            te.is_dynamic() && fe.is_reference() && (fe.is_dynamic() || self.castable(array))
+        };
+        let fits = match (array.elem(), base.elem()) {
+            (Some(fe), Some(te)) => {
+                array == base || dynamic(fe, te) || self.upcasts_to(array, base)
+            }
+            _ => false,
+        };
+        if !fits {
+            return false;
+        }
+        let elems = from.tuple_fields().unwrap_or_default();
+        let least = from.tuple_required().unwrap_or_default();
+        want.iter().all(|(name, ty)| {
+            let have = match name.parse::<usize>() {
+                Ok(i) => elems[..least].get(i).copied().or(from.fixed_elem(i)),
+                Err(_) => {
+                    let own = from.array_ext().map(|e| e.1).unwrap_or_default();
+                    let own = own.iter().find(|f| f.0 == *name).map(|f| f.1);
+                    // (`undefined` where it does not have it.)
+                    if own.is_none() && ty.has_member(Ty::Undefined) {
+                        return true;
+                    }
+                    own
+                }
+            };
+            have.is_some_and(|t| {
+                t == *ty || Self::prim_in(t, *ty) || self.same_repr_subtype(t, *ty)
+            })
+        })
     }
 
     /// Whether tuples of type `from` are used as those of `to`, both stored
@@ -1569,6 +1660,10 @@ impl Checker<'_> {
             if self.no_implicit_open || !m.is_structural() {
                 return false;
             }
+            if let Some(more) = self.literals_fit(m, &targets) {
+                opened.extend(more);
+                continue;
+            }
             let found = targets.iter().find_map(|&t| {
                 if !t.is_structural() {
                     return None;
@@ -1586,6 +1681,30 @@ impl Checker<'_> {
             }
         }
         true
+    }
+
+    /// Whether the object literals that array literals have as one type,
+    /// `m` (`[{ x: 1 }, { y: 2 }]`, of `{ x: number | undefined; y: number |
+    /// undefined }`), are each of one of `targets`, as in TypeScript, where
+    /// they keep types of their own: the object types among these, whose
+    /// properties are then read by name, and checked.
+    fn literals_fit(&mut self, m: Ty, targets: &[Ty]) -> Option<Vec<Ty>> {
+        let own = self.merged_literals.get(&m)?.clone();
+        let to: Vec<Ty> = (targets.iter().copied())
+            .filter(|t| t.is_structural())
+            .collect();
+        let mut opened = to.clone();
+        let fits = own.iter().all(|&x| {
+            to.iter().any(|&t| {
+                let mut more = Vec::new();
+                let fits = self.open_fit(x, t, &mut Vec::new(), &mut more, 0);
+                if fits {
+                    opened.extend(more);
+                }
+                fits
+            })
+        });
+        (fits && !to.is_empty()).then_some(opened)
     }
 
     /// Whether writes to arrays of `te` are checked at run time (see
@@ -1657,6 +1776,7 @@ impl Checker<'_> {
                                     | hir::TyKind::Func(..)
                                     | hir::TyKind::AnyFunction
                             ))
+                        || (t == Ty::AnyObject && m.array_ext().is_some())
                         || (t == Ty::AnyFunction && m.signature().is_some())
                         || (m == Ty::AnyObject
                             && matches!(t.kind(), hir::TyKind::Object(fs, _) if fs.is_empty()))

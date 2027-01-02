@@ -812,13 +812,26 @@ impl Checker<'_> {
                     }
                 }
                 if !rest_elems.is_empty() {
+                    // (Those before a rest element; what follows one may be
+                    // at any index.)
+                    let rest = |e: &ast::TupleElem| matches!(e, ast::TupleElem::Rest(_));
+                    let leading = elems.iter().take_while(|e| !rest(e)).count();
+                    let known = required.unwrap_or(leading).min(leading);
+                    let fixed_types = fixed[..known].to_vec();
                     let common = fixed
                         .into_iter()
                         .chain(rest_elems)
                         .reduce(common_type)
                         .unwrap_or(Ty::Error);
-                    self.variadic_tuples.insert(Ty::array(common));
-                    return Ty::array(common);
+                    let array = Ty::array(common);
+                    self.variadic_tuples.insert(array);
+                    if common == Ty::Error || fixed_types.iter().all(|t| *t == common) {
+                        return array;
+                    }
+                    let fields = fixed_types.into_iter().enumerate();
+                    let ty = Ty::ext(array, fields.map(|(i, t)| (i.to_string(), t)).collect());
+                    self.variadic_tuples.insert(ty);
+                    return ty;
                 }
                 match required {
                     Some(n) => Ty::optional_tuple(fixed, n),
@@ -2163,7 +2176,15 @@ impl Checker<'_> {
             return Ty::Str;
         }
         match t.kind() {
-            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|f| f.1)),
+            // (An optional property that is not there is not listed.)
+            TyKind::Object(fields, kind) => {
+                Ty::union(fields.iter().enumerate().map(|(i, f)| {
+                    match kind.is_optional(i) {
+                        true if f.1 != Ty::Undefined => f.1.without(Ty::Undefined),
+                        _ => f.1,
+                    }
+                }))
+            }
             _ => Ty::Any,
         }
     }

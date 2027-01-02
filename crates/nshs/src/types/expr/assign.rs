@@ -1150,9 +1150,11 @@ impl Checker<'_> {
             {
                 let ext = self.path_of(ctx, object).and_then(|(_, t)| {
                     let (base, props) = t.ext_parts()?;
-                    let c = self.class_index(base)?;
-                    if self.classes[c].field(&property.name).is_some() {
-                        return None;
+                    if base.elem().is_none() {
+                        let c = self.class_index(base)?;
+                        if self.classes[c].field(&property.name).is_some() {
+                            return None;
+                        }
                     }
                     props
                         .iter()
@@ -1208,7 +1210,21 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let Some(op) = op else {
-            let v = self.check_expr_for(ctx, value, ty);
+            // (An element `[A, ...T[]]` always has: of its own type.)
+            let fixed = match (&place, &target.kind) {
+                (Place::Elem { array, .. }, ast::ExprKind::Index { index, .. }) => {
+                    match index.kind {
+                        ast::ExprKind::Number { value, .. } => array.ty.fixed_elem(value as usize),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let v = self.check_expr_for(ctx, value, fixed.unwrap_or(ty));
+            let v = match fixed {
+                Some(own) => self.coerce_value(ctx, v, own),
+                None => v,
+            };
             let vt = v.ty;
             let value = self.coerce_value(ctx, v, ty);
             let key = match &place {

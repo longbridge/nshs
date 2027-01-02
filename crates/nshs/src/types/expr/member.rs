@@ -273,6 +273,13 @@ impl Checker<'_> {
                 if let Some(class) = self.class_index(obj.ty) {
                     return self.field_read(ctx, obj, class, property, span);
                 }
+                let mut obj = obj;
+                if let Some((array, fields)) = obj.ty.array_ext() {
+                    if let Some(f) = fields.iter().find(|f| f.0 == property.name) {
+                        return self.ext_read(obj, &property.name, f.1, span);
+                    }
+                    obj.ty = array;
+                }
                 if property.name == "length" {
                     // (One stored as an array may be used as one of any
                     // length: `const xs: number[] = pair; xs.push(3)`.)
@@ -1014,14 +1021,24 @@ impl Checker<'_> {
                             mk(ExprKind::NonNull(Box::new(read)), Ty::Str, span)
                         }
                     }
-                    t if t.elem().is_some() => checked_elem(mk(
-                        ExprKind::Load(Place::Elem {
-                            array: Box::new(obj),
-                            index: Box::new(idx),
-                        }),
-                        t.elem().unwrap(),
-                        span,
-                    )),
+                    t if t.elem().is_some() => {
+                        let fixed = match index.kind {
+                            ast::ExprKind::Number { value, .. } => t.fixed_elem(value as usize),
+                            _ => None,
+                        };
+                        let read = checked_elem(mk(
+                            ExprKind::Load(Place::Elem {
+                                array: Box::new(obj),
+                                index: Box::new(idx),
+                            }),
+                            t.elem().unwrap(),
+                            span,
+                        ));
+                        match fixed {
+                            Some(ty) => self.narrow_expr(read, ty),
+                            None => read,
+                        }
+                    }
                     Ty::Str => mk(
                         ExprKind::StrIndex {
                             string: Box::new(obj),

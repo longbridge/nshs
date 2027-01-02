@@ -39,6 +39,7 @@ mod namespace;
 mod narrow;
 mod objthis;
 mod operator;
+mod optional;
 mod overload;
 mod overriding;
 mod prelude;
@@ -1069,6 +1070,9 @@ struct Checker<'a> {
     globals: Vec<GlobalInfo>,
     /// Maps a top-level `StmtKind::Let` module item index to its `GlobalId`.
     let_globals: HashMap<usize, GlobalId>,
+    /// The types of the object literals that an array literal has as one
+    /// type with the properties of all (see `array_literal`).
+    merged_literals: HashMap<Ty, Vec<Ty>>,
     /// The items of `const`s that name a generic function again.
     renamed_generics: HashSet<usize>,
     /// Module variables declared with `var` (readable before their
@@ -1142,6 +1146,9 @@ enum RetMode {
 #[derive(Clone)]
 struct FnCtx {
     locals: Vec<hir::Local>,
+    /// The types of those whose optional properties may be asked for, as
+    /// written (see `optional`).
+    written: HashMap<LocalId, ast::TypeExpr>,
     scopes: Vec<HashMap<String, Binding>>,
     ret: RetMode,
     labels: Vec<Label>,
@@ -1276,6 +1283,7 @@ impl FnCtx {
     fn new(ret: RetMode, is_init: bool, n_globals: usize) -> Self {
         Self {
             locals: Vec::new(),
+            written: HashMap::default(),
             scopes: vec![HashMap::default()],
             ret,
             labels: Vec::new(),
@@ -1553,6 +1561,7 @@ impl<'a> Checker<'a> {
             alias_instances: HashMap::default(),
             globals: Vec::new(),
             let_globals: HashMap::default(),
+            merged_literals: HashMap::default(),
             renamed_generics: HashSet::default(),
             var_globals: HashSet::default(),
             constants: HashSet::default(),
@@ -1843,6 +1852,7 @@ impl<'a> Checker<'a> {
                 } else {
                     inner_defaults.push(None);
                     let local = ctx.add_local(&p.name.name, ty);
+                    ctx.note_written(local, p.ty.as_ref(), ty);
                     params.push(local);
                     self.declare_local(
                         &mut ctx,
