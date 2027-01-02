@@ -2694,7 +2694,8 @@ impl Checker<'_> {
                 }
             }
         }
-        // All bail-out checks passed: bind non-trivial expressions in source order.
+        // All bail-out checks passed: bind non-trivial expressions in source
+        // order.
         let mut stmts = Vec::new();
         let mut spread_refs: Vec<ast::Expr> = Vec::with_capacity(types.len());
         let mut named_refs: Vec<(usize, ast::Expr)> = Vec::new();
@@ -2790,7 +2791,8 @@ impl Checker<'_> {
             own: slow_own,
         };
         let object = self.bind_temp(ctx, mk(empty, ty, span), &mut slow);
-        // No spread fields have been copied yet: tell __spreadAll to copy them all.
+        // No spread fields have been copied yet: tell __spreadAll to copy them
+        // all.
         let array = |items| e(ast::ExprKind::Array(items), span);
         let sources = array(spread_refs);
         let parts = array(
