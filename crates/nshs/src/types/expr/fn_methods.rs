@@ -453,8 +453,11 @@ impl Checker<'_> {
         };
         let own = method.is_some_and(|object| same_path(object, receiver));
         let borrowed = match &function.kind {
+            // The callable part of a function with properties must keep the
+            // receiver when binding through a property of another value.
             ast::ExprKind::Member { property, .. } => {
-                self.borrowed_methods.contains(&property.name)
+                (how.name == "bind" && property.name == ast::CALL_MEMBER)
+                    || self.borrowed_methods.contains(&property.name)
             }
             // (What `bind_function` evaluated, for one that may take it.)
             ast::ExprKind::Ident(id) => id.name.starts_with("#tmp"),
