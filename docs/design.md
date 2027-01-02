@@ -1942,7 +1942,8 @@ these types compile to the same code.
 **Arrays with properties and fixed elements.** An array is converted to such a type as to the plain array, and then seen as
 of it, so that what is recorded for arrays used as others (`note_array_upcast`, the itables) is recorded. A fixed
 element is stored as the others are and checked when it is read, as another reference to the array may have put something
-else there (`reverse` does). One whose type cannot be checked is read as of the common type. The rest of a
+else there (`reverse` does). One whose type cannot be checked is read as of the common type. Writes through such a
+type are checked against the array's own type as those through `T[]` are (`store_check`). The rest of a
 pattern is a copy, of `T` with each element checked; `a[1]` and `a.slice(1)` are of the common type. `for...in` lists the
 properties too, whatever type the array is used as.
 

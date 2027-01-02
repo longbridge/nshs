@@ -65,6 +65,12 @@ fn seen_as(e: hir::Expr, target: Ty) -> hir::Expr {
     hir::Expr { ty: target, ..e }
 }
 
+/// Whether `t` is a `readonly T[]` and nothing more. What is converted to one
+/// with properties or fixed elements must have them (see `array_has`).
+pub(super) fn reads_only(t: Ty) -> bool {
+    t.is_readonly_array() && t.array_ext().is_none()
+}
+
 /// Whether `t` is or contains (as a union member or array element) an
 /// interface or object type.
 fn has_structural(t: Ty) -> bool {
@@ -630,6 +636,7 @@ impl Checker<'_> {
             if a != b
                 && (fa != a || fb != b)
                 && e.ty.is_readonly_array() == target.is_readonly_array()
+                && target.array_ext().is_none()
                 && e.ty.tuple_array().is_none()
                 && ma.iter().all(|m| mb.contains(m))
                 && mb.iter().all(|m| ma.contains(m))
@@ -1006,7 +1013,7 @@ impl Checker<'_> {
                         let array = e.ty.non_null().elem().is_some();
                         let rest: Vec<Ty> = rest
                             .into_iter()
-                            .filter(|s| s.is_structural() || (array && s.is_readonly_array()))
+                            .filter(|s| s.is_structural() || (array && reads_only(*s)))
                             .collect();
                         // (One it converts to, its absent optional
                         // properties read by name, see `conversion_mismatch`.)
@@ -1150,7 +1157,7 @@ impl Checker<'_> {
         }
         // An array of objects lacking optional properties as a `readonly`
         // array of the object type (see `open_fit`).
-        let e = if target.non_null().is_readonly_array() && e.ty.elem().is_some() {
+        let e = if reads_only(target.non_null()) && e.ty.elem().is_some() {
             match self.implicit_open(e, target) {
                 Ok(e) => return e,
                 Err(e) => e,

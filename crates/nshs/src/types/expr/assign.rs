@@ -1157,6 +1157,7 @@ impl Checker<'_> {
                 if let Some((base, pt)) = ext {
                     let obj = self.check_expr(ctx, object, None);
                     let value = self.check_expr_for(ctx, value, pt);
+                    let written = value.ty;
                     let value = self.coerce_value(ctx, value, pt);
                     self.perf(
                         codes::PERF_DYN_PROP,
@@ -1174,6 +1175,7 @@ impl Checker<'_> {
                     let set = self.any_prim(hir::InstPrim::ReflectSet, vec![obj, key, tmp_v], span);
                     stmts.push(hir::Stmt::Expr(set));
                     let result = self.check_expr(ctx, &tmp, None);
+                    self.property_written(ctx, target, written);
                     let ty = result.ty;
                     return seq(stmts, result, ty, span);
                 }

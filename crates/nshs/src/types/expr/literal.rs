@@ -1228,8 +1228,32 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> Option<hir::Expr> {
-        let members = expected?.members();
-        let t = (members.into_iter()).find(|t| t.array_ext().is_some())?;
+        let arrays = expected?
+            .members()
+            .into_iter()
+            .filter(|t| t.elem().is_some());
+        let (own, plain): (Vec<Ty>, Vec<Ty>) = arrays.partition(|t| t.array_ext().is_some());
+        if let (&[t], []) = (&own[..], &plain[..]) {
+            return self.fixed_array_literal_of(ctx, items, t, span);
+        }
+        // (Of several array types, the first it is one of, as of several
+        // tuples: `[string, ...T[]] | [number, ...T[]]`.)
+        let fits = own.iter().copied().find(|&t| {
+            let (x, d) = self.speculate(|c| c.fixed_array_literal_of(ctx, items, t, span));
+            x.is_some() && !d.has_errors()
+        });
+        let t = fits.or(own.first().copied().filter(|_| plain.is_empty()))?;
+        self.fixed_array_literal_of(ctx, items, t, span)
+    }
+
+    /// [`Self::fixed_array_literal`] for the array type `t`.
+    fn fixed_array_literal_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        t: Ty,
+        span: Span,
+    ) -> Option<hir::Expr> {
         let (array, fields) = t.array_ext()?;
         let fixed = t.fixed_elems();
         let spread = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::Spread(_));

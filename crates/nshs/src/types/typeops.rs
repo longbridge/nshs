@@ -1658,8 +1658,7 @@ impl Checker<'_> {
             ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
                 // (A tuple is one of the union of its elements; a `readonly`
                 // array no `(infer U)[]`.)
-                let fixed = matches!(ty.kind(), TyKind::ReadonlyArray(_))
-                    && matches!(pattern, ast::TypeExpr::Array(..));
+                let fixed = ty.is_readonly_array() && matches!(pattern, ast::TypeExpr::Array(..));
                 let elem = (ty.elem()).or_else(|| Some(Ty::union(tuple_elems(ty)?)));
                 match elem.filter(|_| !fixed) {
                     Some(elem) => self.match_infer(el, elem, bindings),

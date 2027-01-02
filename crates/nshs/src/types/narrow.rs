@@ -860,7 +860,17 @@ impl Checker<'_> {
                         .array_ext()
                         .is_some_and(|x| x.1.iter().any(|f| f.0 == name)) =>
                     {
-                        self.property_type(owner, &name)?
+                        // (Of the common type where it is read so.)
+                        let own = self.property_type(owner, &name)?;
+                        match owner.elem() {
+                            Some(e)
+                                if name.parse::<usize>().is_ok()
+                                    && !(e.is_reference() && self.castable(own)) =>
+                            {
+                                e
+                            }
+                            _ => own,
+                        }
                     }
                     // (Nothing is found out about a `number`.)
                     // (A property an object type with an index signature

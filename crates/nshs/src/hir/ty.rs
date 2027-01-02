@@ -497,7 +497,7 @@ impl Ty {
 
     /// Whether this is a `readonly T[]`.
     pub fn is_readonly_array(self) -> bool {
-        matches!(self.kind(), TyKind::ReadonlyArray(_))
+        matches!(self.without_ext().kind(), TyKind::ReadonlyArray(_))
     }
 
     /// `RegExpExecArray` (`exec`) or `RegExpMatchArray`.
