@@ -1,0 +1,29 @@
+set [0,0,3,4,5,6,7,0]
+set at 0 [4,5,3,4,5,6,7,0]
+set forward in itself [1,2,1,2,3,4]
+set backward in itself [1,2,3,4,3,4]
+too long "RangeError: offset is out of bounds"
+offset past the end "RangeError: offset is out of bounds"
+negative offset "RangeError: offset is out of bounds"
+set of an array [44,255,1,4,5,6,7,0]
+set of floats [44,1,1,254,5,6,7,0]
+set of int8 [255,128,1,254,5,6,7,0]
+clamped [0,255,20]
+clamped of its own [0,1,255]
+copy [[99,4,5,6,7],[3,4,5,6,7],0,5]
+from [3,4,5,6,7]
+from another type [1,255]
+mapped [0,4,10,18,28]
+of another type [200,255]
+empty [0,0]
+float64 0,0,0,NaN,Infinity,0 true
+float64 copy NaN,Infinity,4
+bigint64 0,1,-2,3 1,-2,3
+copyWithin 1,1,2,3,5 2,3,5,3,5 2,3,5,3,5
+fill 0,-2,-2,-2,-2,-2,0 0.5,0.5,0.5
+fill many 00051351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351351300000 true
+fill none 0,0,0 0
+fill bigint 0,5,5
+slice 4,5,6,7,8 0 3,5 4,5,6,7
+buffer [[0,4,5],3,3,0]
+zeros [100000,true]

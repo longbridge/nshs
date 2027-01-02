@@ -43,6 +43,11 @@ declare module "native:bytes" {
   export function elemIndex(index: number, length: i32): i32;
   /** As `elemIndex`, but -1 instead of the error. */
   export function elemSlot(index: number, length: i32): i32;
+  /** Copies `count` bytes of `source` from `from` on to `to` in `bytes`
+   * (perhaps the same: the ranges may overlap). */
+  export function copy(bytes: u8[], to: i32, source: u8[], from: i32, count: i32): void;
+  /** Appends `count` zeros. */
+  export function grow(bytes: u8[], count: i32): void;
 }
 import {
   getInt8 as __bytesGetInt8,
@@ -59,6 +64,8 @@ import {
   setFloat32 as __bytesSetFloat32,
   setFloat64 as __bytesSetFloat64,
   elemSlot as __bytesElemSlot,
+  copy as __bytesCopy,
+  grow as __bytesGrow,
 } from "native:bytes";
 
 /** The largest byte length of a buffer (offsets are `i32`). */
@@ -89,12 +96,27 @@ function __relIndex(x: number | undefined, len: i32, absent: i32): i32 {
 function __zeroBytes(count: i32): u8[] {
   const out: u8[] = [];
   if (count > 0) {
-    __arrayReserve(out, count);
-    for (let i: i32 = 0; i < count; i++) {
-      out.push(0);
-    }
+    __bytesGrow(out, count);
   }
   return out;
+}
+
+/** Copies `count` bytes of `source` from `from` on to `to` in `bytes`, as
+ * `memmove` does. */
+function __copyBytes(bytes: u8[], to: i32, source: u8[], from: i32, count: i32): void {
+  __bytesCopy(bytes, to, source, from, count);
+}
+
+/** Fills the bytes `from..end` with the first `size` of them, over and
+ * over. */
+function __repeatBytes(bytes: u8[], from: i32, end: i32, size: i32): void {
+  let done = size;
+  const count: i32 = end - from;
+  while (done < count) {
+    const n = count - done < done ? count - done : done;
+    __bytesCopy(bytes, from + done, bytes, from, n);
+    done = done + n;
+  }
 }
 
 /**
@@ -144,12 +166,7 @@ class ArrayBuffer {
     const len = this.__bytes.length;
     const from = __relIndex(begin, len, 0);
     const to = __relIndex(end, len, len);
-    const n = to > from ? to - from : 0;
-    const out = new ArrayBuffer(n);
-    for (let i: i32 = 0; i < n; i++) {
-      out.__bytes[i] = this.__bytes[from + i];
-    }
-    return out;
+    return __adoptBytes(to > from ? this.__bytes.slice(from, to) : []);
   }
 
   /** Whether the bytes were given to another buffer (`transfer`). */
@@ -180,11 +197,7 @@ class ArrayBuffer {
       : __toIndex(newByteLength, "Invalid array buffer length");
     const out = this.slice(0, len);
     if (len > out.__bytes.length) {
-      const bytes = __zeroBytes(len);
-      for (let i: i32 = 0; i < out.__bytes.length; i++) {
-        bytes[i] = out.__bytes[i];
-      }
-      out.__bytes = bytes;
+      __bytesGrow(out.__bytes, len - out.__bytes.length);
     }
     this.__bytes = __zeroBytes(0);
     this.__detached = true;
@@ -440,6 +453,9 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
   abstract __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Self;
   /** This array (internal). */
   abstract __self(): Self;
+  /** `x` when it is an array whose bytes are elements of this one as they
+   * are (internal). */
+  abstract __alike(x: unknown): __ArrayBufferView | undefined;
 
   constructor(
     name: string,
@@ -447,12 +463,17 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
     arg?: number | ArrayBuffer | readonly E[] | Iterable<E>,
     byteOffset?: number,
     length?: number,
+    alike?: __ArrayBufferView,
   ) {
     let buffer: ArrayBuffer;
     let offset: i32 = 0;
     let len: i32 = 0;
     let src: readonly E[] = [];
-    if (arg === undefined) {
+    if (alike !== undefined) {
+      const bytes = i32(alike.byteLength);
+      len = bytes / size;
+      buffer = __adoptBytes(alike.__bytes.slice(alike.__offset, alike.__offset + bytes));
+    } else if (arg === undefined) {
       buffer = new ArrayBuffer(0);
     } else if (typeof arg === "number") {
       len = __toIndex(arg, "Invalid typed array length: " + arg);
@@ -549,16 +570,7 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
       const b = this.__bytes;
       const s = this.__offset + from * size;
       const d = this.__offset + to * size;
-      const n = count * size;
-      if (s < d && d < s + n) {
-        for (let k: i32 = n - 1; k >= 0; k--) {
-          b[d + k] = b[s + k];
-        }
-      } else {
-        for (let k: i32 = 0; k < n; k++) {
-          b[d + k] = b[s + k];
-        }
-      }
+      __bytesCopy(b, d, b, s, count * size);
     }
     return this.__self();
   }
@@ -615,8 +627,15 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
   fill(value: E, start?: number, end?: number): Self {
     const from = __relIndex(start, this.__len, 0);
     const to = __relIndex(end, this.__len, this.__len);
-    for (let i: i32 = from; i < to; i++) {
-      this.__put(i, value);
+    // (For a few, the runtime is not worth calling.)
+    if (to - from <= 32) {
+      for (let i: i32 = from; i < to; i++) {
+        this.__put(i, value);
+      }
+    } else {
+      const size = i32(this.BYTES_PER_ELEMENT);
+      this.__put(from, value);
+      __repeatBytes(this.__bytes, this.__offset + from * size, this.__offset + to * size, size);
     }
     return this.__self();
   }
@@ -825,6 +844,15 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
   /** Stores the values of `array` from element `offset` on. */
   set(array: readonly E[] | Iterable<E>, offset?: number): void {
     const at = __toIndex(offset, "offset is out of bounds");
+    const alike = this.__alike(array);
+    if (alike !== undefined) {
+      if (f64(at) * this.BYTES_PER_ELEMENT + alike.byteLength > this.byteLength) {
+        throw new RangeError("offset is out of bounds");
+      }
+      const to = this.__offset + at * i32(this.BYTES_PER_ELEMENT);
+      __bytesCopy(this.__bytes, to, alike.__bytes, alike.__offset, i32(alike.byteLength));
+      return;
+    }
     const src = __elems<E>(array);
     if (f64(at) + src.length > this.__len) {
       throw new RangeError("offset is out of bounds");
@@ -842,10 +870,7 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
     const out = this.__make(n);
     const size = i32(this.BYTES_PER_ELEMENT);
     const o = out;
-    const src = this.__offset + from * size;
-    for (let k: i32 = 0; k < n * size; k++) {
-      o.__bytes[k] = this.__bytes[src + k];
-    }
+    __bytesCopy(o.__bytes, 0, this.__bytes, this.__offset + from * size, n * size);
     return out;
   }
 
@@ -942,7 +967,7 @@ class Int8Array extends __TypedArray<Int8Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Int8Array", 1, arg, byteOffset, length);
+    super("Int8Array", 1, arg, byteOffset, length, arg instanceof Int8Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -963,12 +988,18 @@ class Int8Array extends __TypedArray<Int8Array, number> {
   __self(): Int8Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Int8Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Int8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Int8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Int8Array {
+    if (mapfn === undefined && source instanceof Int8Array) {
+      return new Int8Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Int8Array(xs as any as readonly number[]);
@@ -1007,7 +1038,7 @@ class Uint8Array extends __TypedArray<Uint8Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Uint8Array", 1, arg, byteOffset, length);
+    super("Uint8Array", 1, arg, byteOffset, length, arg instanceof Uint8Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1028,12 +1059,18 @@ class Uint8Array extends __TypedArray<Uint8Array, number> {
   __self(): Uint8Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Uint8Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Uint8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint8Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint8Array {
+    if (mapfn === undefined && source instanceof Uint8Array) {
+      return new Uint8Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint8Array(xs as any as readonly number[]);
@@ -1072,7 +1109,7 @@ class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Uint8ClampedArray", 1, arg, byteOffset, length);
+    super("Uint8ClampedArray", 1, arg, byteOffset, length, arg instanceof Uint8ClampedArray ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1093,12 +1130,18 @@ class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray, number> {
   __self(): Uint8ClampedArray {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Uint8ClampedArray ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Uint8ClampedArray;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint8ClampedArray;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint8ClampedArray {
+    if (mapfn === undefined && source instanceof Uint8ClampedArray) {
+      return new Uint8ClampedArray(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint8ClampedArray(xs as any as readonly number[]);
@@ -1137,7 +1180,7 @@ class Int16Array extends __TypedArray<Int16Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Int16Array", 2, arg, byteOffset, length);
+    super("Int16Array", 2, arg, byteOffset, length, arg instanceof Int16Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1158,12 +1201,18 @@ class Int16Array extends __TypedArray<Int16Array, number> {
   __self(): Int16Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Int16Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Int16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Int16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Int16Array {
+    if (mapfn === undefined && source instanceof Int16Array) {
+      return new Int16Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Int16Array(xs as any as readonly number[]);
@@ -1202,7 +1251,7 @@ class Uint16Array extends __TypedArray<Uint16Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Uint16Array", 2, arg, byteOffset, length);
+    super("Uint16Array", 2, arg, byteOffset, length, arg instanceof Uint16Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1223,12 +1272,18 @@ class Uint16Array extends __TypedArray<Uint16Array, number> {
   __self(): Uint16Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Uint16Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Uint16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint16Array {
+    if (mapfn === undefined && source instanceof Uint16Array) {
+      return new Uint16Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint16Array(xs as any as readonly number[]);
@@ -1267,7 +1322,7 @@ class Int32Array extends __TypedArray<Int32Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Int32Array", 4, arg, byteOffset, length);
+    super("Int32Array", 4, arg, byteOffset, length, arg instanceof Int32Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1288,12 +1343,18 @@ class Int32Array extends __TypedArray<Int32Array, number> {
   __self(): Int32Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Int32Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Int32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Int32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Int32Array {
+    if (mapfn === undefined && source instanceof Int32Array) {
+      return new Int32Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Int32Array(xs as any as readonly number[]);
@@ -1332,7 +1393,7 @@ class Uint32Array extends __TypedArray<Uint32Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Uint32Array", 4, arg, byteOffset, length);
+    super("Uint32Array", 4, arg, byteOffset, length, arg instanceof Uint32Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1353,12 +1414,18 @@ class Uint32Array extends __TypedArray<Uint32Array, number> {
   __self(): Uint32Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Uint32Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Uint32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Uint32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Uint32Array {
+    if (mapfn === undefined && source instanceof Uint32Array) {
+      return new Uint32Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Uint32Array(xs as any as readonly number[]);
@@ -1397,7 +1464,7 @@ class Float32Array extends __TypedArray<Float32Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Float32Array", 4, arg, byteOffset, length);
+    super("Float32Array", 4, arg, byteOffset, length, arg instanceof Float32Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1418,12 +1485,18 @@ class Float32Array extends __TypedArray<Float32Array, number> {
   __self(): Float32Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Float32Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Float32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Float32Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Float32Array {
+    if (mapfn === undefined && source instanceof Float32Array) {
+      return new Float32Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Float32Array(xs as any as readonly number[]);
@@ -1462,7 +1535,7 @@ class Float64Array extends __TypedArray<Float64Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Float64Array", 8, arg, byteOffset, length);
+    super("Float64Array", 8, arg, byteOffset, length, arg instanceof Float64Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -1483,12 +1556,18 @@ class Float64Array extends __TypedArray<Float64Array, number> {
   __self(): Float64Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Float64Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Float64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Float64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Float64Array {
+    if (mapfn === undefined && source instanceof Float64Array) {
+      return new Float64Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new Float64Array(xs as any as readonly number[]);
@@ -1528,7 +1607,7 @@ class BigInt64Array extends __TypedArray<BigInt64Array, bigint> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("BigInt64Array", 8, arg, byteOffset, length);
+    super("BigInt64Array", 8, arg, byteOffset, length, arg instanceof BigInt64Array ? arg : undefined);
   }
 
   __get(i: i32): bigint {
@@ -1549,12 +1628,18 @@ class BigInt64Array extends __TypedArray<BigInt64Array, bigint> {
   __self(): BigInt64Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof BigInt64Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly bigint[] | Iterable<bigint>): BigInt64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => bigint): BigInt64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => bigint): BigInt64Array {
+    if (mapfn === undefined && source instanceof BigInt64Array) {
+      return new BigInt64Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new BigInt64Array(xs as any as readonly bigint[]);
@@ -1593,7 +1678,7 @@ class BigUint64Array extends __TypedArray<BigUint64Array, bigint> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("BigUint64Array", 8, arg, byteOffset, length);
+    super("BigUint64Array", 8, arg, byteOffset, length, arg instanceof BigUint64Array ? arg : undefined);
   }
 
   __get(i: i32): bigint {
@@ -1614,12 +1699,18 @@ class BigUint64Array extends __TypedArray<BigUint64Array, bigint> {
   __self(): BigUint64Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof BigUint64Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly bigint[] | Iterable<bigint>): BigUint64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => bigint): BigUint64Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => bigint): BigUint64Array {
+    if (mapfn === undefined && source instanceof BigUint64Array) {
+      return new BigUint64Array(source);
+    }
     const xs = __elems<T>(source);
     if (mapfn === undefined) {
       return new BigUint64Array(xs as any as readonly bigint[]);

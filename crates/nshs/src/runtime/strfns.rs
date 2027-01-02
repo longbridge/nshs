@@ -979,6 +979,15 @@ impl Heap {
                 I::BytesElemIndex => {
                     crate::runtime::bytes::elem_index(f(a[0]), a[1] as u32 as i32)? as u32 as Raw
                 }
+                I::BytesCopy => {
+                    let at = [a[1], a[3], a[4]].map(|x| x as u32 as i32);
+                    crate::runtime::bytes::copy(a[0], a[2], at)?;
+                    0
+                }
+                I::BytesGrow => {
+                    self.bytes_grow(a[0], a[1] as u32 as i32)?;
+                    0
+                }
                 I::DateNow => ret_f(self.date_now()),
                 I::PerfNow => ret_f(self.performance_now()),
                 I::DateLocalOffset => ret_f(self.local_offset(f(a[0]))),

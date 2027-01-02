@@ -1927,6 +1927,22 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **性能**（基准程序，best of 5，与改动前 ed39bc4 对比）：多数在噪声范围内；JIT 下 spectral_norm 慢约 8%（越界读改为得到 `undefined` 后多一个分支），解释器下 nbody 慢约 5%（每条字段指令判一次空）。
 
+### 11.20 Bytes are copied as bytes (2027-01-02)
+
+`Uint8Array.prototype.set(Uint8Array)` used to go through the source's iterator and an array of its elements: about ten
+calls for each byte. Native code hides most of that, the interpreter does not. An app on iOS that read 1.7 MB of JSON
+with `fetch` kept its thread busy for 46 s, against 0.6 s on QuickJS, because the parts of the body are joined with
+`set`.
+
+`native:bytes` has two operations on ranges: `copy` (`BytesCopy`, a `memmove` with both ranges checked) and `grow`
+(`BytesGrow`, appends zeros). `set`, the constructor and `from` of a typed array use `copy` when the source is of the
+same class (`__alike`), as do `slice`, `copyWithin`, `fill` (one element, then what is there is doubled) and
+`Buffer.prototype.write`; `new ArrayBuffer(n)` uses `grow`. A source of another element type is still converted one by
+one.
+
+Rule: a loop over bytes or array elements in the prelude that only moves them belongs in the runtime. Measure it with
+`--no-jit`, where it costs 100 to 1000 times as much as a `memmove`.
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
