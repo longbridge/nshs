@@ -1057,6 +1057,13 @@ pub enum Intrinsic {
     HashAdd,
     /// Makes the table of the keys: `HashFill(slots, keys, places)`.
     HashFill,
+    /// Of `bigint`s (see `runtime::bigint_values`).
+    BigBinary,
+    BigCompare,
+    BigText,
+    BigNumber,
+    BigFrom,
+    BigParse,
     /// `JSON.stringify(value, indent, allowlist)` (`native:json`).
     JsonStringify,
     /// `parse<T>(text, type)` (`native:json`): `text` parsed straight
@@ -1299,6 +1306,7 @@ impl Intrinsic {
                 | ArrayJoined
                 | UriEncode
                 | UriDecode
+                | BigText
                 | ArraySetExtra
                 | WeakRefNew
                 | WeakRefDeref
@@ -1309,7 +1317,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 115] = {
+    pub const ALL: [Intrinsic; 121] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1356,6 +1364,12 @@ impl Intrinsic {
             HashFindWeak,
             HashAdd,
             HashFill,
+            BigBinary,
+            BigCompare,
+            BigText,
+            BigNumber,
+            BigFrom,
+            BigParse,
             JsonStringify,
             JsonParse,
             AnyKeys,

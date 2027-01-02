@@ -1957,7 +1957,7 @@ long. These are single operations of the runtime now:
 - Spreading an `any` array, and `for...of` over one (`ArrayAppendAny`, `ArrayAtAny`).
 
 Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
-it. Still slow without native code: `bigint` (decimal digits in the prelude) and the parts of a `Date`.
+it. Still slow without native code: the parts of a `Date`.
 
 ### 11.23 Maps, iterators and state machines in the interpreter (2027-01-03)
 
@@ -1982,6 +1982,24 @@ drops the others when no state is computed (a `catch` computes one), and drops s
 follows before the function returns or calls code. Loop-invariant code is not moved out of that loop: each call goes
 round it once or so, and had run the constants of every state. A `yield` that is resumed compares `#g.mode` with 0
 before the other modes.
+
+### 11.24 `bigint` in binary (2027-01-03)
+
+`__bigint` was a sign and decimal digits in a `number[]`, with the arithmetic in the prelude: a multiplication, an
+addition and a remainder of small integers took 6 µs in the interpreter. It is two fields now: `small: i64`, and `big`,
+`null` for every integer that fits in `small`. Of another, `small` is -1 or 1 and `big` the bytes of the magnitude,
+lowest first. An integer has one form only, so `===`, truth and the hash of a key look at the fields.
+
+The operators compute with `small` themselves when the result fits (`+` and `-` see whether the sum went the right way,
+`*` takes factors of 32 bits). The rest is `native:bigint`: `runtime/bigint.rs` has the arithmetic on 64-bit parts
+(schoolbook multiplication, Knuth's division), `runtime/bigint_values.rs` the way in and out of objects. A result of
+more than 2^30 bits is a `RangeError`, as in V8. A literal that fits is made from its value, without reading text.
+
+Keys of a `Map` or a `Set` used to be hashed by the address of the object, so that one with more than eight entries
+did not find a `bigint` it had.
+
+What is left in the interpreter is a call of the method and an object for each result; QuickJS keeps small integers in
+the value.
 
 ## 12. 主要风险与对策
 
