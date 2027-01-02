@@ -6,7 +6,7 @@
 
 use crate::{
     diagnostics::Span,
-    hir::{self as hir, ExprKind, FuncId, Ty, TyKind, TypeTest},
+    hir::{self as hir, ExprKind, FuncId, Ty, TyKind, TypeOfTag, TypeTest},
     syntax::ast,
     types::{
         class::MethodInfo,
@@ -344,28 +344,30 @@ impl Checker<'_> {
             return None;
         }
         let span = Span::default();
-        let (mut kinds, mut classes, mut collections) = (String::from(" "), Vec::new(), Vec::new());
+        let (mut kinds, mut classes, mut collections) = (Vec::new(), Vec::new(), Vec::new());
         let (mut other, mut text, mut number, mut boolean) = (false, false, false, false);
         for m in target.flat().members() {
             let base = m.widened();
             let kind = match base {
-                Ty::Undefined => "undefined",
-                Ty::Null => "null",
+                Ty::Undefined => TypeTest::Undefined,
+                Ty::Null => TypeTest::Null,
                 Ty::Str => {
                     text |= m == base;
-                    "string"
+                    TypeTest::Str
                 }
                 Ty::Bool => {
                     boolean |= m == base;
-                    "boolean"
+                    TypeTest::Prim(Ty::Bool)
                 }
                 t if t.is_numeric() => {
                     number |= m == Ty::F64;
-                    "number"
+                    TypeTest::Number
                 }
-                t if self.is_bigint(t) => "bigint",
-                t if self.is_symbol(t) => "symbol",
-                t if t.signature().is_some() && !t.is_structural() => "function",
+                t if self.is_bigint(t) => TypeTest::TypeOf(TypeOfTag::BigInt),
+                t if self.is_symbol(t) => TypeTest::TypeOf(TypeOfTag::Symbol),
+                t if t.signature().is_some() && !t.is_structural() => {
+                    TypeTest::TypeOf(TypeOfTag::Function)
+                }
                 t => {
                     match self.class_index(t) {
                         _ if self.collection_of(t).is_some() => collections.push(t),
@@ -375,8 +377,9 @@ impl Checker<'_> {
                     continue;
                 }
             };
-            kinds.push_str(kind);
-            kinds.push(' ');
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
         }
         // (Which of two kinds of object it is, is not told.)
         let several = collections.len() > 1
@@ -428,31 +431,34 @@ impl Checker<'_> {
         } else {
             as_it_is(self)
         };
-        let is_kind = |c: &mut Self, kinds: &str| {
-            let kinds = mk(
-                ExprKind::Const(hir::Const::Str(kinds.into())),
-                Ty::Str,
-                span,
-            );
-            c.call_prelude_fn_hir(PreludeFn::OfKinds, &[], vec![value(), kinds], span)
-        };
-        let choose = |cond, then, else_| {
+        let cond = |ty, cond, then, else_| {
             let kind = ExprKind::Cond {
                 cond: Box::new(cond),
                 then: Box::new(then),
                 else_: Box::new(else_),
             };
-            mk(kind, target, span)
+            mk(kind, ty, span)
+        };
+        let choose = |test, then, else_| cond(target, test, then, else_);
+        let either = |test, then, else_| cond(Ty::Bool, test, then, else_);
+        let is = |test| {
+            let expr = Box::new(value());
+            mk(ExprKind::TypeTest { expr, test }, Ty::Bool, span)
+        };
+        let constant = |b| mk(ExprKind::Const(hir::Const::Bool(b)), Ty::Bool, span);
+        // (`typeof null` is "object" too.)
+        let is_object = || {
+            let object = is(TypeTest::TypeOf(TypeOfTag::Object));
+            either(is(TypeTest::Null), constant(false), object)
         };
         if other {
-            let object = is_kind(self, " object ");
             let taken = as_it_is(self);
-            result = choose(object, taken, result);
+            result = choose(is_object(), taken, result);
         }
         collections.sort_by_key(|t| t.dict_value().is_none());
         for t in collections {
             let test = match t.dict_value() {
-                Some(_) => is_kind(self, " object "),
+                Some(_) => is_object(),
                 None => {
                     let text = mk(
                         ExprKind::Const(hir::Const::Bool(self.iterable_elem(t).is_some())),
@@ -467,14 +473,12 @@ impl Checker<'_> {
             result = choose(test, made, result);
         }
         for c in classes {
-            let test = hir::TypeTest::Class(hir::ClassId(c as u32));
-            let expr = Box::new(value());
-            let test = mk(ExprKind::TypeTest { expr, test }, Ty::Bool, span);
+            let test = is(TypeTest::Class(hir::ClassId(c as u32)));
             let taken = as_it_is(self);
             result = choose(test, taken, result);
         }
-        if kinds.len() > 1 {
-            let test = is_kind(self, &kinds);
+        let tests = kinds.into_iter().map(is);
+        if let Some(test) = tests.reduce(|any, test| either(any, constant(true), test)) {
             let taken = as_it_is(self);
             result = choose(test, taken, result);
         }

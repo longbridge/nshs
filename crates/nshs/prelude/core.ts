@@ -79,12 +79,6 @@ function __numberOrMissing(x: any): number | undefined {
   return x === undefined ? undefined : __numberOf(x);
 }
 
-/** Whether an `any` given to such a function is of one of `kinds`, its
- * `typeof`s with spaces around them (`null` is one of its own). */
-function __ofKinds(x: any, kinds: string): boolean {
-  return kinds.includes(` ${x === null ? "null" : typeof x} `);
-}
-
 /** Whether an `any` given for an array or an iterable has elements (`text`:
  * those of a string too). */
 function __iterates(x: any, text: boolean): boolean {
