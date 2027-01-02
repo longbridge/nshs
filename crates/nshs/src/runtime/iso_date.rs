@@ -12,12 +12,12 @@ impl Heap {
     /// `None` for other text, and beyond the times a `Date` can have.
     pub(crate) fn parse_iso_date(&self, text: &[u8]) -> Option<f64> {
         let (time, local) = parse(text)?;
-        let time = if local { self.from_local(time) } else { time };
+        let time = if local { self.utc_of_local(time) } else { time };
         (time.abs() <= 8_640_000_000_000_000).then_some(time as f64)
     }
 
     /// The UTC time of a local time, as `__fromLocal` of the prelude.
-    fn from_local(&self, time: i64) -> i64 {
+    fn utc_of_local(&self, time: i64) -> i64 {
         let offset = |time: i64| self.local_offset(time as f64) as i64;
         let (before, after) = (offset(time - DAY), offset(time + DAY));
         // (A time the clocks skip counts from the offset before; one they
