@@ -890,6 +890,12 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArraySortText
         | I::ArrayFind
         | I::DateIso
+        | I::BigBinary
+        | I::BigCompare
+        | I::BigText
+        | I::BigNumber
+        | I::BigFrom
+        | I::BigParse
         | I::UriEncode
         | I::UriDecode
         | I::BytesCopy
