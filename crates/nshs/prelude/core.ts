@@ -416,7 +416,7 @@ function __anyText(v: unknown): string {
   if (primitive !== v) return String(primitive);
   const o: any = v;
   const own: any = Object.hasOwn(o, "toString") ? o.toString : undefined;
-  if (typeof own === "function") return String(own.call(o));
+  if (typeof own === "function") return String(own());
   // (A class: as a function, whose source is not kept either.)
   return typeof o === "function" ? `function ${o.name}() { [native code] }` : __objectTag(o);
 }

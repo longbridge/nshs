@@ -1,7 +1,6 @@
-// Only indirect method calls: no other call site supplies receiver information.
+// Neither the constructor nor the property is read with dot syntax.
 export {};
-const p = Object.prototype;
-const obj = { v: 1 };
-console.log(p.toString.call([1, 2]), p.hasOwnProperty.call(obj, "v"));
-console.log(p.toString.apply(null, []), p.hasOwnProperty.apply(obj, ["missing"]));
-console.log(p.toString.bind([1, 2])(), p.hasOwnProperty.bind(obj)("v"));
+const { get } = Reflect;
+const p = get(Object, "proto" + "type");
+console.log(Reflect.has(p, "hasOwnProperty"));
+console.log(p.hasOwnProperty.call({ x: 1 }, "x"));

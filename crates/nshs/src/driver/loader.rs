@@ -10,7 +10,7 @@ use crate::{
     diagnostics::{codes, Diagnostic, Diagnostics, FileId, SourceMap, Span},
     driver::{
         globals,
-        prelude::PRELUDES,
+        prelude::{uses_object_prototype, PRELUDES},
         project::{Input, Project},
     },
     syntax::ast::{Ident, Item, Module, Stmt, StmtKind, GLOBAL_NS},
@@ -123,17 +123,21 @@ pub(crate) fn parse_with_prelude(
             let mut new = globals::declared(part.text).filter(|name| !declared.contains(name));
             of_object && new.any(|name| used(sources, &|text| text.contains(name)))
         };
+        // The prelude compares prototypes by identity even in programs
+        // that cannot reach the methods.
+        if part.name == "<prelude:object_prototype>"
+            && !lists_all
+            && !uses_object_prototype(texts.clone())
+        {
+            prelude_mods.push(add(
+                sources,
+                "<prelude:object_prototype_identity>",
+                "namespace Object { export const prototype = {}; }\n".into(),
+            ));
+            continue;
+        }
         if !lists_all && !part.used_by(texts) && !named() {
-            if part.name == "<prelude:object_prototype>" {
-                let m = add(
-                    sources,
-                    "<prelude:object_prototype_stub>",
-                    "namespace Object { export const prototype = {}; }\n".into(),
-                );
-                prelude_mods.push(m);
-            } else {
-                unused.extend(globals::declared(part.text));
-            }
+            unused.extend(globals::declared(part.text));
             continue;
         }
         declared.extend(globals::declared(part.text));

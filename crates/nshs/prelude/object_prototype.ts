@@ -1,56 +1,81 @@
-// `Object.prototype` and its callable methods, loaded when a program uses
-// prototypes or `Reflect`.
-
-function __isPrototypeOf(prototype: unknown, o: unknown): boolean {
-  if (o === null || (typeof o !== "object" && typeof o !== "function")) {
-    return false;
-  }
-  let of: unknown = __above(o);
-  while (of !== null && of !== prototype) {
-    of = __above(of);
-  }
-  return of !== null;
+/** The shared signature of `hasOwnProperty` and `propertyIsEnumerable`. */
+interface __HasOwnProperty {
+  call(o: unknown, key: string | number | symbol): boolean;
+  apply(o: unknown, args: [string | number | symbol]): boolean;
 }
 
-// These are functions for `Reflect.apply` and `bind`. Give them their own
-// `call` and `apply` so those calls pass the receiver as an ordinary argument.
-const __objectHasOwnProperty = function hasOwnProperty(this: unknown, key: string | number | symbol): boolean {
-  return __hasOwnProperty(this, key);
-};
-__objectHasOwnProperty.call = __hasOwnProperty;
-__objectHasOwnProperty.apply = (o: unknown, args: [string | number | symbol]): boolean => __hasOwnProperty(o, args[0]);
+interface __ObjectToString {
+  call(o: unknown): string;
+  apply(o: unknown, args: []): string;
+}
 
-const __objectPropertyIsEnumerable = function propertyIsEnumerable(this: unknown, key: string | number | symbol): boolean {
-  return __isEnumerable(this, key);
-};
-__objectPropertyIsEnumerable.call = __isEnumerable;
-__objectPropertyIsEnumerable.apply = (o: unknown, args: [string | number | symbol]): boolean => __isEnumerable(o, args[0]);
+interface __IsPrototypeOf {
+  call(prototype: unknown, o: unknown): boolean;
+  apply(prototype: unknown, args: [unknown]): boolean;
+}
 
-const __objectIsPrototypeOf = function isPrototypeOf(this: unknown, o: unknown): boolean {
-  return __isPrototypeOf(this, o);
-};
-__objectIsPrototypeOf.call = __isPrototypeOf;
-__objectIsPrototypeOf.apply = (prototype: unknown, args: [unknown]): boolean => __isPrototypeOf(prototype, args[0]);
+interface __ObjectValueOf {
+  call(o: any): any;
+  apply(o: Object, args: []): Object;
+}
 
-const __objectValueOf = function valueOf(this: Object): Object {
-  return this;
-};
-__objectValueOf.call = (o: Object): Object => o;
-__objectValueOf.apply = (o: Object, _args?: []): Object => o;
-
-const __objectToString = function toString(this: unknown): string {
-  return __objectTag(this);
-};
-__objectToString.call = __objectTag;
-__objectToString.apply = (o: unknown, _args?: []): string => __objectTag(o);
+interface __ObjectPrototype {
+  readonly hasOwnProperty: __HasOwnProperty;
+  readonly propertyIsEnumerable: __HasOwnProperty;
+  readonly isPrototypeOf: __IsPrototypeOf;
+  readonly valueOf: __ObjectValueOf;
+  readonly toString: __ObjectToString;
+}
 
 namespace Object {
-  /** The prototype of objects. */
-  export const prototype = {
-    hasOwnProperty: __objectHasOwnProperty,
-    propertyIsEnumerable: __objectPropertyIsEnumerable,
-    isPrototypeOf: __objectIsPrototypeOf,
-    valueOf: __objectValueOf,
-    toString: __objectToString,
-  } as const;
+  /** The prototype of objects: its methods through `call`, `apply` or `Reflect.apply`. */
+  export const prototype: __ObjectPrototype = {
+    hasOwnProperty: {
+      call(o: unknown, key: string | number | symbol): boolean {
+        return __hasOwnProperty(o, key);
+      },
+      apply(o: unknown, args: [string | number | symbol]): boolean {
+        return __hasOwnProperty(o, args[0]);
+      },
+    },
+    propertyIsEnumerable: {
+      call(o: unknown, key: string | number | symbol): boolean {
+        return __isEnumerable(o, key);
+      },
+      apply(o: unknown, args: [string | number | symbol]): boolean {
+        return __isEnumerable(o, args[0]);
+      },
+    },
+    isPrototypeOf: {
+      call(prototype: unknown, o: unknown): boolean {
+        if (o === null || (typeof o !== "object" && typeof o !== "function")) {
+          return false;
+        }
+        let of: unknown = __above(o);
+        while (of !== null && of !== prototype) {
+          of = __above(of);
+        }
+        return of !== null;
+      },
+      apply(prototype: unknown, args: [unknown]): boolean {
+        return Object.prototype.isPrototypeOf.call(prototype, args[0]);
+      },
+    },
+    valueOf: {
+      call(o: any): any {
+        return o;
+      },
+      apply(o: Object): Object {
+        return o;
+      },
+    },
+    toString: {
+      call(o: unknown): string {
+        return __objectTag(o);
+      },
+      apply(o: unknown): string {
+        return __objectTag(o);
+      },
+    },
+  };
 }
