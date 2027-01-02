@@ -7,7 +7,7 @@
 //! into the closure when it is created. Which names are boxed is decided
 //! by a conservative syntactic analysis of the function body.
 
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 use crate::{
     diagnostics::{
@@ -71,6 +71,34 @@ pub(crate) struct Assigned {
     /// Where each name is assigned last, at the end of the loop for one in a
     /// loop: a function made after that sees the variable as it is then.
     last: HashMap<String, u32>,
+    /// The outermost loops with nested functions.
+    loops: Vec<Loop>,
+}
+
+/// A loop a function was made in. A variable declared in it is a new one each
+/// time around, so the function may see what it was narrowed to though the
+/// loop assigns it: looked at only for a variable that is asked for.
+#[derive(Clone)]
+struct Loop {
+    stmt: ast::Stmt,
+    /// As [`Assigned::last`], for the assignments in the loop: at the end of
+    /// the outermost loop the variable lives through.
+    last: OnceLock<HashMap<String, u32>>,
+}
+
+impl Loop {
+    fn last(&self, name: &str) -> u32 {
+        let last = self.last.get_or_init(|| {
+            let mut w = Walker {
+                lives: Some(Box::default()),
+                ..Walker::default()
+            };
+            w.stmt(&self.stmt);
+            let last = w.last.into_iter();
+            last.map(|(name, at)| (name.to_string(), at)).collect()
+        });
+        last.get(name).copied().unwrap_or(0)
+    }
 }
 
 impl Assigned {
@@ -79,7 +107,19 @@ impl Assigned {
     }
 
     fn after(&self, name: &str, position: u32) -> bool {
-        self.by_closure(name) || self.last.get(name).is_some_and(|&at| at > position)
+        self.by_closure(name)
+            || (self.last.get(name))
+                .is_some_and(|&at| at > position && self.last_around(name, position, at) > position)
+    }
+
+    /// Where `name`, assigned last at `at`, is assigned last as a function
+    /// made at `position` sees it.
+    fn last_around(&self, name: &str, position: u32, at: u32) -> u32 {
+        let around = self.loops.iter().find(|l| {
+            let span = l.stmt.span;
+            span.start <= position && position < span.end && at <= span.end
+        });
+        around.map_or(at, |l| l.last(name))
     }
 
     fn of(w: Walker) -> Self {
@@ -87,6 +127,12 @@ impl Assigned {
         Self {
             by_closures: owned(w.nested_assigned),
             last: last.map(|(name, at)| (name.to_string(), at)).collect(),
+            loops: (w.loops.into_iter())
+                .map(|stmt| Loop {
+                    stmt: stmt.clone(),
+                    last: OnceLock::new(),
+                })
+                .collect(),
         }
     }
 }
@@ -538,6 +584,72 @@ impl<'a> Refs<'a> {
     }
 }
 
+/// The variables declared in the loops being walked (see [`Loop`]).
+#[derive(Default)]
+struct Lives<'a> {
+    /// The ends of the loops, the outermost first.
+    loops: Vec<u32>,
+    /// How many of `loops` are around each variable.
+    around: HashMap<&'a str, usize>,
+    /// Those declared, innermost last, with what `around` had before.
+    declared: Vec<(&'a str, Option<usize>)>,
+    /// What the `for` being walked declares.
+    init: Option<&'a ast::Stmt>,
+}
+
+impl<'a> Lives<'a> {
+    fn declare(&mut self, name: &'a str, around: usize) {
+        let before = self.around.insert(name, around);
+        self.declared.push((name, before));
+    }
+
+    /// Declares the variables of statement `s`, if it has some.
+    fn declare_in(&mut self, s: &'a ast::Stmt) {
+        use ast::StmtKind as S;
+        let inside = self.loops.len();
+        // (Each has the value the last one was given.)
+        let first = self.init.is_some_and(|i| std::ptr::eq(i, s));
+        let around = |kind: ast::LetKind| match kind {
+            ast::LetKind::Var => 0,
+            _ => inside - usize::from(first),
+        };
+        match &s.kind {
+            S::Let { name, kind, .. } => self.declare(&name.name, around(*kind)),
+            S::LetPattern { pattern, kind, .. } => {
+                let around = around(*kind);
+                pattern.each_name(&mut |n| self.declare(&n.name, around));
+            }
+            S::ForOf { name, .. } | S::ForIn { name, .. } => self.declare(&name.name, inside),
+            S::For { init, .. } => self.init = init.as_deref(),
+            // (Those of each case are of all.)
+            S::Switch { cases, .. } => {
+                for s in cases.iter().flat_map(|c| c.body.iter()) {
+                    if matches!(s.kind, S::Let { .. } | S::LetPattern { .. }) {
+                        self.declare_in(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Forgets the variables declared after the first `n`.
+    fn leave(&mut self, n: usize) {
+        for (name, before) in self.declared.drain(n..).rev() {
+            match before {
+                Some(around) => self.around.insert(name, around),
+                None => self.around.remove(name),
+            };
+        }
+    }
+
+    /// The end of the outermost loop `name` lives through.
+    fn end_of(&self, name: &str) -> u32 {
+        let around = self.around.get(name).copied().unwrap_or(0);
+        self.loops.get(around).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Default)]
 struct Walker<'a> {
     depth: usize,
@@ -548,11 +660,12 @@ struct Walker<'a> {
     nested_assigned: HashSet<&'a str>,
     /// See [`Assigned::last`].
     last: HashMap<&'a str, u32>,
-    /// The ends of the loops being walked, the outermost first.
-    loops: Vec<u32>,
-    /// The variables declared in them, innermost last, with how many of
-    /// `loops` are around each: there is a new one each time around.
-    in_loops: Vec<(&'a str, usize)>,
+    /// The end of the outermost loop being walked.
+    loop_end: Option<u32>,
+    /// See [`Assigned::loops`].
+    loops: Vec<&'a ast::Stmt>,
+    /// When walking a [`Loop`].
+    lives: Option<Box<Lives<'a>>>,
     /// Inside nested functions: the names their scopes declare, which
     /// hide the enclosing function's variables of those names.
     scopes: Vec<HashSet<&'a str>>,
@@ -605,19 +718,9 @@ impl<'a> Walker<'a> {
         if nested {
             self.scopes.push(HashSet::default());
         }
-        let declared = self.in_loops.len();
         f(self);
-        self.in_loops.truncate(declared);
         if nested {
             self.scopes.pop();
-        }
-    }
-
-    /// Notes that the function being walked declares `name`, inside `around`
-    /// loops.
-    fn declared_in(&mut self, name: &'a str, around: usize) {
-        if self.depth == 0 && !self.loops.is_empty() {
-            self.in_loops.push((name, around));
         }
     }
 
@@ -654,6 +757,7 @@ impl<'a> Walker<'a> {
         let order: Vec<usize> = hoist_order(stmts).unwrap_or_else(|| (0..stmts.len()).collect());
         let start = self.nested.len();
         self.earlier.push(start..start);
+        let declared = self.lives.as_ref().map(|l| l.declared.len());
         for i in order {
             self.stmt(&stmts[i]);
             if let Some(e) = self.earlier.last_mut() {
@@ -661,6 +765,9 @@ impl<'a> Walker<'a> {
             }
         }
         self.earlier.pop();
+        if let (Some(lives), Some(n)) = (&mut self.lives, declared) {
+            lives.leave(n);
+        }
     }
 
     /// A variable or function declared after a nested function in an
@@ -676,15 +783,10 @@ impl<'a> Walker<'a> {
     /// Notes that `name` is assigned at `position`.
     fn assigned_at(&mut self, name: &'a str, position: u32) {
         self.assigned.insert(name);
-        // (The end of the outermost loop it lives through.)
-        let around = match self.loops.is_empty() {
-            true => 0,
-            false => {
-                let declared = self.in_loops.iter().rev().find(|d| d.0 == name);
-                declared.map_or(0, |d| d.1)
-            }
+        let end = match &self.lives {
+            None => self.loop_end.unwrap_or(0),
+            Some(lives) => lives.end_of(name),
         };
-        let end = self.loops.get(around).copied().unwrap_or(0);
         let last = self.last.entry(name).or_default();
         *last = (*last).max(position).max(end);
     }
@@ -695,31 +797,49 @@ impl<'a> Walker<'a> {
             s.kind,
             S::While { .. } | S::DoWhile { .. } | S::For { .. } | S::ForOf { .. }
         );
-        // (A loop's variables may be declared in an unbraced body.)
-        let declared = self.in_loops.len();
-        if is_loop {
-            self.loops.push(s.span.end);
+        if self.lives.is_some() {
+            return self.stmt_of_loop(s, is_loop);
         }
+        if !is_loop {
+            return self.stmt_in_loop(s);
+        }
+        let (outer, nested) = (self.loop_end, self.nested.len());
+        self.loop_end.get_or_insert(s.span.end);
         self.stmt_in_loop(s);
+        self.loop_end = outer;
+        if outer.is_none() && self.depth == 0 && self.nested.len() > nested {
+            self.loops.push(s);
+        }
+    }
+
+    /// [`Walker::stmt`] of a statement of a [`Loop`].
+    fn stmt_of_loop(&mut self, s: &'a ast::Stmt, is_loop: bool) {
+        use ast::StmtKind as S;
+        let own = self.depth == 0;
+        let Some(lives) = self.lives.as_mut().filter(|_| own) else {
+            return self.stmt_in_loop(s);
+        };
+        let declared = lives.declared.len();
         if is_loop {
-            self.loops.pop();
-            self.in_loops.truncate(declared);
+            lives.loops.push(s.span.end);
+        }
+        lives.declare_in(s);
+        self.stmt_in_loop(s);
+        let Some(lives) = &mut self.lives else { return };
+        if is_loop {
+            lives.loops.pop();
+        }
+        if is_loop || matches!(s.kind, S::ForIn { .. } | S::Switch { .. }) {
+            lives.leave(declared);
         }
     }
 
     fn stmt_in_loop(&mut self, s: &'a ast::Stmt) {
         use ast::StmtKind as S;
         match &s.kind {
-            S::Let {
-                init, name, kind, ..
-            } => {
+            S::Let { init, name, .. } => {
                 self.declared_late(&name.name);
                 self.declare(&name.name);
-                let around = match kind {
-                    ast::LetKind::Var => 0,
-                    _ => self.loops.len(),
-                };
-                self.declared_in(&name.name, around);
                 if let Some(e) = init {
                     // `const t = setInterval(() => clearInterval(t))`: the
                     // variable is assigned after the closure captures it.
@@ -759,12 +879,7 @@ impl<'a> Walker<'a> {
                 body,
             } => self.scoped(|w| {
                 if let Some(i) = init {
-                    let declared = w.in_loops.len();
                     w.stmt(i);
-                    // (Each has the value the last one was given.)
-                    for d in &mut w.in_loops[declared..] {
-                        d.1 = d.1.min(w.loops.len() - 1);
-                    }
                 }
                 if let Some(c) = cond {
                     w.expr(c);
@@ -785,7 +900,6 @@ impl<'a> Walker<'a> {
                 self.expr(iterable);
                 self.scoped(|w| {
                     w.declare(&name.name);
-                    w.declared_in(&name.name, w.loops.len());
                     w.stmt(body);
                 });
             }
@@ -795,38 +909,25 @@ impl<'a> Walker<'a> {
                 self.expr(object);
                 self.scoped(|w| {
                     w.declare(&name.name);
-                    w.declared_in(&name.name, w.loops.len());
                     w.stmt(body);
                 });
             }
-            S::LetPattern {
-                init,
-                pattern,
-                kind,
-                ..
-            } => {
-                let around = match kind {
-                    ast::LetKind::Var => 0,
-                    _ => self.loops.len(),
-                };
+            S::LetPattern { init, pattern, .. } => {
                 self.expr(init);
                 self.pattern(pattern, false);
                 pattern.each_name(&mut |n| {
                     self.declared_late(&n.name);
                     self.declare(&n.name);
-                    self.declared_in(&n.name, around);
                 });
             }
             S::Switch { disc, cases } => {
                 self.expr(disc);
-                let declared = self.in_loops.len();
                 for c in cases {
                     if let Some(t) = &c.test {
                         self.expr(t);
                     }
                     self.stmts(&c.body);
                 }
-                self.in_loops.truncate(declared);
             }
             S::Function(f) => {
                 self.declared_late(&f.name.name);

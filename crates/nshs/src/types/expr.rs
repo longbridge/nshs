@@ -592,9 +592,16 @@ impl Checker<'_> {
                     return self.check_expr(ctx, &e, expected);
                 }
                 let obj = self.check_expr(ctx, object, None);
-                let obj = match self.literal_lookup(ctx, obj, object, index, span) {
-                    Ok(value) => return value,
-                    Err(obj) => obj,
+                let obj = match object.kind {
+                    ast::ExprKind::Object(_)
+                    | ast::ExprKind::ObjectComputed(_)
+                    | ast::ExprKind::ConstAssert(_) => {
+                        match self.literal_lookup(ctx, obj, object, index, span) {
+                            Ok(value) => return value,
+                            Err(obj) => obj,
+                        }
+                    }
+                    _ => obj,
                 };
                 self.match_missing_ok = missing_ok;
                 self.dict_missing_ok = missing_ok;
