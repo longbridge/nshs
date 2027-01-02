@@ -882,7 +882,6 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArrayAppend
         | I::ArrayAppendAny
         | I::ArrayLenAny
-        | I::ArrayAtAny
         | I::ArraySortText
         | I::ArrayFind
         | I::DateIso

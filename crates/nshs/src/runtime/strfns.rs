@@ -951,6 +951,8 @@ impl Heap {
                 I::UriEncode => {
                     let (text, kept) = (self.units(a[0]), self.units(a[1]));
                     match crate::runtime::uri::encode(&text, &kept) {
+                        // (All ASCII.)
+                        Some(text) if text.len() > MAX_LENGTH => return Err(length_error()),
                         Some(text) => self.alloc_str(text),
                         None => UNDEFINED,
                     }
