@@ -22,7 +22,7 @@
  * @module
  */
 
-import { now as __dateNow, localOffset as __localOffset } from "native:date";
+import { now as __dateNow, iso as __isoDate, localOffset as __localOffset } from "native:date";
 
 /** The UTC time of local time `t` (milliseconds as if local time were UTC). */
 function __fromLocal(t: number): number {
@@ -587,6 +587,10 @@ class Date {
    * ```
    */
   static parse(s: string): number {
+    const iso = __isoDate(s);
+    if (iso === iso) {
+      return iso;
+    }
     const t = __parseDate(s);
     return isNaN(t) ? __parseText(s) : t;
   }

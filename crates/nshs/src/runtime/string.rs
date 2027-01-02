@@ -55,6 +55,21 @@ pub enum Units<'a> {
     Two(&'a [u16]),
 }
 
+/// The first index of `unit` in `text`.
+fn unit_position(text: &[u16], unit: u16) -> Option<usize> {
+    const WIDTH: usize = 32;
+    let mut chunks = text.chunks_exact(WIDTH);
+    // (Without a way out in the middle, this is compiled to a few vector
+    // instructions.)
+    let has = |c: &[u16]| c.iter().fold(false, |found, &u| found | (u == unit));
+    let at = match chunks.position(has) {
+        Some(i) => i * WIDTH,
+        None => text.len() - text.len() % WIDTH,
+    };
+    let found = text[at..].iter().position(|&u| u == unit)?;
+    Some(at + found)
+}
+
 impl<'a> Units<'a> {
     pub fn len(&self) -> usize {
         match self {
@@ -157,7 +172,20 @@ impl<'a> Units<'a> {
             };
             return found.map(|i| i + from);
         }
-        (from..=n - m).find(|&i| self.starts_with_at(pat, i))
+        let Units::Two(h) = self else {
+            return (from..=n - m).find(|&i| self.starts_with_at(pat, i));
+        };
+        // (Where its first unit is, many at a time, then the rest.)
+        let first = pat.at(0);
+        let mut at = from;
+        while at <= n - m {
+            at += unit_position(&h[at..=n - m], first)?;
+            if self.starts_with_at(pat, at) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
     }
 
     /// The last index `<= from` where `pat` occurs.

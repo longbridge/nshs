@@ -35,6 +35,22 @@ declare module "native:array" {
    * False: they have to be pushed one by one (stored in another way).
    */
   export function append<T, U>(array: readonly T[], other: readonly U[], from: i32, end: i32): boolean;
+  /**
+   * Appends the elements of `value` to `array`. False: it is no array, or
+   * they have to be pushed one by one (stored in another way).
+   */
+  export function appendAny(array: any[], value: unknown): boolean;
+  /** The length of `value`, an array. */
+  export function lengthAny(value: unknown): i32;
+  /** Element `index` of `value`, an array (`undefined` past the end). */
+  export function atAny(value: unknown, index: i32): any;
+  /** Sorts strings by their code units. False: it has other elements. */
+  export function sortText<T>(array: T[]): boolean;
+  /**
+   * The first index from `from` on of an element that is `value`, or -1.
+   * -2: they have to be compared one by one.
+   */
+  export function find<T>(array: readonly T[], value: unknown, from: i32): i32;
   /** The elements' strings joined by `separator`; `undefined` when it takes
    * code of the program to make them. */
   export function joined<T>(array: readonly T[], separator: string): unknown;
@@ -42,9 +58,14 @@ declare module "native:array" {
 
 import {
   append as __arrayAppend,
+  appendAny as __arrayAppendAny,
+  atAny as __arrayAtAny,
+  find as __arrayFind,
   joined as __arrayJoined,
+  lengthAny as __arrayLengthAny,
   move as __arrayMove,
   reserve as __arrayReserve,
+  sortText as __arraySortText,
   vacate as __arrayVacate,
 } from "native:array";
 
@@ -368,9 +389,19 @@ Array.prototype.every = function <T, R>(
   return true;
 };
 
+/** Arrays of no more elements are searched without the runtime. */
+const __FEW_ELEMS: i32 = 16;
+
 /** The first index of `searchElement` from `fromIndex` (`-1`: none). */
 Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fromIndex: number = 0): number {
-  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
+  const from = __arrayIndex(fromIndex, this.length);
+  if (this.length - from > __FEW_ELEMS) {
+    const at = __arrayFind(this, searchElement, from);
+    if (at > -2) {
+      return at;
+    }
+  }
+  for (let i = from; i < this.length; i++) {
     if (this[i] === searchElement) {
       return i;
     }
@@ -400,7 +431,14 @@ Array.prototype.includes = function <T>(
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
-  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
+  const from = __arrayIndex(fromIndex, this.length);
+  if (this.length - from > __FEW_ELEMS) {
+    const at = __arrayFind(this, searchElement, from);
+    if (at > -2) {
+      return at >= 0;
+    }
+  }
+  for (let i = from; i < this.length; i++) {
     const y = this[i];
     if (y === searchElement || (y !== y && searchElement !== searchElement)) {
       return true;
@@ -546,7 +584,7 @@ function __arraySort<T>(this: T[], ...compareFn: (((a: T, b: T) => number) | und
       return __arrayMergeSort(this, c);
     }
   }
-  return __arrayMergeSort(this, __arrayStringLess);
+  return __arraySortText(this) ? this : __arrayMergeSort(this, __arrayStringLess);
 }
 
 Array.prototype.sort = __arraySort;

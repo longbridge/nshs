@@ -733,6 +733,85 @@ impl Heap {
         }
     }
 
+    /// Appends the elements of `other` to an `any[]` (`ArrayAppendAny`);
+    /// false (nothing is done) unless it is an array of references, which are
+    /// the same as `any` values.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live `any[]` of this heap, `other` any live value.
+    pub unsafe fn array_append_any(&mut self, arr: Raw, other: Raw) -> Result<bool, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let is_array = self.kind_of(other) == crate::runtime::ValueKind::Array;
+            if !is_array || layout_of(other) != ElemLayout::REFS {
+                return Ok(false);
+            }
+            self.array_append(arr, other, 0, array_len(other))
+        }
+    }
+
+    /// Sorts `arr`, an array of strings, by their code units
+    /// (`ArraySortText`); false (nothing is done) when it has other elements.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap whose elements may take each
+    /// other's places.
+    pub unsafe fn array_sort_text(&self, arr: Raw) -> bool {
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length. (No write barrier: see `array_move`.)
+        unsafe {
+            let len = array_len(arr) as usize;
+            if len == 0 || layout_of(arr) != ElemLayout::REFS {
+                return len == 0;
+            }
+            let elems = std::slice::from_raw_parts_mut(slot(arr, 0) as *mut Raw, len);
+            let text = |&x: &Raw| self.kind_of(x) == crate::runtime::ValueKind::Str;
+            if !elems.iter().all(text) {
+                return false;
+            }
+            elems.sort_by(|&a, &b| crate::runtime::str_cmp(a, b));
+            true
+        }
+    }
+
+    /// The first index from `from` on of an element of `arr` that is the
+    /// string or number `value`, or -1 (`ArrayFind`); -2 when the elements
+    /// are of another kind.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap, `value` any live value.
+    pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: u32) -> i32 {
+        use crate::runtime::{str_eq, ValueKind, PRIM_F64};
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length.
+        unsafe {
+            let layout = layout_of(arr);
+            let len = array_len(arr).saturating_sub(from) as usize;
+            let found = match self.kind_of(value) {
+                _ if len == 0 => None,
+                ValueKind::Str if layout == ElemLayout::REFS => {
+                    let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                    (elems.iter()).position(|&x| {
+                        x == value || self.kind_of(x) == ValueKind::Str && str_eq(x, value)
+                    })
+                }
+                ValueKind::Prim(PRIM_F64) if !layout.is_ref && layout.prim == PRIM_F64 => {
+                    let value = f64::from_bits(*((value as *const u8).add(8) as *const u64));
+                    if value.is_nan() {
+                        return -2;
+                    }
+                    let elems = std::slice::from_raw_parts(slot(arr, from) as *const f64, len);
+                    elems.iter().position(|&x| x == value)
+                }
+                _ => return -2,
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
     /// Appends `count` zeros to a `u8[]` (`BytesGrow`).
     ///
     /// # Safety

@@ -120,6 +120,14 @@ pub(crate) unsafe fn program_intrinsic(
                 let are = attributes(heap, prog, class_of(heap, a[0]), a[0], a[1]);
                 Ok(are as u32 as u64)
             }
+            Intrinsic::ArrayAtAny => {
+                let element = super::dynamic::dyn_element(heap, a[0], a[1] as u32);
+                element.unwrap_or(Ok(crate::runtime::UNDEFINED))
+            }
+            Intrinsic::ArraySortText => {
+                let alike = elems_alike(heap, prog, a[0]);
+                Ok(u64::from(alike && heap.array_sort_text(a[0])))
+            }
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
                 let alike = elems_alike(heap, prog, array);

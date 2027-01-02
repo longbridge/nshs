@@ -880,6 +880,14 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         // (The library's functions also have the loop that does the same.)
         | I::ArrayMove
         | I::ArrayAppend
+        | I::ArrayAppendAny
+        | I::ArrayLenAny
+        | I::ArrayAtAny
+        | I::ArraySortText
+        | I::ArrayFind
+        | I::DateIso
+        | I::UriEncode
+        | I::UriDecode
         | I::BytesCopy
         | I::BytesGrow
         | I::ArrayJoined
