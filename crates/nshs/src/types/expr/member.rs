@@ -13,7 +13,7 @@ use crate::{
     types::{
         class::StaticMember,
         hir_build::{error_expr, mk, seq},
-        narrow::NKey,
+        narrow::{NKey, Step},
         prelude::PreludeFn,
         Binding, Checker, FnCtx,
     },
@@ -612,20 +612,30 @@ impl Checker<'_> {
     /// name when possible: `const` string/number, enum member, or `const`
     /// `symbol` variable (see `symkeys`).
     pub(crate) fn static_prop_key(&mut self, ctx: &mut FnCtx, key: &ast::Expr) -> Option<String> {
+        match self.element_key(ctx, key)? {
+            Step::Name(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The property name, or the variable whose value selects the property.
+    pub(crate) fn element_key(&mut self, ctx: &mut FnCtx, key: &ast::Expr) -> Option<Step> {
         if let Some(c) = self.const_of(ctx, key) {
             return match c {
-                Const::Str(s) => Some(s),
-                Const::F64(n) => Some(number_text(n)),
+                Const::Str(s) => Some(Step::Name(s)),
+                Const::F64(n) => Some(Step::Name(number_text(n))),
                 _ => None,
             };
         }
         if let Some(key) = crate::types::symkeys::registered(key) {
-            return Some(crate::diagnostics::names::registered_symbol_name(key));
+            return Some(Step::Name(
+                crate::diagnostics::names::registered_symbol_name(key),
+            ));
         }
         // (`N.key` of a namespace or a module.)
         if let ast::ExprKind::Member { .. } = &key.kind {
             if let Some(named) = self.ns_rewrite(ctx, key) {
-                return self.static_prop_key(ctx, &named);
+                return self.static_prop_key(ctx, &named).map(Step::Name);
             }
         }
         if let ast::ExprKind::Ident(id) = &key.kind {
@@ -639,10 +649,10 @@ impl Checker<'_> {
                 {
                     if self.globals[g.0 as usize].ty == Some(sty) {
                         let name = self.globals[g.0 as usize].name.clone();
-                        return Some(crate::types::symkeys::symbol_key(
+                        return Some(Step::Name(crate::types::symkeys::symbol_key(
                             &name,
                             self.global_init(g),
-                        ));
+                        )));
                     }
                 }
             }
@@ -650,18 +660,29 @@ impl Checker<'_> {
         // A variable of a literal type (`k: K` where `K` is `"a"`): not a
         // string only said to be it.
         let said = match &key.kind {
-            ast::ExprKind::As { .. } => true,
+            ast::ExprKind::As { .. } => return None,
             ast::ExprKind::Ident(id) => id.name.ends_with(crate::types::loops::OWN_KEY),
             _ => false,
         };
-        if said {
-            return None;
+        let (path, ty) = self.path_of(ctx, key)?;
+        if !said {
+            if let hir::TyKind::Literal(_, values) = ty.kind() {
+                match values.as_slice() {
+                    [Lit::Str(s)] => return Some(Step::Name(s.clone())),
+                    [Lit::Num(bits)] => {
+                        return Some(Step::Name(number_text(f64::from_bits(*bits))))
+                    }
+                    _ => {}
+                }
+            }
         }
-        let (path, declared) = self.path_of(ctx, key)?;
-        let ty = ctx.known(&path).unwrap_or(declared);
-        match ty.literals()?.1.as_slice() {
-            [Lit::Str(s)] if ty.is_literal() => Some(s.clone()),
-            [Lit::Num(bits)] if ty.is_literal() => Some(number_text(f64::from_bits(*bits))),
+        let ast::ExprKind::Ident(id) = &key.kind else {
+            return None;
+        };
+        match path {
+            NKey::Local(l) if !ctx.assigned.by_closure(&id.name) => Some(Step::Local(l, ty)),
+            NKey::Global(g) => Some(Step::Global(g, ty)),
+            NKey::Capture(i) if !ctx.captures[i as usize].boxed => Some(Step::Capture(i, ty)),
             _ => None,
         }
     }

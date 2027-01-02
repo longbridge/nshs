@@ -593,7 +593,11 @@ impl Checker<'_> {
                 let x = self.index_expr(ctx, obj, object.span, index, span);
                 self.match_missing_ok = false;
                 self.dict_missing_ok = false;
-                // A narrowed tuple element (`r[0]` after `r[0] !== null`).
+                // Only resolve the element path for a read when there
+                // are facts it might use.
+                if ctx.narrow.is_empty() && ctx.inherited.is_empty() {
+                    return x;
+                }
                 if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, e) {
                     if let Some(t) = self.narrowed(ctx, &key) {
                         return self.narrow_path_read(ctx, &key, x, t);
