@@ -915,6 +915,8 @@ impl Heap {
                 | I::ClassMethods
                 | I::ArrayMove
                 | I::ArrayAppend
+                | I::ArrayAtAny
+                | I::ArraySortText
                 | I::Inspect
                 | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(
@@ -935,6 +937,38 @@ impl Heap {
                         self.array_reserve(a[0], cap as u32);
                     }
                     0
+                }
+                I::ArrayAppendAny => u64::from(self.array_append_any(a[0], a[1])?),
+                I::ArrayLenAny => u64::from(crate::runtime::array_len(a[0])),
+                I::ArrayFind => {
+                    self.array_find(a[0], a[1], a[2] as u32, a[3] & 1 == 1) as u32 as Raw
+                }
+                I::ArrayFindNumber => {
+                    let (from, nan) = (a[2] as u32, a[3] & 1 == 1);
+                    self.array_find_number(a[0], f(a[1]), from, nan) as u32 as Raw
+                }
+                I::DateIso => {
+                    let time = match self.units(a[0]) {
+                        Units::One(text) => self.parse_iso_date(text),
+                        Units::Two(_) => None,
+                    };
+                    ret_f(time.unwrap_or(f64::NAN))
+                }
+                I::UriEncode => {
+                    let (text, kept) = (self.units(a[0]), self.units(a[1]));
+                    match crate::runtime::uri::encode(&text, &kept) {
+                        // (All ASCII.)
+                        Some(text) if text.len() > MAX_LENGTH => return Err(length_error()),
+                        Some(text) => self.alloc_str(text),
+                        None => UNDEFINED,
+                    }
+                }
+                I::UriDecode => {
+                    let (text, reserved) = (self.units(a[0]), self.units(a[1]));
+                    match crate::runtime::uri::decode(&text, &reserved) {
+                        Some(text) => self.alloc_units(text.units()),
+                        None => UNDEFINED,
+                    }
                 }
                 I::ArrayVacate => {
                     crate::runtime::array::array_vacate(a[0], f(a[1]) as u32);

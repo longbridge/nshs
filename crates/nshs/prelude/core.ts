@@ -341,7 +341,7 @@ function* __anyValues<T>(x: any): Generator<T> {
   if (typeof x === "string") {
     for (const c of x) yield c as any;
   } else if (__isArray(x)) {
-    for (let i = 0; i < x.length; i++) yield x[i];
+    for (let i: i32 = 0; i < __arrayLengthAny(x); i++) yield __arrayAtAny(x, i);
   } else if (typeof x === "object" && x !== null && Symbol.iterator in x) {
     for (const v of x as Iterable<any>) yield v;
   } else {
@@ -371,6 +371,9 @@ function __anyElems(x: any): any[] {
     if (typeof x.length !== "number") {
       throw new TypeError("the value is not iterable");
     }
+  }
+  if (__arrayAppendAny(out, x)) {
+    return out;
   }
   const n: number = x.length;
   for (let i = 0; i < n; i++) {

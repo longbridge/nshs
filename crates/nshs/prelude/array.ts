@@ -35,6 +35,24 @@ declare module "native:array" {
    * False: they have to be pushed one by one (stored in another way).
    */
   export function append<T, U>(array: readonly T[], other: readonly U[], from: i32, end: i32): boolean;
+  /**
+   * Appends the elements of `value` to `array`. False: it is no array, or
+   * they have to be pushed one by one (stored in another way).
+   */
+  export function appendAny(array: any[], value: unknown): boolean;
+  /** The length of `value`, an array. */
+  export function lengthAny(value: unknown): i32;
+  /** Element `index` of `value`, an array (`undefined` past the end). */
+  export function atAny(value: unknown, index: i32): any;
+  /** Sorts strings by their code units. False: it has other elements. */
+  export function sortText<T>(array: T[]): boolean;
+  /**
+   * The first index from `from` on of an element that is `value`, or -1.
+   * `NaN` is found if `nan` says so. -2: they have to be compared one by one.
+   */
+  export function find<T>(array: readonly T[], value: unknown, from: i32, nan: boolean): i32;
+  /** `find` of a number, which needs no box. */
+  export function findNumber<T>(array: readonly T[], value: number, from: i32, nan: boolean): i32;
   /** The elements' strings joined by `separator`; `undefined` when it takes
    * code of the program to make them. */
   export function joined<T>(array: readonly T[], separator: string): unknown;
@@ -42,9 +60,15 @@ declare module "native:array" {
 
 import {
   append as __arrayAppend,
+  appendAny as __arrayAppendAny,
+  atAny as __arrayAtAny,
+  find as __arrayFind,
+  findNumber as __arrayFindNumber,
   joined as __arrayJoined,
+  lengthAny as __arrayLengthAny,
   move as __arrayMove,
   reserve as __arrayReserve,
+  sortText as __arraySortText,
   vacate as __arrayVacate,
 } from "native:array";
 
@@ -67,6 +91,13 @@ function __arrayIndex(x: number, len: i32): i32 {
 function __arrayStringLess<T>(x: T, y: T): number {
   const a = "" + x;
   const b = "" + y;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** `__arrayStringLess`, for elements most of which are strings. */
+function __arrayTextLess<T>(x: T, y: T): number {
+  const a = typeof x === "string" ? x : "" + x;
+  const b = typeof y === "string" ? y : "" + y;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -368,14 +399,43 @@ Array.prototype.every = function <T, R>(
   return true;
 };
 
+/**
+ * How far an array is searched here before it is left to the runtime. A call
+ * costs about as much as looking at as many elements again, so it has to have
+ * more than that to look at.
+ */
+const __SEARCHED_HERE: i32 = 24;
+
 /** The first index of `searchElement` from `fromIndex` (`-1`: none). */
 Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fromIndex: number = 0): number {
-  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
-    if (this[i] === searchElement) {
-      return i;
-    }
+  // (As `__arrayIndex`, without the call when an `i32` can have the index.)
+  let i = i32(fromIndex);
+  if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
+    i = __arrayIndex(fromIndex, this.length);
   }
-  return -1;
+  if (i < 0) {
+    i += this.length;
+    if (i < 0) i = 0;
+  }
+  let end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
+  while (true) {
+    for (; i < end; i++) {
+      if (this[i] === searchElement) {
+        return i;
+      }
+    }
+    if (end === this.length) {
+      return -1;
+    }
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, i, false)
+        : __arrayFind(this, searchElement, i, false);
+    if (at > -2) {
+      return at;
+    }
+    end = this.length;
+  }
 };
 
 /** The last index of `searchElement` at or before `fromIndex` (`-1`: none). */
@@ -400,13 +460,35 @@ Array.prototype.includes = function <T>(
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
-  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
-    const y = this[i];
-    if (y === searchElement || (y !== y && searchElement !== searchElement)) {
-      return true;
-    }
+  // (As `__arrayIndex`, without the call when an `i32` can have the index.)
+  let i = i32(fromIndex);
+  if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
+    i = __arrayIndex(fromIndex, this.length);
   }
-  return false;
+  if (i < 0) {
+    i += this.length;
+    if (i < 0) i = 0;
+  }
+  let end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
+  while (true) {
+    for (; i < end; i++) {
+      const y = this[i];
+      if (y === searchElement || (y !== y && searchElement !== searchElement)) {
+        return true;
+      }
+    }
+    if (end === this.length) {
+      return false;
+    }
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, i, true)
+        : __arrayFind(this, searchElement, i, true);
+    if (at > -2) {
+      return at >= 0;
+    }
+    end = this.length;
+  }
 };
 
 /** The elements' strings joined by `separator`. */
@@ -495,8 +577,12 @@ function __arrayMergeSort<T>(a: T[], compare: (x: T, y: T) => number): T[] {
   if (n < 2) {
     return a;
   }
-  let src: T[] = a.slice(0, n);
-  let dst: T[] = a.slice(0, n);
+  let src: T[] = [];
+  let dst: T[] = [];
+  if (!__arrayAppend(src, a, 0, n) || !__arrayAppend(dst, a, 0, n)) {
+    src = a.slice(0, n);
+    dst = a.slice(0, n);
+  }
   for (let width: i32 = 1; width < n; width *= 2) {
     for (let lo: i32 = 0; lo < n; lo += 2 * width) {
       const mid = lo + width < n ? lo + width : n;
@@ -545,6 +631,12 @@ function __arraySort<T>(this: T[], ...compareFn: (((a: T, b: T) => number) | und
     if (c !== undefined) {
       return __arrayMergeSort(this, c);
     }
+  }
+  if (this.length < 2) {
+    return this;
+  }
+  if (typeof this[0] === "string") {
+    return __arraySortText(this) ? this : __arrayMergeSort(this, __arrayTextLess);
   }
   return __arrayMergeSort(this, __arrayStringLess);
 }
