@@ -20,9 +20,9 @@ use crate::{
     },
     mir::{ClassKind, PrimKind},
     runtime::{
-        array_get, array_len, array_move, dyn_slots, str_ref, string::Units, type_id_of, DynProp,
-        ErrorKind, Heap, Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY,
-        LOCKED_KEY, NULL, OWN_IF_DEFINED, READONLY_KEY, SETTER_KEY, UNDEFINED,
+        array_get, array_len, array_move, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap,
+        Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, LOCKED_KEY, NULL,
+        OWN_IF_DEFINED, READONLY_KEY, SETTER_KEY, UNDEFINED,
     },
 };
 
@@ -74,7 +74,7 @@ pub(crate) unsafe fn program_intrinsic(
             Intrinsic::AnyKeys
                 if heap.kind_of(a[0]) == ValueKind::Array && heap.ext_area(a[0]).is_none() =>
             {
-                Ok(index_names(heap, array_len(a[0])))
+                Ok(heap.index_names(array_len(a[0])))
             }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
                 let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);
@@ -297,26 +297,6 @@ fn string_array(heap: &mut Heap, items: Vec<String>) -> Raw {
         let s = heap.alloc_str(s);
         // SAFETY: `arr` was just allocated with this length.
         unsafe { crate::runtime::array_set(arr, i as i64, s) };
-    }
-    arr
-}
-
-/// A new `string[]` of `"0"` up to the one before `len`.
-fn index_names(heap: &mut Heap, len: u32) -> Raw {
-    let arr = heap.alloc_array(crate::runtime::ElemLayout::REFS, len);
-    // (The digits of the index, at the end: counted up in place.)
-    let (mut digits, mut from) = ([b'0'; 10], 9);
-    for i in 0..len {
-        let name = heap.alloc_units(Units::One(&digits[from..]));
-        // SAFETY: `arr` was just allocated with this length.
-        unsafe { crate::runtime::array_set(arr, i as i64, name) };
-        let mut at = 9;
-        while digits[at] == b'9' && at > 0 {
-            digits[at] = b'0';
-            at -= 1;
-        }
-        digits[at] += 1;
-        from = from.min(at);
     }
     arr
 }

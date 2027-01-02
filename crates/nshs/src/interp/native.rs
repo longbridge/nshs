@@ -134,16 +134,22 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
             let globals = std::slice::from_raw_parts(c.globals, e.vm.prog.globals.len());
             let roots = native_roots(ctx, e.vm.native.as_ref());
             let pins = e.vm.pins.lock().expect("pins");
-            collect(
-                e.vm,
-                e.heap,
-                globals,
-                &e.seg,
-                &[&roots, &[fresh], pins.slots()],
-                Collect::at_safepoint(e.vm),
-            );
+            loop {
+                let fresh = [fresh, e.heap.unlisted()];
+                collect(
+                    e.vm,
+                    e.heap,
+                    globals,
+                    &e.seg,
+                    &[&roots, &fresh, pins.slots()],
+                    Collect::at_safepoint(e.vm),
+                );
+                e.limits.after_gc(e.heap, &mut *ctx);
+                if !e.heap.list_names() {
+                    break;
+                }
+            }
             drop(pins);
-            e.limits.after_gc(e.heap, &mut *ctx);
         }
     }
     fresh
