@@ -168,7 +168,8 @@ impl Checker<'_> {
 
     /// `o[k] = v` with `k` a union of string literals naming properties of
     /// `o` of one type (`loaded[name] = sound`): `k === "a" ? (o.a = v) :
-    /// ...`, `o` and `k` evaluated once (variables or property reads).
+    /// ...`, `o` and `k` evaluated once (variables or property reads); with
+    /// the type of `v` itself.
     pub(super) fn literal_key_assign(
         &mut self,
         ctx: &mut FnCtx,
@@ -176,13 +177,14 @@ impl Checker<'_> {
         index: &ast::Expr,
         value: &ast::Expr,
         span: Span,
-    ) -> Option<hir::Expr> {
+    ) -> Option<(hir::Expr, Ty)> {
         let (keys, t) = self.literal_keys(ctx, object, index)?;
         let mut stmts = Vec::new();
         let o = self.check_expr(ctx, object, None);
         let o = self.bind_temp(ctx, o, &mut stmts);
         let k = self.check_expr(ctx, index, None);
         let k = self.bind_temp(ctx, k, &mut stmts);
+        let given = self.given_type(ctx, value, t);
         let v = self.check_expr_coerce(ctx, value, t);
         let v = self.bind_temp(ctx, v, &mut stmts);
         let ex = |kind| ast::Expr { kind, span };
@@ -215,7 +217,7 @@ impl Checker<'_> {
         }
         let value = self.check_expr(ctx, &chain, None);
         let ty = value.ty;
-        Some(seq(stmts, value, ty, span))
+        Some((seq(stmts, value, ty, span), given))
     }
 
     /// `t op= v` and `t++` where `t` is an `any` place or a property of an
@@ -432,8 +434,10 @@ impl Checker<'_> {
         if self.is_dict_entry(ctx, target) {
             return self.update_by_assign(ctx, target, target, increment, prefix, span);
         }
-        if let Some((target, _)) = self.run_time_key(ctx, target) {
-            return self.update(ctx, &target, increment, prefix, span);
+        if let Some((place, _)) = self.run_time_key(ctx, target) {
+            let value = self.update(ctx, &place, increment, prefix, span);
+            self.forget_target(ctx, target);
+            return value;
         }
         let write = Write::Update { increment, prefix };
         if let Some(e) = self.any_compound(ctx, target, write, span) {
@@ -930,7 +934,8 @@ impl Checker<'_> {
             },
         ) = (op, &target.kind)
         {
-            if let Some(e) = self.literal_key_assign(ctx, object, index, value, span) {
+            if let Some((e, given)) = self.literal_key_assign(ctx, object, index, value, span) {
+                self.element_written(ctx, target, given);
                 return e;
             }
         }
@@ -940,6 +945,7 @@ impl Checker<'_> {
         }
         if let Some((place, ty)) = self.run_time_key(ctx, target) {
             let mut stmts = Vec::new();
+            let mut given = Ty::Any;
             let value = match (&value.kind, ty.filter(|_| op.is_none())) {
                 // (`o[k] ??= v`: `v` is for the property `k` names.)
                 (ast::ExprKind::Logical { op, lhs, rhs }, _) if lhs.span == target.span => {
@@ -947,6 +953,7 @@ impl Checker<'_> {
                     e(ast::ExprKind::Logical { op, lhs, rhs }, value.span)
                 }
                 (_, Some(ty)) => {
+                    given = self.given_type(ctx, value, ty);
                     let value = self.check_expr_coerce(ctx, value, ty);
                     self.bind_temp(ctx, value, &mut stmts)
                 }
@@ -954,6 +961,7 @@ impl Checker<'_> {
             };
             let op = op.map(ast::AssignOp::Binary);
             let value = self.assign(ctx, op, &place, &value, span);
+            self.element_written(ctx, target, given);
             let ty = value.ty;
             return seq(stmts, value, ty, span);
         }
@@ -1376,6 +1384,29 @@ impl Checker<'_> {
                 ctx.given = given;
                 ctx.given.add(key.clone(), Some(value));
                 ctx.narrow.insert(key, value);
+            }
+        }
+    }
+
+    /// The type of `value`, for a place of type `ty`, before it is converted.
+    fn given_type(&mut self, ctx: &mut FnCtx, value: &ast::Expr, ty: Ty) -> Ty {
+        // (Only a union is narrowed.)
+        if !ty.is_union() {
+            return ty;
+        }
+        self.speculate(|c| c.check_expr_for(ctx, value, ty).ty).0
+    }
+
+    /// `target`, an `o[k]` with `k` one of several names, got a value of type
+    /// `given`, which narrows it as any assignment does.
+    fn element_written(&mut self, ctx: &mut FnCtx, target: &ast::Expr, given: Ty) {
+        let facts = ctx.given.clone();
+        self.forget_target(ctx, target);
+        if let Some((key @ NKey::Field(..), declared)) = self.path_of(ctx, target) {
+            if let Some(n) = self.declared_narrowing(given, declared) {
+                ctx.given = facts;
+                ctx.given.add(key.clone(), Some(n));
+                ctx.narrow.insert(key, n);
             }
         }
     }

@@ -729,7 +729,7 @@ impl Checker<'_> {
         for (k, v, ft) in computed {
             let value = self.check_expr_coerce(ctx, v, ft);
             let value = self.bind_temp(ctx, value, &mut stmts);
-            let set = self.literal_key_assign(ctx, &tmp, k, &value, span)?;
+            let (set, _) = self.literal_key_assign(ctx, &tmp, k, &value, span)?;
             stmts.push(hir::Stmt::Expr(set));
         }
         let value = self.check_expr(ctx, &tmp, None);

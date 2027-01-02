@@ -835,6 +835,23 @@ impl Checker<'_> {
                 let props_only = (t.is_structural() || self.class_index(t).is_some())
                     && self.index_type(t).is_none()
                     && self.ctor_sig_of(t).is_none();
+                // (Of a union of object types: the properties all of them
+                // have.)
+                let of_objects = t.is_union()
+                    && t.flat().members().into_iter().all(|m| {
+                        (m.is_structural() || self.class_index(m).is_some())
+                            && m.elem().is_none()
+                            && !m.is_tuple()
+                            && self.index_type(m).is_none()
+                            && self.ctor_sig_of(m).is_none()
+                    });
+                if of_objects {
+                    let names = self.key_literals(t);
+                    return match names.is_empty() {
+                        true => Ty::Never,
+                        false => Ty::literal(Ty::Str, names.into_iter().map(Lit::Str).collect()),
+                    };
+                }
                 match self.property_names(t) {
                     Some(names) if props_only && !names.is_empty() => {
                         Ty::literal(Ty::Str, names.into_iter().map(Lit::Str).collect())
@@ -1154,9 +1171,13 @@ impl Checker<'_> {
                         _ => self.indexed_object(fields, v),
                     };
                 }
-                match source {
+                let ty = match source {
                     Some(t) => t.object_like(fields),
                     None => Ty::object(fields),
+                };
+                match optional {
+                    Some(true) => self.all_optional(ty),
+                    _ => ty,
                 }
             }
             _ => unreachable!("not a type operator"),
@@ -1326,6 +1347,10 @@ impl Checker<'_> {
                     // (No type says what a generic one is.)
                     None if self.has_generic_method(obj, &n) => tys.push(Ty::Any),
                     None => {
+                        if let Some(t) = self.early_property(obj, &n) {
+                            tys.push(t);
+                            continue;
+                        }
                         self.error(
                             codes::NO_PROPERTY,
                             format!("type `{obj}` has no property `{n}`"),
@@ -2142,9 +2167,32 @@ impl Checker<'_> {
             return Ty::Str;
         }
         match t.kind() {
-            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|f| f.1)),
+            // (Those of an optional property are of its type: one that is
+            // not there is not listed. `undefined` given to it is as a
+            // missing element of an array is, see `entries` in the prelude.)
+            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|(name, f)| {
+                let there = f.without(Ty::Undefined);
+                let optional = f.has_member(Ty::Undefined)
+                    && there != Ty::Never
+                    && there.holds_missing()
+                    && self.optional_props.contains(&(t, name.clone()));
+                if optional {
+                    there
+                } else {
+                    *f
+                }
+            })),
             _ => Ty::Any,
         }
+    }
+
+    /// Notes that the properties of object type `ty` are all optional.
+    fn all_optional(&mut self, ty: Ty) -> Ty {
+        if let TyKind::Object(fields, _) = ty.kind() {
+            let props = fields.iter().map(|f| (ty, f.0.clone()));
+            self.optional_props.extend(props);
+        }
+        ty
     }
 
     /// Built-in generic types; `None` when `name` is not one of them (or is
@@ -2254,13 +2302,14 @@ impl Checker<'_> {
                 if let Some(e) = one(self) {
                     return Some(e);
                 }
-                map_fields(self, &|t| {
+                let t = map_fields(self, &|t| {
                     if t == Ty::Error {
                         t
                     } else {
                         Ty::union([t, Ty::Undefined])
                     }
-                })
+                });
+                self.all_optional(t)
             }
             "Required" => {
                 if let Some(e) = one(self) {

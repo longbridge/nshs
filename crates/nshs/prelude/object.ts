@@ -669,7 +669,9 @@ namespace Object {
       const value: any = from[k];
       let e: [string, __ValueOf<O>] | undefined;
       try {
-        e = [k, value as __ValueOf<O>];
+        // (An optional property given `undefined`: the element is missing.)
+        const none: __ValueOf<O>[] = [];
+        e = [k, value === undefined ? none[0] : (value as __ValueOf<O>)];
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
       }

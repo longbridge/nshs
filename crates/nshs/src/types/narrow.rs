@@ -857,6 +857,11 @@ impl Checker<'_> {
                     // (A property an object type with an index signature
                     // declares.)
                     None if self.declares(owner, &name) => self.property_type(owner, &name)?,
+                    // (One of several properties, by a variable of a union
+                    // of their names.)
+                    None if name.starts_with('[') && owner.is_structural() => {
+                        self.keyed_type(ctx, owner, index)?
+                    }
                     None => (owner
                         .elem()
                         .or(owner.dict_value())
@@ -871,6 +876,23 @@ impl Checker<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The type of `o[key]`, `o` of object type `owner` and `key` of a union
+    /// of the names of some of its properties.
+    fn keyed_type(&mut self, ctx: &mut FnCtx, owner: Ty, key: &ast::Expr) -> Option<Ty> {
+        if owner.elem().is_some() || owner.dict_value().is_some() {
+            return None;
+        }
+        let (_, key) = self.path_of(ctx, key)?;
+        let (_, names) = key.literals()?;
+        let types: Option<Vec<Ty>> = (names.iter())
+            .map(|name| match name {
+                hir::Lit::Str(s) => self.property_type(owner, s),
+                _ => None,
+            })
+            .collect();
+        types.map(Ty::union)
     }
 
     /// What is known here of the properties of `object`, by their paths in
@@ -1025,10 +1047,9 @@ impl Checker<'_> {
                 }
                 true
             };
+            // (Also when no object may be missing: the test is still one of
+            // the plain chain.)
             let (found, plain) = self.chain_object_facts(ctx, x);
-            if found.is_empty() {
-                continue;
-            }
             let saved = ctx.narrow.clone();
             self.apply_facts(ctx, &found);
             let plain = if is_typeof {
